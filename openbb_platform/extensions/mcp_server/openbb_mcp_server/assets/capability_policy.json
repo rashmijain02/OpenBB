@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "9940b7d038b176026d565e027c9f3ac35f9e82657e4130c775cc23ec8b22ab3b"
+    "sha256": "0791c420ea43038e4ebce20ef1f8460bcfd5531380104609510d2d5e9cbc7a92"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -657,6 +657,17 @@
       "reason": "Backtest lab (#1512 AC-21): read-only GETs over the stored backtest run store (runs, equity curves, walk-forward and CPCV folds, PBO/DSR verdicts); they never start, queue or re-run a backtest; same admission as the other private intelligence reads."
     },
     {
+      "id": "advisor-fund-holdings-reads",
+      "priority": 80,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "paths": ["/pi/nport", "/pi/etf_overlap", "/pi/alert_rules"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "Fund holdings, ETF overlap and alert rules (#1513 AC-22): read-only GETs over the local SEC N-PORT tables, the ETF holdings cache and the PI alert engine config; /pi/etf_overlap is derived from the selected owner/account positions, so all three are admitted like the other private portfolio reads."
+    },
+    {
       "id": "advisor-paper-sizer-reads",
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
@@ -984,6 +995,16 @@
         "review_triggers": ["backtest lab route added", "backtest lab route starts or queues a run", "admitted profile changed"],
         "implementation_state": "implemented_product"
       },
+      "advisor-fund-holdings": {
+        "owner_issues": ["#1513 AC-22 Advisor fund holdings (N-PORT), ETF overlap and alert rules"],
+        "rationale": "The /pi/nport, /pi/etf_overlap and /pi/alert_rules reads query the local sec_nport tables, the fmp_cached etf_holdings cache and the PI alert engine defaults, read only. /pi/etf_overlap names the funds held in the selected owner/account scope, so all three are private portfolio reads admitted to portfolio-read and portfolio-ops only.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/fund_holdings.py",
+          "openbb_platform/extensions/portfolio_intel/tests/unit/test_fund_holdings_1513.py"
+        ],
+        "review_triggers": ["fund holdings route added", "fund holdings route gains a write path", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-paper-sizer": {
         "owner_issues": ["#1510 AC-19 Advisor paper position sizer and paper batches"],
         "rationale": "The /tt/sizer and /tt/batches reads size a paper position from the paper book and list paper order batches from the story run store opened read-only. They never place, approve or apply orders, so they are private portfolio reads admitted like the other paper reads.",
@@ -1049,6 +1070,7 @@
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "advisor-intraday-session-reads": "advisor-intraday-session",
       "advisor-backtest-lab-reads": "advisor-backtest-lab",
+      "advisor-fund-holdings-reads": "advisor-fund-holdings",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",

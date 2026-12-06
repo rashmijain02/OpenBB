@@ -3,12 +3,12 @@
   "summary": {
     "apps": 3,
     "placements": 96,
-    "widgets": 85,
+    "widgets": 88,
     "types": {
       "chart": 17,
       "markdown": 17,
       "metric": 6,
-      "table": 45
+      "table": 48
     }
   },
   "apps": [
@@ -604,6 +604,32 @@
         "last",
         "next",
         "reason",
+        "data_state",
+        "data_source",
+        "data_as_of"
+      ],
+      "placements": []
+    },
+    {
+      "id": "pi_alert_rules",
+      "name": "Alert Rules",
+      "type": "table",
+      "category": "Portfolio Intelligence",
+      "endpoint": "pi/alert_rules",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [],
+      "chart": null,
+      "tableFields": [
+        "rule",
+        "scope",
+        "threshold",
+        "enabled",
+        "last_fired",
+        "last_fired_state",
+        "note",
+        "rule_id",
         "data_state",
         "data_source",
         "data_as_of"
@@ -1660,6 +1686,48 @@
       ]
     },
     {
+      "id": "pi_etf_overlap",
+      "name": "ETF Overlap",
+      "type": "table",
+      "category": "Portfolio Intelligence",
+      "endpoint": "pi/etf_overlap",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "owner",
+          "type": "endpoint",
+          "default": "",
+          "show": true
+        },
+        {
+          "name": "account",
+          "type": "endpoint",
+          "default": "",
+          "show": true
+        }
+      ],
+      "chart": null,
+      "tableFields": [
+        "pair",
+        "overlap_pct",
+        "shared",
+        "top_shared",
+        "weight_a_pct",
+        "weight_b_pct",
+        "state",
+        "note",
+        "source",
+        "fund_a",
+        "fund_b",
+        "data_state",
+        "data_source",
+        "data_as_of"
+      ],
+      "placements": []
+    },
+    {
       "id": "pi_event_calendar",
       "name": "Event Calendar",
       "type": "table",
@@ -1972,6 +2040,44 @@
           ]
         }
       ]
+    },
+    {
+      "id": "pi_nport",
+      "name": "Fund Holdings (N-PORT)",
+      "type": "table",
+      "category": "Portfolio Intelligence",
+      "endpoint": "pi/nport",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "symbol",
+          "type": "ticker",
+          "default": "AAPL",
+          "show": null
+        },
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [
+        "fund",
+        "fund_ticker",
+        "weight_pct",
+        "value_usd_m",
+        "period",
+        "state",
+        "note",
+        "data_state",
+        "data_source",
+        "data_as_of"
+      ],
+      "placements": []
     },
     {
       "id": "pi_paper_blotter",
@@ -3725,12 +3831,15 @@
     "ops_mcp",
     "ops_readiness",
     "ops_warming",
+    "pi_alert_rules",
     "pi_charting",
     "pi_company_filings",
     "pi_earnings_transcripts",
+    "pi_etf_overlap",
     "pi_insider_trading",
     "pi_institutional_ownership",
     "pi_management_team",
+    "pi_nport",
     "pi_plan_blocked",
     "pi_price_performance",
     "pi_stock_ownership",
