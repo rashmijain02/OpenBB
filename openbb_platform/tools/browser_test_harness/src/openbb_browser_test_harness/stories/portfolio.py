@@ -796,6 +796,26 @@ _COVERAGE_STEPS: tuple[Step, ...] = (
         "Coverage — pi_plan_blocked",
         "Endpoints unavailable on the current data plan.",
     ),
+    _coverage(
+        "CX.paper-sizer",
+        "paper",
+        "tt/sizer",
+        {},
+        "notebooks/portfolio/05-whatif-attribution-and-paper.ipynb",
+        Persona.PM,
+        "Coverage — ti_plan_sizer",
+        "Markdown paper position sizing for the selected plan; places no order.",
+    ),
+    _coverage(
+        "CX.paper-batches",
+        "paper",
+        "tt/batches",
+        {},
+        "notebooks/portfolio/05-whatif-attribution-and-paper.ipynb",
+        Persona.PM,
+        "Coverage — tt_batches",
+        "Paper order batch rows with gates and approval state (or one marker row).",
+    ),
 )
 
 # Merged story steps: narrative spine + widget-completeness coverage.

@@ -1,0 +1,19 @@
+{
+  "body": [
+    {
+      "approval": null,
+      "batch": null,
+      "created": null,
+      "data_as_of": "unknown",
+      "data_source": "paper-sizer",
+      "data_state": "unavailable",
+      "gates": null,
+      "orders": null,
+      "plan": null,
+      "state": "unavailable"
+    }
+  ],
+  "endpoint": "tt/batches",
+  "params": {},
+  "status_code": 200
+}

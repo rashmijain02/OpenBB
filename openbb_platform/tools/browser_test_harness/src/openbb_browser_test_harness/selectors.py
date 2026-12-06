@@ -503,6 +503,7 @@ GALLERY_ONLY = "GALLERY-ONLY (API-verified)"
 #: placed widget here: a placed widget must be seen on its tab.
 # The data and ops health widgets (#1514) are placed by the advisor-demo app,
 # not by this backend's apps.json.
+# So are the paper sizer and paper batches widgets (#1510).
 GALLERY_ONLY_WIDGETS: frozenset[str] = frozenset(
     {
         "adv_set_cache",
@@ -523,6 +524,8 @@ GALLERY_ONLY_WIDGETS: frozenset[str] = frozenset(
         "pi_price_performance",
         "pi_stock_ownership",
         "pi_stock_splits",
+        "ti_plan_sizer",
+        "tt_batches",
         "tt_execute_paper_status",
     }
 )
