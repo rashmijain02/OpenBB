@@ -610,65 +610,9 @@ def plan_espp(_: Params) -> list[dict[str, Any]]:
 
 
 # --- Reports -------------------------------------------------------------
-# adv_rep_list and adv_rep_manifest are real since #1516 (AC-25 part a): served
-# by the import-wizard backend from the report-run store (apps.REAL). The export
-# preview and approval queue below stay MOCK until part (b).
-
-
-@widget(
-    "adv_rep_preview",
-    "Export Preview & Approval",
-    "markdown",
-    24,
-    10,
-    sub="Reports",
-    desc="Preview of exactly what an export would contain and for whom. Approval "
-    "is a deliberate step; the demo never exports.",
-)
-def rep_preview(p: Params) -> str:
-    return (
-        "#### Export preview · RPT-2026-11-NW (draft)\n"
-        f"**Recipient purpose:** personal records · **Format:** PDF · "
-        f"**As of:** {p['as_of']}\n\n"
-        "| Section | Included | Contains private values |\n|---|---|---|\n"
-        "| Net worth summary | ✅ | yes |\n| Account balances | ✅ | yes |\n"
-        "| Transactions | ❌ | - |\n| Source documents | ❌ | - |\n\n"
-        "⚠️ 1 input unreviewed (DOC-0103). Approval is blocked until it is reviewed.\n\n"
-        "`[ Approve export ]` (disabled in demo) · `[ Edit sections ]` · "
-        "Receipt is written on approval; links expire with the session."
-    )
-
-
-@widget(
-    "adv_rep_approvals",
-    "Approval Queue",
-    "table",
-    16,
-    10,
-    sub="Reports",
-    desc="Exports and actions waiting for an explicit owner decision.",
-    columns=[
-        col("item", "Item"),
-        col("requested", "Requested"),
-        col("blocker", "Blocker"),
-        col("state", "State"),
-    ],
-)
-def rep_approvals(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "item": "Export RPT-2026-11-NW",
-            "requested": "2026-11-30",
-            "blocker": "DOC-0103 unreviewed",
-            "state": "⛔ blocked",
-        },
-        {
-            "item": "Accept DOC-0104 fields",
-            "requested": "2026-11-28",
-            "blocker": "-",
-            "state": "⏳ waiting",
-        },
-    ]
+# The four report widgets are real since #1516 (AC-25): adv_rep_list and
+# adv_rep_manifest (part a), adv_rep_preview and adv_rep_approvals (part b),
+# served by the import-wizard backend (apps.REAL).
 
 
 # --- Settings & Health ---------------------------------------------------

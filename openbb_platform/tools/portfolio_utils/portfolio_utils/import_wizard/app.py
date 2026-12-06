@@ -62,6 +62,7 @@ from . import (
 from .cli_api import register as register_cli_api
 from .config_widgets import readout
 from .evidence_widgets import build_router as build_evidence_router
+from .export_routes import register as register_exports
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
 from .publish import SqlTarget, mysql_target, sandbox_target
@@ -501,6 +502,7 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
     for route in tax_estimate.ROUTES:
         tax_year_route(route)
     register_reports(app, get_wizard)
+    register_exports(app, get_wizard, widgets_manifest)
     register_cli_api(app, get_wizard)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
