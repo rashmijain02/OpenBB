@@ -222,9 +222,11 @@ def build_ohlcv(
 
     ``price_basis`` is the cache ``adjustment_type`` of ``raw`` (#1385). On
     ``splits_only`` the prices already carry every split, so split events are
-    ignored (applying them would adjust twice). Dividends are handled the same
-    on both bases: they only enter ``adj_factor`` as a total-return
-    back-adjustment; the price columns stay on the stored price basis.
+    ignored (applying them would adjust twice), and each dividend is moved into
+    split-adjusted space first: ``adjusted_amount`` when the cache has it, else
+    the raw amount divided by every split ratio with a later ``ex_date``.
+    Dividends only enter ``adj_factor`` as a total-return back-adjustment; the
+    price columns stay on the stored price basis.
     """
     if price_basis not in _BUILD_BASES:
         raise ValueError(f"unsupported price basis {price_basis!r}")
@@ -250,9 +252,41 @@ def build_ohlcv(
     # factor math only (never written back to the price columns).
     factor_close = aligned["close"].ffill().bfill().to_numpy()
     if price_basis == "splits_only":
+        dividends = _dividends_in_split_space(dividends, splits)
         splits = splits.iloc[0:0]
     out["adj_factor"] = compute_adj_factor(sessions, factor_close, splits, dividends)
     return out[_OHLCV_COLUMNS]
+
+
+def _dividends_in_split_space(
+    dividends: pd.DataFrame, splits: pd.DataFrame
+) -> pd.DataFrame:
+    """Express raw cash dividends per split-adjusted share (#1385).
+
+    Uses ``adjusted_amount`` when present, else divides ``amount`` by the
+    product of split ratios whose ``ex_date`` is after the dividend's.
+    """
+    if dividends.empty:
+        return dividends
+    split_dates = pd.DatetimeIndex(pd.to_datetime(splits["ex_date"]))
+    ratios = np.asarray(splits["ratio"], dtype=float)
+    adjusted = (
+        dividends["adjusted_amount"]
+        if "adjusted_amount" in dividends
+        else pd.Series(np.nan, index=dividends.index)
+    )
+    amounts = []
+    for ex_date, raw_amount, adj_amount in zip(
+        dividends["ex_date"], dividends["amount"], adjusted
+    ):
+        if adj_amount is not None and not pd.isna(adj_amount):
+            amounts.append(float(adj_amount))
+            continue
+        later = ratios[(split_dates > pd.Timestamp(ex_date)) & (ratios != 0.0)]
+        amounts.append(float(raw_amount) / float(np.prod(later)))
+    out = dividends.copy()
+    out["amount"] = amounts
+    return out
 
 
 class Bundle:
@@ -480,7 +514,7 @@ class BundleIngestor:
             basis = bases.pop()
             price_basis[sym] = basis
             sym_splits = _select(all_splits, sym, ["ex_date", "ratio"])
-            sym_divs = _select(all_divs, sym, ["ex_date", "amount"])
+            sym_divs = _select(all_divs, sym, ["ex_date", "amount", "adjusted_amount"])
             per_symbol.append(
                 build_ohlcv(sym_raw, sessions, sym_splits, sym_divs, price_basis=basis)
             )
@@ -514,7 +548,7 @@ def _select(frame: pd.DataFrame, symbol: str, columns: list[str]) -> pd.DataFram
     if frame is None or frame.empty or "symbol" not in frame:
         return pd.DataFrame({c: [] for c in columns})
     sub = frame[frame["symbol"] == symbol]
-    return sub[columns].reset_index(drop=True)
+    return sub[[c for c in columns if c in sub]].reset_index(drop=True)
 
 
 def _coerce_json(value) -> dict:
@@ -562,17 +596,38 @@ def rows_to_splits(rows: list[dict]) -> pd.DataFrame:
 
 
 def rows_to_dividends(rows: list[dict]) -> pd.DataFrame:
-    """Map ``calendar_dividend`` rows to ``symbol, ex_date, amount``."""
-    out: dict[str, list] = {"symbol": [], "ex_date": [], "amount": []}
+    """Map ``calendar_dividend`` rows to ``symbol, ex_date, amount, adjusted_amount``.
+
+    ``amount`` is FMP's raw ``dividend``; ``adjusted_amount`` is its
+    split-adjusted ``adjDividend`` (``NaN`` when the cached row lacks it).
+    """
+    out: dict[str, list] = {
+        "symbol": [],
+        "ex_date": [],
+        "amount": [],
+        "adjusted_amount": [],
+    }
     for row in rows:
         payload = _coerce_json(row.get("data_json"))
-        amount = payload.get("amount", row.get("amount"))
+        amount = _first_present(payload, row, ("amount", "dividend"))
         if amount is None:
             continue
+        adjusted = _first_present(payload, row, ("adjusted_amount", "adjDividend"))
         out["symbol"].append(row.get("symbol"))
         out["ex_date"].append(pd.Timestamp(row.get("date")))
         out["amount"].append(float(amount))
+        out["adjusted_amount"].append(np.nan if adjusted is None else float(adjusted))
     return pd.DataFrame(out)
+
+
+def _first_present(payload: dict, row: dict, keys: tuple[str, ...]):
+    """Return the first non-null value for ``keys`` in ``payload`` then ``row``."""
+    for source in (payload, row):
+        for key in keys:
+            value = source.get(key)
+            if value is not None:
+                return value
+    return None
 
 
 # Non-value columns in fundamentals tables that must never become a "field".
@@ -727,7 +782,7 @@ class FmpCachedReader:
         return rows_to_splits(list(rows or []))
 
     def dividends(self, symbols: list[str]) -> pd.DataFrame:
-        """Return ``symbol, ex_date, amount`` cash dividends from ``calendar_dividend``."""
+        """Return ``symbol, ex_date, amount, adjusted_amount`` from ``calendar_dividend``."""
         placeholders = ", ".join(["%s"] * len(symbols))
         # The dividend amount lives in data_json (no top-level ``amount`` column).
         query = (

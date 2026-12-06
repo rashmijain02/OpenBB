@@ -612,7 +612,7 @@ def test_rows_to_dividends_reads_amount():
     ]
     out = rows_to_dividends(rows)
 
-    assert list(out.columns) == ["symbol", "ex_date", "amount"]
+    assert list(out.columns) == ["symbol", "ex_date", "amount", "adjusted_amount"]
     assert out.iloc[0]["amount"] == 0.25
     assert out.iloc[1]["amount"] == 0.50
 
@@ -904,3 +904,131 @@ def test_fmp_cached_reader_fundamentals_unpivots_named_columns():
     eps_row = out[out["field"] == "eps"].iloc[0]
     assert eps_row["value"] == 5.0
     assert eps_row["filing_date"] == pd.Timestamp("2021-02-10")
+
+
+# --- #1385: dividends on the splits_only basis -------------------------------
+
+_DIV_DAYS = ["2021-01-04", "2021-01-05", "2021-01-06", "2021-01-07"]
+
+
+def _div_split_frames(adjusted_amount=None):
+    """$1.00 raw dividend ex 2021-01-05, then a 4:1 split ex 2021-01-06."""
+    splits = pd.DataFrame({"ex_date": [pd.Timestamp("2021-01-06")], "ratio": [4.0]})
+    divs = {"ex_date": [pd.Timestamp("2021-01-05")], "amount": [1.0]}
+    if adjusted_amount is not None:
+        divs["adjusted_amount"] = [adjusted_amount]
+    return splits, pd.DataFrame(divs)
+
+
+def _raw_closes(closes):
+    return pd.DataFrame(
+        {
+            "symbol": "AAA",
+            "date": pd.to_datetime(_DIV_DAYS),
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [100] * len(closes),
+        }
+    )
+
+
+def test_build_ohlcv_splits_only_scales_dividend_by_later_splits():
+    """A $1.00 dividend before a 4:1 split is $0.25 in split-adjusted space."""
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames()
+    out = build_ohlcv(
+        _raw_closes([25.0, 25.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="splits_only",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.25 / 25.0)
+    assert list(out["adj_factor"].iloc[1:]) == [1.0, 1.0, 1.0]
+
+
+def test_build_ohlcv_splits_only_prefers_adjusted_amount():
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames(adjusted_amount=0.20)
+    out = build_ohlcv(
+        _raw_closes([25.0, 25.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="splits_only",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.20 / 25.0)
+
+
+def test_build_ohlcv_unadjusted_dividend_uses_raw_amount():
+    """Unadjusted basis is unchanged: raw $1.00 against the raw $100 close."""
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames(adjusted_amount=0.20)
+    out = build_ohlcv(
+        _raw_closes([100.0, 100.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="unadjusted",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(0.25 * (1.0 - 1.0 / 100.0))
+    assert out["adj_factor"].iloc[1] == pytest.approx(0.25)
+
+
+def test_rows_to_dividends_reads_adjusted_amount():
+    import json
+
+    from openbb_backtest.data.bundle import rows_to_dividends
+
+    rows = [
+        {
+            "symbol": "AAA",
+            "date": "2021-01-05",
+            "data_json": json.dumps({"amount": 1.0, "adjusted_amount": 0.25}),
+        },
+        {
+            "symbol": "BBB",
+            "date": "2021-01-05",
+            "data_json": json.dumps({"dividend": 2.0, "adjDividend": 0.5}),
+        },
+        {"symbol": "CCC", "date": "2021-01-05", "data_json": '{"amount": 1.0}'},
+    ]
+    out = rows_to_dividends(rows)
+
+    assert list(out["amount"]) == [1.0, 2.0, 1.0]
+    assert out["adjusted_amount"].iloc[0] == 0.25
+    assert out["adjusted_amount"].iloc[1] == 0.5
+    assert pd.isna(out["adjusted_amount"].iloc[2])
+
+
+def test_bundle_ingest_splits_only_dividend_in_split_space(tmp_path):
+    """End to end through FmpCachedReader: dividend scaled by the later split."""
+
+    def fake_execute(query, params=()):
+        if "equity_historical" in query:
+            return [_eh_row("AAA", d, 25.0, "splits_only") for d in _DIV_DAYS]
+        if "calendar_splits" in query:
+            return [
+                {
+                    "symbol": "AAA",
+                    "date": "2021-01-06",
+                    "data_json": '{"numerator": 4, "denominator": 1}',
+                }
+            ]
+        if "calendar_dividend" in query:
+            return [
+                {"symbol": "AAA", "date": "2021-01-05", "data_json": '{"amount": 1.0}'}
+            ]
+        return []
+
+    _, ohlcv, _ = _ingest(tmp_path, fake_execute)
+
+    assert ohlcv["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.25 / 25.0)
