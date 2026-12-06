@@ -395,6 +395,10 @@
  ],
  "Portfolio Intelligence": [
   "adv_set_cache",
+  "id_alerts_mgr",
+  "id_eod",
+  "id_positions",
+  "id_risk_gates",
   "ops_cache_kpis",
   "ops_coverage",
   "ops_freshness",

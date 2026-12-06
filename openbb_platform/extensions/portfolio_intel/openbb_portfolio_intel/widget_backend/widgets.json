@@ -2549,6 +2549,90 @@
     },
     "source": "portfolio-intel"
   },
+  "id_positions": {
+    "name": "Paper Positions, intraday session (PAPER ONLY)",
+    "description": "Open paper positions of the newest fmp_trading intraday session on or before as-of (#1511), folded from the journaled fills: side, net quantity and average entry. Bracket stop/target prices are not journaled by the session and show as unknown. Read only; no order actions.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/positions",
+    "gridData": {
+      "w": 40,
+      "h": 8
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_alerts_mgr": {
+    "name": "Intraday Alerts (PAPER ONLY)",
+    "description": "The fmp_trading alert store joined with the session's journaled firings (#1511): condition, armed/fired state and the firing time. Alerts are created in the fmp_trading alert flow; this widget is read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/alerts",
+    "gridData": {
+      "w": 20,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_risk_gates": {
+    "name": "Risk Gates G1-G8, intraday session (PAPER ONLY)",
+    "description": "The fmp_trading RiskManager gates G1-G8 (plus GX) with the session's veto count and the last veto reason, which carries the gate's value, e.g. a G6 position size against its cap (#1511). Unknown without a session journal, never 0. Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/gates",
+    "gridData": {
+      "w": 24,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_eod": {
+    "name": "EOD Report, intraday session (PAPER ONLY)",
+    "description": "End-of-day summary of the newest paper session on or before as-of (#1511): orders, fills, realized P&L (authoritative from session end, else rebuilt from fills, else unknown), commissions, open positions, vetoes by gate and alerts fired. Read only.",
+    "category": "Techtrade",
+    "type": "markdown",
+    "endpoint": "tt/intraday/eod",
+    "gridData": {
+      "w": 20,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
   "tt_simulate_result": {
     "name": "Techtrade - Simulated P&L",
     "description": "Marked P&L of the plan's simulated fills by simulation day, in account currency, from the latest EOD snapshot. raw=true returns the snapshot rows {symbol, segment, day, timestamp, price, pnl}. Read-only: nothing is submitted to the paper engine.",

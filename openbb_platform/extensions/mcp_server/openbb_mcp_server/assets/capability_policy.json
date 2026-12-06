@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "636e31ec54612bf94bb7d64e3e7ff959326b5404de8b492129c849fcce5b9f8d"
+    "sha256": "5b022eaa5820e19fe8da69c424efb5fe10b2f5ef4efc21fb7e445502d31e1517"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -624,6 +624,17 @@
       "reason": "Read-only persisted EOD watchlist signal snapshots (public market-derived data, no account data); never computes; same admission as the /tt/scan reads."
     },
     {
+      "id": "advisor-intraday-session-reads",
+      "priority": 80,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "path_prefixes": ["/tt/intraday/positions", "/tt/intraday/alerts", "/tt/intraday/gates", "/tt/intraday/eod"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "Intraday paper session views (#1511 AC-20): read-only GETs over the fmp_trading session journal and alert store; they place, cancel or approve nothing; same admission as the other private paper reads."
+    },
+    {
       "id": "advisor-paper-sizer-reads",
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
@@ -928,6 +939,16 @@
         "review_triggers": ["watchlist route added", "watchlist read starts computing", "watchlist payload gains account data", "admitted profile changed"],
         "implementation_state": "implemented_product"
       },
+      "advisor-intraday-session": {
+        "owner_issues": ["#1511 AC-20 Advisor intraday paper session, risk gates, journal and EOD"],
+        "rationale": "The /tt/intraday reads fold the fmp_trading paper session journal (positions, gate vetoes, EOD summary) and the alert store, read only. They never place, cancel or approve orders, so they are private portfolio reads admitted like the other paper reads.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/intraday_session.py",
+          "openbb_platform/extensions/portfolio_intel/tests/unit/test_intraday_session_1511.py"
+        ],
+        "review_triggers": ["intraday route added", "intraday route gains a write or order path", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-paper-sizer": {
         "owner_issues": ["#1510 AC-19 Advisor paper position sizer and paper batches"],
         "rationale": "The /tt/sizer and /tt/batches reads size a paper position from the paper book and list paper order batches from the story run store opened read-only. They never place, approve or apply orders, so they are private portfolio reads admitted like the other paper reads.",
@@ -990,6 +1011,7 @@
       "fmp-trading-validate-read": "fmp-trading-validate-bridge",
       "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
+      "advisor-intraday-session-reads": "advisor-intraday-session",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",

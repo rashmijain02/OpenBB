@@ -3,12 +3,12 @@
   "summary": {
     "apps": 3,
     "placements": 96,
-    "widgets": 72,
+    "widgets": 76,
     "types": {
       "chart": 15,
-      "markdown": 16,
+      "markdown": 17,
       "metric": 6,
-      "table": 35
+      "table": 38
     }
   },
   "apps": [
@@ -254,6 +254,90 @@
       "source": "portfolio-intel",
       "baselineState": "native-ready",
       "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_alerts_mgr",
+      "name": "Intraday Alerts (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/alerts",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_eod",
+      "name": "EOD Report, intraday session (PAPER ONLY)",
+      "type": "markdown",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/eod",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_positions",
+      "name": "Paper Positions, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/positions",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_risk_gates",
+      "name": "Risk Gates G1-G8, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/gates",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
       "chart": null,
       "tableFields": [],
       "placements": []
@@ -3404,6 +3488,10 @@
   "unknownAppPlacements": [],
   "unplacedWidgets": [
     "adv_set_cache",
+    "id_alerts_mgr",
+    "id_eod",
+    "id_positions",
+    "id_risk_gates",
     "ops_cache_kpis",
     "ops_coverage",
     "ops_freshness",
