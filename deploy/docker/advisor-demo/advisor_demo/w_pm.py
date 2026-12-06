@@ -137,34 +137,7 @@ def _rollup(p: Params) -> list[tuple[str, float, float, int]]:
 # === Buckets =================================================================
 # Real since #1500 (AC-09): pm_bk_list, pm_bk_detail, pm_bk_holdings and
 # pm_bk_tags (Document Import backend, /pm/*).
-@widget(
-    "pm_bk_fan",
-    "Goal Projection (fan)",
-    "chart",
-    20,
-    12,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Projected value of the retirement goal bucket: median with a 10-90% band.",
-)
-def pm_bk_fan(p: Params) -> dict[str, Any]:
-    start = sum(r["value"] for r in _holdings(p) if r["goal"] == "Retirement")
-    years = list(range(2026, 2046, 2))
-    mid = [start * 1.055**i for i in range(0, 20, 2)]
-    lo = [m * (1 - 0.025 * i) for i, m in enumerate(mid)]
-    hi = [m * (1 + 0.03 * i) for i, m in enumerate(mid)]
-    traces = [
-        {"x": years, "y": [round(v) for v in hi], "name": "90th pct", "mode": "lines"},
-        {
-            "x": years,
-            "y": [round(v) for v in lo],
-            "name": "10th pct",
-            "mode": "lines",
-            "fill": "tonexty",
-        },
-        {"x": years, "y": [round(v) for v in mid], "name": "Median", "mode": "lines"},
-    ]
-    return figure(traces, "Retirement bucket projection (USD, synthetic)")
+# pm_bk_fan is real since #1504 (AC-13): Document Import backend, /pm/goal_fan.
 
 
 # pm_bk_location is real since #1501 (AC-10): /pm/asset_location.
@@ -185,183 +158,19 @@ def pm_bk_fan(p: Params) -> dict[str, Any]:
 
 
 # === Risk & Analytics ========================================================
-@widget(
-    "pm_rk_factor",
-    "Factor Exposures",
-    "chart",
-    14,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Beta and style factor loadings of managed assets (synthetic).",
-)
-def pm_rk_factor(_: Params) -> dict[str, Any]:
-    f = ["Market", "Size", "Value", "Momentum", "Quality", "Low vol"]
-    trace = {"type": "bar", "x": f, "y": [0.92, -0.15, 0.08, 0.21, 0.18, -0.06]}
-    return figure([trace], "Factor loadings")
+# pm_rk_corr, pm_rk_dd, pm_rk_factor and pm_rk_stress are real since #1503
+# (AC-12): Document Import backend, /pm/risk_correlation, /pm/risk_drawdown,
+# /pm/risk_factors and /pm/risk_stress.
 
 
-@widget(
-    "pm_rk_corr",
-    "Correlation Matrix",
-    "chart",
-    13,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Pairwise return correlations of the largest holdings (synthetic).",
-)
-def pm_rk_corr(_: Params) -> dict[str, Any]:
-    s = ["VTI", "VXUS", "BND", "NVDA", "EXMP"]
-    z = [
-        [1.0, 0.82, -0.1, 0.71, 0.55],
-        [0.82, 1.0, -0.05, 0.58, 0.47],
-        [-0.1, -0.05, 1.0, -0.12, -0.08],
-        [0.71, 0.58, -0.12, 1.0, 0.49],
-        [0.55, 0.47, -0.08, 0.49, 1.0],
-    ]
-    trace = {"type": "heatmap", "x": s, "y": s, "z": z, "zmin": -1, "zmax": 1}
-    return figure([trace], "Correlation (1y daily)")
-
-
-@widget(
-    "pm_rk_dd",
-    "Drawdown",
-    "chart",
-    20,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Drawdown of managed assets from the running peak.",
-)
-def pm_rk_dd(_: Params) -> dict[str, Any]:
-    dd = [0, -1.2, -3.8, -2.1, -0.4, -5.6, -8.9, -6.2, -2.7, -1.1, -0.3, -1.9]
-    trace = {"x": data.MONTHS, "y": dd, "mode": "lines", "fill": "tozeroy"}
-    return figure([trace], "Drawdown (%)", yaxis={"ticksuffix": "%"})
-
-
-@widget(
-    "pm_rk_mc",
-    "Goal Success Probability",
-    "chart",
-    20,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Monte Carlo probability that each goal bucket meets its target.",
-)
-def pm_rk_mc(_: Params) -> dict[str, Any]:
-    goals = ["Retirement", "Growth", "Income", "Near-term goals"]
-    trace = {"type": "bar", "x": goals, "y": [78, 64, 88, 93], "name": "P(success) %"}
-    return figure([trace], "P(goal met) % (1,000 paths)", yaxis={"range": [0, 100]})
-
-
-@widget(
-    "pm_rk_stress",
-    "Stress Scenarios",
-    "table",
-    40,
-    8,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Estimated impact of historical and hypothetical shocks.",
-    columns=[
-        col("scenario", "Scenario"),
-        col("impact_pct", "Impact (%)", "num"),
-        col("impact", "Impact", "money"),
-        col("worst", "Worst bucket"),
-    ],
-)
-def pm_rk_stress(p: Params) -> list[dict[str, Any]]:
-    total = sum(r["value"] for r in _holdings(p))
-    shocks = [
-        ("2008 GFC replay", -31.5, "Growth"),
-        ("2020 Covid crash", -19.8, "Growth"),
-        ("Rates +200 bp", -7.4, "Retirement"),
-        ("Employer stock -50%", -4.1, "Near-term goals"),
-    ]
-    return [
-        {"scenario": s, "impact_pct": i, "impact": amt(total * i / 100, p), "worst": w}
-        for s, i, w in shocks
-    ]
+# pm_rk_mc is real since #1504 (AC-13): Document Import backend,
+# /pm/goal_success.
 
 
 # === Performance & Attribution ===============================================
-@widget(
-    "pm_pf_twr",
-    "TWR / MWR by Group",
-    "table",
-    24,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Time- and money-weighted returns per group of the selected pivot.",
-    columns=[
-        col("group", "Group"),
-        col("twr_ytd", "TWR YTD (%)", "num"),
-        col("mwr_ytd", "MWR YTD (%)", "num"),
-        col("twr_1y", "TWR 1Y (%)", "num"),
-    ],
-)
-def pm_pf_twr(p: Params) -> list[dict[str, Any]]:
-    out = []
-    for i, (g, *_r) in enumerate(_rollup(p)):
-        base = 6.0 + (len(g) % 7) * 1.3 - i * 0.4
-        out.append(
-            {
-                "group": g,
-                "twr_ytd": round(base, 2),
-                "mwr_ytd": round(base - 0.6, 2),
-                "twr_1y": round(base + 2.1, 2),
-            }
-        )
-    return out
-
-
-@widget(
-    "pm_pf_bench",
-    "Benchmark Comparison",
-    "chart",
-    16,
-    10,
-    params=CTX_PM,
-    sub=SUB,
-    desc="Managed assets vs a blended 60/40 benchmark (growth of 100).",
-)
-def pm_pf_bench(_: Params) -> dict[str, Any]:
-    port = [
-        100,
-        101.2,
-        99.8,
-        102.5,
-        104.1,
-        101.0,
-        97.3,
-        99.9,
-        103.4,
-        105.2,
-        106.0,
-        107.4,
-    ]
-    bench = [
-        100,
-        100.8,
-        100.1,
-        101.9,
-        103.0,
-        101.4,
-        98.9,
-        100.6,
-        102.7,
-        103.9,
-        104.5,
-        105.6,
-    ]
-    traces = [
-        {"x": data.MONTHS, "y": port, "name": "Managed", "mode": "lines"},
-        {"x": data.MONTHS, "y": bench, "name": "60/40 blend", "mode": "lines"},
-    ]
-    return figure(traces, "Growth of 100")
+# pm_pf_twr and pm_pf_bench are real since #1502 (AC-11): TWR/MWR and the
+# benchmark per group, served by the import-wizard backend (/pm/returns and
+# /pm/benchmark) from positions snapshots and Fidelity history (apps.REAL).
 
 
 # pm_pf_income is real since #1495 (AC-04): served by the import-wizard

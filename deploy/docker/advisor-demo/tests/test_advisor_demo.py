@@ -82,7 +82,8 @@ def _check_shape(wtype: str, body, wid: str) -> None:
 
 
 def test_manifest_is_rich_and_well_formed(manifest):
-    assert len(manifest) >= 40
+    # Shrinks as components go real (#1487); batch 3 leaves 36 placed mocks.
+    assert len(manifest) >= 30
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
     assert {"metric", "table", "chart", "markdown"} <= types
@@ -300,12 +301,19 @@ def test_group_by_pivot_is_a_portfolio_manager_header_param(client):
     assert not walled & set(group["widgetIds"])
     pm_mocks = {w for w in _layout(pm) if w.startswith("pm_") and w not in walled}
     # Asset location is always on the account/tax pivot (#1501).
-    fixed = {"pm_pr_profiles", "pm_pr_models", "pm_bk_location"}
+    # Goal projections are always on the goal pivot (#1504).
+    fixed = {
+        "pm_pr_profiles",
+        "pm_pr_models",
+        "pm_bk_location",
+        "pm_bk_fan",
+        "pm_rk_mc",
+    }
     assert pm_mocks - fixed <= set(group["widgetIds"])
-    # Mocks honour the pivot (the matrix itself is real since #1501).
-    by_tag = client.get("/w/pm_pf_twr", params={"group_by": "tag"}).json()
-    by_goal = client.get("/w/pm_pf_twr", params={"group_by": "goal"}).json()
-    assert by_tag != by_goal
+    # Since advisor batch 3 (#1487) every Portfolio Manager widget outside the
+    # walled tab is real, so no mock is left to pivot; the real backend's
+    # group_by handling is covered by the pm tests.
+    assert not pm_mocks & set(REGISTRY)
 
 
 def test_trading_accounts_are_walled_off_and_read_only(client, manifest):
@@ -872,6 +880,31 @@ def test_rebalance_widgets_are_real_preview_only_and_follow_the_header(client):
     assert "preview only" in served["pm_al_rebal"]["name"].lower()
 
 
+def test_risk_widgets_are_real_and_follow_the_header(client):
+    """#1503 (AC-12): correlation and drawdown on real holdings are real."""
+    sys.path.insert(0, str(IMPORT_WIZARD_PKG))
+    # pylint: disable-next=import-outside-toplevel
+    from portfolio_utils.import_wizard import widgets as import_widgets
+
+    served = import_widgets.widgets_manifest()
+    assert not set(apps.RISK_WIDGETS) & set(REGISTRY)  # no mock left here
+    layouts = [_layout(a) for a in client.get("/apps.json").json()]
+    groups = [
+        {g.get("paramName"): g for g in a["groups"]}
+        for a in client.get("/apps.json").json()
+    ]
+    for wid in apps.RISK_WIDGETS:
+        assert apps.REAL[wid].backend == apps.IMPORT
+        assert "MOCK" not in served[wid]["name"]
+        grid = served[wid]["gridData"]
+        assert (apps.REAL[wid].w, apps.REAL[wid].h) == (grid["w"], grid["h"]), wid
+        names = {p["paramName"] for p in served[wid]["params"]}
+        assert set(apps.REAL[wid].params) <= names, wid
+        (n,) = [i for i, layout in enumerate(layouts) if wid in layout]
+        for param in apps.REAL[wid].params:
+            assert wid in groups[n][param]["widgetIds"], (wid, param)
+
+
 def test_agent_never_requests_the_import_preview():
     ctx = {
         "primary_widgets": [],
@@ -962,6 +995,51 @@ def test_intake_register_widgets_are_real_and_match_their_backend():
         assert not served[wid]["name"].startswith("MOCK"), wid
     assert "adv_doc_duplicates" not in apps.placed_ids()
     assert "adv_doc_duplicates" not in apps.REAL
+
+
+def test_report_list_and_manifest_are_real_and_match_their_backend():
+    """AC-25 part a (#1516): list and manifest real; preview and approvals MOCK."""
+    sys.path.insert(0, str(IMPORT_WIZARD_PKG))
+    # pylint: disable-next=import-outside-toplevel
+    from portfolio_utils.import_wizard import widgets as import_widgets
+
+    served = import_widgets.widgets_manifest()
+    for wid in ("adv_rep_list", "adv_rep_manifest"):
+        assert wid not in REGISTRY, wid
+        assert apps.REAL[wid].backend == apps.IMPORT
+        grid = served[wid]["gridData"]
+        assert (apps.REAL[wid].w, apps.REAL[wid].h) == (grid["w"], grid["h"]), wid
+        assert not served[wid]["name"].startswith("MOCK"), wid
+        assert wid in apps.placed_ids()
+    for wid in ("adv_rep_preview", "adv_rep_approvals"):
+        assert wid in REGISTRY and wid not in apps.REAL, wid
+
+
+
+def test_goal_widgets_are_real_and_follow_the_header(client):
+    """#1504 (AC-13): goals, progress and projections are real (not advice)."""
+    sys.path.insert(0, str(IMPORT_WIZARD_PKG))
+    # pylint: disable-next=import-outside-toplevel
+    from portfolio_utils.import_wizard import widgets as import_widgets
+
+    served = import_widgets.widgets_manifest()
+    assert not set(apps.GOAL_WIDGETS) & set(REGISTRY)  # no mock left here
+    layouts = [_layout(a) for a in client.get("/apps.json").json()]
+    groups = [
+        {g.get("paramName"): g for g in a["groups"]}
+        for a in client.get("/apps.json").json()
+    ]
+    for wid in apps.GOAL_WIDGETS:
+        assert apps.REAL[wid].backend == apps.IMPORT
+        assert "MOCK" not in served[wid]["name"]
+        grid = served[wid]["gridData"]
+        assert (apps.REAL[wid].w, apps.REAL[wid].h) == (grid["w"], grid["h"]), wid
+        names = {p["paramName"] for p in served[wid]["params"]}
+        assert set(apps.REAL[wid].params) <= names, wid
+        (n,) = [i for i, layout in enumerate(layouts) if wid in layout]
+        for param in apps.REAL[wid].params:
+            assert wid in groups[n][param]["widgetIds"], (wid, param)
+
 
 
 def test_tax_year_widgets_are_real_and_follow_the_header(client):

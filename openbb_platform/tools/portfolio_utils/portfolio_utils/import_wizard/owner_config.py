@@ -71,6 +71,9 @@ KINDS = (
     "asset_class_target",
     "tax_profile",
     "tax_contribution",
+    "benchmark",
+    "stress_scenario",
+    "market_assumption",
 )
 # Asset classes (#1501, AC-10): the profile mix keys. "unclassified" is never
 # an owner input; it is what the classifier shows when nothing is known.
@@ -132,9 +135,27 @@ KIND_SCHEMAS: dict[str, dict[str, Any]] = {
         name=_NAME,
         priority={"type": "integer", "minimum": 1, "maximum": 99},
         target_date=_DATE,
-        target_amount={"type": "number", "minimum": 0},
+        target_amount={"type": "number", "exclusiveMinimum": 0},
         member_roles={"type": "array", "items": _ROLE_REF, "maxItems": 10},
         profile=_NAME,
+        # Goals and projections (#1504, AC-13): the goal-pivot buckets that
+        # fund it (default: the bucket with the goal's own name), owner
+        # manual-balance assets (AC-05) that also fund it, the planned
+        # contribution and whether it is the retirement goal.
+        funding_buckets={
+            "type": "array",
+            "items": _NAME,
+            "maxItems": 10,
+            "uniqueItems": True,
+        },
+        funding_assets={
+            "type": "array",
+            "items": _LABEL,
+            "maxItems": 10,
+            "uniqueItems": True,
+        },
+        monthly_contribution={"type": "number", "minimum": 0, "maximum": 1e9},
+        retirement={"type": "boolean"},
     ),
     "bucket": _obj(
         ("name", "dimension"),
@@ -277,6 +298,34 @@ KIND_SCHEMAS: dict[str, dict[str, Any]] = {
         age_band={"type": "string", "enum": list(AGE_BANDS)},
         coverage={"type": "string", "enum": ["self", "family"]},
     ),
+    # Benchmark blend (#1502, AC-11): weights per scope sum to 100. Without
+    # dimension/bucket it is the household default; with both, it is the
+    # benchmark of that one Portfolio Manager bucket.
+    "benchmark": _obj(
+        ("symbol", "weight_pct"),
+        symbol=_SYMBOL,
+        weight_pct=_PCT,
+        dimension={"type": "string", "enum": list(DIMENSIONS)},
+        bucket=_NAME,
+    ),
+    # Owner stress shocks (#1503, AC-12): one row per scenario and asset class
+    # or symbol (exactly one of the two, checked in check_merged).
+    "stress_scenario": _obj(
+        ("scenario", "shock_pct"),
+        scenario=_NAME,
+        asset_class={"type": "string", "enum": list(ASSET_CLASSES)},
+        symbol=_SYMBOL,
+        shock_pct={"type": "number", "minimum": -100, "maximum": 1000},
+        note=_TEXT,
+    ),
+    # Capital-market assumption per asset class (#1504, AC-13): annual,
+    # nominal, percent. Overrides the labelled default of that class.
+    "market_assumption": _obj(
+        ("asset_class", "expected_return_pct", "volatility_pct"),
+        asset_class={"type": "string", "enum": list(ASSET_CLASSES)},
+        expected_return_pct={"type": "number", "minimum": -20, "maximum": 30},
+        volatility_pct={"type": "number", "minimum": 0, "maximum": 80},
+    ),
 }
 MORTGAGE_TERMS = ("loan_amount", "annual_rate_pct", "term_years", "first_payment_date")
 
@@ -300,6 +349,9 @@ SECTIONS: dict[str, str] = {
     "asset_class_targets": "asset_class_target",
     "tax_profiles": "tax_profile",
     "tax_contributions": "tax_contribution",
+    "benchmarks": "benchmark",
+    "stress_scenarios": "stress_scenario",
+    "market_assumptions": "market_assumption",
 }
 _MODEL_ENTRY = dict(
     KIND_SCHEMAS["model"],
@@ -339,6 +391,9 @@ CSV_KINDS = {
     "asset_class_targets_csv": "asset_class_target",
     "tlh_replacements_csv": "tlh_replacement",  # #1506
     "tax_inputs_csv": "tax_input",  # #1506 (gains_budget per year)
+    "stress_scenarios_csv": "stress_scenario",  # #1503
+    "goals_csv": "goal",  # #1504
+    "market_assumptions_csv": "market_assumption",  # #1504
 }
 DEFAULT_HOUSEHOLD = "household"
 _DIGIT_RUN = re.compile(r"\d{5,}")
@@ -384,7 +439,7 @@ def _check_object(schema: dict[str, Any], value: Any, path: str) -> str:
     return ""
 
 
-def _check_scalar(  # noqa: PLR0911
+def _check_scalar(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     schema: dict[str, Any], value: Any, path: str
 ) -> str:
     kind = schema.get("type")
@@ -408,6 +463,8 @@ def _check_scalar(  # noqa: PLR0911
             return f"{path}: expected {'a whole number' if kind == 'integer' else 'a number'}"
         if value < schema.get("minimum", float("-inf")):
             return f"{path}: below the minimum {schema['minimum']}"
+        if value <= schema.get("exclusiveMinimum", float("-inf")):
+            return f"{path}: must be above {schema['exclusiveMinimum']}"
         if value > schema.get("maximum", float("inf")):
             return f"{path}: above the maximum {schema['maximum']}"
     elif kind == "boolean" and not isinstance(value, bool):
@@ -427,6 +484,8 @@ def check(schema: dict[str, Any], value: Any, path: str = "config") -> str:
             return f"{path}: needs at least {schema['minItems']} entries"
         if len(value) > schema.get("maxItems", _MAX_ITEMS):
             return f"{path}: too many entries"
+        if schema.get("uniqueItems") and len({repr(v) for v in value}) < len(value):
+            return f"{path}: duplicate entries"
         for i, item in enumerate(value):
             err = check(schema["items"], item, f"{path}[{i}]")
             if err:
@@ -462,6 +521,15 @@ def item_key(kind: str, p: dict[str, Any]) -> str:
         "asset_class_target": lambda: p["asset_class"],
         "tax_profile": lambda: str(p["year"]),
         "tax_contribution": lambda: f"{p['year']}:{p['member_role']}:{p['plan']}",
+        "benchmark": lambda: (
+            f"{p.get('dimension') or '*'}:{p.get('bucket') or '*'}|{p['symbol']}"
+        ),
+        "stress_scenario": lambda: (
+            f"{p['scenario']}|{p['symbol']}"
+            if p.get("symbol")
+            else f"{p['scenario']}|class:{p.get('asset_class', '')}"
+        ),
+        "market_assumption": lambda: p["asset_class"],
     }
     return str(keys.get(kind, lambda: p["name"])())
 
@@ -697,7 +765,28 @@ def check_merged(items: list[dict[str, Any]]) -> str:
     mix = [float(t["target_pct"]) for t in by["asset_class_target"]]
     if mix and not _sums_to_100(mix):
         return "asset class targets: weights do not sum to 100%"
-    return _check_references(by, models) or _check_manual(by["manual_balance"])
+    blends: dict[tuple[str, str], list[float]] = {}
+    for bench in by["benchmark"]:
+        scope = (bench.get("dimension") or "", bench.get("bucket") or "")
+        if bool(scope[0]) != bool(scope[1]):
+            return "benchmark: dimension and bucket go together"
+        blends.setdefault(scope, []).append(float(bench["weight_pct"]))
+    for n, (_scope, pcts) in enumerate(sorted(blends.items()), start=1):
+        if not _sums_to_100(pcts):
+            return f"benchmark blend #{n}: weights do not sum to 100%"
+    return (
+        _check_references(by, models)
+        or _check_manual(by["manual_balance"])
+        or _check_stress(by["stress_scenario"])
+    )
+
+
+def _check_stress(entries: list[dict[str, Any]]) -> str:
+    """Each stress shock targets exactly one asset class or one symbol."""
+    for n, entry in enumerate(entries, start=1):
+        if ("asset_class" in entry) == ("symbol" in entry):
+            return f"stress scenario #{n}: needs exactly one of asset_class or symbol"
+    return ""
 
 
 def _check_manual(entries: list[dict[str, Any]]) -> str:
@@ -744,10 +833,39 @@ def _check_references(by: dict[str, list[dict[str, Any]]], models: set[str]) -> 
                 if fld in payload and payload[fld] not in defined:
                     noun = fld.replace("owner_role", "member role").replace("_", " ")
                     return f"{kind} #{n} refers to an undefined {noun}"
+    reason = _check_funding(by, goals)
+    if reason:
+        return reason
     if roles:
         for n, goal in enumerate(by["goal"], start=1):
             if any(r not in roles for r in goal.get("member_roles", [])):
                 return f"goal #{n} refers to an undefined member role"
+    return ""
+
+
+def _check_funding(by: dict[str, list[dict[str, Any]]], goals: set[str]) -> str:
+    """Funding sources must exist and each may fund at most one goal (#1504).
+
+    A goal without ``funding_buckets`` funds from the bucket with its own name,
+    so that default claim counts too. Otherwise one bucket or asset would be
+    added to two goals' progress and projections.
+    """
+    assets = {m["label"] for m in by["manual_balance"] if m["category"] == "asset"}
+    claimed: set[tuple[str, str]] = set()
+    for n, goal in enumerate(by["goal"], start=1):
+        buckets = goal.get("funding_buckets") or [goal["name"]]
+        if any(b not in goals for b in buckets):
+            return f"goal #{n} refers to an undefined funding bucket"
+        if any(a not in assets for a in goal.get("funding_assets", [])):
+            return f"goal #{n} refers to an undefined manual-balance asset"
+        for source in [("bucket", b) for b in buckets] + [
+            ("asset", a) for a in goal.get("funding_assets", [])
+        ]:
+            if source in claimed:
+                return (
+                    f"goal #{n}: a funding {source[0]} is claimed by more than one goal"
+                )
+            claimed.add(source)
     return ""
 
 

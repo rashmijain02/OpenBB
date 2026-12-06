@@ -39,6 +39,42 @@ within this many pp of target, capped at the band); `rebalance_new_cash`
 (percent; without them the estimated tax is unknown, never 0). The
 rebalancing proposal is a preview only: nothing is ever traded.
 
+The PM performance widgets (#1502, AC-11: `pm_pf_twr`, `pm_pf_bench`) compare
+each bucket with a benchmark blend. Set it under `benchmarks:` in
+`household_config.yaml`: entries without `dimension`/`bucket` are the household
+blend; entries with both apply to that one bucket. Weights sum to 100 per
+blend. Without any entry the default is SPY 60 / AGG 40 (the owner decision
+between 60/40 and 70/30 is still open). Prices come read-only from the
+fmp_cached `equity_historical` table (`PM_FMP_CACHE_DATABASE`).
+
+`stress_scenarios.csv` holds the owner's stress shocks for AC-12 (#1503,
+`pm_rk_stress`). Import it through the import wizard as "Stress scenarios
+(CSV)" (or add the same rows under `stress_scenarios:` in
+`household_config.yaml`). Each row is one shock of a named scenario, in
+percent (-100 to 1000), on exactly one asset class (`equity`, `bonds`, `cash`,
+`other`) or one symbol; a symbol shock wins over its asset class. Holdings with
+no matching shock show as "not shocked", never as a 0% move. Three labelled
+default scenarios (2008, 2020-03, 2022 rates) are always shown; an owner
+scenario with the same name replaces a default. The example rows are
+synthetic.
+
+`goals.csv` and `market_assumptions.csv` are the AC-13 (#1504) inputs. Import
+them as "Goals and planned contributions (CSV)" and "Capital-market
+assumptions (CSV)" (or use the `goals:` / `market_assumptions:` sections of
+`household_config.yaml`). A goal is funded by its goal-pivot buckets
+(`funding_buckets`, `;`-separated; default: the bucket named like the goal)
+plus owner manual-balance assets (`funding_assets`, AC-05 labels, which
+must already be imported). Each bucket or asset may fund only one goal, and
+`target_amount` must be above 0 (leave it blank for no target). Its
+projection uses its profile mix, else the household asset-class targets. The
+assumption rows shown are the labelled defaults
+(`portfolio_utils/pm/projection.py`, version `cma-default-2026-12`: annual,
+nominal percent; correlations equity/bonds 0.2, equity/other 0.6,
+bonds/other 0.2). Edit them to accept your own. Outputs are seeded Monte Carlo
+projections (1,000 paths, at most 50 years), not advice. A goal with no
+funding is "unfunded / unknown"; missing inputs give "cannot project" with the
+reason. The example rows are synthetic.
+
 ## Tax inputs (AC-14 #1505)
 
 Synthetic templates for the owner configuration imported through Document

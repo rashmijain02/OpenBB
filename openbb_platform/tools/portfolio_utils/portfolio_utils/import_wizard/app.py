@@ -25,7 +25,9 @@ the tax widgets (#1506): ``GET /pm/tax/gains_budget`` (``pm_tx_kpis``) and
 ``GET /pm/tax/harvest_candidates`` (``pm_tx_tlh``), previews only, and the
 tax-year widgets (#1505): ``GET /advisor/tax/{status,compare,missing,
 brackets,payments,contributions}`` (``adv_tax_*``), a rough estimate that is
-not tax or filing advice.
+not tax or filing advice. Goals and
+projections (#1504): ``GET /advisor/goals``, ``/advisor/goal_progress``,
+``/advisor/retirement_projection``, ``/pm/goal_fan``, ``/pm/goal_success``.
 
 No access log, and the app logs ids, states, counts and hashes only.
 """
@@ -57,11 +59,13 @@ from . import (
     tax_estimate,
     tax_lots,
 )
+from .cli_api import register as register_cli_api
 from .config_widgets import readout
 from .evidence_widgets import build_router as build_evidence_router
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
 from .publish import SqlTarget, mysql_target, sandbox_target
+from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
 from .store import EvidenceStore, StoreError, check_upload_id
 from .validate import Limits
@@ -105,6 +109,32 @@ def build_target(root: Path) -> SqlTarget:
         root / "staging" / "sandbox-publish.sqlite"
     )
     return sandbox_target(path)
+
+
+def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
+    """Goals, funding and projections (#1504, AC-13); projections, not advice."""
+
+    def goal_view(view: str, request: Request) -> Any:
+        params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
+        try:
+            return pm_render(get_wizard().target, view, params)
+        except ValueError as exc:
+            raise HTTPException(422, {"message": str(exc)}) from exc
+
+    @api.get("/advisor/goals")
+    def advisor_goals(request: Request) -> Any:
+        """Goals, funding and projections (#1504, AC-13); not advice."""
+        return goal_view("goals", request)
+
+    @api.get("/advisor/goal_progress")
+    def advisor_goal_progress(request: Request) -> Any:
+        """Funded % per goal (#1504, AC-13)."""
+        return goal_view("goal_progress", request)
+
+    @api.get("/advisor/retirement_projection")
+    def advisor_retirement_projection(request: Request) -> Any:
+        """Retirement goal P10/P50/P90 fan (#1504, AC-13); not advice."""
+        return goal_view("retirement_projection", request)
 
 
 def create_app(wizard: Wizard | None = None) -> FastAPI:
@@ -362,6 +392,8 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
+    register_goal_routes(app, get_wizard)
+
     @app.get("/w/duplicates")
     def duplicates_widget() -> list[dict[str, Any]]:
         return duplicate_rows(get_wizard().store.list_states())
@@ -468,6 +500,8 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
 
     for route in tax_estimate.ROUTES:
         tax_year_route(route)
+    register_reports(app, get_wizard)
+    register_cli_api(app, get_wizard)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")
