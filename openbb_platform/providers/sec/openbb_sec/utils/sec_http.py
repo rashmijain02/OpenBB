@@ -12,6 +12,9 @@ L3 disciplines (mirrors #93's ``openfigi.py`` patterns):
 - ``Accept-Encoding: gzip`` on every request.
 - ``Retry-After`` honored on 429; exponential fallback when the header is
   absent; retry budget capped to prevent runaway loops.
+- Proactive rate limit (#13): every request (including 429 retries) is
+  spaced by ``1 / SEC_MAX_REQUESTS_PER_SECOND`` seconds (env, default 5,
+  clamped to SEC's fair-access ceiling of 10 requests/second).
 
 Why this is a new module instead of extending ``openbb_sec.utils.helpers``:
 the existing helper uses ``aiohttp`` (L3 forbids that path for #99) and
@@ -23,6 +26,7 @@ is out of scope for #99; a follow-up bd can do that consolidation later.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
 
@@ -32,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECS = 30
 DEFAULT_MAX_RETRIES = 5
+DEFAULT_MAX_REQUESTS_PER_SECOND = 5.0
+SEC_MAX_REQUESTS_PER_SECOND_CAP = 10.0  # SEC fair-access policy ceiling
 
 
 class SecHttpConfigError(RuntimeError):
@@ -45,11 +51,41 @@ class SecHttpConfigError(RuntimeError):
 
 
 _SESSION: requests.Session | None = None
+_LAST_REQUEST_AT: float | None = None
+
+
+def _max_requests_per_second() -> float:
+    """Return the configured request rate, clamped to SEC's ceiling.
+
+    ``SEC_MAX_REQUESTS_PER_SECOND`` env var; a missing, non-numeric or
+    non-positive value falls back to ``DEFAULT_MAX_REQUESTS_PER_SECOND``.
+    """
+    raw = os.environ.get("SEC_MAX_REQUESTS_PER_SECOND", "").strip()
+    try:
+        rate = float(raw) if raw else DEFAULT_MAX_REQUESTS_PER_SECOND
+    except ValueError:
+        rate = DEFAULT_MAX_REQUESTS_PER_SECOND
+    if rate <= 0:
+        rate = DEFAULT_MAX_REQUESTS_PER_SECOND
+    return min(rate, SEC_MAX_REQUESTS_PER_SECOND_CAP)
+
+
+def _throttle() -> None:
+    """Sleep until the minimum interval since the previous request has passed."""
+    # Process-wide pacing, like _SESSION.
+    global _LAST_REQUEST_AT  # noqa: PLW0603  # pylint: disable=global-statement
+    min_interval = 1.0 / _max_requests_per_second()
+    if _LAST_REQUEST_AT is not None:
+        wait = _LAST_REQUEST_AT + min_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+    _LAST_REQUEST_AT = time.monotonic()
 
 
 def _get_session() -> requests.Session:
     """Return the module-level requests.Session (lazy + reused)."""
-    global _SESSION  # noqa: PLW0603 — intentional single shared session per L3
+    # Intentional single shared session per L3.
+    global _SESSION  # noqa: PLW0603  # pylint: disable=global-statement
     if _SESSION is None:
         _SESSION = requests.Session()
     return _SESSION
@@ -62,6 +98,7 @@ def _user_service_credentials() -> Any | None:
     pattern is uniform across SEC helpers.
     """
     try:
+        # pylint: disable-next=import-outside-toplevel
         from openbb_core.app.service.user_service import UserService  # noqa: PLC0415
 
         return UserService().default_user_settings.credentials
@@ -78,8 +115,6 @@ def _resolve_user_agent() -> str:
 
     Never returns a default placeholder — silent defaults are the L2 anti-pattern.
     """
-    import os  # noqa: PLC0415 — keep top-of-module light
-
     env_ua = os.environ.get("SEC_USER_AGENT")
     if env_ua:
         return env_ua
@@ -114,6 +149,7 @@ def _request(
     backoff = 1.0
     last_response: requests.Response | None = None
     for attempt in range(max_retries):
+        _throttle()
         resp = session.request(method, url, headers=headers, **kw)
         last_response = resp
         if resp.status_code != 429:
@@ -131,7 +167,10 @@ def _request(
             wait = backoff
         logger.info(
             "SEC 429 on %s; sleeping %.1fs (attempt %d/%d)",
-            url, wait, attempt + 1, max_retries,
+            url,
+            wait,
+            attempt + 1,
+            max_retries,
         )
         time.sleep(wait)
         backoff = min(backoff * 2, 60.0)
@@ -154,7 +193,9 @@ def get(
 
     Raises ``SecHttpConfigError`` at startup if the L2 UA is unconfigured.
     """
-    return _request("GET", url, params=params, stream=stream, max_retries=max_retries, **kw)
+    return _request(
+        "GET", url, params=params, stream=stream, max_retries=max_retries, **kw
+    )
 
 
 def post(

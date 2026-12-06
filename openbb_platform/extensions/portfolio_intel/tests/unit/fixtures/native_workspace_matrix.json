@@ -3,12 +3,12 @@
   "summary": {
     "apps": 3,
     "placements": 96,
-    "widgets": 72,
+    "widgets": 80,
     "types": {
       "chart": 15,
-      "markdown": 16,
+      "markdown": 17,
       "metric": 6,
-      "table": 35
+      "table": 42
     }
   },
   "apps": [
@@ -254,6 +254,111 @@
       "source": "portfolio-intel",
       "baselineState": "native-ready",
       "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_alerts_mgr",
+      "name": "Intraday Alerts (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/alerts",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_eod",
+      "name": "EOD Report, intraday session (PAPER ONLY)",
+      "type": "markdown",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/eod",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_positions",
+      "name": "Paper Positions, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/positions",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_risk_gates",
+      "name": "Risk Gates G1-G8, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/gates",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "id_sector_counts",
+      "name": "Exposure by Sector, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/sectors",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
       "chart": null,
       "tableFields": [],
       "placements": []
@@ -2940,6 +3045,75 @@
       "placements": []
     },
     {
+      "id": "ti_risk_cooldowns",
+      "name": "Cooldowns & Caps, intraday session (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/intraday/cooldowns",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [
+        {
+          "name": "as_of",
+          "type": "date",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "ti_scr_watch",
+      "name": "Watchlist",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/watchlist/signals",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "symbols",
+          "type": "text",
+          "default": "",
+          "show": null
+        },
+        {
+          "name": "owner",
+          "type": "endpoint",
+          "default": "",
+          "show": true
+        },
+        {
+          "name": "account",
+          "type": "endpoint",
+          "default": "",
+          "show": true
+        }
+      ],
+      "chart": null,
+      "tableFields": [
+        "symbol",
+        "tags",
+        "held",
+        "direction",
+        "score",
+        "long_votes",
+        "short_votes",
+        "state",
+        "as_of_session",
+        "missed_sessions",
+        "note",
+        "data_state",
+        "data_source",
+        "data_as_of"
+      ],
+      "placements": []
+    },
+    {
       "id": "tt_audit_journal",
       "name": "Techtrade - Audit Journal",
       "type": "table",
@@ -3399,11 +3573,50 @@
           ]
         }
       ]
+    },
+    {
+      "id": "tt_votes",
+      "name": "Why Long? Indicator Votes",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/watchlist/votes",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "symbol",
+          "type": "ticker",
+          "default": "AAPL",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [
+        "family",
+        "name",
+        "vote",
+        "weight",
+        "direction",
+        "score",
+        "state",
+        "as_of_session",
+        "note",
+        "data_state",
+        "data_source",
+        "data_as_of"
+      ],
+      "placements": []
     }
   ],
   "unknownAppPlacements": [],
   "unplacedWidgets": [
     "adv_set_cache",
+    "id_alerts_mgr",
+    "id_eod",
+    "id_positions",
+    "id_risk_gates",
+    "id_sector_counts",
     "ops_cache_kpis",
     "ops_coverage",
     "ops_freshness",
@@ -3422,7 +3635,10 @@
     "pi_stock_ownership",
     "pi_stock_splits",
     "ti_plan_sizer",
+    "ti_risk_cooldowns",
+    "ti_scr_watch",
     "tt_batches",
-    "tt_execute_paper_status"
+    "tt_execute_paper_status",
+    "tt_votes"
   ]
 }

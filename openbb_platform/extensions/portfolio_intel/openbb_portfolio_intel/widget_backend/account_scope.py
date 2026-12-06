@@ -359,3 +359,53 @@ def _resolve(
         len(weights.weights),
     )
     return Resolved(weights=weights)
+
+
+def held_symbols(
+    owner: str = "", account: str = ""
+) -> tuple[frozenset[str] | None, str]:
+    """Return the symbols held in the header's owner/account scope (AC-18 #1509).
+
+    Read-only over the same latest ``Portfolio_Positions`` snapshots as the
+    account widgets. ``(None, reason)`` means held is UNKNOWN (no scope chosen,
+    no real access, store unavailable, or nothing visible in scope); callers
+    must then show "unknown", never "not held". Unknown and unauthorized scopes
+    read the same, so a response never confirms that an identifier exists.
+    Logs carry counts only.
+    """
+    owner, account = owner.strip(), account.strip()
+    if account.startswith(HOUSEHOLD_PREFIX):
+        owner, account = account[len(HOUSEHOLD_PREFIX) :].strip(), ""
+    if not (owner or account):
+        return None, "no household or account selected"
+    if any(len(n) > _MAX_NAME or any(ord(c) < 32 for c in n) for n in (owner, account)):
+        raise HTTPException(status_code=400, detail="invalid account scope")
+    if _shared._AUTH_MODE != "required":  # pylint: disable=protected-access
+        return None, "held needs the token-gated backend"
+    allowed = principal_accounts()
+    try:
+        rows = load_positions()
+    except Exception:  # noqa: BLE001 - a store outage must not leak details
+        logger.warning("positions store unavailable for the held flag")
+        return None, "the positions store is unavailable"
+    visible = [
+        r
+        for r in rows
+        if (allowed is None or r.get("account_name") in allowed)
+        and (not owner or r.get("owner") == owner)
+        and (not account or r.get("account_name") == account)
+    ]
+    if not visible:
+        logger.info("held scope has no visible accounts")
+        return None, "no visible accounts in the selected scope"
+    held = frozenset(
+        str(r.get("symbol") or "").strip().upper()
+        for r in visible
+        if str(r.get("symbol") or "").strip()
+    )
+    logger.info(
+        "held scope resolved: accounts=%d symbols=%d",
+        len({r.get("account_name") for r in visible}),
+        len(held),
+    )
+    return held, ""

@@ -89,34 +89,8 @@ def ti_paper_guard(_: Params) -> str:
 
 
 # === Screener & Signals ======================================================
-@widget(
-    "ti_scr_watch",
-    "Watchlist",
-    "table",
-    40,
-    6,
-    params=TI_SYM,
-    sub=SUB,
-    desc="Your watchlist with the latest confluence signal and whether it is held.",
-    columns=[
-        col("symbol", "Symbol"),
-        col("signal", "Signal"),
-        col("votes", "Votes L/S"),
-        col("held", "Held (advisor book)"),
-        col("note", "Note"),
-    ],
-)
-def ti_scr_watch(_: Params) -> list[dict[str, Any]]:
-    rows = [
-        ("NVDA", "LONG", "5/1", "yes", "near 20d high"),
-        ("JPM", "LONG", "4/2", "yes", "ADX weak"),
-        ("XOM", "SHORT", "1/4", "yes", "below 50d"),
-        ("AMD", "NEUTRAL", "3/3", "no", "earnings in 9 days"),
-    ]
-    return [
-        {"symbol": s, "signal": g, "votes": v, "held": h, "note": n}
-        for s, g, v, h, n in rows
-    ]
+# ti_scr_watch is real since #1509 (AC-18): Portfolio Intelligence backend,
+# /tt/watchlist/signals (owner watchlist, snapshot status and held flag).
 
 
 # === Trade Plans & Paper Orders ==============================================
@@ -125,40 +99,5 @@ def ti_scr_watch(_: Params) -> list[dict[str, Any]]:
 
 
 # === Risk & Journal ==========================================================
-@widget(
-    "ti_risk_cooldowns",
-    "Cooldowns & Caps",
-    "table",
-    40,
-    4,
-    params=TI,
-    sub=SUB,
-    desc="Per-symbol cooldowns after a stop-out and the session caps in force.",
-    columns=[
-        col("rule", "Rule"),
-        col("scope", "Scope"),
-        col("state", "State"),
-        col("until", "Until"),
-    ],
-)
-def ti_risk_cooldowns(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "rule": "Cooldown after stop",
-            "scope": "XOM",
-            "state": "active",
-            "until": "14:30 ET",
-        },
-        {
-            "rule": "Max open positions",
-            "scope": "session",
-            "state": "3 / 5",
-            "until": "-",
-        },
-        {
-            "rule": "Daily loss cap",
-            "scope": "session",
-            "state": "-0.4% / -2%",
-            "until": "-",
-        },
-    ]
+# ti_risk_cooldowns is real since #1511 (AC-20): Portfolio Intelligence backend,
+# /tt/intraday/cooldowns (paper session journal, read only).

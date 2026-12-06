@@ -2549,6 +2549,355 @@
     },
     "source": "portfolio-intel"
   },
+  "ti_scr_watch": {
+    "name": "Watchlist",
+    "description": "Your watchlist (#1509): the latest persisted confluence signal per symbol from the techtrade.watchlist_signals job (at most 25 names; owner config watchlist, else TECHTRADE_WATCHLIST_SYMBOLS), with its tags, snapshot age and status (fresh, stale or unknown) and whether the selected household holds it (yes, no or unknown). Read-only; never scans synchronously. EOD planning data, not a live quote.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/watchlist/signals",
+    "gridData": {
+      "w": 40,
+      "h": 6
+    },
+    "source": "portfolio-intel",
+    "data": {
+      "table": {
+        "columnsDefs": [
+          {
+            "field": "symbol",
+            "headerName": "Symbol"
+          },
+          {
+            "field": "tags",
+            "headerName": "Tags",
+            "cellDataType": "text"
+          },
+          {
+            "field": "held",
+            "headerName": "Held",
+            "cellDataType": "text",
+            "headerTooltip": "From the selected household's latest positions; unknown when no scope or no data."
+          },
+          {
+            "field": "direction",
+            "headerName": "Signal",
+            "cellDataType": "text"
+          },
+          {
+            "field": "score",
+            "headerName": "Score",
+            "cellDataType": "number",
+            "headerTooltip": "Confluence score in [-1, 1]; blank when unknown."
+          },
+          {
+            "field": "long_votes",
+            "headerName": "Long votes",
+            "cellDataType": "number"
+          },
+          {
+            "field": "short_votes",
+            "headerName": "Short votes",
+            "cellDataType": "number"
+          },
+          {
+            "field": "state",
+            "headerName": "Status",
+            "cellDataType": "text",
+            "headerTooltip": "fresh = latest EOD snapshot; stale = older than the last completed session; unknown = no snapshot yet (never shown as 0)."
+          },
+          {
+            "field": "as_of_session",
+            "headerName": "As of session",
+            "cellDataType": "text"
+          },
+          {
+            "field": "missed_sessions",
+            "headerName": "Sessions old",
+            "cellDataType": "number",
+            "headerTooltip": "Trading sessions since the snapshot; blank when unknown."
+          },
+          {
+            "field": "note",
+            "headerName": "Note",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_state",
+            "headerName": "Data State",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_source",
+            "headerName": "Data Source",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "Provider tier or backend source that produced the row; stub means synthetic demo data."
+          },
+          {
+            "field": "data_as_of",
+            "headerName": "Data As Of",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "When the row was observed (UTC), its snapshot session, or unknown when the source does not report it."
+          }
+        ]
+      }
+    },
+    "params": [
+      {
+        "paramName": "symbols",
+        "value": "",
+        "label": "Symbols",
+        "type": "text",
+        "description": "Comma-separated, at most 25. Blank shows your configured watchlist."
+      },
+      {
+        "paramName": "owner",
+        "label": "Owner",
+        "description": "Household whose latest position snapshots are analyzed. The context header sets it.",
+        "type": "endpoint",
+        "optionsEndpoint": "/pi/options/get_owners",
+        "value": "",
+        "optional": true,
+        "show": true,
+        "style": {
+          "popupWidth": 300
+        }
+      },
+      {
+        "paramName": "account",
+        "label": "Account",
+        "description": "Narrow to one account of the owner. Empty means all of the owner's accounts.",
+        "type": "endpoint",
+        "optionsEndpoint": "/pi/options/get_accounts",
+        "value": "",
+        "optional": true,
+        "show": true,
+        "style": {
+          "popupWidth": 300
+        }
+      }
+    ]
+  },
+  "tt_votes": {
+    "name": "Why Long? Indicator Votes",
+    "description": "Per-indicator confluence votes (family, indicator, vote, weight) for one symbol from its latest persisted watchlist snapshot (#209, #1509), with the direction, score, snapshot age and status. A symbol without a snapshot shows unknown, never 0. Read-only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/watchlist/votes",
+    "gridData": {
+      "w": 16,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "data": {
+      "table": {
+        "columnsDefs": [
+          {
+            "field": "family",
+            "headerName": "Family",
+            "cellDataType": "text"
+          },
+          {
+            "field": "name",
+            "headerName": "Indicator",
+            "cellDataType": "text"
+          },
+          {
+            "field": "vote",
+            "headerName": "Vote",
+            "cellDataType": "number",
+            "headerTooltip": "+1 long, -1 short, 0 flat; blank when unknown."
+          },
+          {
+            "field": "weight",
+            "headerName": "Weight",
+            "cellDataType": "number"
+          },
+          {
+            "field": "direction",
+            "headerName": "Signal",
+            "cellDataType": "text"
+          },
+          {
+            "field": "score",
+            "headerName": "Score",
+            "cellDataType": "number"
+          },
+          {
+            "field": "state",
+            "headerName": "Status",
+            "cellDataType": "text",
+            "headerTooltip": "fresh = latest EOD snapshot; stale = older than the last completed session; unknown = no snapshot yet (never shown as 0)."
+          },
+          {
+            "field": "as_of_session",
+            "headerName": "As of session",
+            "cellDataType": "text"
+          },
+          {
+            "field": "note",
+            "headerName": "Note",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_state",
+            "headerName": "Data State",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_source",
+            "headerName": "Data Source",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "Provider tier or backend source that produced the row; stub means synthetic demo data."
+          },
+          {
+            "field": "data_as_of",
+            "headerName": "Data As Of",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "When the row was observed (UTC), its snapshot session, or unknown when the source does not report it."
+          }
+        ]
+      }
+    },
+    "params": [
+      {
+        "paramName": "symbol",
+        "value": "AAPL",
+        "label": "Symbol",
+        "type": "ticker",
+        "description": "Ticker"
+      }
+    ]
+  },
+  "id_positions": {
+    "name": "Paper Positions, intraday session (PAPER ONLY)",
+    "description": "Open paper positions of the newest fmp_trading intraday session on or before as-of (#1511), folded from the journaled fills: side, net quantity and average entry. Bracket stop/target prices are not journaled by the session and show as unknown. Read only; no order actions.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/positions",
+    "gridData": {
+      "w": 40,
+      "h": 8
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_alerts_mgr": {
+    "name": "Intraday Alerts (PAPER ONLY)",
+    "description": "The fmp_trading alert store joined with the session's journaled firings (#1511): condition, armed/fired state and the firing time. Alerts are created in the fmp_trading alert flow; this widget is read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/alerts",
+    "gridData": {
+      "w": 20,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_risk_gates": {
+    "name": "Risk Gates G1-G8, intraday session (PAPER ONLY)",
+    "description": "The fmp_trading RiskManager gates G1-G8 (plus GX) with the session's veto count and the last veto reason, which carries the gate's value, e.g. a G6 position size against its cap (#1511). Unknown without a session journal, never 0. Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/gates",
+    "gridData": {
+      "w": 24,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_eod": {
+    "name": "EOD Report, intraday session (PAPER ONLY)",
+    "description": "End-of-day summary of the newest paper session on or before as-of (#1511): orders, fills, realized P&L (authoritative from session end, else rebuilt from fills, else unknown), commissions, open positions, vetoes by gate and alerts fired. Read only.",
+    "category": "Techtrade",
+    "type": "markdown",
+    "endpoint": "tt/intraday/eod",
+    "gridData": {
+      "w": 20,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "id_sector_counts": {
+    "name": "Exposure by Sector, intraday session (PAPER ONLY)",
+    "description": "Open paper positions per sector against the G5 cap, from the newest paper session on or before as-of (#1511). The session does not journal sectors, so open symbols show an unknown sector with that reason; a G5 veto gives the exact sector count at the cap. Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/sectors",
+    "gridData": {
+      "w": 16,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "ti_risk_cooldowns": {
+    "name": "Cooldowns & Caps, intraday session (PAPER ONLY)",
+    "description": "G4 per-symbol cooldowns rebuilt from the session's journaled stop-out fills (active or expired, with the expiry), and the caps in force: open positions against G2, the daily loss cap and the sector cap (unknown where the journal lacks the value, never 0) (#1511). Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/cooldowns",
+    "gridData": {
+      "w": 40,
+      "h": 4
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
   "tt_simulate_result": {
     "name": "Techtrade - Simulated P&L",
     "description": "Marked P&L of the plan's simulated fills by simulation day, in account currency, from the latest EOD snapshot. raw=true returns the snapshot rows {symbol, segment, day, timestamp, price, pnl}. Read-only: nothing is submitted to the paper engine.",

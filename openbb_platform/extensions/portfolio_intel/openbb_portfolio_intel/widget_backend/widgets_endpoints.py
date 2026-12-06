@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -47,7 +48,11 @@ from openbb_techtrade.snapshot.store import (
     get_default_snapshot_store,
 )
 from openbb_techtrade.snapshot.watchlist import (
+    MAX_WATCHLIST_SYMBOLS,
     WATCHLIST_DATASET,
+    WATCHLIST_SET_DATASET,
+    WATCHLIST_SET_KEY,
+    WATCHLIST_SYMBOLS_ENV,
     normalize_watchlist_symbols,
     watchlist_entity_key,
 )
@@ -62,6 +67,7 @@ from openbb_portfolio_intel.providers.registry import (
 )
 from openbb_portfolio_intel.providers.retrofit import with_chain
 from openbb_portfolio_intel.widget_backend import (
+    _shared,
     account_scope as scope_params,
     provenance as pv,
     scope_analytics,
@@ -3007,6 +3013,69 @@ def tt_scan_table(request: Request, segment: str = "") -> list[dict[str, object]
 # snapshot is an explicit ``unknown`` row, never an invented score.
 
 _WATCHLIST_JOB_HINT = "run the techtrade.watchlist_signals job"
+_WATCHLIST_FORBIDDEN = "watchlist reads require an authorized connection"
+_WATCHLIST_BLOCKED = "blocked: the server has no token configured"
+
+
+def _watchlist_authorized(request: Request) -> bool:
+    """Token gate (#1486 pattern): True with the token, False when none is set.
+
+    403 when a token is configured and the request lacks it or carries a
+    different one. Compared in constant time; never logged.
+    """
+    expected = _shared._AUTH_TOKEN  # pylint: disable=protected-access
+    if not expected:
+        return False
+    scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+    supplied = supplied.strip()
+    if scheme.lower() != "bearer" or not supplied:
+        raise HTTPException(status_code=403, detail=_WATCHLIST_FORBIDDEN)
+    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=403, detail=_WATCHLIST_FORBIDDEN)
+    return True
+
+
+def _watchlist_blocked_rows() -> list[dict]:
+    pv.mark(DataState.UNAVAILABLE, _WATCHLIST_BLOCKED, source=_SNAPSHOT_SOURCE)
+    return [{"symbol": None, "state": "unavailable", "note": _WATCHLIST_BLOCKED}]
+
+
+def _watchlist_manifest() -> SnapshotRow | None:
+    """Return the LIVE default-watchlist manifest, or ``None``."""
+    return _get_snapshot_store().get_live(WATCHLIST_SET_DATASET, WATCHLIST_SET_KEY)
+
+
+def _default_watchlist() -> tuple[list[str], dict[str, list[str]], str]:
+    """Return the job's last resolved watchlist (manifest), else the env list.
+
+    Returns ``(symbols, tags_by_symbol, source)``. Never reads the owner
+    config itself: the job publishes what it scored as a manifest snapshot.
+    """
+    manifest = _watchlist_manifest()
+    if manifest is not None:
+        definition = DEFAULT_DATASET_REGISTRY.require(WATCHLIST_SET_DATASET)
+        payload = definition.read(manifest.payload, manifest.payload_schema_version)
+        rows = [r for r in payload.get("rows") or [] if isinstance(r, dict)]
+        return (
+            [str(r["symbol"]) for r in rows],
+            {str(r["symbol"]): list(r.get("tags") or []) for r in rows},
+            str(payload.get("source") or "owner_config"),
+        )
+    raw = (os.environ.get(WATCHLIST_SYMBOLS_ENV) or "").split(",")
+    symbols: list[str] = []
+    for part in raw:
+        try:
+            symbols.extend(normalize_watchlist_symbols([part]))
+        except ValueError:
+            continue
+    symbols = list(dict.fromkeys(symbols))[:MAX_WATCHLIST_SYMBOLS]
+    return symbols, {}, "env" if symbols else "none"
+
+
+def _held_label(held: frozenset[str] | None, symbol: str) -> str:
+    if held is None:
+        return "unknown"
+    return "yes" if symbol in held else "no"
 
 
 def _watchlist_symbols_or_400(raw: str) -> list[str]:
@@ -3076,15 +3145,27 @@ def _mark_watchlist(snapshots: list[SnapshotRow], freshness: list[dict]) -> None
 
 @app.get("/tt/watchlist/signals")
 @widget("table")
-def tt_watchlist_signals(request: Request, symbols: str = "") -> list[dict]:
+def tt_watchlist_signals(
+    request: Request, symbols: str = "", owner: str = "", account: str = ""
+) -> list[dict]:
     """Watchlist signals: latest persisted confluence signal per symbol (#209).
 
     Reads at most 25 symbols' LIVE ``techtrade.watchlist`` snapshots. Each
     row carries ``as_of_session``, ``computed_at`` and ``state``
     (fresh/stale/unknown). Read-only; never runs the engine.
+
+    AC-18 (#1509): blank ``symbols`` lists the default watchlist the job last
+    scored (owner config, else ``TECHTRADE_WATCHLIST_SYMBOLS``) with its tags.
+    ``held`` is yes/no from the header's owner/account positions, or unknown.
     """
-    _require_auth(request)
-    requested = _watchlist_symbols_or_400(symbols)
+    if not _watchlist_authorized(request):
+        return _watchlist_blocked_rows()
+    tags: dict[str, list[str]] = {}
+    if symbols.strip():
+        requested, source = _watchlist_symbols_or_400(symbols), "request"
+    else:
+        requested, tags, source = _default_watchlist()
+    held, _held_reason = scope_params.held_symbols(owner, account)
     now = datetime.now(timezone.utc)
     rows: list[dict] = []
     found: list[SnapshotRow] = []
@@ -3104,6 +3185,9 @@ def tt_watchlist_signals(request: Request, symbols: str = "") -> list[dict]:
                 "long_votes": signal.get("long_votes"),
                 "short_votes": signal.get("short_votes"),
                 "flat_votes": signal.get("flat_votes"),
+                "tags": ", ".join(tags.get(symbol, [])) or None,
+                "held": _held_label(held, symbol),
+                "list_source": source,
                 **freshness,
                 "note": (
                     f"No watchlist snapshot for {symbol}; {_WATCHLIST_JOB_HINT}."
@@ -3114,7 +3198,15 @@ def tt_watchlist_signals(request: Request, symbols: str = "") -> list[dict]:
         )
     _mark_watchlist(found, freshness_rows)
     if not rows:
-        return [{"note": "No watchlist symbols requested.", "state": "unknown"}]
+        return [
+            {
+                "symbol": None,
+                "state": "unknown",
+                "note": "No watchlist configured: import watchlist.csv (owner "
+                f"config) or set {WATCHLIST_SYMBOLS_ENV}, then "
+                f"{_WATCHLIST_JOB_HINT}.",
+            }
+        ]
     return rows
 
 
@@ -3126,7 +3218,8 @@ def tt_watchlist_votes(request: Request, symbol: str = "AAPL") -> list[dict]:
     One row per indicator vote (family, name, vote, weight) with the
     snapshot's ``as_of_session`` and staleness. Read-only; never computes.
     """
-    _require_auth(request)
+    if not _watchlist_authorized(request):
+        return _watchlist_blocked_rows()
     parsed = _watchlist_symbols_or_400(symbol)
     if len(parsed) != 1:
         raise HTTPException(status_code=400, detail="exactly one symbol is required")

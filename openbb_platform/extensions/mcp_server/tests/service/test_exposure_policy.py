@@ -158,16 +158,29 @@ def test_operator_only_entries_cannot_leak_into_portfolio_read(policy):
     assert not policy.evaluate_exposure(trigger, "portfolio-read")
 
 
-@pytest.mark.parametrize("path", ["/tt/watchlist/signals", "/tt/watchlist/votes"])
+@pytest.mark.parametrize("path", ["/tt/watchlist/votes"])
 def test_watchlist_snapshot_reads_classify_like_tt_scan_reads(policy, path):
     """#209 snapshot reads are market-signal reads, admitted like /tt/scan."""
     decision = policy.classify_operation("live-intelligence-custom", "GET", path)
-    scan = policy.classify_operation("live-intelligence-custom", "GET", "/tt/scan/table")
-    assert decision.rule_id == "techtrade-watchlist-snapshot-reads"
+    scan = policy.classify_operation(
+        "live-intelligence-custom", "GET", "/tt/scan/table"
+    )
+    assert decision.rule_id == "techtrade-watchlist-votes-reads"
     assert scan.rule_id == "workspace-intelligence"
     assert decision.disposition == scan.disposition == "direct"
     assert decision.access_class == scan.access_class == "provider_read"
     assert decision.admitted_profiles == scan.admitted_profiles
+
+
+def test_watchlist_signals_with_held_flag_is_a_private_read(policy):
+    """AC-18 (#1509): the held flag comes from positions, so not platform-standard."""
+    decision = policy.classify_operation(
+        "live-intelligence-custom", "GET", "/tt/watchlist/signals"
+    )
+    assert decision.rule_id == "techtrade-watchlist-snapshot-reads"
+    assert decision.disposition == "direct"
+    assert decision.access_class == "private_portfolio_read"
+    assert set(decision.admitted_profiles) == {"portfolio-read", "portfolio-ops"}
 
 
 @pytest.mark.parametrize(

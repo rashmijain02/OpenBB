@@ -220,7 +220,13 @@ KIND_SCHEMAS: dict[str, dict[str, Any]] = {
         target_pct=_PCT,
         band_pp=_PCT,
     ),
-    "watchlist": _obj(("symbol",), symbol=_SYMBOL, note=_TEXT),
+    # AC-18 (#1509): optional tags (short ids) group the watchlist widget rows.
+    "watchlist": _obj(
+        ("symbol",),
+        symbol=_SYMBOL,
+        tags={"type": "array", "items": _SLUG, "maxItems": 5},
+        note=_TEXT,
+    ),
     "tlh_replacement": _obj(
         ("symbol", "replacements"),
         symbol=_SYMBOL,
@@ -394,6 +400,7 @@ CSV_KINDS = {
     "stress_scenarios_csv": "stress_scenario",  # #1503
     "goals_csv": "goal",  # #1504
     "market_assumptions_csv": "market_assumption",  # #1504
+    "watchlist_csv": "watchlist",  # #1509 (AC-18)
 }
 DEFAULT_HOUSEHOLD = "household"
 _DIGIT_RUN = re.compile(r"\d{5,}")

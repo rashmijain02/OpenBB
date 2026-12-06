@@ -41,11 +41,11 @@ def _app_operations() -> set[tuple[str, str]]:
     }
 
 
-def test_all_84_live_operations_have_exact_catalog_membership():
+def test_all_90_live_operations_have_exact_catalog_membership():
     """The source app and reviewed catalog have the same unique denominator."""
     rows = _catalog_rows()
     catalog = {(row["method"], row["path"]) for row in rows}
-    assert len(rows) == len(catalog) == 84
+    assert len(rows) == len(catalog) == 90
     assert Counter(
         (
             "metadata"
@@ -53,11 +53,11 @@ def test_all_84_live_operations_have_exact_catalog_membership():
             else path.split("/", 2)[1]
         )
         for _, path in catalog
-    ) == {"pi": 59, "tt": 22, "metadata": 3}
+    ) == {"pi": 59, "tt": 28, "metadata": 3}
     assert _app_operations() == catalog
 
 
-def test_all_84_operations_have_effect_and_access_dispositions():
+def test_all_90_operations_have_effect_and_access_dispositions():
     """Every operation is classified once by its reviewed effect boundary."""
     policy = ExposurePolicy.load()
     decisions = [
@@ -69,13 +69,13 @@ def test_all_84_operations_have_effect_and_access_dispositions():
         for row in _catalog_rows()
     ]
     assert Counter(decision.disposition for decision in decisions) == {
-        "direct": 73,
+        "direct": 79,
         "metadata_only": 4,
         "restricted": 7,
     }
     assert Counter(decision.access_class for decision in decisions) == {
-        "provider_read": 36,
-        "private_portfolio_read": 31,
+        "provider_read": 35,
+        "private_portfolio_read": 38,
         "public_metadata": 4,
         "financial_mutation": 3,
         "job_control": 10,
@@ -132,7 +132,7 @@ def test_adapter_relationships_have_unique_direct_tool_identities():
         f"intelligence_{row['path'].strip('/').replace('/', '_').replace('-', '_')}"
         for row in direct_reads
     }
-    assert len(direct_reads) == len(names) == 72
+    assert len(direct_reads) == len(names) == 78
     assert {row["mcp_tool"] for row in direct_reads} == names
 
 
