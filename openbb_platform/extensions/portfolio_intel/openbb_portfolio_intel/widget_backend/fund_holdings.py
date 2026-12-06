@@ -54,6 +54,8 @@ RULES_SOURCE = "pi-alert-engine"
 NO_FIRE_LOG = "unknown: no alert firing log is recorded for these rules"
 
 MAX_FUNDS_PER_SYMBOL = 50
+# Rows kept per fund before the amendment pick (original + amendments).
+ROWS_PER_FUND = 4
 MAX_OVERLAP_FUNDS = 20
 # N-PORT is quarterly with a 60-day lag: a period older than this is stale.
 NPORT_STALE_DAYS = 150
@@ -186,27 +188,29 @@ def _nport_note_row(state: str, note: str) -> list[dict[str, Any]]:
     ]
 
 
-def _latest_accessions(series: list[str], as_of: str) -> dict[str, str]:
-    """Latest accession per series on or before ``as_of`` (amendments win)."""
-    rows = _query(
-        "SELECT series_id, accession_number, report_date, is_amendment, "  # noqa: S608  # nosec B608
-        "filing_date FROM sec_nport_filings WHERE report_date <= %s "
-        # Only "%s" placeholders are interpolated; values stay bound.
-        f"AND series_id IN ({_placeholders(len(series))})",
-        (as_of, *series),
+def _latest_rows(symbol: str, day: str) -> list[dict[str, Any]]:
+    """Rows of each series' latest report date, bounded in SQL.
+
+    The ``MAX(report_date)`` subquery keeps only the newest report date per
+    series on or before ``day``; holdings are LEFT JOINed so an amendment
+    that dropped the name still shows up and wins. Only series that ever
+    reported ``symbol`` are considered. Values stay bound.
+    """
+    return _query(
+        "SELECT f.series_id, f.accession_number, f.report_date, "
+        "f.is_amendment, f.filing_date, h.pct_nav, h.value_usd "
+        "FROM sec_nport_filings f JOIN (SELECT series_id, "
+        "MAX(report_date) AS max_date FROM sec_nport_filings "
+        "WHERE report_date <= %s GROUP BY series_id) m "
+        "ON m.series_id = f.series_id AND m.max_date = f.report_date "
+        "LEFT JOIN sec_nport_holdings h ON h.accession_number = "
+        "f.accession_number AND h.ticker = %s "
+        "WHERE f.series_id IN (SELECT f2.series_id FROM sec_nport_filings f2 "
+        "JOIN sec_nport_holdings h2 ON h2.accession_number = "
+        "f2.accession_number WHERE h2.ticker = %s AND f2.report_date <= %s) "
+        "ORDER BY h.pct_nav DESC LIMIT %s",
+        (day, symbol, symbol, day, MAX_FUNDS_PER_SYMBOL * ROWS_PER_FUND),
     )
-    best: dict[str, tuple] = {}
-    for r in rows:
-        key = (
-            str(_day(r.get("report_date")) or ""),
-            int(r.get("is_amendment") or 0),
-            str(r.get("filing_date") or ""),
-            str(r.get("accession_number") or ""),
-        )
-        sid = str(r.get("series_id"))
-        if sid not in best or key > best[sid]:
-            best[sid] = key
-    return {sid: key[3] for sid, key in best.items()}
 
 
 def funds_holding(symbol: str, as_of: date) -> tuple[list[dict[str, Any]], str, str]:
@@ -216,24 +220,27 @@ def funds_holding(symbol: str, as_of: date) -> tuple[list[dict[str, Any]], str, 
     that sold the name before that filing is not listed.
     """
     day = as_of.isoformat()
-    candidates = _query(
-        "SELECT h.accession_number, h.pct_nav, h.value_usd, f.series_id, "
-        "f.report_date FROM sec_nport_holdings h JOIN sec_nport_filings f "
-        "ON f.accession_number = h.accession_number "
-        "WHERE h.ticker = %s AND f.report_date <= %s",
-        (symbol, day),
-    )
+    candidates = _latest_rows(symbol, day)
     if not candidates:
         total = _query("SELECT COUNT(*) AS n FROM sec_nport_filings")
         if not total or not int(total[0].get("n") or 0):
             return [], "unavailable", NO_INGEST
         return [], "none", f"no ingested fund reports {symbol} on or before {day}"
-    series = sorted({str(r["series_id"]) for r in candidates})
-    latest = _latest_accessions(series, day)
+    # Amendments win on the same report date, then the later filing date.
+    best: dict[str, tuple] = {}
+    for r in candidates:
+        key = (
+            int(r.get("is_amendment") or 0),
+            str(r.get("filing_date") or ""),
+            str(r.get("accession_number") or ""),
+        )
+        sid = str(r["series_id"])
+        if sid not in best or key > best[sid]:
+            best[sid] = key
     per_series: dict[str, dict[str, Any]] = {}
     for r in candidates:
         sid = str(r["series_id"])
-        if latest.get(sid) != r["accession_number"]:
+        if best[sid][2] != r["accession_number"] or r.get("pct_nav") is None:
             continue
         agg = per_series.setdefault(
             sid, {"pct": 0.0, "value": 0.0, "period": _day(r.get("report_date"))}
@@ -321,8 +328,7 @@ def _looks_like_fund(description: str) -> bool:
 def normalize_weights(rows: list[dict[str, Any]]) -> tuple[dict[str, float], str]:
     """Return ``({key: fraction}, reason)``; an empty dict means unreadable.
 
-    Accepts percent-form (sum about 100) or fraction-form (sum at most 1)
-    holdings, keyed by symbol, else CUSIP or ISIN. Duplicates are summed.
+    Weights are percent (both sources); keyed by symbol, else CUSIP or ISIN. Duplicates are summed.
     """
     weights: dict[str, float] = {}
     for r in rows:
@@ -332,14 +338,10 @@ def normalize_weights(rows: list[dict[str, Any]]) -> tuple[dict[str, float], str
             continue
         key = key.strip().upper()
         weights[key] = weights.get(key, 0.0) + w
-    total = sum(weights.values())
-    if total <= 0:
+    if sum(weights.values()) <= 0:
         return {}, "no weighted holdings"
-    if total <= 1.5:
-        return weights, ""
-    if 50.0 <= total <= 150.0:
-        return {k: v / 100.0 for k, v in weights.items()}, ""
-    return {}, f"holding weights do not add up (sum {total:.1f})"
+    # Both sources report percent: always divide by 100.
+    return {k: v / 100.0 for k, v in weights.items()}, ""
 
 
 def pair_overlap(a: dict[str, float], b: dict[str, float]) -> tuple[float, list[str]]:

@@ -271,16 +271,16 @@ POSITIONS = [
         "snapshot_date": "2026-12-04",
     },
 ]
-# AAAX in percent form (the etf_holdings cache), BBBX in fraction form.
+# Both sources report percent.
 AAAX = [
     {"symbol": "X", "name": "X Corp", "weight": 50.0},
     {"symbol": "Y", "name": "Y Corp", "weight": 30.0},
     {"symbol": "Z", "name": "Z Corp", "weight": 20.0},
 ]
 BBBX = [
-    {"symbol": "X", "name": "X Corp", "weight": 0.2},
-    {"symbol": "Y", "name": "Y Corp", "weight": 0.5},
-    {"symbol": "W", "name": "W Corp", "weight": 0.3},
+    {"symbol": "X", "name": "X Corp", "weight": 20.0},
+    {"symbol": "Y", "name": "Y Corp", "weight": 50.0},
+    {"symbol": "W", "name": "W Corp", "weight": 30.0},
 ]
 
 
@@ -324,7 +324,7 @@ def test_overlap_with_a_fund_without_lookthrough_is_unknown_not_zero(
 
 
 def test_overlap_lower_bound_when_holdings_are_truncated(lookthrough, monkeypatch):
-    partial = [{"symbol": "X", "name": "X Corp", "weight": 0.5}]
+    partial = [{"symbol": "X", "name": "X Corp", "weight": 50.0}]
     monkeypatch.setattr(
         fund_holdings,
         "_nport_rows",
@@ -336,14 +336,44 @@ def test_overlap_lower_bound_when_holdings_are_truncated(lookthrough, monkeypatc
     assert "lower bound" in row["note"]
 
 
-def test_overlap_with_unreadable_weights_is_unknown(lookthrough, monkeypatch):
-    odd = [{"symbol": "X", "weight": 10.0}, {"symbol": "Y", "weight": 5.0}]
+def test_tiny_overlap_is_a_lower_bound_never_scaled_up(lookthrough, monkeypatch):
+    # A holds X at 1% (percent form); B is X 50 / Y 50. Overlap <= 1%.
     monkeypatch.setattr(
-        fund_holdings, "_nport_rows", lambda s: odd if s == "BBBX" else []
+        fund_holdings,
+        "_etf_cache_rows",
+        lambda s: [{"symbol": "X", "weight": 1.0}] if s == "AAAX" else [],
+    )
+    monkeypatch.setattr(
+        fund_holdings,
+        "_nport_rows",
+        lambda s: (
+            [{"symbol": "X", "weight": 50.0}, {"symbol": "Y", "weight": 50.0}]
+            if s == "BBBX"
+            else []
+        ),
     )
     row = _get(lookthrough, "/pi/etf_overlap", **SCOPE)[0]
-    assert row["overlap_pct"] is None and row["state"] == "unknown"
-    assert "weights" in row["note"]
+    assert row["overlap_pct"] <= 1.0
+    assert row["state"] == "partial" and "lower bound" in row["note"]
+
+
+def test_low_coverage_is_partial_not_unknown(lookthrough, monkeypatch):
+    low = [{"symbol": "X", "weight": 10.0}, {"symbol": "Y", "weight": 20.0}]
+    monkeypatch.setattr(
+        fund_holdings, "_nport_rows", lambda s: low if s == "BBBX" else []
+    )
+    row = _get(lookthrough, "/pi/etf_overlap", **SCOPE)[0]
+    assert row["state"] == "partial" and row["overlap_pct"] is not None
+    assert "lower bound" in row["note"] and "BBBX" in row["note"]
+
+
+def test_normalize_weights_always_divides_by_100():
+    got, reason = fund_holdings.normalize_weights(
+        [{"symbol": "A", "weight": 0.5}, {"symbol": "B", "weight": 100.0}]
+    )
+    assert reason == ""
+    assert got == {"A": pytest.approx(0.005), "B": pytest.approx(1.0)}
+    assert fund_holdings.normalize_weights([{"symbol": "A", "weight": 0}])[0] == {}
 
 
 def test_overlap_fund_map_marks_a_fund_without_data(lookthrough, monkeypatch):
@@ -401,3 +431,36 @@ def test_alert_rules_have_no_write_route():
         and set(getattr(r, "methods", ())) - {"GET", "HEAD"}
     ]
     assert not writes
+
+
+def test_nport_sql_is_bounded_parameterised_and_picks_latest_in_sql(
+    wired, nport_db, monkeypatch
+):
+    seen: list[tuple[str, tuple]] = []
+    real = fund_holdings._query
+
+    def spy(sql, params=()):
+        seen.append((sql, tuple(params)))
+        return real(sql, params)
+
+    monkeypatch.setattr(fund_holdings, "_query", spy)
+    _get(wired, "/pi/nport", symbol="NVDX", as_of="2026-12-01")
+    sql, params = seen[0]
+    assert "MAX(report_date)" in sql and "LIMIT %s" in sql
+    assert "NVDX" not in sql and "NVDX" in params
+    assert params[-1] == fund_holdings.MAX_FUNDS_PER_SYMBOL * 4
+    assert len(seen) == 2  # candidates, fund names (no per-series scan)
+
+
+def test_nport_amendment_without_the_name_beats_the_original(wired, nport_db):
+    nport_db.execute(
+        "INSERT INTO sec_nport_filings (accession_number, cik, series_id,"
+        " report_date, filing_date, is_amendment) VALUES"
+        " ('A4A','0000000004','S4','2026-06-30','2026-08-25',1)"
+    )
+    nport_db.execute(
+        "INSERT INTO sec_nport_holdings (accession_number, holding_key, ticker,"
+        " pct_nav) VALUES ('A4A','h9','OTHR',1.0)"
+    )
+    rows = _get(wired, "/pi/nport", symbol="NVDX")
+    assert all("S4" not in str(r["fund"]) for r in rows)
