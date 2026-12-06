@@ -158,6 +158,17 @@ def test_operator_only_entries_cannot_leak_into_portfolio_read(policy):
     assert not policy.evaluate_exposure(trigger, "portfolio-read")
 
 
+@pytest.mark.parametrize("path", ["/tt/watchlist/signals", "/tt/watchlist/votes"])
+def test_watchlist_snapshot_reads_classify_like_tt_scan_reads(policy, path):
+    """#209 snapshot reads are market-signal reads, admitted like /tt/scan."""
+    decision = policy.classify_operation("live-intelligence-custom", "GET", path)
+    scan = policy.classify_operation("live-intelligence-custom", "GET", "/tt/scan/table")
+    assert decision.rule_id == scan.rule_id == "workspace-intelligence"
+    assert decision.disposition == "direct"
+    assert decision.access_class == "provider_read"
+    assert decision.admitted_profiles == scan.admitted_profiles
+
+
 @pytest.mark.parametrize(
     "path",
     [

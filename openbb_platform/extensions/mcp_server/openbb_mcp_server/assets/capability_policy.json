@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "2ded847ca86ce03cacb553f79258ef4f76b57bf01a27fc7b2a47ec6db369e031"
+    "sha256": "11b795f6eb27da73dff1c5c04ee786c2f66f2b2729e0651fd8ecc65bf1d26c4b"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -618,6 +618,7 @@
         "/pi/equity",
         "/pi/health",
         "/tt/scan",
+        "/tt/watchlist",
         "/tt/position",
         "/tt/validation",
         "/tt/tuning",
