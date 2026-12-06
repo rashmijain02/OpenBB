@@ -150,6 +150,16 @@ REAL: dict[str, Real] = {
     # token-gated /tt/watchlist/votes and /tt/watchlist/signals snapshots.
     "tt_votes": Real(PI, 16, 9, TICKER),
     "ti_scr_watch": Real(PI, 40, 6, (OWNER, ACCOUNT)),
+    # Intraday paper session (#1511, AC-20): read-only, token-gated
+    # /tt/intraday/* views over the fmp_trading session journal and alert
+    # store. The header's as-of picks the newest session on or before it.
+    # PAPER ONLY; no order actions.
+    "id_positions": Real(PI, 40, 8, ("as_of",)),
+    "id_alerts_mgr": Real(PI, 20, 9, ("as_of",)),
+    "id_risk_gates": Real(PI, 24, 10, ("as_of",)),
+    "id_eod": Real(PI, 20, 10, ("as_of",)),
+    "id_sector_counts": Real(PI, 16, 10, ("as_of",)),
+    "ti_risk_cooldowns": Real(PI, 40, 4, ("as_of",)),
     # Document import wizard (#1488), the primary flow on Documents & Review.
     # The preview carries disableRetrievalForCopilot (it shows source rows);
     # the agent never requests it either (agent.NO_RETRIEVAL).
@@ -375,6 +385,10 @@ REAL.update(
         "fmp_cached_sector_performance_snapshot_fmp_cached_obb": Real(OPENBB, 20, 9),
         "fmp_cached_market_breadth_custom_obb": Real(OPENBB, 20, 9, ("as_of",)),
         "regime_history_fmp_cached_obb": Real(OPENBB, 20, 9, ("as_of",)),
+        # Intraday market snapshot (#1511, AC-20) reuses the platform widget.
+        "equity_market_snapshots_fmp_cached_obb": Real(OPENBB, 20, 9),
+        # Session replay (#1511, AC-20) reuses the techtrade journal replay.
+        "techtrade_replay_custom_obb": Real(OPENBB, 16, 10),
         "pi_charting": Real(PI, 40, 12, TICKER),
         "pi_risk_vol_chart": Real(PI, 24, 8, (OWNER, ACCOUNT)),
         "tt_export_button": Real(PI, 10, 4),
@@ -393,6 +407,8 @@ UNMAPPED_REAL.update(
             "snapshot `date` (the header as-of has another name); it defaults "
             "to the latest trading day"
         ),
+        "equity_market_snapshots_fmp_cached_obb": "market chosen in the widget",
+        "techtrade_replay_custom_obb": "journal file chosen in the widget",
         "tt_export_button": "no params",
         "tt_execute_paper_status": "no params",
     }
@@ -636,7 +652,7 @@ TRADING = App(
                 CTX_BAR,
                 PAPER,
                 "pi_paper_perf_kpis",
-                "id_snapshot",
+                "equity_market_snapshots_fmp_cached_obb",
                 "pi_paper_blotter",
                 "pi_paper_ticket",
                 "id_positions",
@@ -654,7 +670,7 @@ TRADING = App(
                 "id_sector_counts",
                 "ti_risk_cooldowns",
                 "tt_audit_journal",
-                "id_replay",
+                "techtrade_replay_custom_obb",
                 "id_eod",
             ],
         ),
