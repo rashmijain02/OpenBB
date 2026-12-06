@@ -412,7 +412,8 @@ def _tearsheet_nautilus(
             description="Run combinatorial purged CV and tighten the robust PBO cut.",
             code=[
                 "from openbb_backtest.models import BacktestConfig",
-                'config = BacktestConfig(strategy="mean_reversion", universe=["AAPL", "MSFT"], start="2015-01-01", end="2023-01-01")',  # noqa: E501
+                'config = BacktestConfig(strategy="mean_reversion", universe=["AAPL", "MSFT"], '
+                'start="2015-01-01", end="2023-01-01")',
                 'obb.backtest.validate(config=config, method="cpcv", thresholds={"pbo_robust": 0.1})',  # noqa: E501
             ],
         ),
@@ -519,7 +520,8 @@ async def validate(  # pylint: disable=too-many-arguments,too-many-positional-ar
             description="Build an institutional tear sheet for a strategy.",
             code=[
                 "from openbb_backtest.models import BacktestConfig",
-                'config = BacktestConfig(strategy="buy_and_hold", universe=["AAPL", "MSFT"], start="2020-01-01", end="2023-01-01")',  # noqa: E501
+                'config = BacktestConfig(strategy="buy_and_hold", universe=["AAPL", "MSFT"], '
+                'start="2020-01-01", end="2023-01-01")',
                 "obb.backtest.tearsheet(config=config)",
             ],
         ),

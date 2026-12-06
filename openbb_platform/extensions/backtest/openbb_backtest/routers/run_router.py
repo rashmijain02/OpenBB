@@ -337,7 +337,8 @@ def _reconcile_nautilus(
             description="Run a registered strategy with automatic engine selection.",
             code=[
                 "from openbb_backtest.models import BacktestConfig",
-                'config = BacktestConfig(strategy="buy_and_hold", universe=["AAPL", "MSFT"], start="2020-01-01", end="2023-01-01")',  # noqa: E501
+                'config = BacktestConfig(strategy="buy_and_hold", universe=["AAPL", "MSFT"], '
+                'start="2020-01-01", end="2023-01-01")',
                 "obb.backtest.run(config=config)",
             ],
         ),
