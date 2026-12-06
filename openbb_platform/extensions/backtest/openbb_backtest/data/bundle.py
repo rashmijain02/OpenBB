@@ -717,6 +717,7 @@ class FmpCachedReader:
         return out
 
     def splits(self, symbols: list[str]) -> pd.DataFrame:
+        """Return ``symbol, ex_date, ratio`` split events from ``calendar_splits``."""
         placeholders = ", ".join(["%s"] * len(symbols))
         query = (
             "SELECT symbol, date, data_json FROM calendar_splits "  # noqa: S608
@@ -726,6 +727,7 @@ class FmpCachedReader:
         return rows_to_splits(list(rows or []))
 
     def dividends(self, symbols: list[str]) -> pd.DataFrame:
+        """Return ``symbol, ex_date, amount`` cash dividends from ``calendar_dividend``."""
         placeholders = ", ".join(["%s"] * len(symbols))
         # The dividend amount lives in data_json (no top-level ``amount`` column).
         query = (
