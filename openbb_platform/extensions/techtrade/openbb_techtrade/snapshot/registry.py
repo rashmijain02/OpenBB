@@ -18,6 +18,10 @@ from openbb_techtrade.snapshot.store import (
     ValidationResult,
     canonical_key,
 )
+from openbb_techtrade.snapshot.watchlist import (
+    WATCHLIST_DATASET,
+    validate_watchlist_snapshot,
+)
 
 PayloadReader = Callable[[dict], Any]
 PayloadValidator = Callable[[SnapshotRow, SnapshotRow | None], ValidationResult]
@@ -127,6 +131,16 @@ DEFAULT_DATASET_REGISTRY = SnapshotDatasetRegistry(
             validator=validate_techtrade_snapshot,
         )
         for name in TECHTRADE_DATASETS
+    ]
+    + [
+        # Per-symbol watchlist signals (#209): public market-derived data only.
+        DatasetDefinition(
+            name=WATCHLIST_DATASET,
+            pii_scoped=False,
+            payload_schema_version="1",
+            readers={"1": _identity_reader},
+            validator=validate_watchlist_snapshot,
+        )
     ]
 )
 

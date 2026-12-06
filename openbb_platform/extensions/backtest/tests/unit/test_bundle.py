@@ -612,7 +612,7 @@ def test_rows_to_dividends_reads_amount():
     ]
     out = rows_to_dividends(rows)
 
-    assert list(out.columns) == ["symbol", "ex_date", "amount"]
+    assert list(out.columns) == ["symbol", "ex_date", "amount", "adjusted_amount"]
     assert out.iloc[0]["amount"] == 0.25
     assert out.iloc[1]["amount"] == 0.50
 
@@ -634,6 +634,7 @@ def test_fmp_cached_reader_uses_injected_executor():
                     "low": 9.0,
                     "close": 10.5,
                     "volume": 1000,
+                    "adjustment_type": "unadjusted",
                 },
             ]
         return []
@@ -645,6 +646,157 @@ def test_fmp_cached_reader_uses_injected_executor():
     assert out.iloc[0]["symbol"] == "AAA"
     # The executor was actually used (no hidden global DB access in unit tests).
     assert calls and "equity_historical" in calls[0][0]
+
+
+def _eh_row(sym, day, close, basis):
+    return {
+        "symbol": sym,
+        "date": day,
+        "open": close,
+        "high": close,
+        "low": close,
+        "close": close,
+        "volume": 100,
+        "adjustment_type": basis,
+    }
+
+
+def test_fmp_cached_reader_selects_unadjusted_basis_one_row_per_session():
+    """#1385: both bases cached -> unadjusted chosen, one row per session."""
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        # 2-for-1 split effective 2021-01-05: unadjusted jumps, splits_only does not.
+        _eh_row("AAA", "2021-01-04", 100.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-04", 50.0, "splits_only"),
+        _eh_row("AAA", "2021-01-05", 50.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-05", 50.0, "splits_only"),
+    ]
+
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+    out = reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
+
+    assert len(out) == 2
+    assert not out.duplicated(["symbol", "date"]).any()
+    assert list(out["close"]) == [100.0, 50.0]
+    assert set(out["adjustment_type"]) == {"unadjusted"}
+
+
+def test_fmp_cached_reader_unadjusted_only_symbol():
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        _eh_row("AAA", "2021-01-04", 100.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-05", 50.0, "unadjusted"),
+    ]
+    out = FmpCachedReader(execute=lambda q, p=(): rows).equity_historical(
+        ["AAA"], date(2021, 1, 1), date(2021, 1, 31)
+    )
+
+    assert list(out["close"]) == [100.0, 50.0]
+    assert list(out["adjustment_type"]) == ["unadjusted", "unadjusted"]
+
+
+def test_fmp_cached_reader_splits_only_symbol_and_per_symbol_basis():
+    """#1385: the live cache holds only splits_only; it is used, not rejected."""
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        _eh_row("AAA", "2021-01-04", 50.0, "splits_only"),
+        _eh_row("AAA", "2021-01-05", 50.0, "splits_only"),
+        _eh_row("BBB", "2021-01-04", 10.0, "unadjusted"),
+        # Missing adjustment_type means the schema default, splits_only.
+        {**_eh_row("CCC", "2021-01-04", 7.0, "x"), "adjustment_type": None},
+    ]
+    out = FmpCachedReader(execute=lambda q, p=(): rows).equity_historical(
+        ["AAA", "BBB", "CCC"], date(2021, 1, 1), date(2021, 1, 31)
+    )
+
+    basis = out.groupby("symbol")["adjustment_type"].agg(set).to_dict()
+    assert basis == {
+        "AAA": {"splits_only"},
+        "BBB": {"unadjusted"},
+        "CCC": {"splits_only"},
+    }
+
+
+def test_fmp_cached_reader_rejects_unusable_basis():
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [_eh_row("AAA", "2021-01-04", 50.0, "splits_and_dividends")]
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+
+    with pytest.raises(ValueError, match="no usable price basis"):
+        reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
+
+
+def _split_execute(basis, closes):
+    """Fake executor: one symbol on ``basis`` plus a 2:1 split on 2021-01-06."""
+    days = ["2021-01-04", "2021-01-05", "2021-01-06", "2021-01-07"]
+
+    def fake_execute(query, params=()):
+        if "equity_historical" in query:
+            return [_eh_row("AAA", d, c, basis) for d, c in zip(days, closes)]
+        if "calendar_splits" in query:
+            return [
+                {
+                    "symbol": "AAA",
+                    "date": "2021-01-06",
+                    "data_json": '{"numerator": 2, "denominator": 1}',
+                }
+            ]
+        return []
+
+    return fake_execute
+
+
+def _ingest(tmp_path, execute):
+    import json
+
+    from openbb_backtest.data.bundle import Bundle, BundleIngestor, FmpCachedReader
+
+    ingestor = BundleIngestor(FmpCachedReader(execute=execute), calendar="XNYS")
+    ingestor.ingest(
+        ["AAA"], date(2021, 1, 4), date(2021, 1, 7), name="x", root=tmp_path
+    )
+    meta = json.loads((tmp_path / "x" / "metadata.json").read_text())
+    ohlcv = Bundle.load(tmp_path, name="x")._ohlcv  # pylint: disable=protected-access
+    adjusted = (ohlcv["close"] * ohlcv["adj_factor"]).tolist()
+    return meta, ohlcv, adjusted
+
+
+def test_bundle_ingest_splits_only_is_not_adjusted_twice(tmp_path):
+    """#1385: a 2:1 split on splits_only prices leaves no -50% gap."""
+    meta, ohlcv, adjusted = _ingest(
+        tmp_path, _split_execute("splits_only", [50.0, 50.0, 50.0, 50.0])
+    )
+
+    assert list(ohlcv["adj_factor"]) == [1.0, 1.0, 1.0, 1.0]
+    assert adjusted == [50.0, 50.0, 50.0, 50.0]
+    assert meta["extra"]["price_basis"] == {"AAA": "splits_only"}
+    assert meta["extra"]["dividend_basis"] == "total_return"
+
+
+def test_bundle_ingest_unadjusted_applies_split_once(tmp_path):
+    meta, _, adjusted = _ingest(
+        tmp_path, _split_execute("unadjusted", [100.0, 100.0, 50.0, 50.0])
+    )
+
+    assert adjusted == [50.0, 50.0, 50.0, 50.0]
+    assert meta["extra"]["price_basis"] == {"AAA": "unadjusted"}
+
+
+def test_fmp_cached_reader_rejects_duplicate_sessions_within_basis():
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        _eh_row("AAA", "2021-01-04", 100.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-04", 101.0, "unadjusted"),
+    ]
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
 
 
 def test_build_fundamentals_assigns_pit_available_date():
@@ -752,3 +904,131 @@ def test_fmp_cached_reader_fundamentals_unpivots_named_columns():
     eps_row = out[out["field"] == "eps"].iloc[0]
     assert eps_row["value"] == 5.0
     assert eps_row["filing_date"] == pd.Timestamp("2021-02-10")
+
+
+# --- #1385: dividends on the splits_only basis -------------------------------
+
+_DIV_DAYS = ["2021-01-04", "2021-01-05", "2021-01-06", "2021-01-07"]
+
+
+def _div_split_frames(adjusted_amount=None):
+    """$1.00 raw dividend ex 2021-01-05, then a 4:1 split ex 2021-01-06."""
+    splits = pd.DataFrame({"ex_date": [pd.Timestamp("2021-01-06")], "ratio": [4.0]})
+    divs = {"ex_date": [pd.Timestamp("2021-01-05")], "amount": [1.0]}
+    if adjusted_amount is not None:
+        divs["adjusted_amount"] = [adjusted_amount]
+    return splits, pd.DataFrame(divs)
+
+
+def _raw_closes(closes):
+    return pd.DataFrame(
+        {
+            "symbol": "AAA",
+            "date": pd.to_datetime(_DIV_DAYS),
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [100] * len(closes),
+        }
+    )
+
+
+def test_build_ohlcv_splits_only_scales_dividend_by_later_splits():
+    """A $1.00 dividend before a 4:1 split is $0.25 in split-adjusted space."""
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames()
+    out = build_ohlcv(
+        _raw_closes([25.0, 25.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="splits_only",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.25 / 25.0)
+    assert list(out["adj_factor"].iloc[1:]) == [1.0, 1.0, 1.0]
+
+
+def test_build_ohlcv_splits_only_prefers_adjusted_amount():
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames(adjusted_amount=0.20)
+    out = build_ohlcv(
+        _raw_closes([25.0, 25.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="splits_only",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.20 / 25.0)
+
+
+def test_build_ohlcv_unadjusted_dividend_uses_raw_amount():
+    """Unadjusted basis is unchanged: raw $1.00 against the raw $100 close."""
+    from openbb_backtest.data.bundle import build_ohlcv
+
+    splits, divs = _div_split_frames(adjusted_amount=0.20)
+    out = build_ohlcv(
+        _raw_closes([100.0, 100.0, 25.0, 25.0]),
+        pd.to_datetime(_DIV_DAYS),
+        splits,
+        divs,
+        price_basis="unadjusted",
+    )
+
+    assert out["adj_factor"].iloc[0] == pytest.approx(0.25 * (1.0 - 1.0 / 100.0))
+    assert out["adj_factor"].iloc[1] == pytest.approx(0.25)
+
+
+def test_rows_to_dividends_reads_adjusted_amount():
+    import json
+
+    from openbb_backtest.data.bundle import rows_to_dividends
+
+    rows = [
+        {
+            "symbol": "AAA",
+            "date": "2021-01-05",
+            "data_json": json.dumps({"amount": 1.0, "adjusted_amount": 0.25}),
+        },
+        {
+            "symbol": "BBB",
+            "date": "2021-01-05",
+            "data_json": json.dumps({"dividend": 2.0, "adjDividend": 0.5}),
+        },
+        {"symbol": "CCC", "date": "2021-01-05", "data_json": '{"amount": 1.0}'},
+    ]
+    out = rows_to_dividends(rows)
+
+    assert list(out["amount"]) == [1.0, 2.0, 1.0]
+    assert out["adjusted_amount"].iloc[0] == 0.25
+    assert out["adjusted_amount"].iloc[1] == 0.5
+    assert pd.isna(out["adjusted_amount"].iloc[2])
+
+
+def test_bundle_ingest_splits_only_dividend_in_split_space(tmp_path):
+    """End to end through FmpCachedReader: dividend scaled by the later split."""
+
+    def fake_execute(query, params=()):
+        if "equity_historical" in query:
+            return [_eh_row("AAA", d, 25.0, "splits_only") for d in _DIV_DAYS]
+        if "calendar_splits" in query:
+            return [
+                {
+                    "symbol": "AAA",
+                    "date": "2021-01-06",
+                    "data_json": '{"numerator": 4, "denominator": 1}',
+                }
+            ]
+        if "calendar_dividend" in query:
+            return [
+                {"symbol": "AAA", "date": "2021-01-05", "data_json": '{"amount": 1.0}'}
+            ]
+        return []
+
+    _, ohlcv, _ = _ingest(tmp_path, fake_execute)
+
+    assert ohlcv["adj_factor"].iloc[0] == pytest.approx(1.0 - 0.25 / 25.0)

@@ -23,6 +23,7 @@ from typing import Any
 from portfolio_utils.pm.widgets import widgets_manifest_entries as pm_widget_entries
 
 from .config_widgets import widgets_manifest_entries as config_widget_entries
+from .export_routes import EXPORT_WIDGETS
 from .fidelity_history import staged_summary as history_summary
 from .importers import DOC_TYPES, FACT_TABLES, HISTORY_TABLES, INSTITUTION_LABELS
 from .intake_widgets import INTAKE_WIDGETS
@@ -490,6 +491,13 @@ def widgets_manifest() -> dict[str, Any]:
         {
             wid: dict(spec, source="import-wizard")
             for wid, spec in REPORT_WIDGETS.items()
+        }
+    )
+    # Export preview and approval queue (#1516, part b).
+    out.update(
+        {
+            wid: dict(spec, source="import-wizard")
+            for wid, spec in EXPORT_WIDGETS.items()
         }
     )
     # Owner configuration readouts (#1493): Portfolio Manager widgets.

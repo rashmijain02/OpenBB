@@ -19,8 +19,8 @@ read). Never a silent zero.
 
 A **report run** freezes one manifest (``record_run``) in
 ``advisor_report_run`` / ``advisor_report_input`` (DDL in
-``migrate_report_runs``). The routes only read. Approvals, the export preview
-and any export are part (b) of #1516 and gated by the owner (#1373).
+``migrate_report_runs``). The routes only read. The export preview, the
+approval queue and the one-time export are part (b): ``report_exports``.
 """
 
 from __future__ import annotations
@@ -58,12 +58,13 @@ INCLUDED, MISSING, UNKNOWN, UNAVAILABLE = (
 )
 STATE_GENERATED = "generated"
 
-# Report types the owner asked for in #1516 (monthly review, CPA package);
-# the quarterly portfolio review mirrors the advisor mock. Owner input.
+# Report types the owner chose in #1516: monthly review, portfolio review, CPA
+# package and quarterly IPS check.
 REPORT_TYPES: dict[str, str] = {
     "monthly_review": "Monthly review",
     "portfolio_review": "Portfolio review",
     "cpa_package": "CPA package",
+    "quarterly_ips_check": "Quarterly IPS check",
 }
 
 _BALANCE_DOCS = frozenset({"positions", "lots", "checking", "savings", "credit_card"})

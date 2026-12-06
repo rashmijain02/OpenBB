@@ -44,13 +44,13 @@ def test_native_workspace_matrix_has_complete_known_surface() -> None:
     assert matrix["summary"] == {
         "apps": 3,
         "placements": 96,
-        # +9 data and ops health widgets (#1514).
-        "widgets": 70,
+        # +9 data and ops health widgets (#1514); +2 paper sizer/batches (#1510).
+        "widgets": 72,
         "types": {
             "chart": 15,
-            "markdown": 15,
+            "markdown": 16,
             "metric": 6,
-            "table": 34,
+            "table": 35,
         },
     }
     assert all(widget["endpointRegistered"] for widget in matrix["widgets"])

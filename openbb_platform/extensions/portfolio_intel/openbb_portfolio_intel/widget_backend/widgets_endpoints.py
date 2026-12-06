@@ -46,6 +46,11 @@ from openbb_techtrade.snapshot.store import (
     display_db_path,
     get_default_snapshot_store,
 )
+from openbb_techtrade.snapshot.watchlist import (
+    WATCHLIST_DATASET,
+    normalize_watchlist_symbols,
+    watchlist_entity_key,
+)
 
 from openbb_portfolio_intel.basket_resolver import (
     BasketNotFoundError,
@@ -2991,6 +2996,175 @@ def tt_scan_table(request: Request, segment: str = "") -> list[dict[str, object]
         _mark_no_rows(meta, snapshots, "scan rows")
         rows = _fresh_empty_rows(context) if snapshots else _loud_empty_rows(context)
     return _decorate_rows(rows, meta)
+
+
+# ---------------------------------------------------------------------------
+# Watchlist signal snapshots (#209, consumed by AC-18 #1509)
+# ---------------------------------------------------------------------------
+#
+# Fast reads of the per-symbol ``techtrade.watchlist`` LIVE rows written by the
+# ``techtrade.watchlist_signals`` job. Never computes: a symbol without a
+# snapshot is an explicit ``unknown`` row, never an invented score.
+
+_WATCHLIST_JOB_HINT = "run the techtrade.watchlist_signals job"
+
+
+def _watchlist_symbols_or_400(raw: str) -> list[str]:
+    try:
+        return normalize_watchlist_symbols(raw.split(","))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _watchlist_snapshot(symbol: str) -> SnapshotRow | None:
+    """Return the LIVE watchlist snapshot for one symbol, or ``None``."""
+    return _get_snapshot_store().get_live(
+        WATCHLIST_DATASET, watchlist_entity_key(symbol)
+    )
+
+
+def _watchlist_freshness(snapshot: SnapshotRow | None, now: datetime) -> dict:
+    """Per-symbol ``as_of``/staleness: fresh, stale (>=1 missed session), unknown."""
+    if snapshot is None:
+        return {
+            "state": "unknown",
+            "as_of_session": None,
+            "computed_at": None,
+            "missed_sessions": None,
+            "freshness": "red",
+        }
+    calendar = str(snapshot.payload.get("exchange_calendar") or "XNYS")
+    display = build_eod_display(snapshot.as_of_session, now, calendar_name=calendar)
+    missed = display.missed_sessions or 0
+    return {
+        "state": "fresh" if missed == 0 else "stale",
+        "as_of_session": snapshot.as_of_session.isoformat(),
+        "computed_at": snapshot.created_at.isoformat(),
+        "missed_sessions": missed,
+        "freshness": display.color.value,
+    }
+
+
+def _watchlist_signal(snapshot: SnapshotRow | None) -> dict:
+    if snapshot is None:
+        return {}
+    definition = DEFAULT_DATASET_REGISTRY.require(WATCHLIST_DATASET)
+    payload = definition.read(snapshot.payload, snapshot.payload_schema_version)
+    rows = payload.get("rows") or [{}]
+    return dict(rows[0])
+
+
+def _mark_watchlist(snapshots: list[SnapshotRow], freshness: list[dict]) -> None:
+    """Record one request-level data state for the watchlist read."""
+    if not snapshots:
+        pv.mark(
+            DataState.UNAVAILABLE,
+            f"no watchlist signal snapshot; {_WATCHLIST_JOB_HINT}",
+            source=_SNAPSHOT_SOURCE,
+        )
+        return
+    as_of = min(snapshot.as_of_session for snapshot in snapshots).isoformat()
+    states = {item["state"] for item in freshness}
+    if "unknown" in states:
+        state, reason = DataState.PARTIAL, "some watchlist symbols have no snapshot"
+    elif "stale" in states:
+        state, reason = DataState.STALE, "watchlist signal snapshot is stale"
+    else:
+        state, reason = DataState.CACHED, "watchlist signal EOD snapshot"
+    pv.mark(state, reason, source=_SNAPSHOT_SOURCE, as_of=as_of)
+
+
+@app.get("/tt/watchlist/signals")
+@widget("table")
+def tt_watchlist_signals(request: Request, symbols: str = "") -> list[dict]:
+    """Watchlist signals: latest persisted confluence signal per symbol (#209).
+
+    Reads at most 25 symbols' LIVE ``techtrade.watchlist`` snapshots. Each
+    row carries ``as_of_session``, ``computed_at`` and ``state``
+    (fresh/stale/unknown). Read-only; never runs the engine.
+    """
+    _require_auth(request)
+    requested = _watchlist_symbols_or_400(symbols)
+    now = datetime.now(timezone.utc)
+    rows: list[dict] = []
+    found: list[SnapshotRow] = []
+    freshness_rows: list[dict] = []
+    for symbol in requested:
+        snapshot = _watchlist_snapshot(symbol)
+        freshness = _watchlist_freshness(snapshot, now)
+        freshness_rows.append(freshness)
+        signal = _watchlist_signal(snapshot)
+        if snapshot is not None:
+            found.append(snapshot)
+        rows.append(
+            {
+                "symbol": symbol,
+                "direction": signal.get("direction"),
+                "score": signal.get("score"),
+                "long_votes": signal.get("long_votes"),
+                "short_votes": signal.get("short_votes"),
+                "flat_votes": signal.get("flat_votes"),
+                **freshness,
+                "note": (
+                    f"No watchlist snapshot for {symbol}; {_WATCHLIST_JOB_HINT}."
+                    if snapshot is None
+                    else "EOD planning snapshot — not a live/intraday quote"
+                ),
+            }
+        )
+    _mark_watchlist(found, freshness_rows)
+    if not rows:
+        return [{"note": "No watchlist symbols requested.", "state": "unknown"}]
+    return rows
+
+
+@app.get("/tt/watchlist/votes")
+@widget("table")
+def tt_watchlist_votes(request: Request, symbol: str = "AAPL") -> list[dict]:
+    """Return the indicator votes for one watchlist symbol from its snapshot (#209).
+
+    One row per indicator vote (family, name, vote, weight) with the
+    snapshot's ``as_of_session`` and staleness. Read-only; never computes.
+    """
+    _require_auth(request)
+    parsed = _watchlist_symbols_or_400(symbol)
+    if len(parsed) != 1:
+        raise HTTPException(status_code=400, detail="exactly one symbol is required")
+    normalized = parsed[0]
+    snapshot = _watchlist_snapshot(normalized)
+    freshness = _watchlist_freshness(snapshot, datetime.now(timezone.utc))
+    _mark_watchlist([snapshot] if snapshot is not None else [], [freshness])
+    if snapshot is None:
+        return [
+            {
+                "symbol": normalized,
+                **freshness,
+                "note": f"No watchlist snapshot for {normalized}; "
+                f"{_WATCHLIST_JOB_HINT}.",
+            }
+        ]
+    signal = _watchlist_signal(snapshot)
+    if not signal.get("votes"):
+        return [
+            {
+                "symbol": normalized,
+                **freshness,
+                "note": "Latest watchlist snapshot carries no indicator votes.",
+            }
+        ]
+    return [
+        {
+            "symbol": normalized,
+            "family": vote.get("family"),
+            "name": vote.get("name"),
+            "vote": vote.get("vote"),
+            "weight": vote.get("weight"),
+            "direction": signal.get("direction"),
+            "score": signal.get("score"),
+            **freshness,
+        }
+        for vote in signal.get("votes", [])
+    ]
 
 
 @app.get("/tt/scan/export")

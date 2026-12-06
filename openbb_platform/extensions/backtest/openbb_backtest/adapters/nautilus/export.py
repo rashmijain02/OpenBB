@@ -16,10 +16,11 @@ Action basis (lead decisions L6/L7):
   events dropped (applying them would adjust twice); P15 verification only.
 - ``back_adjusted`` is rejected (dividend back-adjustment is not a traded price).
 
-The cache stores one series per ``adjustment_type`` and
-``FmpCachedReader.equity_historical`` does not filter on it (#1385), so this
-module selects the column itself and fails closed on mixed or double-adjusted
-input. Output is counts and hashes only, never rows.
+The cache stores one series per ``adjustment_type``. Since #1385
+``FmpCachedReader.equity_historical`` picks one basis per symbol itself
+(``unadjusted`` else ``splits_only``); this module needs the basis the caller
+declared, so it still selects the column and fails closed on mixed or
+double-adjusted input. Output is counts and hashes only, never rows.
 """
 
 from __future__ import annotations
@@ -58,8 +59,8 @@ _PRICE_COLS = ("open", "high", "low", "close")
 SPLIT_AMBIGUOUS_LOG = 0.2
 _SYMBOL_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 
-# Selects adjustment_type / is_filled / is_valid so the basis can be checked
-# (FmpCachedReader.equity_historical drops them, #1385).
+# Selects adjustment_type / is_filled / is_valid so the declared basis can be
+# checked (FmpCachedReader.equity_historical chooses its own basis, #1385).
 EQUITY_SQL = (
     "SELECT symbol, date, open, high, low, close, volume, adjustment_type, "
     "is_filled, is_valid FROM equity_historical WHERE symbol IN ({placeholders}) "

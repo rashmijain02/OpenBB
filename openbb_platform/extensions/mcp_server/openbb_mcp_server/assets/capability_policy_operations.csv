@@ -309,6 +309,8 @@ live-intelligence-custom,GET,/pi/equity/charting,activatable,intelligence_pi_equ
 live-intelligence-custom,GET,/pi/equity/peer-multiples,activatable,intelligence_pi_equity_peer_multiples,False,
 live-intelligence-custom,GET,/tt/scan/segment-movers,activatable,intelligence_tt_scan_segment_movers,False,
 live-intelligence-custom,GET,/tt/scan/table,activatable,intelligence_tt_scan_table,False,
+live-intelligence-custom,GET,/tt/watchlist/signals,activatable,intelligence_tt_watchlist_signals,False,
+live-intelligence-custom,GET,/tt/watchlist/votes,activatable,intelligence_tt_watchlist_votes,False,
 live-intelligence-custom,GET,/tt/scan/export,activatable,intelligence_tt_scan_export,False,
 live-intelligence-custom,POST,/tt/scan/trigger,activatable,intelligence_tt_scan_trigger,False,
 live-intelligence-custom,GET,/pi/health/providers,activatable,intelligence_pi_health_providers,False,
@@ -337,6 +339,8 @@ live-intelligence-custom,POST,/tt/execute/approve-plan,not-mounted-in-default-co
 live-intelligence-custom,POST,/tt/execute/write-batch,not-mounted-in-default-core-app,,False,
 live-intelligence-custom,POST,/tt/execute/cancel,not-mounted-in-default-core-app,,False,
 live-intelligence-custom,GET,/tt/execute/paper-status,activatable,intelligence_tt_execute_paper_status,False,
+live-intelligence-custom,GET,/tt/sizer,activatable,intelligence_tt_sizer,False,
+live-intelligence-custom,GET,/tt/batches,activatable,intelligence_tt_batches,False,
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/stock_list,activatable,fmp_cached_stock_list,True,StockList
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/etf_list,activatable,fmp_cached_etf_list,True,EtfList
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/actively_trading_list,activatable,fmp_cached_actively_trading_list,True,ActivelyTradingList
