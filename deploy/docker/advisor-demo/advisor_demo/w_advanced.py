@@ -791,47 +791,8 @@ def tt_plans(_: Params) -> list[dict[str, Any]]:
     ]
 
 
-@widget(
-    "tt_batches",
-    "Paper Order Batches",
-    "table",
-    16,
-    9,
-    params=ADV,
-    sub="TechTrade",
-    desc="Paper batches and their approval gates. Nothing executes without approval.",
-    columns=[
-        col("batch", "Batch"),
-        col("orders", "Orders", "num"),
-        col("gates", "Gates"),
-        col("approval", "Approval"),
-        col("state", "State"),
-    ],
-)
-def tt_batches(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "batch": "PB-1130-01",
-            "orders": 3,
-            "gates": "G1-G8 ✅",
-            "approval": "required",
-            "state": "⏳ awaiting approval",
-        },
-        {
-            "batch": "PB-1129-02",
-            "orders": 2,
-            "gates": "G4 ❌ sector cap",
-            "approval": "blocked",
-            "state": "⛔ blocked",
-        },
-        {
-            "batch": "PB-1128-01",
-            "orders": 4,
-            "gates": "G1-G8 ✅",
-            "approval": "approved",
-            "state": "✅ paper-filled",
-        },
-    ]
+# tt_batches is real since #1510 (AC-19): Portfolio Intelligence backend,
+# /tt/batches (state only; batches are approved in the gated paper flow).
 
 
 # === Intraday paper trading =================================================

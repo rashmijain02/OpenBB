@@ -38,6 +38,7 @@ RUN pip install --upgrade pip setuptools wheel \
         ./openbb_platform/providers/fmp \
         ./openbb_platform/providers/fmp_cached \
         ./openbb_platform/extensions/techtrade \
+        ./openbb_platform/extensions/fmp_trading \
         ./openbb_platform/extensions/portfolio \
         ./openbb_platform/extensions/portfolio_intel \
         ./openbb_platform/extensions/mcp_server \

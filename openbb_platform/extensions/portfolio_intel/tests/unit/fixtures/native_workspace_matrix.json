@@ -3,12 +3,12 @@
   "summary": {
     "apps": 3,
     "placements": 96,
-    "widgets": 70,
+    "widgets": 72,
     "types": {
       "chart": 15,
-      "markdown": 15,
+      "markdown": 16,
       "metric": 6,
-      "table": 34
+      "table": 35
     }
   },
   "apps": [
@@ -2901,6 +2901,45 @@
       ]
     },
     {
+      "id": "ti_plan_sizer",
+      "name": "Risk-% Position Sizer (PAPER ONLY)",
+      "type": "markdown",
+      "category": "Techtrade",
+      "endpoint": "tt/sizer",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "symbol",
+          "type": "ticker",
+          "default": "AAPL",
+          "show": null
+        },
+        {
+          "name": "risk_pct",
+          "type": "text",
+          "default": "",
+          "show": null
+        },
+        {
+          "name": "entry",
+          "type": "text",
+          "default": "",
+          "show": null
+        },
+        {
+          "name": "stop",
+          "type": "text",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
       "id": "tt_audit_journal",
       "name": "Techtrade - Audit Journal",
       "type": "table",
@@ -2934,6 +2973,20 @@
           ]
         }
       ]
+    },
+    {
+      "id": "tt_batches",
+      "name": "Paper Order Batches (PAPER ONLY)",
+      "type": "table",
+      "category": "Techtrade",
+      "endpoint": "tt/batches",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
     },
     {
       "id": "tt_engine_status",
@@ -3368,6 +3421,8 @@
     "pi_price_performance",
     "pi_stock_ownership",
     "pi_stock_splits",
+    "ti_plan_sizer",
+    "tt_batches",
     "tt_execute_paper_status"
   ]
 }

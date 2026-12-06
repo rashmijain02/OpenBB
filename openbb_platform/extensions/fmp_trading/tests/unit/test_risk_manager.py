@@ -40,9 +40,7 @@ def test_g1_flat_by_close_rejects_after_1550_et():
     rm = _rm()
     cal = xcals.get_calendar("NASDAQ")
     et = cal.tz
-    tick = _tick(
-        datetime(2026, 7, 6, 15, 51, tzinfo=et).astimezone(timezone.utc)
-    )
+    tick = _tick(datetime(2026, 7, 6, 15, 51, tzinfo=et).astimezone(timezone.utc))
     plan = {"symbol": "AAPL", "notional": Decimal("1000"), "sector": "Tech"}
     d = rm.propose_trade(plan, tick)
     assert d.verdict == "REJECTED" and d.reason_code == "G1"
@@ -154,3 +152,39 @@ def test_gates_tripped_today_accumulates_unique():
     for _ in range(3):
         rm.propose_trade(plan, tick)
     assert rm.state.gates_tripped_today == ["G2"]
+
+
+# --- gate_report (#1510): every gate's verdict, no short-circuit -------------
+
+
+def test_gate_report_lists_every_gate_and_flags_g6_without_mutating_state():
+    rm = _rm()
+    rm.open_positions_by_symbol["AAPL"] = Decimal("1")  # G8 rejects too
+    plan = {"symbol": "AAPL", "notional": Decimal("25000"), "sector": None}
+    # 16:00 ET: G1 rejects too, and G1 is the gate that sets session state.
+    tick = _tick(datetime(2026, 7, 6, 20, 0, tzinfo=timezone.utc))
+    before = rm.state.model_copy(deep=True)
+
+    report = rm.gate_report(plan, tick)
+
+    assert [r.code for r in report] == [f"G{n}" for n in range(1, 9)]
+    by_code = {r.code: r for r in report}
+    assert by_code["G6"].passed is False
+    assert by_code["G6"].gate == "max_position_size"
+    assert "max_position_size" in by_code["G6"].reason
+    assert by_code["G8"].passed is False  # a later gate still runs
+    assert by_code["G1"].passed is False  # an earlier reject does not stop G6
+    assert by_code["G2"].passed is True and by_code["G2"].reason == ""
+    assert rm.state == before  # a report trips nothing
+
+
+def test_gate_report_close_plan_runs_only_gx():
+    from openbb_fmp_trading.core.risk_manager import ClosePlan
+
+    rm = _rm()
+    plan = ClosePlan(
+        symbol="AAPL", intent="CLOSE_LONG", orders=[], position_qty=Decimal("10")
+    )
+    tick = _tick(datetime(2026, 7, 6, 14, 0, tzinfo=timezone.utc))
+    report = rm.gate_report(plan, tick)
+    assert [r.code for r in report] == ["GX"]

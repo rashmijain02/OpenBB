@@ -120,26 +120,8 @@ def ti_scr_watch(_: Params) -> list[dict[str, Any]]:
 
 
 # === Trade Plans & Paper Orders ==============================================
-@widget(
-    "ti_plan_sizer",
-    "Risk-% Position Sizer",
-    "markdown",
-    16,
-    9,
-    params=TI_SYM,
-    sub=SUB,
-    desc="Risk-percent sizing for the selected symbol on the paper account.",
-)
-def ti_plan_sizer(p: Params) -> str:
-    sym = p.get("symbol") or "NVDA"
-    return (
-        f"### Size **{sym}** (paper)\n"
-        "- Paper equity: 100,000 · risk per trade **0.5%** = 500\n"
-        "- Entry 182.10 · stop 176.40 → risk/share 5.70\n"
-        "- **Size: 87 shares** (cap 20% of equity respected)\n"
-        "- Target 1: 193.50 (2R) · Target 2: 199.20 (3R)\n\n"
-        "_Sizing preview only. Batches go to approval; no live routing._"
-    )
+# ti_plan_sizer is real since #1510 (AC-19): Portfolio Intelligence backend,
+# /tt/sizer (paper only, gates G1-G8, G6 cap shown).
 
 
 # === Risk & Journal ==========================================================
