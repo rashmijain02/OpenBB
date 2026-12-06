@@ -160,6 +160,13 @@ REAL: dict[str, Real] = {
     "id_eod": Real(PI, 20, 10, ("as_of",)),
     "id_sector_counts": Real(PI, 16, 10, ("as_of",)),
     "ti_risk_cooldowns": Real(PI, 40, 4, ("as_of",)),
+    # Backtest lab (#1512, AC-21): read-only views of the backtest run store,
+    # token-gated /pi/backtest/lab/* on the same backend; never run a backtest.
+    "bt_runs": Real(PI, 24, 9),
+    "bt_equity": Real(PI, 16, 9),
+    "bt_walkforward": Real(PI, 24, 9),
+    "bt_cpcv": Real(PI, 16, 9),
+    "bt_verdicts": Real(PI, 40, 6),
     # Document import wizard (#1488), the primary flow on Documents & Review.
     # The preview carries disableRetrievalForCopilot (it shows source rows);
     # the agent never requests it either (agent.NO_RETRIEVAL).

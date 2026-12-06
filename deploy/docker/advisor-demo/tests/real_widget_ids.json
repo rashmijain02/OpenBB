@@ -395,6 +395,11 @@
  ],
  "Portfolio Intelligence": [
   "adv_set_cache",
+  "bt_cpcv",
+  "bt_equity",
+  "bt_runs",
+  "bt_verdicts",
+  "bt_walkforward",
   "id_alerts_mgr",
   "id_eod",
   "id_positions",

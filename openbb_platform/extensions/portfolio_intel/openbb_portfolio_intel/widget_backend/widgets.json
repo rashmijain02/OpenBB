@@ -2549,6 +2549,86 @@
     },
     "source": "portfolio-intel"
   },
+  "bt_runs": {
+    "name": "Backtest Runs",
+    "description": "Stored backtest runs (#1512): strategy, review state, backend, period, the bundle price basis (#1385) and CAGR, volatility, max drawdown and Sharpe. Read-only: runs are recorded by the backtest job; this widget never starts one. Unknown values stay empty, never 0.",
+    "category": "Backtesting",
+    "type": "table",
+    "endpoint": "pi/backtest/lab/runs",
+    "gridData": {
+      "w": 24,
+      "h": 9
+    },
+    "source": "portfolio-intel"
+  },
+  "bt_equity": {
+    "name": "Backtest Equity Curves",
+    "description": "Growth of 1 for the newest stored runs, or one run by run_id (#1512); each line names its price basis. raw=true returns {run_id, date, equity, growth, price_basis}. Read-only.",
+    "category": "Backtesting",
+    "type": "chart",
+    "endpoint": "pi/backtest/lab/equity",
+    "raw": true,
+    "gridData": {
+      "w": 16,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "run_id",
+        "value": "",
+        "label": "Run",
+        "type": "text",
+        "description": "Run id (BT-...); blank shows the newest runs"
+      }
+    ]
+  },
+  "bt_walkforward": {
+    "name": "Walk-forward Windows",
+    "description": "In-sample vs out-of-sample Sharpe per walk-forward window of the newest stored validation, or one run by run_id (#1512). An IS Sharpe that was not recorded is shown as unknown, never 0. raw=true returns the fold rows. Read-only.",
+    "category": "Backtesting",
+    "type": "chart",
+    "endpoint": "pi/backtest/lab/walkforward",
+    "raw": true,
+    "gridData": {
+      "w": 24,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "run_id",
+        "value": "",
+        "label": "Run",
+        "type": "text",
+        "description": "Run id (BT-...); blank shows the newest validation"
+      }
+    ]
+  },
+  "bt_cpcv": {
+    "name": "CPCV Paths",
+    "description": "Combinatorial purged cross-validation per stored run (#1512): groups, test groups, fold count checked against C(n, k), paths, median and 5th-percentile OOS Sharpe, embargo. Read-only.",
+    "category": "Backtesting",
+    "type": "table",
+    "endpoint": "pi/backtest/lab/cpcv",
+    "gridData": {
+      "w": 16,
+      "h": 9
+    },
+    "source": "portfolio-intel"
+  },
+  "bt_verdicts": {
+    "name": "PBO / DSR Verdicts",
+    "description": "Overfitting verdicts per stored validation (#1512): PBO in [0, 1], deflated Sharpe, OOS Sharpe, the verdict and PASS (robust) or FAIL. An undefined PBO or DSR is shown empty with its reason, never 0. Read-only.",
+    "category": "Backtesting",
+    "type": "table",
+    "endpoint": "pi/backtest/lab/verdicts",
+    "gridData": {
+      "w": 40,
+      "h": 6
+    },
+    "source": "portfolio-intel"
+  },
   "ti_scr_watch": {
     "name": "Watchlist",
     "description": "Your watchlist (#1509): the latest persisted confluence signal per symbol from the techtrade.watchlist_signals job (at most 25 names; owner config watchlist, else TECHTRADE_WATCHLIST_SYMBOLS), with its tags, snapshot age and status (fresh, stale or unknown) and whether the selected household holds it (yes, no or unknown). Read-only; never scans synchronously. EOD planning data, not a live quote.",

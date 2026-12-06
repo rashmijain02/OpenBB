@@ -850,158 +850,9 @@ def id_validate(_: Params) -> list[dict[str, Any]]:
 
 
 # === Backtesting & Validation ===============================================
-@widget(
-    "bt_runs",
-    "Reviewed-strategy Backtests",
-    "table",
-    24,
-    9,
-    params=ADV,
-    sub="Backtesting",
-    desc="Backtests of reviewed strategies (buy-and-hold, target-weight rebalance).",
-    columns=[
-        col("run", "Run"),
-        col("strategy", "Strategy"),
-        col("period", "Period"),
-        col("cagr", "CAGR", "pct"),
-        col("vol", "Vol", "pct"),
-        col("mdd", "Max DD", "pct"),
-        col("sharpe", "Sharpe", "num"),
-    ],
-)
-def bt_runs(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "run": "BT-0412",
-            "strategy": "Buy & hold (current book)",
-            "period": "2016-2026",
-            "cagr": 0.112,
-            "vol": 0.168,
-            "mdd": -0.31,
-            "sharpe": 0.62,
-        },
-        {
-            "run": "BT-0413",
-            "strategy": "Target-weight 60/40, quarterly",
-            "period": "2016-2026",
-            "cagr": 0.081,
-            "vol": 0.104,
-            "mdd": -0.19,
-            "sharpe": 0.66,
-        },
-        {
-            "run": "BT-0414",
-            "strategy": "Target-weight 70/30, 5% bands",
-            "period": "2016-2026",
-            "cagr": 0.093,
-            "vol": 0.121,
-            "mdd": -0.23,
-            "sharpe": 0.67,
-        },
-    ]
-
-
-@widget(
-    "bt_equity",
-    "Equity Curves",
-    "chart",
-    16,
-    9,
-    params=ADV,
-    sub="Backtesting",
-    desc="Growth of $1 for each run.",
-)
-def bt_equity(_: Params) -> dict[str, Any]:
-    yrs = list(range(2016, 2027))
-
-    def curve(r: float) -> list[float]:
-        return [round((1 + r) ** (y - 2016), 2) for y in yrs]
-
-    return figure(
-        [
-            {"type": "scatter", "x": yrs, "y": curve(0.112), "name": "BT-0412"},
-            {"type": "scatter", "x": yrs, "y": curve(0.081), "name": "BT-0413"},
-            {"type": "scatter", "x": yrs, "y": curve(0.093), "name": "BT-0414"},
-        ],
-        "Growth of $1",
-    )
-
-
-@widget(
-    "bt_walkforward",
-    "Walk-forward Windows",
-    "chart",
-    24,
-    9,
-    params=ADV,
-    sub="Backtesting",
-    desc="In-sample vs out-of-sample Sharpe per window.",
-)
-def bt_walkforward(_: Params) -> dict[str, Any]:
-    w = [f"W{i}" for i in range(1, 9)]
-    return figure(
-        [
-            {
-                "type": "bar",
-                "x": w,
-                "y": [1.1, 0.9, 1.3, 1.0, 0.8, 1.2, 1.0, 0.9],
-                "name": "IS",
-            },
-            {
-                "type": "bar",
-                "x": w,
-                "y": [0.7, 0.6, 0.9, 0.4, 0.5, 0.8, 0.6, 0.7],
-                "name": "OOS",
-            },
-        ],
-        "Walk-forward Sharpe (IS vs OOS)",
-        barmode="group",
-    )
-
-
-@widget(
-    "bt_cpcv",
-    "CPCV Paths",
-    "table",
-    16,
-    9,
-    params=ADV,
-    sub="Backtesting",
-    desc="Combinatorial purged cross-validation summary.",
-    columns=[col("metric", "Metric"), col("value", "Value")],
-)
-def bt_cpcv(_: Params) -> list[dict[str, Any]]:
-    return [
-        {"metric": m, "value": v}
-        for m, v in (
-            ("Groups / test groups", "10 / 2"),
-            ("Paths", "45"),
-            ("Median OOS Sharpe", "0.64"),
-            ("5th pct OOS Sharpe", "0.21"),
-            ("Embargo", "5 days"),
-        )
-    ]
-
-
-@widget(
-    "bt_verdicts",
-    "PBO / DSR Verdicts",
-    "metric",
-    40,
-    5,
-    params=ADV,
-    sub="Backtesting",
-    desc="Overfitting verdicts per strategy.",
-)
-def bt_verdicts(_: Params) -> list[dict[str, Any]]:
-    return [
-        metric("BT-0412 PBO", "0.22", "PASS"),
-        metric("BT-0413 PBO", "0.12", "PASS"),
-        metric("BT-0414 PBO", "0.41", "CAUTION"),
-        metric("Best DSR", "0.96"),
-        metric("Strategies tested", 3),
-    ]
-
+# bt_runs, bt_equity, bt_walkforward, bt_cpcv and bt_verdicts are real since
+# #1512 (AC-21): read-only views of the backtest run store on the Portfolio
+# Intelligence backend (/pi/backtest/lab/*), placed by apps.py.
 
 # bt_regime is real since #1508: the OpenBB Platform regime history
 # (regime_history_fmp_cached_obb), placed by apps.py.
@@ -1009,13 +860,14 @@ def bt_verdicts(_: Params) -> list[dict[str, Any]]:
 
 @widget(
     "bt_nautilus",
-    "Analysis → Nautilus Inputs (placeholder)",
+    "Analysis → Nautilus Inputs (awaiting #1355)",
     "markdown",
     16,
     9,
     params=ADV,
     sub="Backtesting",
-    desc="Placeholder for strategy inputs handed from analysis to Nautilus.",
+    desc="MOCK, awaiting #1355 (HFP Nautilus track): strategy inputs handed "
+    "from analysis to Nautilus.",
 )
 def bt_nautilus(_: Params) -> str:
     return (
@@ -1025,7 +877,7 @@ def bt_nautilus(_: Params) -> str:
         "| Entry/stop levels | P7 verdict | ready |\n"
         "| Position sizing | risk budget 0.75% | ready |\n"
         "| Regime filter | regime widget | draft |\n\n"
-        "_Placeholder: the Nautilus run itself is out of scope for this demo._"
+        "_MOCK, awaiting #1355: the Nautilus handoff is built by the HFP program._"
     )
 
 

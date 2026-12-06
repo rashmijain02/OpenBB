@@ -18,6 +18,11 @@ See ``docs/designs/backtest-design/09-api-surface.md`` §1–§2.
 
 # from __future__ import annotations  # removed: breaks FastAPI OBBject[X] resolution (#824)
 
+# Lazy imports are this router's design (see the module docstring): the engines,
+# reconcile/sweep layers and the optional Nautilus adapter load on first use so
+# ``import openbb`` stays light, hence the module-level disable.
+# pylint: disable=import-outside-toplevel
+
 import logging
 from typing import Any
 
@@ -25,6 +30,7 @@ from openbb_core.app.model.example import PythonEx
 from openbb_core.app.model.obbject import OBBject
 from openbb_core.app.router import Router
 
+from openbb_backtest import run_store
 from openbb_backtest.errors import BackendSelectionError, UnsupportedSemanticsError
 
 # Runtime imports (formerly under `if TYPE_CHECKING`). Needed at import
@@ -81,6 +87,7 @@ def _engine_for(name: str) -> Engine:
     heavy modules stay out of ``import openbb`` time until a backtest is actually
     requested. ``name`` is the concrete engine name from :func:`resolve_engine`.
     """
+    # pylint: disable-next=unused-import
     import openbb_backtest.engine  # noqa: F401  (registers vectorized + event)
     from openbb_backtest.registry import get_engine
 
@@ -404,6 +411,12 @@ async def run(
         backend=backend,
         strategy_params=strategy_params,
         provider=provider,
+    )
+    # Record the finished run for the read-only Backtest lab (#1512); best
+    # effort, a store failure never fails the run.
+    legacy = result.provenance is not None and result.provenance.backend == "legacy"
+    run_store.record_completed_run(
+        result, provider=resolve_provider(provider) if legacy else None
     )
     return OBBject(results=result)
 

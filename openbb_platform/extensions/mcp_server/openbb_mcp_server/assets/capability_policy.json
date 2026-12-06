@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "4afbe182840b87234ec155e3ae05ce3c6efc059ea3b41b2e62d2d89aa367f567"
+    "sha256": "9940b7d038b176026d565e027c9f3ac35f9e82657e4130c775cc23ec8b22ab3b"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -646,6 +646,17 @@
       "reason": "Intraday paper session views (#1511 AC-20): read-only GETs over the fmp_trading session journal and alert store; they place, cancel or approve nothing; same admission as the other private paper reads."
     },
     {
+      "id": "advisor-backtest-lab-reads",
+      "priority": 85,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "path_prefixes": ["/pi/backtest/lab"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "Backtest lab (#1512 AC-21): read-only GETs over the stored backtest run store (runs, equity curves, walk-forward and CPCV folds, PBO/DSR verdicts); they never start, queue or re-run a backtest; same admission as the other private intelligence reads."
+    },
+    {
       "id": "advisor-paper-sizer-reads",
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
@@ -961,6 +972,18 @@
         "review_triggers": ["intraday route added", "intraday route gains a write or order path", "admitted profile changed"],
         "implementation_state": "implemented_product"
       },
+      "advisor-backtest-lab": {
+        "owner_issues": ["#1512 AC-21 Advisor Trading Intelligence backtest lab"],
+        "rationale": "The /pi/backtest/lab reads open the backtest run store read-only and return stored runs, equity curves, validation folds and PBO/DSR verdicts. Runs are recorded by the backtest run and validate routes and the backtest job, never by these GET routes, so they are private portfolio reads admitted like the other intelligence reads.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/backtest_lab.py",
+          "openbb_platform/extensions/portfolio_intel/tests/unit/test_backtest_lab_1512.py",
+          "openbb_platform/extensions/backtest/openbb_backtest/run_store.py",
+          "openbb_platform/extensions/backtest/tests/unit/test_run_store_1512.py"
+        ],
+        "review_triggers": ["backtest lab route added", "backtest lab route starts or queues a run", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-paper-sizer": {
         "owner_issues": ["#1510 AC-19 Advisor paper position sizer and paper batches"],
         "rationale": "The /tt/sizer and /tt/batches reads size a paper position from the paper book and list paper order batches from the story run store opened read-only. They never place, approve or apply orders, so they are private portfolio reads admitted like the other paper reads.",
@@ -1025,6 +1048,7 @@
       "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "advisor-intraday-session-reads": "advisor-intraday-session",
+      "advisor-backtest-lab-reads": "advisor-backtest-lab",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",

@@ -45,13 +45,14 @@ def test_native_workspace_matrix_has_complete_known_surface() -> None:
         "apps": 3,
         "placements": 96,
         # +9 data and ops health widgets (#1514); +2 paper sizer/batches (#1510);
-        # +2 votes/watchlist (#1509); +6 intraday paper session widgets (#1511).
-        "widgets": 80,
+        # +2 votes/watchlist (#1509); +6 intraday paper session widgets (#1511);
+        # +5 backtest lab widgets, 2 charts and 3 tables (#1512).
+        "widgets": 85,
         "types": {
-            "chart": 15,
+            "chart": 17,
             "markdown": 17,
             "metric": 6,
-            "table": 42,
+            "table": 45,
         },
     }
     assert all(widget["endpointRegistered"] for widget in matrix["widgets"])

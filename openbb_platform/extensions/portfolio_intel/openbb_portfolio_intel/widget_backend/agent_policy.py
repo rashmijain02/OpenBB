@@ -48,6 +48,13 @@ AGENT_READ_ALLOWLIST: frozenset[str] = frozenset(
         "tt_execute_bridge",  # describes the execution gates; submits nothing
         "tt_execute_paper_status",  # paper engine snapshot
         "tt_order_legs",  # planned order legs of a TechTrade plan; places nothing
+        # Backtest lab (#1512): token-gated GETs over the stored run store; they
+        # never start, queue or re-run a backtest.
+        "bt_runs",  # stored runs and their metrics
+        "bt_equity",  # stored equity curves (growth of 1)
+        "bt_walkforward",  # stored walk-forward folds
+        "bt_cpcv",  # stored CPCV folds and split
+        "bt_verdicts",  # stored PBO / deflated Sharpe verdicts
     }
 )
 

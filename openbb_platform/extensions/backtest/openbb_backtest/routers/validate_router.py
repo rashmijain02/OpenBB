@@ -26,6 +26,11 @@ See ``docs/designs/backtest-design/09-api-surface.md`` §1–§2 and
 
 # from __future__ import annotations  # removed: breaks FastAPI OBBject[X] resolution (#824)
 
+# Lazy imports are this router's design (see the module docstring): validation,
+# analytics and their optional deps load on first use so ``import openbb`` stays
+# light, hence the module-level disable.
+# pylint: disable=import-outside-toplevel
+
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +44,7 @@ from openbb_core.app.model.example import PythonEx
 from openbb_core.app.model.obbject import OBBject
 from openbb_core.app.router import Router
 
+from openbb_backtest import run_store
 from openbb_backtest.errors import OptionalDependencyError
 from openbb_backtest.interfaces import (
     Broker,
@@ -123,6 +129,7 @@ def _engine_for(name: str) -> Engine:
     heavy modules stay out of ``import openbb`` time until validation actually
     runs. ``name`` is the concrete engine name from :func:`resolve_engine`.
     """
+    # pylint: disable-next=unused-import
     import openbb_backtest.engine  # noqa: F401  (registers vectorized + event)
     from openbb_backtest.registry import get_engine
 
@@ -193,8 +200,6 @@ def _run_folds(
     All heavy imports are local so importing this router stays light.
     """
     import math
-
-    import pandas as pd
 
     from openbb_backtest.analytics import compute_metrics, to_returns
     from openbb_backtest.validation import (
@@ -501,6 +506,9 @@ async def validate(  # pylint: disable=too-many-arguments,too-many-positional-ar
         min_backtest_length_years=outcome.min_backtest_length_years,
         thresholds=thresholds,
     )
+    # Record walk-forward / CPCV folds, PBO, DSR and the verdict against the
+    # stored run of this config for the Backtest lab (#1512); best effort.
+    run_store.record_completed_validation(config, report)
     return OBBject(results=report.model_copy(update={"backend_selection": selection}))
 
 
@@ -525,7 +533,7 @@ async def validate(  # pylint: disable=too-many-arguments,too-many-positional-ar
         ),
     ],
 )
-async def tearsheet(
+async def tearsheet(  # pylint: disable=too-many-positional-arguments
     config: BacktestConfig,
     engine: str = "auto",
     rolling_window: int = 21,

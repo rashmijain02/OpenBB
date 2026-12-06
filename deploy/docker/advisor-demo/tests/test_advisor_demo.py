@@ -82,8 +82,9 @@ def _check_shape(wtype: str, body, wid: str) -> None:
 
 
 def test_manifest_is_rich_and_well_formed(manifest):
-    # Shrinks as components go real (#1487); AC-20 (#1511) leaves 24 placed mocks.
-    assert len(manifest) >= 20
+    # Shrinks as components go real (#1487); AC-20 (#1511) and the backtest
+    # lab (#1512) leave 17 placed mocks.
+    assert len(manifest) >= 17
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
     assert {"metric", "table", "chart", "markdown"} <= types
