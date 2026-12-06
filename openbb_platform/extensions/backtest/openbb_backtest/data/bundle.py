@@ -23,7 +23,11 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import asdict, dataclass, field
+from dataclasses import (
+    asdict,
+    dataclass,
+    field as dc_field,
+)
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -48,7 +52,7 @@ class BundleMetadata:
     end: str | None = None
     ingested_at: str | None = None
     has_fundamentals: bool = False
-    extra: dict = field(default_factory=dict)
+    extra: dict = dc_field(default_factory=dict)
 
 
 def reporting_lag(period_type: str | None) -> timedelta:
@@ -202,6 +206,8 @@ def build_ohlcv(
     sessions: pd.DatetimeIndex,
     splits: pd.DataFrame,
     dividends: pd.DataFrame,
+    *,
+    price_basis: str = "unadjusted",
 ) -> pd.DataFrame:
     """Align one symbol's raw OHLCV to ``sessions`` and attach ``adj_factor``.
 
@@ -213,7 +219,15 @@ def build_ohlcv(
       ``dividends`` on every session, back-adjusted so the latest factor is 1.0.
 
     The ``raw`` frame must carry a single ``symbol`` and a ``date`` column.
+
+    ``price_basis`` is the cache ``adjustment_type`` of ``raw`` (#1385). On
+    ``splits_only`` the prices already carry every split, so split events are
+    ignored (applying them would adjust twice). Dividends are handled the same
+    on both bases: they only enter ``adj_factor`` as a total-return
+    back-adjustment; the price columns stay on the stored price basis.
     """
+    if price_basis not in _BUILD_BASES:
+        raise ValueError(f"unsupported price basis {price_basis!r}")
     symbol = raw["symbol"].iloc[0] if len(raw) else None
     sessions = pd.DatetimeIndex(sessions)
 
@@ -235,6 +249,8 @@ def build_ohlcv(
     # adj_factor needs a price on every session; forward/back-fill close for the
     # factor math only (never written back to the price columns).
     factor_close = aligned["close"].ffill().bfill().to_numpy()
+    if price_basis == "splits_only":
+        splits = splits.iloc[0:0]
     out["adj_factor"] = compute_adj_factor(sessions, factor_close, splits, dividends)
     return out[_OHLCV_COLUMNS]
 
@@ -321,7 +337,9 @@ class Bundle:
         latest = visible.sort_values("available_date").iloc[-1]
         return float(latest["value"])
 
-    def save(self, root: str | Path, name: str = "default") -> BundleMetadata:
+    def save(
+        self, root: str | Path, name: str = "default", extra: dict | None = None
+    ) -> BundleMetadata:
         """Persist the bundle to ``root/name`` atomically and return its metadata.
 
         Writes parquet partitions to a sibling temp directory then renames it
@@ -372,6 +390,7 @@ class Bundle:
             end=str(pd.Timestamp(sessions.max()).date()) if len(sessions) else None,
             ingested_at=pd.Timestamp.utcnow().isoformat(),
             has_fundamentals=self._fundamentals is not None,
+            extra=dict(extra or {}),
         )
         (tmp / "metadata.json").write_text(json.dumps(asdict(meta), indent=2))
 
@@ -426,7 +445,7 @@ class BundleIngestor:
         self._reader = reader
         self._calendar = calendar
 
-    def ingest(
+    def ingest(  # pylint: disable=too-many-positional-arguments
         self,
         symbols: list[str],
         start: date,
@@ -445,13 +464,26 @@ class BundleIngestor:
         all_divs = self._reader.dividends(symbols)
 
         per_symbol = []
+        price_basis: dict[str, str] = {}
         for sym in symbols:
             sym_raw = raw[raw["symbol"] == sym]
             if sym_raw.empty:
                 continue
+            # Readers without an adjustment_type column supply raw prices.
+            bases = (
+                set(sym_raw["adjustment_type"])
+                if "adjustment_type" in sym_raw
+                else {"unadjusted"}
+            )
+            if len(bases) != 1:
+                raise ValueError(f"{sym}: mixed price bases {sorted(bases)}")
+            basis = bases.pop()
+            price_basis[sym] = basis
             sym_splits = _select(all_splits, sym, ["ex_date", "ratio"])
             sym_divs = _select(all_divs, sym, ["ex_date", "amount"])
-            per_symbol.append(build_ohlcv(sym_raw, sessions, sym_splits, sym_divs))
+            per_symbol.append(
+                build_ohlcv(sym_raw, sessions, sym_splits, sym_divs, price_basis=basis)
+            )
 
         ohlcv = (
             pd.concat(per_symbol, ignore_index=True)
@@ -470,7 +502,11 @@ class BundleIngestor:
 
         return Bundle(
             ohlcv=ohlcv, fundamentals=fundamentals, calendar=self._calendar
-        ).save(root, name=name)
+        ).save(
+            root,
+            name=name,
+            extra={"price_basis": price_basis, "dividend_basis": "total_return"},
+        )
 
 
 def _select(frame: pd.DataFrame, symbol: str, columns: list[str]) -> pd.DataFrame:
@@ -593,39 +629,45 @@ def rows_to_fundamentals(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-# Price basis the bundle ingests: raw prices plus explicit split/dividend events,
-# from which build_ohlcv derives adj_factor (#1385).
-PRICE_BASIS = "unadjusted"
+# Price bases build_ohlcv accepts, in reader preference order (#1385):
+# raw prices plus explicit split events, else split-adjusted prices whose
+# split events are skipped. Other bases (e.g. dividend-adjusted) are rejected.
+PRICE_BASES = ("unadjusted", "splits_only")
+_BUILD_BASES = frozenset(PRICE_BASES)
 # Column default in fmp_cached cache_schema.equity_historical.
 _SCHEMA_DEFAULT_BASIS = "splits_only"
 
 
-def _select_price_basis(rows: list[dict], basis: str) -> list[dict]:
-    """Keep only ``basis`` rows; fail loudly on a missing basis or duplicates."""
-    selected: list[dict] = []
-    other: dict[str, set[str]] = {}
+def _select_price_basis(rows: list[dict]) -> list[dict]:
+    """Keep one price basis per symbol; fail loudly on no usable basis or dupes.
+
+    Each returned row carries an explicit ``adjustment_type``. A symbol uses
+    ``unadjusted`` when present, else ``splits_only``; bases are never mixed.
+    """
+    by_symbol: dict[str, dict[str, list[dict]]] = {}
     for row in rows:
-        row_basis = row.get("adjustment_type") or _SCHEMA_DEFAULT_BASIS
-        if row_basis == basis:
-            selected.append(row)
-        else:
-            other.setdefault(str(row.get("symbol")), set()).add(str(row_basis))
-    have = {str(row.get("symbol")) for row in selected}
-    missing = {sym: bases for sym, bases in other.items() if sym not in have}
-    if missing:
-        detail = "; ".join(f"{s}: {sorted(b)}" for s, b in sorted(missing.items()))
-        raise ValueError(
-            f"equity_historical has no '{basis}' rows for {detail}; refusing to "
-            "use another price basis (split factors would be applied twice)"
+        basis = row.get("adjustment_type") or _SCHEMA_DEFAULT_BASIS
+        sym = str(row.get("symbol"))
+        by_symbol.setdefault(sym, {}).setdefault(basis, []).append(
+            {**row, "adjustment_type": basis}
         )
-    seen: set[tuple[str, str]] = set()
-    for row in selected:
-        key = (str(row.get("symbol")), str(row.get("date")))
-        if key in seen:
+    selected: list[dict] = []
+    for sym, groups in by_symbol.items():
+        basis = next((b for b in PRICE_BASES if b in groups), None)
+        if basis is None:
             raise ValueError(
-                f"equity_historical has duplicate '{basis}' rows for {key[0]} {key[1]}"
+                f"equity_historical has no usable price basis for {sym}: "
+                f"found {sorted(groups)}, need one of {list(PRICE_BASES)}"
             )
-        seen.add(key)
+        seen: set[str] = set()
+        for row in groups[basis]:
+            day = str(pd.Timestamp(row.get("date")).date())
+            if day in seen:
+                raise ValueError(
+                    f"equity_historical has duplicate '{basis}' rows for {sym} {day}"
+                )
+            seen.add(day)
+        selected.extend(groups[basis])
     return selected
 
 
@@ -642,6 +684,7 @@ class FmpCachedReader:
 
     def __init__(self, execute=None) -> None:
         if execute is None:
+            # pylint: disable-next=import-outside-toplevel
             from openbb_fmp_cached.utils.database import execute_query
 
             execute = execute_query
@@ -650,13 +693,13 @@ class FmpCachedReader:
     def equity_historical(
         self, symbols: list[str], start: date, end: date
     ) -> pd.DataFrame:
-        """Return daily OHLCV on the ``PRICE_BASIS`` (unadjusted) price basis.
+        """Return daily OHLCV with one explicit price basis per symbol (#1385).
 
-        The cache keys rows by ``adjustment_type``; :func:`build_ohlcv` applies
-        split/dividend factors itself, so only unadjusted prices are valid input
-        (#1385). Every basis is selected so a symbol cached only on another basis
-        fails loudly instead of being adjusted twice; mixed bases never leak
-        through and each session yields exactly one row.
+        The cache keys rows by ``adjustment_type``. Each symbol uses
+        ``unadjusted`` rows when present, else ``splits_only``; the chosen basis
+        is returned in the ``adjustment_type`` column so :func:`build_ohlcv`
+        never re-applies splits. Bases are never mixed, each session yields one
+        row, and a symbol with no usable basis or duplicate sessions raises.
         """
         placeholders = ", ".join(["%s"] * len(symbols))
         # placeholders are literal "%s" markers; all values are parameterized.
@@ -668,7 +711,10 @@ class FmpCachedReader:
             "ORDER BY symbol, date"
         )
         rows = list(self._execute(query, tuple(symbols) + (str(start), str(end))) or [])
-        return rows_to_ohlcv(_select_price_basis(rows, PRICE_BASIS))
+        selected = _select_price_basis(rows)
+        out = rows_to_ohlcv(selected)
+        out["adjustment_type"] = [row["adjustment_type"] for row in selected]
+        return out
 
     def splits(self, symbols: list[str]) -> pd.DataFrame:
         placeholders = ", ".join(["%s"] * len(symbols))
