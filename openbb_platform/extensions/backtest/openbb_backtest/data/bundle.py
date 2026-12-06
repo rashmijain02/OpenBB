@@ -593,6 +593,42 @@ def rows_to_fundamentals(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+# Price basis the bundle ingests: raw prices plus explicit split/dividend events,
+# from which build_ohlcv derives adj_factor (#1385).
+PRICE_BASIS = "unadjusted"
+# Column default in fmp_cached cache_schema.equity_historical.
+_SCHEMA_DEFAULT_BASIS = "splits_only"
+
+
+def _select_price_basis(rows: list[dict], basis: str) -> list[dict]:
+    """Keep only ``basis`` rows; fail loudly on a missing basis or duplicates."""
+    selected: list[dict] = []
+    other: dict[str, set[str]] = {}
+    for row in rows:
+        row_basis = row.get("adjustment_type") or _SCHEMA_DEFAULT_BASIS
+        if row_basis == basis:
+            selected.append(row)
+        else:
+            other.setdefault(str(row.get("symbol")), set()).add(str(row_basis))
+    have = {str(row.get("symbol")) for row in selected}
+    missing = {sym: bases for sym, bases in other.items() if sym not in have}
+    if missing:
+        detail = "; ".join(f"{s}: {sorted(b)}" for s, b in sorted(missing.items()))
+        raise ValueError(
+            f"equity_historical has no '{basis}' rows for {detail}; refusing to "
+            "use another price basis (split factors would be applied twice)"
+        )
+    seen: set[tuple[str, str]] = set()
+    for row in selected:
+        key = (str(row.get("symbol")), str(row.get("date")))
+        if key in seen:
+            raise ValueError(
+                f"equity_historical has duplicate '{basis}' rows for {key[0]} {key[1]}"
+            )
+        seen.add(key)
+    return selected
+
+
 class FmpCachedReader:
     """Reads the existing ``openbb_fmp_cache`` MySQL tables for the ingestor.
 
@@ -614,16 +650,25 @@ class FmpCachedReader:
     def equity_historical(
         self, symbols: list[str], start: date, end: date
     ) -> pd.DataFrame:
+        """Return daily OHLCV on the ``PRICE_BASIS`` (unadjusted) price basis.
+
+        The cache keys rows by ``adjustment_type``; :func:`build_ohlcv` applies
+        split/dividend factors itself, so only unadjusted prices are valid input
+        (#1385). Every basis is selected so a symbol cached only on another basis
+        fails loudly instead of being adjusted twice; mixed bases never leak
+        through and each session yields exactly one row.
+        """
         placeholders = ", ".join(["%s"] * len(symbols))
         # placeholders are literal "%s" markers; all values are parameterized.
         query = (
-            "SELECT symbol, date, open, high, low, close, volume "  # noqa: S608
+            "SELECT symbol, date, open, high, low, close, volume, "  # noqa: S608
+            "adjustment_type "
             f"FROM equity_historical WHERE symbol IN ({placeholders}) "
             "AND date BETWEEN %s AND %s AND interval_type = '1d' "
             "ORDER BY symbol, date"
         )
-        rows = self._execute(query, tuple(symbols) + (str(start), str(end)))
-        return rows_to_ohlcv(list(rows or []))
+        rows = list(self._execute(query, tuple(symbols) + (str(start), str(end))) or [])
+        return rows_to_ohlcv(_select_price_basis(rows, PRICE_BASIS))
 
     def splits(self, symbols: list[str]) -> pd.DataFrame:
         placeholders = ", ".join(["%s"] * len(symbols))

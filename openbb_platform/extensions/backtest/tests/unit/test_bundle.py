@@ -634,6 +634,7 @@ def test_fmp_cached_reader_uses_injected_executor():
                     "low": 9.0,
                     "close": 10.5,
                     "volume": 1000,
+                    "adjustment_type": "unadjusted",
                 },
             ]
         return []
@@ -645,6 +646,90 @@ def test_fmp_cached_reader_uses_injected_executor():
     assert out.iloc[0]["symbol"] == "AAA"
     # The executor was actually used (no hidden global DB access in unit tests).
     assert calls and "equity_historical" in calls[0][0]
+
+
+def _eh_row(sym, day, close, basis):
+    return {
+        "symbol": sym,
+        "date": day,
+        "open": close,
+        "high": close,
+        "low": close,
+        "close": close,
+        "volume": 100,
+        "adjustment_type": basis,
+    }
+
+
+def test_fmp_cached_reader_selects_unadjusted_basis_one_row_per_session():
+    """#1385: mixed bases for one symbol yield one unadjusted row per session."""
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        # 2-for-1 split effective 2021-01-05: unadjusted jumps, splits_only does not.
+        _eh_row("AAA", "2021-01-04", 100.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-04", 50.0, "splits_only"),
+        _eh_row("AAA", "2021-01-05", 50.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-05", 50.0, "splits_only"),
+    ]
+
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+    out = reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
+
+    assert len(out) == 2
+    assert not out.duplicated(["symbol", "date"]).any()
+    assert list(out["close"]) == [100.0, 50.0]
+
+
+def test_fmp_cached_reader_rejects_split_adjusted_only_input():
+    """#1385: only splits_only rows -> fail loudly, never adjust twice."""
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        _eh_row("AAA", "2021-01-04", 50.0, "splits_only"),
+        _eh_row("AAA", "2021-01-05", 50.0, "splits_only"),
+    ]
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+
+    with pytest.raises(ValueError, match="unadjusted"):
+        reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
+
+
+def test_bundle_ingest_does_not_double_adjust_split_adjusted_cache(tmp_path):
+    """#1385: a splits_only-only cache never reaches build_ohlcv's split factors."""
+    from openbb_backtest.data.bundle import BundleIngestor, FmpCachedReader
+
+    def fake_execute(query, params=()):
+        if "equity_historical" in query:
+            return [_eh_row("AAA", "2021-01-04", 50.0, "splits_only")]
+        if "calendar_splits" in query:
+            return [
+                {
+                    "symbol": "AAA",
+                    "date": "2021-01-05",
+                    "data_json": '{"numerator": 2, "denominator": 1}',
+                }
+            ]
+        return []
+
+    ingestor = BundleIngestor(FmpCachedReader(execute=fake_execute), calendar="XNYS")
+    with pytest.raises(ValueError, match="splits_only"):
+        ingestor.ingest(
+            ["AAA"], date(2021, 1, 4), date(2021, 1, 8), name="x", root=tmp_path
+        )
+
+
+def test_fmp_cached_reader_rejects_duplicate_sessions_within_basis():
+    from openbb_backtest.data.bundle import FmpCachedReader
+
+    rows = [
+        _eh_row("AAA", "2021-01-04", 100.0, "unadjusted"),
+        _eh_row("AAA", "2021-01-04", 101.0, "unadjusted"),
+    ]
+    reader = FmpCachedReader(execute=lambda q, p=(): rows)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        reader.equity_historical(["AAA"], date(2021, 1, 1), date(2021, 1, 31))
 
 
 def test_build_fundamentals_assigns_pit_available_date():
