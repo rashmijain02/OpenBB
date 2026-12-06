@@ -29,6 +29,12 @@ from openbb_techtrade.snapshot.store import (
     RetentionPolicy,
     get_default_snapshot_store,
 )
+from openbb_techtrade.snapshot.watchlist import (
+    WATCHLIST_DATASET,
+    WATCHLIST_SYMBOLS_ENV,
+    WatchlistSignalsAdapter,
+    normalize_watchlist_symbols,
+)
 
 _TRADING_WEEKDAYS = (0, 1, 2, 3, 4)
 _TIMEZONE_ENV = "OPENBB_JOBS_TIMEZONE"
@@ -103,6 +109,26 @@ class DailyScanParams(BaseModel):
     as_of: str | None = None
 
 
+def _default_watchlist_symbols() -> list[str]:
+    """Return the configured watchlist (comma-separated env), capped at 25."""
+    raw = os.environ.get(WATCHLIST_SYMBOLS_ENV) or ""
+    return normalize_watchlist_symbols(raw.split(","))
+
+
+class WatchlistSignalsParams(BaseModel):
+    """Bounded per-symbol signal refresh for the owner watchlist (#209)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbols: list[str] = Field(default_factory=_default_watchlist_symbols)
+    preset: str = "trend_follow"
+
+    @field_validator("symbols")
+    @classmethod
+    def _validate_symbols(cls, value: list[str]) -> list[str]:
+        return normalize_watchlist_symbols(value)
+
+
 def _execute_datasets(
     datasets_to_run: list[str],
     adapters: dict[str, Any],
@@ -172,6 +198,18 @@ def _run_daily_scan(context: JobContext, params: BaseModel) -> JobResult:
     )
 
 
+def _run_watchlist_signals(context: JobContext, params: BaseModel) -> JobResult:
+    del context
+    selected = cast(WatchlistSignalsParams, params)
+    if not selected.symbols:
+        return JobResult(
+            summary={"datasets": {}, "symbols": 0},
+            warnings=["no watchlist symbols configured"],
+        )
+    adapter = WatchlistSignalsAdapter(selected.symbols, preset=selected.preset)
+    return _execute_datasets([WATCHLIST_DATASET], {WATCHLIST_DATASET: adapter})
+
+
 def _run_prune_snapshots(context: JobContext, params: BaseModel) -> JobResult:
     del context
     params = cast(PruneSnapshotsParams, params)
@@ -182,7 +220,7 @@ def _run_prune_snapshots(context: JobContext, params: BaseModel) -> JobResult:
                 RetentionPolicy(keep_sessions=params.keep_sessions),
                 dataset=dataset,
             )
-            for dataset in TECHTRADE_DATASETS
+            for dataset in (*TECHTRADE_DATASETS, WATCHLIST_DATASET)
         )
     finally:
         store.close()
@@ -223,6 +261,23 @@ def get_job_definitions() -> list[JobDefinition]:
                 weekdays=_TRADING_WEEKDAYS,
             ),
             default_params={"datasets": _default_eod_datasets()},
+            max_attempts=1,
+            overlap_policy="forbid",
+        ),
+        JobDefinition(
+            name="techtrade.watchlist_signals",
+            description=(
+                "Score at most 25 watchlist symbols and publish per-symbol "
+                "signal snapshots for read-only widgets."
+            ),
+            params_model=WatchlistSignalsParams,
+            handler=_run_watchlist_signals,
+            schedule=DailySchedule(
+                hour=18,
+                minute=15,
+                timezone=schedule_timezone,
+                weekdays=_TRADING_WEEKDAYS,
+            ),
             max_attempts=1,
             overlap_policy="forbid",
         ),
