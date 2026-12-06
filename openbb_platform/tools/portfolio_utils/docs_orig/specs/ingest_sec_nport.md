@@ -21,6 +21,11 @@ more filings failed (see Error isolation), 2 usage error.
 
 - Every SEC request goes through `openbb_sec.utils.sec_http.get` (User-Agent from `user_settings.json` /
   `SEC_USER_AGENT`; missing config is a hard error). No contact details are hardcoded.
+- `sec_http` paces every request, retries included (#13): `SEC_MAX_REQUESTS_PER_SECOND` (default 5,
+  clamped to SEC's fair-access ceiling of 10). `--sleep` adds extra spacing between filings.
+- Create the tables first with the dry-run-by-default migration (#13), which prints the
+  `nport_index.ALL_DDL` and changes nothing without `--apply`:
+  `python -m portfolio_utils.migrate_sec_nport --database <db> [--apply [--yes]]`.
 - Schema and upsert SQL are owned by `openbb_sec.utils.nport_index` (`UPSERT_FILING_SQL`,
   `UPSERT_HOLDINGS_SQL`); the tool creates tables with `init_nport_index()` unless `--dry-run`.
 - Nothing is deleted. Every write is `INSERT ... ON DUPLICATE KEY UPDATE`; a filing and its holdings are
