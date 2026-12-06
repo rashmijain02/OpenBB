@@ -117,6 +117,30 @@ class OpenPlan(_PlanMapping):
     _KEYS = ("symbol", "intent", "notional", "sector", "orders")
 
 
+#: Gate names by reason code, as each gate reports them (PRD §8.2).
+_GATE_NAMES = {
+    "GX": "close_reduces_only",
+    "G1": "flat_by_close",
+    "G2": "max_open_positions",
+    "G3": "day_dd_pct_breach",
+    "G4": "per_symbol_cooldown",
+    "G5": "sector_cap",
+    "G6": "max_position_size",
+    "G7": "total_notional_cap",
+    "G8": "duplicate_position",
+}
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """One gate's verdict in a :meth:`RiskManager.gate_report` (#1510)."""
+
+    code: str
+    gate: str
+    passed: bool
+    reason: str
+
+
 def _plan_intent(plan: Any) -> Any:
     """Return the close intent only for a genuine :class:`ClosePlan` (#1444).
 
@@ -167,20 +191,7 @@ class RiskManager:
         Close intents (:data:`CLOSE_INTENTS`) skip the open-risk gates and
         run only the GX ``close_reduces_only`` guard instead.
         """
-        if _plan_intent(plan) in CLOSE_INTENTS:
-            gates: tuple[Any, ...] = (self._gx_close_reduces_only,)
-        else:
-            gates = (
-                self._g1,
-                self._g2,
-                self._g3,
-                self._g4,
-                self._g5,
-                self._g6,
-                self._g7,
-                self._g8,
-            )
-        for gate in gates:
+        for _code, gate in self._gates(plan):
             decision = gate(plan, tick)
             if decision is not None:
                 # Deduplicate reason_code additions — a gate can fire many times
@@ -190,6 +201,50 @@ class RiskManager:
                 )
                 return decision
         return TradeDecision(verdict="APPROVED", plan=dict(plan))
+
+    def _gates(self, plan: TradePlan) -> tuple[tuple[str, Any], ...]:
+        """Return ``(code, gate)`` in PRD §8.2 order for this plan's intent."""
+        if _plan_intent(plan) in CLOSE_INTENTS:
+            return (("GX", self._gx_close_reduces_only),)
+        return (
+            ("G1", self._g1),
+            ("G2", self._g2),
+            ("G3", self._g3),
+            ("G4", self._g4),
+            ("G5", self._g5),
+            ("G6", self._g6),
+            ("G7", self._g7),
+            ("G8", self._g8),
+        )
+
+    def gate_report(self, plan: TradePlan, tick: TickData) -> list[GateResult]:
+        """Run every gate for ``plan`` without short-circuit (#1510).
+
+        Unlike :meth:`propose_trade`, a reject does not stop the later gates,
+        so a reviewer sees each gate's verdict and reason. The report is
+        read-only: the session state (tripped gates, flat-by-close flag) is
+        left exactly as it was.
+        """
+        before = self.state.model_copy(deep=True)
+        try:
+            results = []
+            for code, gate in self._gates(plan):
+                decision = gate(plan, tick)
+                results.append(
+                    GateResult(
+                        code=code,
+                        gate=(
+                            decision.gate
+                            if decision is not None
+                            else _GATE_NAMES.get(code, code)
+                        ),
+                        passed=decision is None,
+                        reason="" if decision is None else str(decision.reason),
+                    )
+                )
+            return results
+        finally:
+            self.state = before
 
     # Every gate shares the ``(plan, tick)`` signature so propose_trade can
     # loop over them; most read only the plan.

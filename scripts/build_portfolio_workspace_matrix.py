@@ -22,7 +22,12 @@ def _route_modules(backend_dir: Path) -> tuple[Path, ...]:
     """Backend modules that register widget routes (#1514 adds ops_health)."""
     return tuple(
         backend_dir / name
-        for name in ("main.py", "widgets_endpoints.py", "ops_health.py")
+        for name in (
+            "main.py",
+            "widgets_endpoints.py",
+            "ops_health.py",
+            "paper_sizer.py",
+        )
         if (backend_dir / name).is_file()
     )
 

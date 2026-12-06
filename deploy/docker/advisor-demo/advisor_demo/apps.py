@@ -142,6 +142,10 @@ REAL: dict[str, Real] = {
     "ops_readiness": Real(PI, 24, 9),
     "ops_mcp": Real(PI, 16, 9),
     "pi_plan_blocked": Real(PI, 20, 10),
+    # Paper position sizer and paper batches (#1510, AC-19): read-only,
+    # token-gated /tt/sizer and /tt/batches on the same backend. PAPER ONLY.
+    "ti_plan_sizer": Real(PI, 16, 9, TICKER),
+    "tt_batches": Real(PI, 16, 9),
     # Document import wizard (#1488), the primary flow on Documents & Review.
     # The preview carries disableRetrievalForCopilot (it shows source rows);
     # the agent never requests it either (agent.NO_RETRIEVAL).

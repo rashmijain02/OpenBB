@@ -2495,6 +2495,60 @@
       }
     ]
   },
+  "ti_plan_sizer": {
+    "name": "Risk-% Position Sizer (PAPER ONLY)",
+    "description": "Risk-percent sizing of one plan on the paper account (#1510): shares = equity x risk% / |entry - stop|, with the fmp_trading gates G1-G8 and the binding constraint (risk % or the G6 cap of 10% of equity). A plan G6 rejects is shown, flagged with the reason, and can never be submitted (#1466). Plan inputs are entry/stop or the persisted TechTrade plan; fresh scan plans need #209. Read only; paper only.",
+    "category": "Techtrade",
+    "type": "markdown",
+    "endpoint": "tt/sizer",
+    "gridData": {
+      "w": 16,
+      "h": 9
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "symbol",
+        "value": "AAPL",
+        "label": "Symbol",
+        "type": "ticker",
+        "description": "Ticker"
+      },
+      {
+        "paramName": "risk_pct",
+        "value": "",
+        "label": "Risk % per trade",
+        "type": "text",
+        "description": "Blank uses the owner default (PI_SIZER_RISK_PCT, else 1%)"
+      },
+      {
+        "paramName": "entry",
+        "value": "",
+        "label": "Entry",
+        "type": "text",
+        "description": "Blank uses the persisted TechTrade plan"
+      },
+      {
+        "paramName": "stop",
+        "value": "",
+        "label": "Stop",
+        "type": "text",
+        "description": "Blank uses the persisted TechTrade plan"
+      }
+    ]
+  },
+  "tt_batches": {
+    "name": "Paper Order Batches (PAPER ONLY)",
+    "description": "Paper order batches in the story paper store with their gate results and approval state (#1510). Batches are created and approved only through the gated paper flow (prepare, a person's approval, apply once); this widget shows state only and has no submit action.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/batches",
+    "gridData": {
+      "w": 16,
+      "h": 9
+    },
+    "source": "portfolio-intel"
+  },
   "tt_simulate_result": {
     "name": "Techtrade - Simulated P&L",
     "description": "Marked P&L of the plan's simulated fills by simulation day, in account currency, from the latest EOD snapshot. raw=true returns the snapshot rows {symbol, segment, day, timestamp, price, pnl}. Read-only: nothing is submitted to the paper engine.",

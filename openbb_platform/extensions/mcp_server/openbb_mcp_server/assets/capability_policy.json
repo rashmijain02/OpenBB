@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "11b795f6eb27da73dff1c5c04ee786c2f66f2b2729e0651fd8ecc65bf1d26c4b"
+    "sha256": "636e31ec54612bf94bb7d64e3e7ff959326b5404de8b492129c849fcce5b9f8d"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -427,7 +427,9 @@
         "/pi/backtest",
         "/tt/audit",
         "/tt/position",
-        "/tt/execute/paper-status"
+        "/tt/execute/paper-status",
+        "/tt/sizer",
+        "/tt/batches"
       ],
       "disposition": "direct",
       "access_class": "private_portfolio_read",
