@@ -142,6 +142,12 @@ REAL: dict[str, Real] = {
     "ops_readiness": Real(PI, 24, 9),
     "ops_mcp": Real(PI, 16, 9),
     "pi_plan_blocked": Real(PI, 20, 10),
+    # Fund holdings, ETF overlap and alert rules (#1513, AC-22): read-only,
+    # token-gated /pi/nport (local SEC N-PORT tables), /pi/etf_overlap (held
+    # funds of the header owner/account) and /pi/alert_rules.
+    "pi_nport": Real(PI, 20, 10, (*TICKER, "as_of")),
+    "pi_etf_overlap": Real(PI, 20, 10, (OWNER, ACCOUNT)),
+    "pi_alert_rules": Real(PI, 20, 12),
     # Paper position sizer and paper batches (#1510, AC-19): read-only,
     # token-gated /tt/sizer and /tt/batches on the same backend. PAPER ONLY.
     "ti_plan_sizer": Real(PI, 16, 9, TICKER),

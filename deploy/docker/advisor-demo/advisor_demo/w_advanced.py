@@ -46,63 +46,6 @@ def pi_alerts(_: Params) -> list[dict[str, Any]]:
 
 
 @widget(
-    "pi_alert_rules",
-    "Alert Rules",
-    "table",
-    20,
-    12,
-    params=ADV,
-    sub="Portfolio Intelligence",
-    desc="Configured alert rules and when each last fired.",
-    columns=[
-        col("rule", "Rule"),
-        col("scope", "Scope"),
-        col("threshold", "Threshold"),
-        col("last", "Last fired"),
-        col("state", "State"),
-    ],
-)
-def pi_alert_rules(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "rule": "8-K material event",
-            "scope": "held names",
-            "threshold": "Items 1-9",
-            "last": "2026-11-30",
-            "state": "🟢 on",
-        },
-        {
-            "rule": "Sector concentration",
-            "scope": "book",
-            "threshold": "> 35%",
-            "last": "2026-11-29",
-            "state": "🟢 on",
-        },
-        {
-            "rule": "Single-name weight",
-            "scope": "book",
-            "threshold": "> 10%",
-            "last": "never",
-            "state": "🟢 on",
-        },
-        {
-            "rule": "Insider selling cluster",
-            "scope": "held names",
-            "threshold": "3 in 30d",
-            "last": "2026-10-14",
-            "state": "🟢 on",
-        },
-        {
-            "rule": "Earnings transcript keywords",
-            "scope": "held names",
-            "threshold": "-",
-            "last": "-",
-            "state": "⛔ unavailable on current data plan",
-        },
-    ]
-
-
-@widget(
     "pi_institutional",
     "Institutional Holders (13F)",
     "table",
@@ -220,45 +163,6 @@ def pi_congress(_: Params) -> list[dict[str, Any]]:
 
 
 @widget(
-    "pi_nport",
-    "Fund Holdings (N-PORT)",
-    "table",
-    20,
-    10,
-    params=ADV_SYM,
-    sub="Portfolio Intelligence",
-    desc="Mutual funds and ETFs reporting the symbol in N-PORT filings.",
-    columns=[
-        col("fund", "Fund"),
-        col("weight", "Weight in fund", "pct"),
-        col("value_m", "Value ($M)", "num"),
-        col("period", "Period"),
-    ],
-)
-def pi_nport(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "fund": "Total US Market ETF",
-            "weight": 0.061,
-            "value_m": 98_200,
-            "period": "2026-09",
-        },
-        {
-            "fund": "Tech Select ETF (fictional)",
-            "weight": 0.142,
-            "value_m": 10_300,
-            "period": "2026-09",
-        },
-        {
-            "fund": "Target Date 2050 Fund (fictional)",
-            "weight": 0.031,
-            "value_m": 640,
-            "period": "2026-09",
-        },
-    ]
-
-
-@widget(
     "pi_etf_xray",
     "ETF Look-through X-ray",
     "chart",
@@ -280,29 +184,6 @@ def pi_etf_xray(_: Params) -> dict[str, Any]:
         "Effective exposure (% of book)",
         barmode="stack",
     )
-
-
-@widget(
-    "pi_etf_overlap",
-    "ETF Overlap",
-    "table",
-    20,
-    10,
-    params=ADV,
-    sub="Portfolio Intelligence",
-    desc="Pairwise holdings overlap between held funds.",
-    columns=[
-        col("pair", "Pair"),
-        col("overlap", "Overlap", "pct"),
-        col("top", "Top shared names"),
-    ],
-)
-def pi_etf_overlap(_: Params) -> list[dict[str, Any]]:
-    return [
-        {"pair": "VTI / SCHD", "overlap": 0.18, "top": "JPM, XOM, JNJ"},
-        {"pair": "VTI / TDF2050", "overlap": 0.54, "top": "NVDA, MSFT, AAPL"},
-        {"pair": "VXUS / TDF2050", "overlap": 0.27, "top": "intl large caps"},
-    ]
 
 
 @widget(

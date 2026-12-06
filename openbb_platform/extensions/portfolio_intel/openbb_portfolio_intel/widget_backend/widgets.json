@@ -3400,5 +3400,300 @@
     },
     "source": "portfolio-intel",
     "params": []
+  },
+  "pi_nport": {
+    "name": "Fund Holdings (N-PORT)",
+    "description": "Funds whose latest ingested SEC N-PORT filing on or before as-of reports the symbol, with its weight in the fund (#1513). Served from the local sec_nport tables (portfolio_utils.ingest_sec_nport); an amendment supersedes its original. Says 'no N-PORT data ingested yet' when the tables are empty, never 0. Read only.",
+    "category": "Portfolio Intelligence",
+    "type": "table",
+    "endpoint": "pi/nport",
+    "gridData": {
+      "w": 20,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "symbol",
+        "value": "AAPL",
+        "label": "Symbol",
+        "type": "ticker",
+        "description": "Ticker reported in fund holdings"
+      },
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Latest filing per fund on or before this date (blank = today)"
+      }
+    ],
+    "data": {
+      "table": {
+        "columnsDefs": [
+          {
+            "field": "fund",
+            "headerName": "Fund",
+            "cellDataType": "text"
+          },
+          {
+            "field": "fund_ticker",
+            "headerName": "Fund ticker",
+            "cellDataType": "text"
+          },
+          {
+            "field": "weight_pct",
+            "headerName": "Weight in fund (%)",
+            "cellDataType": "number",
+            "headerTooltip": "Percent of the fund's net assets (N-PORT pctVal); blank when unknown."
+          },
+          {
+            "field": "value_usd_m",
+            "headerName": "Value ($M)",
+            "cellDataType": "number"
+          },
+          {
+            "field": "period",
+            "headerName": "Period end",
+            "cellDataType": "text"
+          },
+          {
+            "field": "state",
+            "headerName": "Status",
+            "cellDataType": "text",
+            "headerTooltip": "fresh/stale by period age (150 days); none = no ingested fund reports it; unavailable = no data ingested or tables missing."
+          },
+          {
+            "field": "note",
+            "headerName": "Note",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_state",
+            "headerName": "Data State",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_source",
+            "headerName": "Data Source",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "Provider tier or backend source that produced the row; stub means synthetic demo data."
+          },
+          {
+            "field": "data_as_of",
+            "headerName": "Data As Of",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "When the row was observed (UTC), its snapshot session, or unknown when the source does not report it."
+          }
+        ]
+      }
+    }
+  },
+  "pi_etf_overlap": {
+    "name": "ETF Overlap",
+    "description": "Pairwise holdings overlap of the funds held in the selected household or account (#1513): the sum over shared names of the smaller weight in each fund. Fund holdings come from the ETF holdings cache, then the local N-PORT index. A fund without look-through holdings makes its pairs unknown with the reason, never 0; truncated holdings give a lower bound (partial). Read only.",
+    "category": "Portfolio Intelligence",
+    "type": "table",
+    "endpoint": "pi/etf_overlap",
+    "gridData": {
+      "w": 20,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "owner",
+        "label": "Owner",
+        "description": "Household whose latest position snapshots are analyzed. The context header sets it.",
+        "type": "endpoint",
+        "optionsEndpoint": "/pi/options/get_owners",
+        "value": "",
+        "optional": true,
+        "show": true,
+        "style": {
+          "popupWidth": 300
+        }
+      },
+      {
+        "paramName": "account",
+        "label": "Account",
+        "description": "Narrow to one account of the owner. Empty means all of the owner's accounts.",
+        "type": "endpoint",
+        "optionsEndpoint": "/pi/options/get_accounts",
+        "value": "",
+        "optional": true,
+        "show": true,
+        "style": {
+          "popupWidth": 300
+        }
+      }
+    ],
+    "data": {
+      "table": {
+        "columnsDefs": [
+          {
+            "field": "pair",
+            "headerName": "Pair",
+            "cellDataType": "text"
+          },
+          {
+            "field": "overlap_pct",
+            "headerName": "Overlap (%)",
+            "cellDataType": "number",
+            "headerTooltip": "Sum over shared holdings of the smaller weight; blank when unknown."
+          },
+          {
+            "field": "shared",
+            "headerName": "Shared names",
+            "cellDataType": "number"
+          },
+          {
+            "field": "top_shared",
+            "headerName": "Top shared names",
+            "cellDataType": "text"
+          },
+          {
+            "field": "weight_a_pct",
+            "headerName": "Fund A % of book",
+            "cellDataType": "number"
+          },
+          {
+            "field": "weight_b_pct",
+            "headerName": "Fund B % of book",
+            "cellDataType": "number"
+          },
+          {
+            "field": "state",
+            "headerName": "Status",
+            "cellDataType": "text",
+            "headerTooltip": "known, partial (lower bound), unknown (no look-through) or none (fewer than two funds)."
+          },
+          {
+            "field": "note",
+            "headerName": "Note",
+            "cellDataType": "text"
+          },
+          {
+            "field": "source",
+            "headerName": "Holdings source",
+            "cellDataType": "text",
+            "hide": true
+          },
+          {
+            "field": "fund_a",
+            "headerName": "Fund A",
+            "cellDataType": "text",
+            "hide": true
+          },
+          {
+            "field": "fund_b",
+            "headerName": "Fund B",
+            "cellDataType": "text",
+            "hide": true
+          },
+          {
+            "field": "data_state",
+            "headerName": "Data State",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_source",
+            "headerName": "Data Source",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "Provider tier or backend source that produced the row; stub means synthetic demo data."
+          },
+          {
+            "field": "data_as_of",
+            "headerName": "Data As Of",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "When the row was observed (UTC), its snapshot session, or unknown when the source does not report it."
+          }
+        ]
+      }
+    }
+  },
+  "pi_alert_rules": {
+    "name": "Alert Rules",
+    "description": "The Portfolio Intelligence alert engine's rules (analytics/alerts.py) with their scope and thresholds (#1513). There is no rule store or firing log yet, so 'last fired' is unknown with that reason. Read only.",
+    "category": "Portfolio Intelligence",
+    "type": "table",
+    "endpoint": "pi/alert_rules",
+    "gridData": {
+      "w": 20,
+      "h": 12
+    },
+    "source": "portfolio-intel",
+    "params": [],
+    "data": {
+      "table": {
+        "columnsDefs": [
+          {
+            "field": "rule",
+            "headerName": "Rule",
+            "cellDataType": "text"
+          },
+          {
+            "field": "scope",
+            "headerName": "Scope",
+            "cellDataType": "text"
+          },
+          {
+            "field": "threshold",
+            "headerName": "Threshold",
+            "cellDataType": "text"
+          },
+          {
+            "field": "enabled",
+            "headerName": "Enabled",
+            "cellDataType": "text"
+          },
+          {
+            "field": "last_fired",
+            "headerName": "Last fired",
+            "cellDataType": "text",
+            "headerTooltip": "Blank when unknown; see Note."
+          },
+          {
+            "field": "last_fired_state",
+            "headerName": "Last fired status",
+            "cellDataType": "text"
+          },
+          {
+            "field": "note",
+            "headerName": "Note",
+            "cellDataType": "text"
+          },
+          {
+            "field": "rule_id",
+            "headerName": "Rule id",
+            "cellDataType": "text",
+            "hide": true
+          },
+          {
+            "field": "data_state",
+            "headerName": "Data State",
+            "cellDataType": "text"
+          },
+          {
+            "field": "data_source",
+            "headerName": "Data Source",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "Provider tier or backend source that produced the row; stub means synthetic demo data."
+          },
+          {
+            "field": "data_as_of",
+            "headerName": "Data As Of",
+            "cellDataType": "text",
+            "hide": true,
+            "headerTooltip": "When the row was observed (UTC), its snapshot session, or unknown when the source does not report it."
+          }
+        ]
+      }
+    }
   }
 }

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "4afbe182840b87234ec155e3ae05ce3c6efc059ea3b41b2e62d2d89aa367f567"
+    "sha256": "8304194a4c350eed2eec59b3a605bb6af743f5db2d8c0ceb047e4296bfbc6b18"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -646,6 +646,17 @@
       "reason": "Intraday paper session views (#1511 AC-20): read-only GETs over the fmp_trading session journal and alert store; they place, cancel or approve nothing; same admission as the other private paper reads."
     },
     {
+      "id": "advisor-fund-holdings-reads",
+      "priority": 80,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "paths": ["/pi/nport", "/pi/etf_overlap", "/pi/alert_rules"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "Fund holdings, ETF overlap and alert rules (#1513 AC-22): read-only GETs over the local SEC N-PORT tables, the ETF holdings cache and the PI alert engine config; /pi/etf_overlap is derived from the selected owner/account positions, so all three are admitted like the other private portfolio reads."
+    },
+    {
       "id": "advisor-paper-sizer-reads",
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
@@ -961,6 +972,16 @@
         "review_triggers": ["intraday route added", "intraday route gains a write or order path", "admitted profile changed"],
         "implementation_state": "implemented_product"
       },
+      "advisor-fund-holdings": {
+        "owner_issues": ["#1513 AC-22 Advisor fund holdings (N-PORT), ETF overlap and alert rules"],
+        "rationale": "The /pi/nport, /pi/etf_overlap and /pi/alert_rules reads query the local sec_nport tables, the fmp_cached etf_holdings cache and the PI alert engine defaults, read only. /pi/etf_overlap names the funds held in the selected owner/account scope, so all three are private portfolio reads admitted to portfolio-read and portfolio-ops only.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/fund_holdings.py",
+          "openbb_platform/extensions/portfolio_intel/tests/unit/test_fund_holdings_1513.py"
+        ],
+        "review_triggers": ["fund holdings route added", "fund holdings route gains a write path", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-paper-sizer": {
         "owner_issues": ["#1510 AC-19 Advisor paper position sizer and paper batches"],
         "rationale": "The /tt/sizer and /tt/batches reads size a paper position from the paper book and list paper order batches from the story run store opened read-only. They never place, approve or apply orders, so they are private portfolio reads admitted like the other paper reads.",
@@ -1025,6 +1046,7 @@
       "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "advisor-intraday-session-reads": "advisor-intraday-session",
+      "advisor-fund-holdings-reads": "advisor-fund-holdings",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",
