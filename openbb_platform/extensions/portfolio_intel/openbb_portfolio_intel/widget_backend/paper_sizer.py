@@ -643,19 +643,34 @@ def batch_rows(path: Path, now: datetime | None = None) -> list[dict[str, Any]]:
     return out
 
 
+def _batch_status_row(state: str) -> list[dict[str, Any]]:
+    """One marker row for an empty batch table (loud-empty rule; no invented 0)."""
+    return [
+        {
+            "batch": None,
+            "plan": None,
+            "orders": None,
+            "gates": None,
+            "approval": None,
+            "state": state,
+            "created": None,
+        }
+    ]
+
+
 @app.get("/tt/batches")
 @widget("table")
 def tt_batches(request: Request) -> list[dict[str, Any]]:
     """Paper order batches, their gates and approval state (``tt_batches``)."""
     if not authorized(request):
         mark(DataState.UNAVAILABLE, BLOCKED_REASON, source=SOURCE)
-        return []
+        return _batch_status_row("unavailable")
     path = batch_store_path()
     if path is None or not path.is_file():
         mark(
             DataState.UNAVAILABLE, "no paper batch store on this server", source=SOURCE
         )
-        return []
+        return _batch_status_row("unavailable")
     try:
         rows = batch_rows(path)
     except sqlite3.Error as exc:
@@ -663,7 +678,7 @@ def tt_batches(request: Request) -> list[dict[str, Any]]:
         mark(
             DataState.UNAVAILABLE, "the paper batch store is unreadable", source=SOURCE
         )
-        return []
+        return _batch_status_row("unavailable")
     mark(DataState.LIVE, "paper batch store", source=SOURCE, as_of=pv.now_iso())
     logger.info("paper-batches: rows=%d", len(rows))
-    return rows
+    return rows or _batch_status_row("no paper batches yet")

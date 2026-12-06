@@ -309,7 +309,9 @@ def test_batches_render_gate_results_and_approval_state(wired, tmp_path):
 
 def test_missing_batch_store_is_unavailable_not_empty(wired):
     resp = wired.get("/tt/batches", headers=AUTH)
-    assert resp.status_code == 200 and resp.json() == []
+    assert resp.status_code == 200
+    (row,) = resp.json()
+    assert row["state"] == "unavailable" and row["orders"] is None
     assert resp.headers["x-pi-data-state"] == "unavailable"
 
 
