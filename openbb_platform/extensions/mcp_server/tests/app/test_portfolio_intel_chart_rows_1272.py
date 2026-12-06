@@ -29,9 +29,12 @@ from openbb_portfolio_intel.widget_backend.main import (  # noqa: E402
 )
 
 # Every Plotly chart widget endpoint the portfolio-read profile admits: all
-# 14 chart widgets, including the two TechTrade charts made Plotly in #1271.
+# 16 chart widgets, including the two TechTrade charts made Plotly in #1271
+# and the two backtest lab charts (#1512).
 EXPECTED_CHART_PATHS = {
     "/pi/attribution",
+    "/pi/backtest/lab/equity",
+    "/pi/backtest/lab/walkforward",
     "/pi/equity/charting",
     "/pi/equity/financials",
     "/pi/equity/price-history",

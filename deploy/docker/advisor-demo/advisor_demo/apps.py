@@ -142,6 +142,12 @@ REAL: dict[str, Real] = {
     "ops_readiness": Real(PI, 24, 9),
     "ops_mcp": Real(PI, 16, 9),
     "pi_plan_blocked": Real(PI, 20, 10),
+    # Fund holdings, ETF overlap and alert rules (#1513, AC-22): read-only,
+    # token-gated /pi/nport (local SEC N-PORT tables), /pi/etf_overlap (held
+    # funds of the header owner/account) and /pi/alert_rules.
+    "pi_nport": Real(PI, 20, 10, (*TICKER, "as_of")),
+    "pi_etf_overlap": Real(PI, 20, 10, (OWNER, ACCOUNT)),
+    "pi_alert_rules": Real(PI, 20, 12),
     # Paper position sizer and paper batches (#1510, AC-19): read-only,
     # token-gated /tt/sizer and /tt/batches on the same backend. PAPER ONLY.
     "ti_plan_sizer": Real(PI, 16, 9, TICKER),
@@ -160,6 +166,13 @@ REAL: dict[str, Real] = {
     "id_eod": Real(PI, 20, 10, ("as_of",)),
     "id_sector_counts": Real(PI, 16, 10, ("as_of",)),
     "ti_risk_cooldowns": Real(PI, 40, 4, ("as_of",)),
+    # Backtest lab (#1512, AC-21): read-only views of the backtest run store,
+    # token-gated /pi/backtest/lab/* on the same backend; never run a backtest.
+    "bt_runs": Real(PI, 24, 9),
+    "bt_equity": Real(PI, 16, 9),
+    "bt_walkforward": Real(PI, 24, 9),
+    "bt_cpcv": Real(PI, 16, 9),
+    "bt_verdicts": Real(PI, 40, 6),
     # Document import wizard (#1488), the primary flow on Documents & Review.
     # The preview carries disableRetrievalForCopilot (it shows source rows);
     # the agent never requests it either (agent.NO_RETRIEVAL).

@@ -82,11 +82,15 @@ def _check_shape(wtype: str, body, wid: str) -> None:
 
 
 def test_manifest_is_rich_and_well_formed(manifest):
-    # Shrinks as components go real (#1487); AC-20 (#1511) leaves 24 placed mocks.
-    assert len(manifest) >= 20
+    # Shrinks as components go real (#1487). After the backtest lab (#1512) and
+    # fund holdings (#1513), 14 demo widgets stay placed; only bt_nautilus and
+    # the four AC-26 IBKR widgets still carry a MOCK label.
+    assert len(manifest) >= 14
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
-    assert {"metric", "table", "chart", "markdown"} <= types
+    # The last placed chart mock went real with batch 6 (#1512/#1513); chart
+    # shapes stay covered over the full registry below.
+    assert {"metric", "table", "markdown"} <= types
     for wid, spec in manifest.items():
         if wid in registry.LIVE:  # real stack status (#1515)
             assert spec["endpoint"].startswith("ops/settings/"), wid
