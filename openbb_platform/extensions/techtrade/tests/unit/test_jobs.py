@@ -37,6 +37,7 @@ def test_get_job_definitions_returns_post_close_and_prune_jobs() -> None:
         "techtrade.daily_scan",
         "techtrade.eod_snapshots",
         "techtrade.prune_snapshots",
+        "techtrade.watchlist_signals",
     }
     registry = JobRegistry.discover([get_job_definitions])
     assert "techtrade.eod_snapshots" in registry
@@ -236,8 +237,8 @@ def test_prune_handler_scopes_retention_to_techtrade_datasets(monkeypatch) -> No
         _context(definition.name), PruneSnapshotsParams(keep_sessions=2)
     )
 
-    assert store.datasets == list(TECHTRADE_DATASETS)
-    assert result.summary["deleted"] == len(TECHTRADE_DATASETS)
+    assert store.datasets == [*TECHTRADE_DATASETS, "techtrade.watchlist"]
+    assert result.summary["deleted"] == len(TECHTRADE_DATASETS) + 1
 
 
 def test_eod_handler_raises_when_every_dataset_fails(

@@ -309,6 +309,8 @@ live-intelligence-custom,GET,/pi/equity/charting,activatable,intelligence_pi_equ
 live-intelligence-custom,GET,/pi/equity/peer-multiples,activatable,intelligence_pi_equity_peer_multiples,False,
 live-intelligence-custom,GET,/tt/scan/segment-movers,activatable,intelligence_tt_scan_segment_movers,False,
 live-intelligence-custom,GET,/tt/scan/table,activatable,intelligence_tt_scan_table,False,
+live-intelligence-custom,GET,/tt/watchlist/signals,activatable,intelligence_tt_watchlist_signals,False,
+live-intelligence-custom,GET,/tt/watchlist/votes,activatable,intelligence_tt_watchlist_votes,False,
 live-intelligence-custom,GET,/tt/scan/export,activatable,intelligence_tt_scan_export,False,
 live-intelligence-custom,POST,/tt/scan/trigger,activatable,intelligence_tt_scan_trigger,False,
 live-intelligence-custom,GET,/pi/health/providers,activatable,intelligence_pi_health_providers,False,
