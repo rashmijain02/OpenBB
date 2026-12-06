@@ -609,7 +609,7 @@
       "reason": "The 10-K workbook comes back as a base64 blob that would flood an agent's context; it stays an OpenBB command only."
     },
     {
-      "id": "techtrade-watchlist-snapshot-reads",
+      "id": "techtrade-watchlist-votes-reads",
       "priority": 15,
       "scopes": ["live-intelligence-custom"],
       "methods": ["GET"],
@@ -624,7 +624,7 @@
       "reason": "Read-only persisted EOD watchlist indicator votes for one symbol (public market-derived data, no account data); never computes; same admission as the /tt/scan reads."
     },
     {
-      "id": "techtrade-watchlist-held-reads",
+      "id": "techtrade-watchlist-snapshot-reads",
       "priority": 15,
       "scopes": ["live-intelligence-custom"],
       "methods": ["GET"],
@@ -1021,8 +1021,8 @@
       "operator-cache-jobs": "jobs-and-cache-operations",
       "fmp-trading-reads": "fmp-trading-alerts-snapshot",
       "fmp-trading-validate-read": "fmp-trading-validate-bridge",
+      "techtrade-watchlist-votes-reads": "techtrade-watchlist-snapshots",
       "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
-      "techtrade-watchlist-held-reads": "techtrade-watchlist-snapshots",
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "advisor-intraday-session-reads": "advisor-intraday-session",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",

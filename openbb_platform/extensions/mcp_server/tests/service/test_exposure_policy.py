@@ -165,7 +165,7 @@ def test_watchlist_snapshot_reads_classify_like_tt_scan_reads(policy, path):
     scan = policy.classify_operation(
         "live-intelligence-custom", "GET", "/tt/scan/table"
     )
-    assert decision.rule_id == "techtrade-watchlist-snapshot-reads"
+    assert decision.rule_id == "techtrade-watchlist-votes-reads"
     assert scan.rule_id == "workspace-intelligence"
     assert decision.disposition == scan.disposition == "direct"
     assert decision.access_class == scan.access_class == "provider_read"
@@ -177,7 +177,7 @@ def test_watchlist_signals_with_held_flag_is_a_private_read(policy):
     decision = policy.classify_operation(
         "live-intelligence-custom", "GET", "/tt/watchlist/signals"
     )
-    assert decision.rule_id == "techtrade-watchlist-held-reads"
+    assert decision.rule_id == "techtrade-watchlist-snapshot-reads"
     assert decision.disposition == "direct"
     assert decision.access_class == "private_portfolio_read"
     assert set(decision.admitted_profiles) == {"portfolio-read", "portfolio-ops"}
