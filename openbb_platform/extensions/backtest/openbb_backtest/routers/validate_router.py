@@ -39,6 +39,7 @@ from openbb_core.app.model.example import PythonEx
 from openbb_core.app.model.obbject import OBBject
 from openbb_core.app.router import Router
 
+from openbb_backtest import run_store
 from openbb_backtest.errors import OptionalDependencyError
 from openbb_backtest.interfaces import (
     Broker,
@@ -501,6 +502,9 @@ async def validate(  # pylint: disable=too-many-arguments,too-many-positional-ar
         min_backtest_length_years=outcome.min_backtest_length_years,
         thresholds=thresholds,
     )
+    # Record walk-forward / CPCV folds, PBO, DSR and the verdict against the
+    # stored run of this config for the Backtest lab (#1512); best effort.
+    run_store.record_completed_validation(config, report)
     return OBBject(results=report.model_copy(update={"backend_selection": selection}))
 
 

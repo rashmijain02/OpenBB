@@ -3,8 +3,13 @@
 A small SQLite file that keeps finished backtest runs, their equity curves and
 their validation reports (walk-forward / CPCV folds, PBO, deflated Sharpe and
 the verdict), so read-only widgets can show them without ever running a
-backtest. Writers are jobs (``python -m openbb_backtest.run_store SPEC.json``)
-or code that already holds a result; readers open the file read-only.
+backtest. Writers: the ``run`` and legacy ``validate`` routes record what they
+just computed (best effort; a validation links to the newest stored run with
+the same config), jobs (``python -m openbb_backtest.run_store_job SPEC.json``) and
+code that already holds a result. Readers open the file read-only.
+
+* Retention: the newest ``OPENBB_BACKTEST_RUN_STORE_MAX_RUNS`` runs (default
+  500) are kept; older runs are deleted with their equity, folds and reports.
 
 * Location: ``OPENBB_BACKTEST_RUN_STORE`` or
   ``~/.openbb_platform/backtest/runs.sqlite`` (``HOME=/data`` in the image, so
@@ -17,8 +22,6 @@ or code that already holds a result; readers open the file read-only.
 
 from __future__ import annotations
 
-import argparse
-import asyncio
 import hashlib
 import inspect
 import json
@@ -37,6 +40,8 @@ from openbb_backtest.models import BacktestResult, ValidationReport
 logger = logging.getLogger(__name__)
 
 STORE_ENV = "OPENBB_BACKTEST_RUN_STORE"
+MAX_RUNS_ENV = "OPENBB_BACKTEST_RUN_STORE_MAX_RUNS"
+DEFAULT_MAX_RUNS = 500
 METHODS = ("wfo", "cpcv")
 
 _SCHEMA = (
@@ -96,6 +101,38 @@ def store_path() -> Path:
     if configured:
         return Path(configured)
     return Path.home() / ".openbb_platform" / "backtest" / "runs.sqlite"
+
+
+def max_runs() -> int:
+    """Retention bound: newest runs kept (``OPENBB_BACKTEST_RUN_STORE_MAX_RUNS``)."""
+    raw = os.environ.get(MAX_RUNS_ENV, "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_RUNS
+    except ValueError:
+        return DEFAULT_MAX_RUNS
+    return value if value >= 1 else DEFAULT_MAX_RUNS
+
+
+def _config_sha(config: Any) -> str:
+    return hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
+
+
+def _prune(conn: sqlite3.Connection, keep: int) -> int:
+    """Delete runs beyond the newest ``keep`` and their rows; return the count."""
+    stale = [
+        (row[0],)
+        for row in conn.execute(
+            "SELECT run_id FROM bt_runs ORDER BY recorded_at DESC, run_id"
+            " LIMIT -1 OFFSET ?",
+            (keep,),
+        ).fetchall()
+    ]
+    if stale:
+        conn.executemany("DELETE FROM bt_folds WHERE run_id = ?", stale)
+        conn.executemany("DELETE FROM bt_validations WHERE run_id = ?", stale)
+        conn.executemany("DELETE FROM bt_equity WHERE run_id = ?", stale)
+        conn.executemany("DELETE FROM bt_runs WHERE run_id = ?", stale)
+    return len(stale)
 
 
 def _finite(value: Any) -> float | None:
@@ -187,9 +224,7 @@ def record_run(
                     str(config.initial_cash),
                     basis,
                     json.dumps(metrics, sort_keys=True),
-                    hashlib.sha256(
-                        config.model_dump_json().encode("utf-8")
-                    ).hexdigest(),
+                    _config_sha(config),
                 ),
             )
             conn.executemany(
@@ -199,12 +234,14 @@ def record_run(
                     for seq, point in enumerate(result.equity_curve)
                 ],
             )
+            pruned = _prune(conn, max_runs())
     finally:
         conn.close()
     logger.info(
-        "backtest-run-store: recorded run=%s points=%d",
+        "backtest-run-store: recorded run=%s points=%d pruned=%d",
         run_id,
         len(result.equity_curve),
+        pruned,
     )
     return run_id
 
@@ -283,6 +320,65 @@ def record_validation(
         report.method,
         len(report.folds),
     )
+
+
+# ---------------------------------------------------------------------------
+# Route hooks: the run and validate routes record what they just computed.
+# Best effort: a store failure is logged (type only) and never fails a run.
+# ---------------------------------------------------------------------------
+
+_STORE_ERRORS = (sqlite3.Error, OSError, ValueError, KeyError)
+
+
+def run_for_config(config: Any, path: Path | None = None) -> str | None:
+    """Newest stored ``run_id`` whose config matches ``config``, else ``None``."""
+    target = path or store_path()
+    if not target.is_file():
+        return None
+    with closing(connect_ro(target)) as conn:
+        row = conn.execute(
+            "SELECT run_id FROM bt_runs WHERE config_sha256 = ?"
+            " ORDER BY recorded_at DESC, run_id LIMIT 1",
+            (_config_sha(config),),
+        ).fetchone()
+    return row["run_id"] if row else None
+
+
+def record_completed_run(
+    result: BacktestResult, provider: str | None = None
+) -> str | None:
+    """Record a run the ``run`` route just finished; ``None`` if not recorded."""
+    try:
+        basis = bundle_basis(provider) if provider else None
+        return record_run(result, price_basis=basis)
+    except _STORE_ERRORS as exc:
+        logger.warning("backtest-run-store: run not recorded (%s)", type(exc).__name__)
+        return None
+
+
+def record_completed_validation(config: Any, report: ValidationReport) -> str | None:
+    """Record a legacy ``validate`` report against the stored run of ``config``.
+
+    A validation is linked to the newest stored run with the same config; when
+    no such run was recorded the report is not stored (no orphan rows).
+    """
+    try:
+        run_id = run_for_config(config)
+        if run_id is None:
+            logger.info(
+                "backtest-run-store: validation not recorded (no stored run for"
+                " this config) method=%s folds=%d",
+                report.method,
+                len(report.folds),
+            )
+            return None
+        record_validation(run_id, report)
+        return run_id
+    except _STORE_ERRORS as exc:
+        logger.warning(
+            "backtest-run-store: validation not recorded (%s)", type(exc).__name__
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -394,11 +490,11 @@ def expected_cpcv_folds(n_groups: int | None, n_test_groups: int | None) -> int 
 
 
 # ---------------------------------------------------------------------------
-# Job entry point: run, validate and record (never reached from a widget GET)
+# Bundle price basis (#1385)
 # ---------------------------------------------------------------------------
 
 
-def _bundle_basis(provider: str) -> dict[str, str] | None:
+def bundle_basis(provider: str) -> dict[str, str] | None:
     """Per-symbol price basis the feed's bundle recorded (#1385), if any."""
     # pylint: disable-next=import-outside-toplevel
     from openbb_backtest.settings import DEFAULT_SETTINGS
@@ -410,41 +506,3 @@ def _bundle_basis(provider: str) -> dict[str, str] | None:
         return None
     basis = (meta.get("extra") or {}).get("price_basis")
     return basis if isinstance(basis, dict) and basis else None
-
-
-def run_and_record(spec: Mapping[str, Any], path: Path | None = None) -> str:
-    """Run ``spec`` (config, strategy_params, validate methods) and store it."""
-    # pylint: disable=import-outside-toplevel
-    from openbb_backtest.models import BacktestConfig
-    from openbb_backtest.router_helpers import resolve_provider
-    from openbb_backtest.routers import run_router, validate_router
-
-    config = BacktestConfig.model_validate(spec["config"])
-    params = spec.get("strategy_params") or None
-    provider = resolve_provider(spec.get("provider"))
-    result = run_router.execute_run(config, strategy_params=params, provider=provider)
-    run_id = record_run(result, price_basis=_bundle_basis(provider), path=path)
-    for method in spec.get("validate") or ():
-        report = asyncio.run(
-            validate_router.validate(
-                config, method=method, strategy_params=params, provider=provider
-            )
-        ).results
-        record_validation(run_id, report, path=path)
-    return run_id
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI: ``python -m openbb_backtest.run_store SPEC.json``."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "spec", type=Path, help="JSON: config, strategy_params, validate"
-    )
-    args = parser.parse_args(argv)
-    spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    print(run_and_record(spec))  # noqa: T201
-    return 0
-
-
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())

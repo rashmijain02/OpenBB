@@ -941,7 +941,7 @@
       },
       "advisor-backtest-lab": {
         "owner_issues": ["#1512 AC-21 Advisor Trading Intelligence backtest lab"],
-        "rationale": "The /pi/backtest/lab reads open the backtest run store read-only and return stored runs, equity curves, validation folds and PBO/DSR verdicts. Runs are recorded by the backtest job, never by these routes, so they are private portfolio reads admitted like the other intelligence reads.",
+        "rationale": "The /pi/backtest/lab reads open the backtest run store read-only and return stored runs, equity curves, validation folds and PBO/DSR verdicts. Runs are recorded by the backtest run and validate routes and the backtest job, never by these GET routes, so they are private portfolio reads admitted like the other intelligence reads.",
         "source_evidence": [
           "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/backtest_lab.py",
           "openbb_platform/extensions/portfolio_intel/tests/unit/test_backtest_lab_1512.py",

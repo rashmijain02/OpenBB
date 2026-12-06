@@ -25,6 +25,7 @@ from openbb_core.app.model.example import PythonEx
 from openbb_core.app.model.obbject import OBBject
 from openbb_core.app.router import Router
 
+from openbb_backtest import run_store
 from openbb_backtest.errors import BackendSelectionError, UnsupportedSemanticsError
 
 # Runtime imports (formerly under `if TYPE_CHECKING`). Needed at import
@@ -404,6 +405,12 @@ async def run(
         backend=backend,
         strategy_params=strategy_params,
         provider=provider,
+    )
+    # Record the finished run for the read-only Backtest lab (#1512); best
+    # effort, a store failure never fails the run.
+    legacy = result.provenance is not None and result.provenance.backend == "legacy"
+    run_store.record_completed_run(
+        result, provider=resolve_provider(provider) if legacy else None
     )
     return OBBject(results=result)
 

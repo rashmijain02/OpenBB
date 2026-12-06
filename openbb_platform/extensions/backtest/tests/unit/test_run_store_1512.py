@@ -245,3 +245,97 @@ def test_readers_open_read_only(store, result):
     with pytest.raises(sqlite3.OperationalError):
         conn.execute("DELETE FROM bt_runs")
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Writers wired into the run and validate routes, plus retention (#1512)
+# ---------------------------------------------------------------------------
+
+
+def _run_route(monkeypatch, config=None):
+    from openbb_backtest.routers import run_router
+
+    monkeypatch.setattr(run_router, "_build_feed", lambda config, provider: _Feed())
+    return asyncio.run(
+        run_router.run(
+            config or _config(), engine="vectorized", strategy_params=_PARAMS
+        )
+    ).results
+
+
+def test_run_route_records_the_finished_run(store, monkeypatch):
+    from openbb_backtest import run_store as rs
+
+    result = _run_route(monkeypatch)
+    (row,) = rs.read_runs(store)
+    assert row["run_id"] == rs.run_id_for(result)
+    curve = rs.read_equity(store, [row["run_id"]])[row["run_id"]]
+    assert curve["equity"] == [str(p.equity) for p in result.equity_curve]
+
+
+def test_validate_route_records_against_the_stored_run(store, monkeypatch):
+    from openbb_backtest import run_store as rs
+
+    result = _run_route(monkeypatch)
+    wfo = _validate(monkeypatch, "wfo")
+    cpcv = _validate(monkeypatch, "cpcv")
+    rows = {r["method"]: r for r in rs.read_validations(store)}
+    assert set(rows) == {"wfo", "cpcv"}
+    for method, report in (("wfo", wfo), ("cpcv", cpcv)):
+        assert rows[method]["run_id"] == rs.run_id_for(result)
+        assert len(rows[method]["folds"]) == len(report.folds)
+        assert rows[method]["verdict"] == str(report.verdict)
+
+
+def test_validate_without_a_stored_run_records_nothing(store, monkeypatch, caplog):
+    from openbb_backtest import run_store as rs
+
+    with caplog.at_level("INFO", logger="openbb_backtest.run_store"):
+        report = _validate(monkeypatch, "wfo")
+    assert report.folds
+    assert not store.exists() or rs.read_validations(store) == []
+    assert any("no stored run" in r.getMessage() for r in caplog.records)
+
+
+def test_store_failure_never_fails_the_run(tmp_path, monkeypatch, caplog):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("OPENBB_BACKTEST_RUN_STORE", str(blocker / "runs.sqlite"))
+    with caplog.at_level("WARNING", logger="openbb_backtest.run_store"):
+        result = _run_route(monkeypatch)
+    assert result.equity_curve
+    assert any("not recorded" in r.getMessage() for r in caplog.records)
+
+
+def test_retention_keeps_only_the_newest_runs(store, result, monkeypatch):
+    from datetime import datetime, timezone
+
+    from openbb_backtest import run_store as rs
+
+    monkeypatch.setenv("OPENBB_BACKTEST_RUN_STORE_MAX_RUNS", "2")
+    ids = []
+    for day in (1, 2, 3):
+        cash = Decimal(100000 + day)
+        variant = result.model_copy(
+            update={"config": result.config.model_copy(update={"initial_cash": cash})}
+        )
+        when = datetime(2026, 1, day, tzinfo=timezone.utc)
+        ids.append(rs.record_run(variant, now=when))
+    report = _validate(monkeypatch, "wfo")
+    rs.record_validation(ids[1], report)
+    rs.record_run(
+        result.model_copy(
+            update={"config": result.config.model_copy(update={"initial_cash": 7})}
+        ),
+        now=datetime(2026, 1, 4, tzinfo=timezone.utc),
+    )
+    kept = [r["run_id"] for r in rs.read_runs(store)]
+    assert ids[0] not in kept and ids[1] not in kept and ids[2] in kept
+    assert len(kept) == 2
+    with sqlite3.connect(store) as conn:
+        for table in ("bt_equity", "bt_validations", "bt_folds"):
+            orphans = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE run_id NOT IN"  # noqa: S608
+                " (SELECT run_id FROM bt_runs)"
+            ).fetchone()[0]
+            assert orphans == 0, table

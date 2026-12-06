@@ -258,3 +258,25 @@ def test_cpcv_fold_count_mismatch_is_flagged(client, stored):
     assert row["expected_folds"] == math.comb(5, 2)
     assert row["fold_check"].startswith("mismatch: 15 folds")
     assert row["run_id"] == run_id
+
+
+def test_bad_run_id_without_token_is_403_not_400(client):
+    """The token gate runs before any input check (#1512 review)."""
+    resp = client.get(ROUTES[1], params={"run_id": "x; drop"})
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("route", "reason"),
+    [
+        (ROUTES[1], "no backtest runs recorded yet"),
+        (ROUTES[2], "no walk-forward validations recorded yet"),
+    ],
+)
+def test_empty_store_charts_say_nothing_recorded(client, route, reason):
+    from openbb_backtest import run_store as rs
+
+    rs._connect_rw(rs.store_path()).close()  # pylint: disable=protected-access
+    raw = client.get(route, headers=AUTH, params={"raw": "true"}).json()
+    assert raw[0]["data_state"] == "unavailable"
+    assert any(reason in str(v) for v in raw[0].values())

@@ -3,7 +3,8 @@
 Five token-gated GET routes over the persisted run store
 (:mod:`openbb_backtest.run_store`, a SQLite file in the data volume). They
 read only: no route here starts, queues or re-runs a backtest. Runs are
-recorded by the backtest job (``python -m openbb_backtest.run_store``).
+recorded by the backtest ``run`` and ``validate`` routes and the backtest job
+(``python -m openbb_backtest.run_store_job``).
 
 * ``/pi/backtest/lab/runs`` (``bt_runs``): runs with strategy, period, price
   basis (#1385) and metrics.
@@ -97,11 +98,19 @@ def _store() -> tuple[Any, Path] | None:
     return (run_store, path) if path.is_file() else None
 
 
-def _open(request: Request, what: str) -> tuple[Any, Path] | str:
-    """Gate and locate the store; else mark the state and return the reason."""
+def _open(
+    request: Request, what: str, run_id: str | None = None
+) -> tuple[Any, Path] | str:
+    """Gate, check ``run_id`` and locate the store; else mark and return why.
+
+    The token gate runs before any input check, so an unauthorized caller
+    learns nothing about the parameters (403 before 400).
+    """
     if not authorized(request):
         mark(DataState.UNAVAILABLE, BLOCKED_REASON, source=SOURCE)
         return BLOCKED_REASON
+    if run_id is not None:
+        _run_id(run_id)
     found = _store()
     if found is None:
         mark(DataState.UNAVAILABLE, NO_STORE, source=SOURCE)
@@ -135,6 +144,12 @@ def _status_row(columns: tuple[str, ...], state: str) -> list[dict[str, Any]]:
     row: dict[str, Any] = dict.fromkeys(columns)
     row["state"] = state
     return [row]
+
+
+def _empty(reason: str) -> None:
+    """Mark an existing but empty store unavailable, never an empty success."""
+    mark(DataState.UNAVAILABLE, reason, source=SOURCE)
+    logger.info("backtest-lab: rows=0 (%s)", reason)
 
 
 def _live(count: int, what: str) -> None:
@@ -215,10 +230,10 @@ def equity_figure(rows: Rows, ctx: ChartContext) -> Figure:
 @plotly_chart(equity_figure, demo=NO_DEMO)
 def bt_equity(request: Request, run_id: str = "") -> list[dict[str, Any]]:
     """Return stored equity curves as growth of 1 (``bt_equity``)."""
-    wanted = _run_id(run_id)
-    found = _open(request, "equity")
+    found = _open(request, "equity", run_id)
     if isinstance(found, str):
         return []
+    wanted = _run_id(run_id)
     ids = [wanted] if wanted else None
     if ids is None:
         runs = _read(found, "read_runs", MAX_CURVES)
@@ -243,6 +258,9 @@ def bt_equity(request: Request, run_id: str = "") -> list[dict[str, Any]]:
             }
             for day, value in zip(curve["dates"], values)
         )
+    if not out:
+        _empty("no backtest runs recorded yet")
+        return []
     _live(len(out), "equity points")
     return out
 
@@ -285,10 +303,10 @@ def walkforward_figure(rows: Rows, ctx: ChartContext) -> Figure:
 @plotly_chart(walkforward_figure, demo=NO_DEMO)
 def bt_walkforward(request: Request, run_id: str = "") -> list[dict[str, Any]]:
     """Walk-forward IS vs OOS Sharpe per window (``bt_walkforward``)."""
-    wanted = _run_id(run_id)
-    found = _open(request, "walkforward")
+    found = _open(request, "walkforward", run_id)
     if isinstance(found, str):
         return []
+    wanted = _run_id(run_id)
     validations = _read(found, "read_validations", "wfo")
     if validations is None:
         return []
@@ -305,6 +323,9 @@ def bt_walkforward(request: Request, run_id: str = "") -> list[dict[str, Any]]:
         for v in chosen
         for f in v["folds"]
     ]
+    if not out:
+        _empty("no walk-forward validations recorded yet")
+        return []
     _live(len(out), "walkforward folds")
     return out
 
