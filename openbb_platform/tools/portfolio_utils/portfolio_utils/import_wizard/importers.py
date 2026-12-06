@@ -64,6 +64,7 @@ DOC_TYPES: dict[str, dict[str, str]] = {
         "stress_scenarios_csv": "Stress scenarios (CSV)",
         "goals_csv": "Goals and planned contributions (CSV)",
         "market_assumptions_csv": "Capital-market assumptions (CSV)",
+        "watchlist_csv": "Watchlist: symbols and tags (CSV)",
     },
 }
 INSTITUTION_LABELS = {

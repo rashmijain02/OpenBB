@@ -31,9 +31,11 @@ from openbb_techtrade.snapshot.store import (
 )
 from openbb_techtrade.snapshot.watchlist import (
     WATCHLIST_DATASET,
-    WATCHLIST_SYMBOLS_ENV,
+    WATCHLIST_SET_DATASET,
+    WatchlistSetAdapter,
     WatchlistSignalsAdapter,
     normalize_watchlist_symbols,
+    resolve_default_watchlist,
 )
 
 _TRADING_WEEKDAYS = (0, 1, 2, 3, 4)
@@ -109,24 +111,23 @@ class DailyScanParams(BaseModel):
     as_of: str | None = None
 
 
-def _default_watchlist_symbols() -> list[str]:
-    """Return the configured watchlist (comma-separated env), capped at 25."""
-    raw = os.environ.get(WATCHLIST_SYMBOLS_ENV) or ""
-    return normalize_watchlist_symbols(raw.split(","))
-
-
 class WatchlistSignalsParams(BaseModel):
-    """Bounded per-symbol signal refresh for the owner watchlist (#209)."""
+    """Bounded per-symbol signal refresh for the owner watchlist (#209, #1509).
+
+    ``symbols`` left unset scores the default watchlist: the AC-02 owner
+    config ``watchlist`` kind, else ``TECHTRADE_WATCHLIST_SYMBOLS``, capped at
+    25 names. Explicit symbols (at most 25) refresh only those names.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    symbols: list[str] = Field(default_factory=_default_watchlist_symbols)
+    symbols: list[str] | None = None
     preset: str = "trend_follow"
 
     @field_validator("symbols")
     @classmethod
-    def _validate_symbols(cls, value: list[str]) -> list[str]:
-        return normalize_watchlist_symbols(value)
+    def _validate_symbols(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_watchlist_symbols(value)
 
 
 def _execute_datasets(
@@ -201,13 +202,35 @@ def _run_daily_scan(context: JobContext, params: BaseModel) -> JobResult:
 def _run_watchlist_signals(context: JobContext, params: BaseModel) -> JobResult:
     del context
     selected = cast(WatchlistSignalsParams, params)
-    if not selected.symbols:
+    resolved = None if selected.symbols is not None else resolve_default_watchlist()
+    symbols = resolved.symbols if resolved is not None else selected.symbols or []
+    if not symbols:
         return JobResult(
             summary={"datasets": {}, "symbols": 0},
             warnings=["no watchlist symbols configured"],
         )
-    adapter = WatchlistSignalsAdapter(selected.symbols, preset=selected.preset)
-    return _execute_datasets([WATCHLIST_DATASET], {WATCHLIST_DATASET: adapter})
+    adapters: dict[str, Any] = {
+        WATCHLIST_DATASET: WatchlistSignalsAdapter(symbols, preset=selected.preset)
+    }
+    extra: list[str] = []
+    if resolved is not None:
+        adapters[WATCHLIST_SET_DATASET] = WatchlistSetAdapter(resolved)
+        if resolved.truncated:
+            extra.append(
+                f"{resolved.truncated} watchlist symbols beyond the 25-name cap "
+                "were not scored"
+            )
+        if resolved.invalid:
+            extra.append(f"{resolved.invalid} invalid watchlist entries skipped")
+    result = _execute_datasets(list(adapters), adapters)
+    return JobResult(
+        summary={
+            **result.summary,
+            "symbols": len(symbols),
+            "source": resolved.source if resolved is not None else "explicit",
+        },
+        warnings=_bounded_warnings([*extra, *result.warnings]),
+    )
 
 
 def _run_prune_snapshots(context: JobContext, params: BaseModel) -> JobResult:
@@ -220,7 +243,11 @@ def _run_prune_snapshots(context: JobContext, params: BaseModel) -> JobResult:
                 RetentionPolicy(keep_sessions=params.keep_sessions),
                 dataset=dataset,
             )
-            for dataset in (*TECHTRADE_DATASETS, WATCHLIST_DATASET)
+            for dataset in (
+                *TECHTRADE_DATASETS,
+                WATCHLIST_DATASET,
+                WATCHLIST_SET_DATASET,
+            )
         )
     finally:
         store.close()

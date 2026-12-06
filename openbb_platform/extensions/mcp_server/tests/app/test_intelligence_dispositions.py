@@ -74,8 +74,8 @@ def test_all_84_operations_have_effect_and_access_dispositions():
         "restricted": 7,
     }
     assert Counter(decision.access_class for decision in decisions) == {
-        "provider_read": 36,
-        "private_portfolio_read": 31,
+        "provider_read": 35,
+        "private_portfolio_read": 32,
         "public_metadata": 4,
         "financial_mutation": 3,
         "job_control": 10,
