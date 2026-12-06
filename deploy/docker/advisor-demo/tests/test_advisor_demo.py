@@ -88,7 +88,9 @@ def test_manifest_is_rich_and_well_formed(manifest):
     assert len(manifest) >= 14
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
-    assert {"metric", "table", "chart", "markdown"} <= types
+    # The last placed chart mock went real with batch 6 (#1512/#1513); chart
+    # shapes stay covered over the full registry below.
+    assert {"metric", "table", "markdown"} <= types
     for wid, spec in manifest.items():
         if wid in registry.LIVE:  # real stack status (#1515)
             assert spec["endpoint"].startswith("ops/settings/"), wid
