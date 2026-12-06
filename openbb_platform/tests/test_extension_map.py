@@ -5,8 +5,20 @@ import os
 from pathlib import Path
 
 import pytest
-from poetry.core.constraints.version import Version, VersionConstraint, parse_constraint
-from poetry.core.pyproject.toml import PyProjectTOML
+
+# Quarantined (#1522) where poetry-core is absent: the portfolio venv does not
+# install it, and these checks parse Poetry constraints with it.
+pytest.importorskip(
+    "poetry.core", reason="Quarantined (#1522): needs poetry-core installed"
+)
+
+# pylint: disable=wrong-import-position
+from poetry.core.constraints.version import (  # noqa: E402
+    Version,
+    VersionConstraint,
+    parse_constraint,
+)
+from poetry.core.pyproject.toml import PyProjectTOML  # noqa: E402
 
 
 def create_ext_map(extensions: dict) -> dict[str, Version]:

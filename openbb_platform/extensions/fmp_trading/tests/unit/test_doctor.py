@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import pytest
+from importlib_metadata import entry_points
 from openbb_fmp_trading.core.doctor import run_doctor
 from openbb_fmp_trading.models import HealthReport
 
@@ -55,6 +57,13 @@ def test_doctor_bandwidth_halted_promoted_to_error(tmp_path: Path):
     assert any("halted" in e.lower() for e in report.errors)
 
 
+@pytest.mark.skipif(
+    not any(
+        ep.name == "fmp_trading" for ep in entry_points(group="openbb_core_extension")
+    ),
+    reason="Quarantined (#1522): obb.fmp_trading needs openbb-fmp-trading "
+    "installed as an OpenBB extension; this venv does not install it.",
+)
 def test_doctor_router_command_returns_obbject_results():
     """The router command is invocable and returns an OBBject with populated results."""
     from openbb import obb
@@ -81,8 +90,11 @@ def test_cli_doctor_exit_code_matches_errors(tmp_path: Path, capsys, monkeypatch
     # Ensure the fake home resolves to our fixture location:
     fake_state_dir = tmp_path.parent / ".openbb_platform" / "fmp_trading"
     fake_state_dir.mkdir(parents=True, exist_ok=True)
+    # The meter ignores state from any month but the current one, so a fixed
+    # month (it was "2026-07") stops forcing the halt once that month passes.
+    month = date.today().strftime("%Y-%m")
     (fake_state_dir / "bandwidth.json").write_text(
-        '{"month": "2026-07", "used_bytes": 999999999999}', encoding="utf-8"
+        f'{{"month": "{month}", "used_bytes": 999999999999}}', encoding="utf-8"
     )
 
     import argparse
@@ -137,4 +149,3 @@ def test_check_mysql_cache_uses_surviving_symbol():
                 f"_check_mysql_cache imports {module}.{name} which does not "
                 f"exist. Silent-swallow bug pattern from #861 will re-trigger."
             )
-

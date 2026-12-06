@@ -35,8 +35,13 @@ def _rows(n: int = 220, seed: int = 20240112) -> list[dict]:
     open_ = close + rng.normal(0, 0.4, n)
     vol = rng.integers(1_000, 8_000, n).astype(float)
     return [
-        {"open": float(open_[i]), "high": float(high[i]), "low": float(low[i]),
-         "close": float(close[i]), "volume": float(vol[i])}
+        {
+            "open": float(open_[i]),
+            "high": float(high[i]),
+            "low": float(low[i]),
+            "close": float(close[i]),
+            "volume": float(vol[i]),
+        }
         for i in range(n)
     ]
 
@@ -50,7 +55,12 @@ def _snapshot():
 
 def test_selector_bulk_matches_golden():
     """Lock the two-symbol bulk panels against the committed golden fixture."""
-    assert_matches_golden("selector_panel_synthetic", _snapshot(), fixture_dir=_FIXTURE_DIR)
+    assert_matches_golden(
+        "selector_panel_synthetic",
+        _snapshot(),
+        fixture_dir=_FIXTURE_DIR,
+        rtol={"trend.adx": 1e-6},
+    )
 
 
 def test_selector_bulk_is_deterministic():

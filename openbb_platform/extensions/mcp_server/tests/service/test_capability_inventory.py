@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
+from importlib_metadata import entry_points
 from openbb_mcp_server.models.capability import CapabilityInventory
 from openbb_mcp_server.models.settings import MCPSettings
 from openbb_mcp_server.service.capability_import_guard import (
@@ -749,7 +750,8 @@ def test_default_inventory_accounts_for_every_fmp_cached_registration(
     reviewed = set(descriptor["non_persistent_fallbacks"])
     persistence = {row["model"]: row["persistence"] for row in fmp_rows}
     assert {m for m, p in persistence.items() if p == "fallback_none"} == reviewed
-    assert Counter(persistence.values()) == {"dedicated": 135, "fallback_none": 58}
+    # #1305 made Crypto/Currency/IndexHistorical persistent (58 -> 55 fallbacks).
+    assert Counter(persistence.values()) == {"dedicated": 138, "fallback_none": 55}
     assert persistence["ExchangeMarketHours"] == "dedicated"
     assert baseline["fmp_models"] == 181
     assert baseline["fmp_routed_models"] == 70
@@ -769,13 +771,18 @@ def test_default_inventory_accounts_for_every_fmp_cached_registration(
         or component.startswith("profile-category:")
         for component in document["unavailable_components"]
     )
-    assert {
-        "profile-category:financialtoolkit:no_matching_routes",
-    } <= set(document["unavailable_components"])
-    assert set(document["denominators"]["missing_core_entry_points"]) >= {
-        "financialtoolkit",
-        "fmp_trading",
-    }
+    # Which optional extensions are absent depends on the venv: the portfolio
+    # venv installs financialtoolkit but not fmp_trading. Assert the audit
+    # reports exactly the ones this environment lacks.
+    installed = {ep.name for ep in entry_points(group="openbb_core_extension")}
+    absent = {"financialtoolkit", "fmp_trading"} - installed
+    missing = set(document["denominators"]["missing_core_entry_points"])
+    assert missing >= absent
+    assert not missing & ({"financialtoolkit", "fmp_trading"} - absent)
+    if "financialtoolkit" in absent:
+        assert {
+            "profile-category:financialtoolkit:no_matching_routes",
+        } <= set(document["unavailable_components"])
     assert document["denominators"]["route_records"] == sum(
         record["operation"] is not None
         for record in document["capabilities"]["records"]

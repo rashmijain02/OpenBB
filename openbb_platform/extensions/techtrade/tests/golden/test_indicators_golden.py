@@ -23,6 +23,8 @@ pytestmark = pytest.mark.golden
 
 _FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _AS_OF = date(2024, 1, 12)
+# ADX differs in the last digits across pandas-ta-classic releases.
+_ADX_RTOL = {"trend.adx": 1e-6}
 
 
 def _rows(n: int = 220) -> list[dict]:
@@ -34,12 +36,23 @@ def _rows(n: int = 220) -> list[dict]:
     open_ = close + rng.normal(0, 0.4, n)
     vol = rng.integers(1_000, 8_000, n).astype(float)
     rows = [
-        {"open": float(open_[i]), "high": float(high[i]), "low": float(low[i]),
-         "close": float(close[i]), "volume": float(vol[i])}
+        {
+            "open": float(open_[i]),
+            "high": float(high[i]),
+            "low": float(low[i]),
+            "close": float(close[i]),
+            "volume": float(vol[i]),
+        }
         for i in range(n)
     ]
     mid = rows[-2]["close"]
-    rows[-1] = {"open": mid, "high": mid + 2.0, "low": mid - 2.0, "close": mid, "volume": rows[-1]["volume"]}
+    rows[-1] = {
+        "open": mid,
+        "high": mid + 2.0,
+        "low": mid - 2.0,
+        "close": mid,
+        "volume": rows[-1]["volume"],
+    }
     return rows
 
 
@@ -50,7 +63,12 @@ def _snapshot():
 
 def test_indicator_panel_matches_golden():
     """Lock the synthetic panel against the committed golden fixture."""
-    assert_matches_golden("indicator_panel_synthetic", _snapshot(), fixture_dir=_FIXTURE_DIR)
+    assert_matches_golden(
+        "indicator_panel_synthetic",
+        _snapshot(),
+        fixture_dir=_FIXTURE_DIR,
+        rtol=_ADX_RTOL,
+    )
 
 
 def test_indicator_panel_is_deterministic():

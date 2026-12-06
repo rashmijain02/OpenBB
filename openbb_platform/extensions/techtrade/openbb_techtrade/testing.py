@@ -90,6 +90,7 @@ def assert_matches_golden(
     *,
     fixture_dir: Path | str,
     tol: float = DEFAULT_TOL,
+    rtol: dict[str, float] | None = None,
 ) -> None:
     """Assert ``payload`` matches the committed ``<name>.json`` golden fixture.
 
@@ -110,6 +111,11 @@ def assert_matches_golden(
         Directory holding the golden fixture for this test.
     tol : float, optional
         Absolute float tolerance, defaulting to :data:`DEFAULT_TOL`.
+    rtol : dict[str, float] | None, optional
+        Per-column relative tolerances keyed by a dotted-path suffix (for example
+        ``{"trend.adx": 1e-6}``). A float whose path ends with the key also
+        passes when within that relative tolerance; all other floats keep the
+        exact absolute ``tol``.
 
     Raises
     ------
@@ -130,10 +136,16 @@ def assert_matches_golden(
         return
 
     golden = json.loads(path.read_text(encoding="utf-8"))
-    _assert_equal(golden, normalised, tol, name)
+    _assert_equal(golden, normalised, tol, name, rtol)
 
 
-def _assert_equal(golden: object, actual: object, tol: float, path_str: str) -> None:
+def _assert_equal(
+    golden: object,
+    actual: object,
+    tol: float,
+    path_str: str,
+    rtol: dict[str, float] | None = None,
+) -> None:
     """Recursively assert ``actual`` equals ``golden``, reporting the JSON path.
 
     Dicts must share the same key set; lists the same length; floats (on either
@@ -151,6 +163,8 @@ def _assert_equal(golden: object, actual: object, tol: float, path_str: str) -> 
         Absolute float tolerance.
     path_str : str
         Human-readable path to this node (for the assertion message).
+    rtol : dict[str, float] | None, optional
+        Per-column relative tolerances keyed by dotted-path suffix.
     """
     if isinstance(golden, dict) or isinstance(actual, dict):
         if not (isinstance(golden, dict) and isinstance(actual, dict)):
@@ -160,7 +174,7 @@ def _assert_equal(golden: object, actual: object, tol: float, path_str: str) -> 
                 f"{path_str}: keys differ -- golden {sorted(golden)} vs actual {sorted(actual)}"
             )
         for key in golden:
-            _assert_equal(golden[key], actual[key], tol, f"{path_str}.{key}")
+            _assert_equal(golden[key], actual[key], tol, f"{path_str}.{key}", rtol)
         return
 
     if isinstance(golden, list) or isinstance(actual, list):
@@ -171,14 +185,20 @@ def _assert_equal(golden: object, actual: object, tol: float, path_str: str) -> 
                 f"{path_str}: length differs -- golden {len(golden)} vs actual {len(actual)}"
             )
         for index, (g_item, a_item) in enumerate(zip(golden, actual)):
-            _assert_equal(g_item, a_item, tol, f"{path_str}[{index}]")
+            _assert_equal(g_item, a_item, tol, f"{path_str}[{index}]", rtol)
         return
 
     if isinstance(golden, float) or isinstance(actual, float):
         if not isinstance(golden, (int, float)) or not isinstance(actual, (int, float)):
             raise AssertionError(f"{path_str}: type mismatch {golden!r} != {actual!r}")
-        if abs(float(actual) - float(golden)) > tol:
-            raise AssertionError(f"{path_str}: {actual!r} != {golden!r} (abs tol {tol})")
+        diff = abs(float(actual) - float(golden))
+        rel = next(
+            (v for k, v in (rtol or {}).items() if path_str.endswith(f".{k}")), 0.0
+        )
+        if diff > tol and diff > rel * abs(float(golden)):
+            raise AssertionError(
+                f"{path_str}: {actual!r} != {golden!r} (abs tol {tol})"
+            )
         return
 
     if golden != actual:

@@ -6,7 +6,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
+from fastmcp.exceptions import ToolError
+from openbb_core.api.router.commands import (
+    build_api_wrapper,
+    command_runner_instance,
+)
 from openbb_fmp_cached.fmp_cached_router import router
 from openbb_mcp_server.app.app import create_mcp_server
 from openbb_mcp_server.models.settings import MCPSettings
@@ -38,6 +43,7 @@ _VALUES = {
     "from": "2025-01-01",
     "to": "2025-01-31",
     "sicCode": "3571",
+    "company": "Apple",
 }
 
 
@@ -117,8 +123,17 @@ async def test_unreviewed_fmp_cached_tool_remains_denied():
 @pytest.mark.asyncio
 async def test_every_provider_owned_tool_is_callable_through_mcp():
     """Every provider-owned operation completes MCP conversion and invocation."""
+    # Wrap copies of the routes the way the REST API does (``add_command_map``):
+    # the wrapper supplies ``cc`` and runs the command through the CommandRunner.
+    # The raw router's endpoints need ``cc`` and cannot be served on their own.
+    wrapped = APIRouter()
+    wrapped.include_router(router.api_router, prefix="/fmp_cached")
+    for api_route in wrapped.routes:
+        api_route.endpoint = build_api_wrapper(  # type: ignore[attr-defined]
+            command_runner=command_runner_instance, route=api_route
+        )
     app = FastAPI()
-    app.include_router(router.api_router, prefix="/api/v1/fmp_cached")
+    app.include_router(wrapped, prefix="/api/v1")
     settings = MCPSettings(
         api_prefix="/api/v1",
         capability_profile="portfolio-read",
@@ -140,24 +155,41 @@ async def test_every_provider_owned_tool_is_callable_through_mcp():
             results=[],
             provider="fmp_cached",
         )
-        arguments = {
-            "provider": "fmp" if "fmp" in row["providers"] else "fmp_cached",
-            "user_settings": {},
-            **{name: _VALUES[name] for name in row["arguments"]},
-        }
-        with (
-            patch.object(module, "Query", return_value=object()),
-            patch.object(
-                module.OBBject,
-                "from_query",
-                new=AsyncMock(return_value=response),
-            ),
-        ):
-            result = await mcp.call_tool(
-                f"fmp_cached_{row['command']}",
-                arguments,
-            )
-        assert result
+        # The manifest lists the union of the route's arguments. Since #1306
+        # some are provider-specific (search_cik ``limit`` is fmp_cached-only,
+        # symbol_change ``from``/``to`` fmp-only), so every provider is called:
+        # each must either answer or reject only the other provider's arguments,
+        # and at least one must accept the full manifest argument set.
+        answered = []
+        for provider in row["providers"]:
+            arguments = {
+                "provider": provider,
+                "user_settings": {},
+                **{name: _VALUES[name] for name in row["arguments"]},
+            }
+            with (
+                patch.object(module, "Query", return_value=object()),
+                patch.object(
+                    module.OBBject,
+                    "from_query",
+                    new=AsyncMock(return_value=response),
+                ),
+            ):
+                try:
+                    result = await mcp.call_tool(
+                        f"fmp_cached_{row['command']}",
+                        arguments,
+                    )
+                except ToolError as error:
+                    assert "Unknown query arguments" in str(error), (
+                        row["command"],
+                        provider,
+                        str(error),
+                    )
+                    continue
+            assert result
+            answered.append(provider)
+        assert answered, (row["command"], row["providers"])
 
 
 def _schema_value(name: str, schema: dict):

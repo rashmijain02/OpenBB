@@ -1,10 +1,13 @@
 """Test the routers."""
 
+from .utils.helpers import requires_full_install
 from .utils.router_testers import (
     check_router_command_examples,
     check_router_function_models,
     check_router_model_functions_signature,
 )
+
+pytestmark = requires_full_install
 
 
 def test_router_function_models() -> None:
