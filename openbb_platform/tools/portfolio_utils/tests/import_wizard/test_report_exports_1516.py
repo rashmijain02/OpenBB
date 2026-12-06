@@ -375,3 +375,45 @@ def test_preview_and_approvals_widgets_are_served_real() -> None:
         assert served[wid]["source"] == "import-wizard"
     assert served["adv_rep_preview"]["type"] == "markdown"
     assert served["adv_rep_approvals"]["endpoint"] == QUEUE.lstrip("/")
+
+
+# -- symlink refusal and CSV formula guard --------------------------------------------
+def _symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlinks here (privileges?): {exc}")
+
+
+SHA = "a" * 64
+
+
+def test_export_path_refuses_symlinked_file(wiz: Wizard, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.csv"
+    outside.write_text("private")
+    folder = report_exports.exports_dir(wiz.store)
+    _symlink_or_skip(folder / f"{SHA}.csv", outside)
+    with pytest.raises(report_exports.ExportError):
+        report_exports.export_path(wiz.store, SHA, "csv")
+
+
+def test_export_path_refuses_symlinked_exports_dir(wiz: Wizard, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / f"{SHA}.csv").write_text("private")
+    link = Path(wiz.store.root) / "exports"
+    if link.exists():
+        link.rmdir()
+    _symlink_or_skip(link, elsewhere, directory=True)
+    with pytest.raises(report_exports.ExportError):
+        report_exports.export_path(wiz.store, SHA, "csv")
+
+
+def test_csv_text_does_not_prefix_numbers_but_guards_strings() -> None:
+    from decimal import Decimal
+
+    for num in (-5, -5.5, Decimal("-5.25"), 7):
+        assert report_exports._csv_text(num) == str(num)
+    for text in ("=1+1", "+1", "-5", "@x", "\tx", "\rx"):
+        assert report_exports._csv_text(text) == "'" + text
+    assert report_exports._csv_text(None) == ""

@@ -31,6 +31,7 @@ import secrets
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -273,6 +274,8 @@ def preview_markdown(run: dict[str, Any], secs: list[dict[str, Any]]) -> str:
 def exports_dir(store: EvidenceStore) -> Path:
     """``<evidence store>/exports`` (mode 700), created when missing."""
     path = Path(store.root) / EXPORTS_SUBDIR
+    if path.is_symlink():
+        raise ExportError(410, "export file is not available")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
 
@@ -283,15 +286,17 @@ def export_path(store: EvidenceStore, sha: str, fmt: str) -> Path:
         raise ExportError(410, "export file is not available")
     folder = exports_dir(store).resolve()
     path = folder / f"{sha}.{fmt}"
-    if path.resolve().parent != folder:
+    if path.is_symlink() or path.resolve().parent != folder:
         raise ExportError(410, "export file is not available")
     return path
 
 
 def _csv_text(value: Any) -> str:
     text = "" if value is None else str(value)
-    # Spreadsheet formula injection: a leading = + - @ is made literal.
-    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return text  # numbers (incl. negatives) are data, not formulas
+    # Spreadsheet formula injection: a leading = + - @ TAB CR is made literal.
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 def render(fmt: str, meta: dict[str, str], secs: list[dict[str, Any]]) -> bytes:
