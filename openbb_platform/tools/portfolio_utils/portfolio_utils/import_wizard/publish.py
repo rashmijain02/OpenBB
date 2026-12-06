@@ -43,6 +43,7 @@ from .migrate_fidelity_history import (
     DDL as HISTORY_DDL,
     ddl_columns,
 )
+from .migrate_report_exports import EXPORT_SANDBOX_DDL
 from .migrate_report_runs import REPORT_SANDBOX_DDL
 
 PROVENANCE_COLUMNS = (
@@ -145,6 +146,8 @@ SANDBOX_DDL: tuple[str, ...] = (
     + (REGISTER_DDL_SQLITE,)
     # Advisor report runs and their input manifests (#1516).
     + REPORT_SANDBOX_DDL
+    # Their one-time export approvals and download log (#1516, part b).
+    + EXPORT_SANDBOX_DDL
 )
 
 

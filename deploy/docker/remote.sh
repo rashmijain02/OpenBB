@@ -8,6 +8,7 @@
 #   remote.sh health [seconds]               # wait for settled health, print table
 #   remote.sh seed                           # register the backends in the Workspace
 #   remote.sh ci-up                          # start the ci-runner profile
+#   remote.sh prune-exports                  # delete report exports > 30 days
 #
 # Touches only ~/openbb-env, /mnt/data1/openbb-{backups,releases,ci},
 # /mnt/data2/openbb-evidence (import wizard, #1488),
@@ -124,6 +125,14 @@ install_cron() {
   if ! grep -q '# openbb-backup$' <<<"$existing"; then
     printf '%s\n%s\n' "$existing" "$line" | sed '/^$/d' | crontab -
     log "installed nightly backup cron entry"
+  fi
+  # Report exports are deleted 30 days after approval (#1516); daily, after
+  # the nightly backup.
+  local prune="47 3 * * * $ENV_DIR/current/deploy/docker/remote.sh prune-exports >> $ENV_DIR/logs/prune-exports.log 2>&1 # openbb-prune-exports"
+  existing=$(crontab -l 2>/dev/null || true)
+  if ! grep -q '# openbb-prune-exports$' <<<"$existing"; then
+    printf '%s\n%s\n' "$existing" "$prune" | sed '/^$/d' | crontab -
+    log "installed daily report-export prune cron entry"
   fi
 }
 
@@ -304,6 +313,12 @@ cmd_health() {
   python3 "$ENV_DIR/current/deploy/docker/stack_status.py" --wait "${1:-300}"
 }
 
+cmd_prune_exports() {
+  # Report exports (#1516) live in the evidence store, which only the
+  # import-wizard container mounts; prune there (files and export rows).
+  docker exec openbb-import-wizard python -m portfolio_utils.import_wizard.prune_exports
+}
+
 cmd_ci_up() {
   ensure_dirs
   "$ENV_DIR/current/deploy/docker/compose.sh" --profile ci up -d --build ci-runner
@@ -316,5 +331,6 @@ case "${1:-}" in
   health) cmd_health "${2:-300}" ;;
   seed) seed_workspace ;;
   ci-up) cmd_ci_up ;;
-  *) sed -n '2,13p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null; exit 2 ;;
+  prune-exports) cmd_prune_exports ;;
+  *) sed -n '2,14p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null; exit 2 ;;
 esac

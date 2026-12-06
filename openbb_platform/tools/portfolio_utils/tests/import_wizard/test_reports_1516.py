@@ -94,8 +94,6 @@ def test_widgets_are_served_real(client: TestClient) -> None:
         assert wid in served
         assert not served[wid]["name"].startswith("MOCK")
         assert served[wid]["source"] == "import-wizard"
-    # Part (b) stays mock in the advisor demo; this backend does not serve it.
-    assert "adv_rep_preview" not in served and "adv_rep_approvals" not in served
 
 
 def test_live_manifest_lists_each_input_with_hash_and_date(
