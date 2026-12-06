@@ -362,7 +362,7 @@ def _resolve(
 
 
 def held_symbols(
-    request: Request, owner: str = "", account: str = ""
+    owner: str = "", account: str = ""
 ) -> tuple[frozenset[str] | None, str]:
     """Return the symbols held in the header's owner/account scope (AC-18 #1509).
 

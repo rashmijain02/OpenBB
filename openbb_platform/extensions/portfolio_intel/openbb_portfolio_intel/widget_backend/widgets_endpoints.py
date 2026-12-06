@@ -3040,13 +3040,18 @@ def _watchlist_blocked_rows() -> list[dict]:
     return [{"symbol": None, "state": "unavailable", "note": _WATCHLIST_BLOCKED}]
 
 
+def _watchlist_manifest() -> SnapshotRow | None:
+    """Return the LIVE default-watchlist manifest, or ``None``."""
+    return _get_snapshot_store().get_live(WATCHLIST_SET_DATASET, WATCHLIST_SET_KEY)
+
+
 def _default_watchlist() -> tuple[list[str], dict[str, list[str]], str]:
     """Return the job's last resolved watchlist (manifest), else the env list.
 
     Returns ``(symbols, tags_by_symbol, source)``. Never reads the owner
     config itself: the job publishes what it scored as a manifest snapshot.
     """
-    manifest = _get_snapshot_store().get_live(WATCHLIST_SET_DATASET, WATCHLIST_SET_KEY)
+    manifest = _watchlist_manifest()
     if manifest is not None:
         definition = DEFAULT_DATASET_REGISTRY.require(WATCHLIST_SET_DATASET)
         payload = definition.read(manifest.payload, manifest.payload_schema_version)
@@ -3056,7 +3061,7 @@ def _default_watchlist() -> tuple[list[str], dict[str, list[str]], str]:
             {str(r["symbol"]): list(r.get("tags") or []) for r in rows},
             str(payload.get("source") or "owner_config"),
         )
-    raw = [p for p in (os.environ.get(WATCHLIST_SYMBOLS_ENV) or "").split(",")]
+    raw = (os.environ.get(WATCHLIST_SYMBOLS_ENV) or "").split(",")
     symbols: list[str] = []
     for part in raw:
         try:
@@ -3160,7 +3165,7 @@ def tt_watchlist_signals(
         requested, source = _watchlist_symbols_or_400(symbols), "request"
     else:
         requested, tags, source = _default_watchlist()
-    held, _held_reason = scope_params.held_symbols(request, owner, account)
+    held, _held_reason = scope_params.held_symbols(owner, account)
     now = datetime.now(timezone.utc)
     rows: list[dict] = []
     found: list[SnapshotRow] = []
