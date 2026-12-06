@@ -427,9 +427,7 @@
         "/pi/backtest",
         "/tt/audit",
         "/tt/position",
-        "/tt/execute/paper-status",
-        "/tt/sizer",
-        "/tt/batches"
+        "/tt/execute/paper-status"
       ],
       "disposition": "direct",
       "access_class": "private_portfolio_read",
@@ -624,6 +622,17 @@
         "portfolio-ops"
       ],
       "reason": "Read-only persisted EOD watchlist signal snapshots (public market-derived data, no account data); never computes; same admission as the /tt/scan reads."
+    },
+    {
+      "id": "advisor-paper-sizer-reads",
+      "priority": 80,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "path_prefixes": ["/tt/sizer", "/tt/batches"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "Paper position sizer and paper batch list (#1510 AC-19): read-only GETs over the paper book and the story run store; they place, approve or apply nothing; same admission as the other private intelligence reads."
     },
     {
       "id": "workspace-intelligence",
@@ -919,6 +928,16 @@
         "review_triggers": ["watchlist route added", "watchlist read starts computing", "watchlist payload gains account data", "admitted profile changed"],
         "implementation_state": "implemented_product"
       },
+      "advisor-paper-sizer": {
+        "owner_issues": ["#1510 AC-19 Advisor paper position sizer and paper batches"],
+        "rationale": "The /tt/sizer and /tt/batches reads size a paper position from the paper book and list paper order batches from the story run store opened read-only. They never place, approve or apply orders, so they are private portfolio reads admitted like the other paper reads.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/paper_sizer.py",
+          "openbb_platform/extensions/portfolio_intel/tests/unit/test_paper_sizer_1510.py"
+        ],
+        "review_triggers": ["sizer or batch route added", "sizer or batch route gains a write or order path", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "fmp-trading-validate-bridge": {
         "owner_issues": ["#134 fmp_trading validate backtest bridge"],
         "rationale": "The fmp_trading validate route returns a read-only backtest validation report computed from cached fmp_cached bars; it places no orders and writes nothing, so it is a provider read admitted to portfolio-read and portfolio-ops like the other read-only analytics routes.",
@@ -970,6 +989,7 @@
       "fmp-trading-reads": "fmp-trading-alerts-snapshot",
       "fmp-trading-validate-read": "fmp-trading-validate-bridge",
       "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
+      "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",

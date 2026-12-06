@@ -68,7 +68,7 @@ def _compose(
     )
 
 
-def test_read_adapter_clones_62_reviewed_routes_and_preserves_contracts():
+def test_read_adapter_clones_64_reviewed_routes_and_preserves_contracts():
     """Approved routes retain original handlers, dependencies, and schemas."""
     source = FastAPI()
     original_source_routes = tuple(source.router.routes)
@@ -81,7 +81,7 @@ def test_read_adapter_clones_62_reviewed_routes_and_preserves_contracts():
     }
 
     assert tuple(source.router.routes) == original_source_routes
-    assert len(copies) == 62
+    assert len(copies) == 64
     assert set(copies) >= REPRESENTATIVE_PATHS
     assert DENIED_EXECUTION_PATHS.isdisjoint(copies)
     assert DENIED_SUCCESS_STUB_PATHS.isdisjoint(copies)
