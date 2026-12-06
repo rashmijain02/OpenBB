@@ -1731,6 +1731,11 @@ TOP_LEVEL_SUITES = {
 NO_SUITE_ALLOWED_PREFIXES = ("docs/", "notebooks/", "cookiecutter/", "assets/")
 _PYTEST_PLUGIN = Path(__file__).with_name("local_ci_pytest_plugin.py")
 # Cross-package suites: they import many packages, so any platform change runs them.
+# In-tree package roots the portfolio venv does not install (see run_unit_suite).
+UNINSTALLED_TREE_PACKAGES = (
+    "openbb_platform/tools/portfolio_utils",
+    "openbb_platform/tools/portfolio_snapshot_importer",
+)
 SHARED_SUITES = (
     "openbb_platform/tests",
     "openbb_platform/extensions/tests",
@@ -2590,6 +2595,17 @@ def run_unit_suite(  # pylint: disable=too-many-arguments,too-many-locals
     pythonpath = [*paths]
     if root.startswith("openbb_platform/"):
         pythonpath.append(str(tree / root))
+        if (tree / root / "src").is_dir():
+            # src-layout packages (e.g. browser_test_harness) are not installed.
+            pythonpath.append(str(tree / root / "src"))
+        # In-tree packages the portfolio venv does not install but other
+        # suites import (mcp_server's cache-jobs adapter needs portfolio_utils,
+        # techtrade's snapshot-store tests need portfolio_snapshot_importer).
+        pythonpath += [
+            str(tree / rel)
+            for rel in UNINSTALLED_TREE_PACKAGES
+            if rel != root and (tree / rel).is_dir()
+        ]
     elif root == "cli/tests":
         pythonpath.append(str(tree / "cli"))
     private = private_openbb(tree, home)

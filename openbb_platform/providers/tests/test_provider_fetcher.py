@@ -1,5 +1,6 @@
 """Test if providers and fetchers are covered by tests."""
 
+import glob
 import os
 import unittest
 from importlib import import_module
@@ -12,14 +13,23 @@ from providers.tests.utils.unit_tests_generator import (
     get_provider_fetchers,
 )
 
+_PROVIDERS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 def get_provider_test_files(provider: Provider):
     """Given a provider, return the path to the test file."""
     fetchers_dict = provider.fetcher_dict
     fetcher_module_name = fetchers_dict[list(fetchers_dict.keys())[0]].__module__
-    parent_module = import_module(fetcher_module_name.split(".")[0])
-    parent_module_path = os.path.dirname(parent_module.__file__)  # type: ignore
-    root_provider_path = os.path.dirname(parent_module_path)
+    package = fetcher_module_name.split(".")[0]
+    # Prefer this source tree's copy: a provider installed from PyPI (not
+    # editable) lives in site-packages, which ships no tests directory.
+    in_tree = glob.glob(os.path.join(_PROVIDERS_DIR, "*", package, "__init__.py"))
+    if in_tree:
+        root_provider_path = os.path.dirname(os.path.dirname(in_tree[0]))
+    else:
+        parent_module = import_module(package)
+        parent_module_path = os.path.dirname(parent_module.__file__)  # type: ignore
+        root_provider_path = os.path.dirname(parent_module_path)
     provider_name = provider.name.lower()
 
     return os.path.join(
@@ -89,7 +99,9 @@ class ProviderFetcherTest(unittest.TestCase):
         )
         # Also emit the size to test output so it's visible in CI even
         # when green — makes technical-debt trend legible run-over-run.
-        print(f"\n[coverage-gap] {actual}/{self._COVERAGE_GAP_BASELINE} fetchers exempted (see #756)")
+        print(
+            f"\n[coverage-gap] {actual}/{self._COVERAGE_GAP_BASELINE} fetchers exempted (see #756)"
+        )
 
     def test_provider_fetchers_w_tests(self):
         """Ensure all the fetchers in each provider have tests.

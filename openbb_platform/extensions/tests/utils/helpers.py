@@ -3,6 +3,7 @@
 import doctest
 import glob
 import importlib
+import importlib.util
 import inspect
 import logging
 import os
@@ -14,12 +15,44 @@ from inspect import getmembers, isfunction
 from sys import version_info
 from typing import Any
 
+import pytest
 from importlib_metadata import EntryPoints
 from openbb_core.app.provider_interface import ProviderInterface
 
 pi = ProviderInterface()
 
 logging.basicConfig(level=logging.INFO)
+
+
+def uninstalled_source_packages() -> list[str]:
+    """Return the ``openbb_*`` packages in this source tree that cannot be imported.
+
+    The router and integration-test consistency checks walk every extension and
+    provider directory in the tree. They are only meaningful when every one of
+    those packages is installed, as in the upstream CI install. A partial
+    install (e.g. the portfolio venv) fails them for environmental reasons.
+    """
+    platform_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+    missing: list[str] = []
+    for kind in ("extensions", "providers"):
+        for project in sorted(glob.glob(os.path.join(platform_dir, kind, "*", ""))):
+            if not os.path.isfile(os.path.join(project, "pyproject.toml")):
+                continue
+            for init in sorted(
+                glob.glob(os.path.join(project, "openbb_*", "__init__.py"))
+            ):
+                package = os.path.basename(os.path.dirname(init))
+                if importlib.util.find_spec(package) is None:
+                    missing.append(package)
+    return missing
+
+
+UNINSTALLED_SOURCE_PACKAGES = uninstalled_source_packages()
+requires_full_install = pytest.mark.skipif(
+    bool(UNINSTALLED_SOURCE_PACKAGES),
+    reason="Quarantined (#1522): needs every source-tree extension and provider "
+    "installed; not importable here: " + ", ".join(UNINSTALLED_SOURCE_PACKAGES),
+)
 
 
 def get_packages_info() -> dict[str, str]:
@@ -75,7 +108,7 @@ def filter_eps(eps: EntryPoints | dict, group: str) -> tuple[EntryPoint, ...]:
 
 
 def list_openbb_extensions() -> tuple[set[str], set[str], set[str]]:
-    """list installed openbb extensions and providers.
+    """List installed openbb extensions and providers.
 
     Returns
     -------

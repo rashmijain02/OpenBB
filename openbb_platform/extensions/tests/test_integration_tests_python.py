@@ -4,6 +4,7 @@ from typing import Literal
 
 import pytest
 
+from .utils.helpers import requires_full_install
 from .utils.integration_tests_testers import (
     check_missing_integration_test_params,
     check_missing_integration_test_providers,
@@ -13,6 +14,8 @@ from .utils.integration_tests_testers import (
     get_integration_tests,
     get_module_functions,
 )
+
+pytestmark = requires_full_install
 
 
 def run_test(test_type: Literal["api", "python"], check_function) -> None:

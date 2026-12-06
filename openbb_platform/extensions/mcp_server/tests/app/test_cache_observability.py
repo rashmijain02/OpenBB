@@ -137,12 +137,15 @@ def test_database_failures_are_explicit_and_redacted(error, availability):
 
 
 def test_coverage_accounts_for_persistent_and_non_persistent_fetchers():
-    """Coverage keeps the full 193 denominator and the persistence split."""
+    """Coverage keeps the full 193 denominator and the persistence split.
+
+    #1305 made Crypto/Currency/IndexHistorical persistent (58 -> 55 fallbacks).
+    """
     result = build_cache_coverage()
     assert result.registered_models == 193
     assert result.routed_models == 193
-    assert result.persistent_models == 135
-    assert result.non_persistent_models == 58
+    assert result.persistent_models == 138
+    assert result.non_persistent_models == 55
     assert result.availability == "available"
     assert result.implementation_type == "provider_registration_metadata"
 
@@ -183,6 +186,16 @@ class BlockOptional(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError(fullname)
         return None
 sys.meta_path.insert(0, BlockOptional())
+# An uninstalled provider also has no entry points; hide them so the loader
+# sees the same environment a real absent install would give it.
+import importlib_metadata
+_entry_points = importlib_metadata.entry_points
+def entry_points(**params):
+    return importlib_metadata.EntryPoints(
+        ep for ep in _entry_points(**params)
+        if not ep.value.startswith("openbb_fmp_cached")
+    )
+importlib_metadata.entry_points = entry_points
 from openbb_mcp_server.app.app import create_mcp_server
 from openbb_mcp_server.models.settings import MCPSettings
 from fastapi import FastAPI
