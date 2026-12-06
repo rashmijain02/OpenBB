@@ -50,7 +50,12 @@ def _snapshot():
 
 def test_selector_bulk_matches_golden():
     """Lock the two-symbol bulk panels against the committed golden fixture."""
-    assert_matches_golden("selector_panel_synthetic", _snapshot(), fixture_dir=_FIXTURE_DIR)
+    assert_matches_golden(
+        "selector_panel_synthetic",
+        _snapshot(),
+        fixture_dir=_FIXTURE_DIR,
+        rtol={"trend.adx": 1e-6},
+    )
 
 
 def test_selector_bulk_is_deterministic():

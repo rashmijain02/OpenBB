@@ -1736,6 +1736,15 @@ UNINSTALLED_TREE_PACKAGES = (
     "openbb_platform/tools/portfolio_utils",
     "openbb_platform/tools/portfolio_snapshot_importer",
 )
+# Only these suites import the uninstalled packages above.
+UNINSTALLED_PACKAGES_BY_SUITE = {
+    "openbb_platform/extensions/mcp_server": (
+        "openbb_platform/tools/portfolio_utils",
+    ),
+    "openbb_platform/extensions/techtrade": (
+        "openbb_platform/tools/portfolio_snapshot_importer",
+    ),
+}
 SHARED_SUITES = (
     "openbb_platform/tests",
     "openbb_platform/extensions/tests",
@@ -2603,7 +2612,7 @@ def run_unit_suite(  # pylint: disable=too-many-arguments,too-many-locals
         # techtrade's snapshot-store tests need portfolio_snapshot_importer).
         pythonpath += [
             str(tree / rel)
-            for rel in UNINSTALLED_TREE_PACKAGES
+            for rel in UNINSTALLED_PACKAGES_BY_SUITE.get(root, ())
             if rel != root and (tree / rel).is_dir()
         ]
     elif root == "cli/tests":

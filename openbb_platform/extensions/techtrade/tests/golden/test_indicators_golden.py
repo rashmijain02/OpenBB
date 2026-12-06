@@ -23,6 +23,8 @@ pytestmark = pytest.mark.golden
 
 _FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _AS_OF = date(2024, 1, 12)
+# ADX differs in the last digits across pandas-ta-classic releases.
+_ADX_RTOL = {"trend.adx": 1e-6}
 
 
 def _rows(n: int = 220) -> list[dict]:
@@ -50,7 +52,12 @@ def _snapshot():
 
 def test_indicator_panel_matches_golden():
     """Lock the synthetic panel against the committed golden fixture."""
-    assert_matches_golden("indicator_panel_synthetic", _snapshot(), fixture_dir=_FIXTURE_DIR)
+    assert_matches_golden(
+        "indicator_panel_synthetic",
+        _snapshot(),
+        fixture_dir=_FIXTURE_DIR,
+        rtol=_ADX_RTOL,
+    )
 
 
 def test_indicator_panel_is_deterministic():
