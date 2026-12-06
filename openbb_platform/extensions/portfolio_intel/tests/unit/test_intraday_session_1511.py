@@ -36,6 +36,8 @@ ROUTES = (
     "/tt/intraday/alerts",
     "/tt/intraday/gates",
     "/tt/intraday/eod",
+    "/tt/intraday/sectors",
+    "/tt/intraday/cooldowns",
 )
 G6_REASON = "position size 25000 exceeds max_position_size=10000"
 
@@ -321,3 +323,152 @@ def test_fold_realizes_short_cover_and_flip():
     assert str(book.realized) == "60.00"
     pos = book.positions["XOM"]
     assert pos.qty == 40 and str(pos.avg) == "112.20"
+
+
+def _append(journal, *lines: str) -> None:
+    path = journal / f"{SID}.ndjson"
+    path.write_text(
+        path.read_text(encoding="utf-8") + "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+
+# --- Unknown open book (a fill that cannot be booked) ------------------------
+
+
+def test_unbooked_fill_is_unknown_not_flat(wired, journal):
+    (journal / f"{SID}.ndjson").write_text(
+        SESSION[0] + "\n" + _fill(3, "NVDA", "buy", "", "178.60") + "\n",
+        encoding="utf-8",
+    )
+    rows = wired.get("/tt/intraday/positions", headers=AUTH, params=ASOF).json()
+    assert rows[0]["symbol"] is None
+    assert rows[0]["bracket"].startswith("unknown") and "1 fill" in rows[0]["bracket"]
+    text = wired.get("/tt/intraday/eod", headers=AUTH, params=ASOF).text
+    assert "Open positions: unknown" in text
+
+
+# --- Sector counts (id_sector_counts) ----------------------------------------
+
+
+def test_sector_counts_show_open_symbols_with_unknown_sector(wired):
+    resp = wired.get("/tt/intraday/sectors", headers=AUTH, params=ASOF)
+    assert resp.status_code == 200
+    rows = resp.json()
+    assert {r["symbol"] for r in rows} == {"NVDA", "XOM"}
+    for row in rows:
+        # The session does not journal sectors: unknown with a reason, not 0.
+        assert row["sector"] is None and "not journaled" in row["state"]
+        assert row["open_positions"] == 1 and row["cap"] == 2
+    assert resp.headers["x-pi-data-state"] == "live"
+
+
+def test_sector_counts_take_g5_vetoes_from_the_journal(wired, journal):
+    _append(
+        journal,
+        _ev(
+            30,
+            "veto",
+            reason_code="G5",
+            gate="sector_cap",
+            reason="sector Energy at cap 2/2 positions",
+            plan_symbol="CVX",
+            plan_intent="OPEN_LONG",
+        ),
+    )
+    rows = wired.get("/tt/intraday/sectors", headers=AUTH, params=ASOF).json()
+    energy = [r for r in rows if r["sector"] == "Energy"]
+    assert len(energy) == 1
+    assert energy[0]["open_positions"] == 2 and energy[0]["cap"] == 2
+    assert energy[0]["symbol"] == "CVX" and "G5" in energy[0]["state"]
+
+
+def test_sector_counts_without_a_session_are_unavailable(wired, monkeypatch, tmp_path):
+    monkeypatch.setattr(intraday_session, "journal_root", lambda: tmp_path / "none")
+    resp = wired.get("/tt/intraday/sectors", headers=AUTH)
+    row = resp.json()[0]
+    assert row["open_positions"] is None and row["state"].startswith("unavailable")
+    assert resp.headers["x-pi-data-state"] == "unavailable"
+
+
+# --- Cooldowns and caps (ti_risk_cooldowns) ----------------------------------
+
+
+STOP_ORDER = _ev(
+    20,
+    "order",
+    order_ref="XOM-stop",
+    symbol="XOM",
+    side="buy_to_cover",
+    qty="60",
+    intent="exit_stop",
+)
+STOP_FILL = _ev(
+    20,
+    "fill",
+    order_ref="XOM-stop",
+    symbol="XOM",
+    side="buy_to_cover",
+    fill_price="114.00",
+    fill_qty="60",
+    commission="0",
+)
+
+
+def _cooldowns(wired, monkeypatch, now):
+    monkeypatch.setattr(intraday_session, "_now", lambda: now)
+    return wired.get("/tt/intraday/cooldowns", headers=AUTH, params=ASOF).json()
+
+
+def test_stopout_starts_a_cooldown_from_the_journal(wired, journal, monkeypatch):
+    _append(journal, STOP_ORDER, STOP_FILL)
+    rows = _cooldowns(
+        wired, monkeypatch, datetime(2026, 7, 6, 14, 0, tzinfo=timezone.utc)
+    )
+    stop = [
+        {k: r[k] for k in ("rule", "scope", "state", "until")}
+        for r in rows
+        if r["rule"] == "Cooldown after stop"
+    ]
+    assert stop == [
+        {
+            "rule": "Cooldown after stop",
+            "scope": "XOM",
+            "state": "active",
+            "until": "2026-07-06T14:20:00+00:00",
+        }
+    ]
+    later = _cooldowns(
+        wired, monkeypatch, datetime(2026, 7, 6, 15, 0, tzinfo=timezone.utc)
+    )
+    assert [r["state"] for r in later if r["scope"] == "XOM"] == ["expired"]
+
+
+def test_unfilled_stop_order_starts_no_cooldown(wired, journal, monkeypatch):
+    _append(journal, STOP_ORDER)
+    rows = _cooldowns(
+        wired, monkeypatch, datetime(2026, 7, 6, 14, 0, tzinfo=timezone.utc)
+    )
+    stop = [r for r in rows if r["rule"] == "Cooldown after stop"]
+    assert len(stop) == 1 and stop[0]["scope"] == "session"
+    assert stop[0]["state"].startswith("none")
+
+
+def test_caps_show_session_values_or_unknown(wired, monkeypatch):
+    rows = {
+        r["rule"]: r
+        for r in _cooldowns(
+            wired, monkeypatch, datetime(2026, 7, 6, 14, 0, tzinfo=timezone.utc)
+        )
+    }
+    assert rows["Max open positions"]["state"] == "2 / 5"
+    # Equity marks and sectors are not journaled: unknown, never 0.
+    assert rows["Daily loss cap"]["state"].startswith("unknown")
+    assert "-2.0%" in rows["Daily loss cap"]["state"]
+    assert rows["Sector cap"]["state"].startswith("unknown")
+
+
+def test_cooldowns_without_a_session_are_unavailable(wired, monkeypatch, tmp_path):
+    monkeypatch.setattr(intraday_session, "journal_root", lambda: tmp_path / "none")
+    resp = wired.get("/tt/intraday/cooldowns", headers=AUTH)
+    assert resp.json()[0]["state"].startswith("unavailable")
+    assert resp.headers["x-pi-data-state"] == "unavailable"

@@ -345,6 +345,8 @@ live-intelligence-custom,GET,/tt/intraday/positions,activatable,intelligence_tt_
 live-intelligence-custom,GET,/tt/intraday/alerts,activatable,intelligence_tt_intraday_alerts,False,
 live-intelligence-custom,GET,/tt/intraday/gates,activatable,intelligence_tt_intraday_gates,False,
 live-intelligence-custom,GET,/tt/intraday/eod,activatable,intelligence_tt_intraday_eod,False,
+live-intelligence-custom,GET,/tt/intraday/sectors,activatable,intelligence_tt_intraday_sectors,False,
+live-intelligence-custom,GET,/tt/intraday/cooldowns,activatable,intelligence_tt_intraday_cooldowns,False,
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/stock_list,activatable,fmp_cached_stock_list,True,StockList
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/etf_list,activatable,fmp_cached_etf_list,True,EtfList
 portfolio-venv-core-in-process,GET,/api/v1/fmp_cached/actively_trading_list,activatable,fmp_cached_actively_trading_list,True,ActivelyTradingList

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "5b022eaa5820e19fe8da69c424efb5fe10b2f5ef4efc21fb7e445502d31e1517"
+    "sha256": "4afbe182840b87234ec155e3ae05ce3c6efc059ea3b41b2e62d2d89aa367f567"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -628,7 +628,7 @@
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
       "methods": ["GET"],
-      "path_prefixes": ["/tt/intraday/positions", "/tt/intraday/alerts", "/tt/intraday/gates", "/tt/intraday/eod"],
+      "path_prefixes": ["/tt/intraday/positions", "/tt/intraday/alerts", "/tt/intraday/gates", "/tt/intraday/eod", "/tt/intraday/sectors", "/tt/intraday/cooldowns"],
       "disposition": "direct",
       "access_class": "private_portfolio_read",
       "admitted_profiles": ["portfolio-read", "portfolio-ops"],
@@ -941,7 +941,7 @@
       },
       "advisor-intraday-session": {
         "owner_issues": ["#1511 AC-20 Advisor intraday paper session, risk gates, journal and EOD"],
-        "rationale": "The /tt/intraday reads fold the fmp_trading paper session journal (positions, gate vetoes, EOD summary) and the alert store, read only. They never place, cancel or approve orders, so they are private portfolio reads admitted like the other paper reads.",
+        "rationale": "The /tt/intraday reads fold the fmp_trading paper session journal (positions, gate vetoes, EOD summary, sector counts, G4 cooldowns) and the alert store, read only. They never place, cancel or approve orders, so they are private portfolio reads admitted like the other paper reads.",
         "source_evidence": [
           "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/intraday_session.py",
           "openbb_platform/extensions/portfolio_intel/tests/unit/test_intraday_session_1511.py"

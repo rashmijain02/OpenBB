@@ -832,32 +832,8 @@ def id_session(_: Params) -> list[dict[str, Any]]:
 # /tt/intraday/gates (paper session journal, read only).
 
 
-@widget(
-    "id_sector_counts",
-    "Exposure by Sector / Symbol",
-    "chart",
-    16,
-    10,
-    params=ADV,
-    sub="Intraday Paper",
-    desc="Open position counts per sector vs the G4 cap.",
-)
-def id_sector_counts(_: Params) -> dict[str, Any]:
-    seg = ["Semis", "Banks", "Energy", "Software", "Pharma"]
-    return figure(
-        [
-            {"type": "bar", "x": seg, "y": [1, 1, 1, 0, 0], "name": "Open positions"},
-            {
-                "type": "scatter",
-                "x": seg,
-                "y": [2] * 5,
-                "name": "G4 cap",
-                "mode": "lines",
-                "line": {"dash": "dash"},
-            },
-        ],
-        "Positions per sector (G4)",
-    )
+# id_sector_counts is real since #1511 (AC-20): Portfolio Intelligence backend,
+# /tt/intraday/sectors (paper session journal, read only).
 
 
 @widget(
@@ -889,30 +865,8 @@ def id_journal(_: Params) -> list[dict[str, Any]]:
     ]
 
 
-@widget(
-    "id_replay",
-    "Session Replay",
-    "chart",
-    16,
-    10,
-    params=ADV,
-    sub="Intraday Paper",
-    desc="Paper equity through the session with event markers.",
-)
-def id_replay(_: Params) -> dict[str, Any]:
-    t = ["09:30", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30"]
-    return figure(
-        [
-            {
-                "type": "scatter",
-                "x": t,
-                "y": [100000, 100120, 100310, 100280, 100590, 100760, 100842],
-                "name": "Paper equity",
-                "mode": "lines+markers",
-            }
-        ],
-        "Paper equity (USD)",
-    )
+# id_replay is real since #1511 (AC-20): the platform widget
+# techtrade_replay_custom_obb (journal replay, read only).
 
 
 # id_eod is real since #1511 (AC-20): Portfolio Intelligence backend,

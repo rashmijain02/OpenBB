@@ -2633,6 +2633,48 @@
       }
     ]
   },
+  "id_sector_counts": {
+    "name": "Exposure by Sector, intraday session (PAPER ONLY)",
+    "description": "Open paper positions per sector against the G5 cap, from the newest paper session on or before as-of (#1511). The session does not journal sectors, so open symbols show an unknown sector with that reason; a G5 veto gives the exact sector count at the cap. Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/sectors",
+    "gridData": {
+      "w": 16,
+      "h": 10
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
+  "ti_risk_cooldowns": {
+    "name": "Cooldowns & Caps, intraday session (PAPER ONLY)",
+    "description": "G4 per-symbol cooldowns rebuilt from the session's journaled stop-out fills (active or expired, with the expiry), and the caps in force: open positions against G2, the daily loss cap and the sector cap (unknown where the journal lacks the value, never 0) (#1511). Read only.",
+    "category": "Techtrade",
+    "type": "table",
+    "endpoint": "tt/intraday/cooldowns",
+    "gridData": {
+      "w": 40,
+      "h": 4
+    },
+    "source": "portfolio-intel",
+    "params": [
+      {
+        "paramName": "as_of",
+        "value": "",
+        "label": "As of",
+        "type": "date",
+        "description": "Newest paper session on or before this date (blank = today)"
+      }
+    ]
+  },
   "tt_simulate_result": {
     "name": "Techtrade - Simulated P&L",
     "description": "Marked P&L of the plan's simulated fills by simulation day, in account currency, from the latest EOD snapshot. raw=true returns the snapshot rows {symbol, segment, day, timestamp, price, pnl}. Read-only: nothing is submitted to the paper engine.",

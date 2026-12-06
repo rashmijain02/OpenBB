@@ -16,6 +16,11 @@ only: no route here places, prepares or cancels an order.
   carries the gate's value (e.g. G6 notional vs cap).
 * ``GET /tt/intraday/eod`` (``id_eod``): the session summary (fills, orders,
   vetoes by gate, alerts, realized P&L rebuilt from fills).
+* ``GET /tt/intraday/sectors`` (``id_sector_counts``): open positions per
+  sector against the G5 cap. Sectors are not journaled, so open symbols show
+  an unknown sector; G5 vetoes carry the exact sector count at the cap.
+* ``GET /tt/intraday/cooldowns`` (``ti_risk_cooldowns``): G4 cooldowns
+  rebuilt from journaled stop-out fills, and the session caps in force.
 
 The session is the newest journal on or before ``as_of`` (default: today).
 An older session is ``stale``; no journal is ``unavailable``; unknown values
@@ -30,7 +35,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -271,6 +276,22 @@ def _num(value: Decimal) -> float | int:
     return int(value) if value == value.to_integral_value() else float(value)
 
 
+def _unbooked_text(book: Book) -> str:
+    return f"unknown: {book.unbooked} fill(s) lack side, qty or price"
+
+
+def _open_count(book: Book) -> int | None:
+    """Open symbols in the book; ``None`` when a fill could not be booked."""
+    if book.unbooked:
+        return None
+    return sum(1 for p in book.positions.values() if p.qty != 0)
+
+
+def _now() -> datetime:
+    """Wall clock (UTC); a seam so tests can pin it."""
+    return datetime.now(timezone.utc)
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -314,6 +335,8 @@ def id_positions(request: Request, as_of: str = "") -> list[dict[str, Any]]:
     logger.info("intraday: positions=%d unbooked=%d", len(rows), book.unbooked)
     if rows:
         return rows
+    if book.unbooked:
+        return _position_marker(_unbooked_text(book))
     state = "ended" if session.ended else "in progress"
     return _position_marker(f"flat: no open paper positions (session {state})")
 
@@ -508,7 +531,7 @@ def id_eod(request: Request, as_of: str = "") -> str:
     commissions = [_dec(f.get("commission")) for f in session.of("fill")]
     known = [c for c in commissions if c is not None]
     comm = f"{sum(known, Decimal(0)):,.2f}" if known else "unknown"
-    open_count = sum(1 for p in book.positions.values() if p.qty != 0)
+    open_count = _open_count(book)
     status = "ended" if session.ended else "in progress"
     if session.stale:
         status += f"; stale (latest session is {session.day.isoformat()})"
@@ -520,8 +543,182 @@ def id_eod(request: Request, as_of: str = "") -> str:
         f"- Orders: {len(session.of('order'))} · Fills: {book.fills}\n"
         f"- Realized P&L: {pnl}\n"
         f"- Commissions: {comm}\n"
-        f"- Open positions: {open_count}\n"
+        f"- Open positions: {'unknown' if open_count is None else open_count}\n"
         f"- Gate vetoes: {veto_text}\n"
         f"- Alerts fired: {len(session.of('alert'))}\n\n"
         "_Paper only. Read from the session journal; no orders are placed here._"
     )
+
+
+# ---------------------------------------------------------------------------
+# Sector counts and cooldowns (read-only views of the G4/G5 risk state)
+# ---------------------------------------------------------------------------
+
+SECTOR_KEYS = ("sector", "symbol", "open_positions", "cap", "state")
+SECTOR_UNKNOWN = "unknown: sectors are not journaled by the session"
+G5_REASON_RE = re.compile(r"^sector (?P<sector>.+) at cap (?P<n>\d+)/(?P<cap>\d+)")
+COOLDOWN_KEYS = ("rule", "scope", "state", "until")
+STOP_INTENT = "exit_stop"
+
+
+def _cap(config: dict[str, Any], key: str) -> Any:
+    return config.get(key) if config else None
+
+
+@app.get("/tt/intraday/sectors")
+@widget("table")
+def id_sector_counts(request: Request, as_of: str = "") -> list[dict[str, Any]]:
+    """Open positions per sector against the G5 cap (``id_sector_counts``).
+
+    The session journals no sector, so each open symbol shows its sector as
+    unknown with that reason. A G5 veto carries the sector and its count at
+    the cap, so those rows are exact.
+    """
+    marker: dict[str, Any] = dict.fromkeys(SECTOR_KEYS)
+    if not authorized(request):
+        mark(DataState.UNAVAILABLE, BLOCKED_REASON, source=SOURCE)
+        return [{**marker, "state": "unavailable: " + BLOCKED_REASON}]
+    session, reason = load_session(_as_of(as_of))
+    if session is None:
+        mark(DataState.UNAVAILABLE, reason, source=SOURCE)
+        return [{**marker, "state": "unavailable: " + reason}]
+    _mark(session)
+    cap = _cap(_risk_config(), "max_positions_per_sector")
+    book = fold_fills(session.of("fill"))
+    rows: list[dict[str, Any]] = [
+        {
+            "sector": None,
+            "symbol": symbol,
+            "open_positions": 1,
+            "cap": cap,
+            "state": SECTOR_UNKNOWN,
+        }
+        for symbol, pos in sorted(book.positions.items())
+        if pos.qty != 0
+    ]
+    g5: dict[str, dict[str, Any]] = {}
+    for veto in session.of("veto"):
+        match = G5_REASON_RE.match(str(veto.get("reason") or ""))
+        if veto.get("reason_code") != "G5" or not match:
+            continue
+        g5[match["sector"]] = {
+            "sector": match["sector"],
+            "symbol": veto.get("plan_symbol"),
+            "open_positions": int(match["n"]),
+            "cap": int(match["cap"]),
+            "state": f"❌ G5 vetoed {veto.get('plan_symbol') or '?'} at the cap",
+        }
+    rows.extend(g5[s] for s in sorted(g5))
+    logger.info(
+        "intraday: sector rows=%d g5=%d unbooked=%d", len(rows), len(g5), book.unbooked
+    )
+    if book.unbooked:
+        rows.append({**marker, "cap": cap, "state": _unbooked_text(book)})
+    if rows:
+        return rows
+    return [{**marker, "open_positions": 0, "cap": cap, "state": "flat"}]
+
+
+def _stopouts(session: Session, minutes: int) -> dict[str, datetime]:
+    """Cooldown expiry per symbol: each filled ``exit_stop`` order + ``minutes``.
+
+    Mirrors ``IntradaySession._start_stopout_cooldown``: the expiry is the
+    fill's journal time plus ``cooldown_after_stopout_min``.
+    """
+    stop_refs: set[str] = set()
+    until: dict[str, datetime] = {}
+    for event in session.events:
+        payload = event.payload or {}
+        ref = payload.get("order_ref")
+        if event.event_type == "order" and payload.get("intent") == STOP_INTENT:
+            stop_refs.add(str(ref))
+        elif event.event_type == "fill" and str(ref) in stop_refs:
+            symbol = payload.get("symbol")
+            if isinstance(symbol, str):
+                until[symbol] = event.ts + timedelta(minutes=minutes)
+    return until
+
+
+@app.get("/tt/intraday/cooldowns")
+@widget("table")
+def ti_risk_cooldowns(request: Request, as_of: str = "") -> list[dict[str, Any]]:
+    """G4 stop-out cooldowns and the session caps in force (``ti_risk_cooldowns``)."""
+    marker: dict[str, Any] = dict.fromkeys(COOLDOWN_KEYS)
+    if not authorized(request):
+        mark(DataState.UNAVAILABLE, BLOCKED_REASON, source=SOURCE)
+        return [{**marker, "state": "unavailable: " + BLOCKED_REASON}]
+    session, reason = load_session(_as_of(as_of))
+    if session is None:
+        mark(DataState.UNAVAILABLE, reason, source=SOURCE)
+        return [{**marker, "state": "unavailable: " + reason}]
+    _mark(session)
+    config = _risk_config()
+    minutes = _cap(config, "cooldown_after_stopout_min")
+    rows: list[dict[str, Any]] = []
+    if minutes is None:
+        rows.append(
+            {
+                **marker,
+                "rule": "Cooldown after stop",
+                "state": "unknown: " + NOT_INSTALLED,
+            }
+        )
+    else:
+        now = _now()
+        for symbol, until in sorted(_stopouts(session, int(minutes)).items()):
+            rows.append(
+                {
+                    "rule": "Cooldown after stop",
+                    "scope": symbol,
+                    "state": "active" if until > now else "expired",
+                    "until": until.isoformat(),
+                }
+            )
+        if not rows:
+            rows.append(
+                {
+                    "rule": "Cooldown after stop",
+                    "scope": "session",
+                    "state": "none: no stop-out fills journaled",
+                    "until": None,
+                }
+            )
+    book = fold_fills(session.of("fill"))
+    open_count = _open_count(book)
+    max_open = _cap(config, "max_open_positions")
+    rows.append(
+        {
+            "rule": "Max open positions",
+            "scope": "session",
+            "state": (
+                _unbooked_text(book)
+                if open_count is None
+                else f"{open_count} / {max_open if max_open is not None else 'unknown'}"
+            ),
+            "until": None,
+        }
+    )
+    rows.append(
+        {
+            "rule": "Daily loss cap",
+            "scope": "session",
+            "state": (
+                "unknown: equity marks are not journaled "
+                f"(cap {_cap(config, 'day_dd_pct')}%)"
+            ),
+            "until": None,
+        }
+    )
+    rows.append(
+        {
+            "rule": "Sector cap",
+            "scope": "per sector",
+            "state": (
+                f"{SECTOR_UNKNOWN} "
+                f"(cap {_cap(config, 'max_positions_per_sector')} per sector)"
+            ),
+            "until": None,
+        }
+    )
+    logger.info("intraday: cooldown rows=%d", len(rows))
+    return rows
