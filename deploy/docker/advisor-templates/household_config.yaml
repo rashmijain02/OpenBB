@@ -125,7 +125,8 @@ target_bands:
 
 # Optional sections (schema v1; their owning components may extend them):
 # holding_map:      [{symbol, account?, goal?, sleeve?, tag?, asset_class?}]
-# watchlist:        [{symbol, note?}]
+# watchlist:        [{symbol, tags?: [id, ...], note?}]  (also watchlist.csv,
+#                   tags separated by ';'; at most 25 names are scored, #1509)
 # tlh_replacements: [{symbol, replacements: [symbol, ...], identical?: [symbol, ...]}]
 #                   (also tlh_replacements.csv; identical = substantially identical
 #                   symbols for the wash-sale preview, #1506)

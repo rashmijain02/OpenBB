@@ -20,6 +20,8 @@ from openbb_techtrade.snapshot.store import (
 )
 from openbb_techtrade.snapshot.watchlist import (
     WATCHLIST_DATASET,
+    WATCHLIST_SET_DATASET,
+    validate_watchlist_set_snapshot,
     validate_watchlist_snapshot,
 )
 
@@ -140,7 +142,15 @@ DEFAULT_DATASET_REGISTRY = SnapshotDatasetRegistry(
             payload_schema_version="1",
             readers={"1": _identity_reader},
             validator=validate_watchlist_snapshot,
-        )
+        ),
+        # The resolved default watchlist (#1509): symbols and owner tags only.
+        DatasetDefinition(
+            name=WATCHLIST_SET_DATASET,
+            pii_scoped=False,
+            payload_schema_version="1",
+            readers={"1": _identity_reader},
+            validator=validate_watchlist_set_snapshot,
+        ),
     ]
 )
 

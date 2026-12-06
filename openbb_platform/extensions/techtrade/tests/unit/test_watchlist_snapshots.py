@@ -169,10 +169,13 @@ def test_job_is_registered_scheduled_and_bounded(monkeypatch) -> None:
 
 
 def test_job_default_symbols_come_from_env(monkeypatch) -> None:
+    # No owner config store configured: the env list is the fallback (#1509).
+    monkeypatch.delenv("IMPORT_WIZARD_MYSQL_DATABASE", raising=False)
     monkeypatch.setenv("TECHTRADE_WATCHLIST_SYMBOLS", "aapl, msft,AAPL")
-    assert WatchlistSignalsParams().symbols == ["AAPL", "MSFT"]
+    assert WatchlistSignalsParams().symbols is None
+    assert watchlist_module.resolve_default_watchlist().symbols == ["AAPL", "MSFT"]
     monkeypatch.delenv("TECHTRADE_WATCHLIST_SYMBOLS")
-    assert WatchlistSignalsParams().symbols == []
+    assert watchlist_module.resolve_default_watchlist().symbols == []
 
 
 def test_job_without_symbols_is_a_noop_and_opens_no_store(monkeypatch) -> None:

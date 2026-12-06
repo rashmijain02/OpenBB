@@ -14,6 +14,7 @@ os.environ.setdefault("PI_WIDGET_BACKEND_AUTH_MODE", "loopback-dev")
 
 import pytest
 from fastapi.testclient import TestClient
+from openbb_portfolio_intel.widget_backend import _shared
 from openbb_portfolio_intel.widget_backend.main import app
 from openbb_techtrade.snapshot.registry import DEFAULT_DATASET_REGISTRY
 from openbb_techtrade.snapshot.semantics import last_completed_session
@@ -24,7 +25,9 @@ _STORE_PATH = (
     "openbb_portfolio_intel.widget_backend.widgets_endpoints.get_default_snapshot_store"
 )
 OLD_SESSION = date(2026, 9, 11)
-_client = TestClient(app)
+# AC-18 (#1509) token-gated these reads (#1486 pattern); the fixture sets it.
+TOKEN = "watchlist-209-token"  # noqa: S105  # nosec B105 - synthetic
+_client = TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
 
 
 def _fresh_session() -> date:
@@ -85,6 +88,7 @@ def store(tmp_path: Path, monkeypatch):
         "openbb_portfolio_intel.widget_backend.widgets_endpoints"
     )
     monkeypatch.setattr(endpoints, "_SNAPSHOT_STORE_CACHE", None)
+    monkeypatch.setattr(_shared, "_AUTH_TOKEN", TOKEN)
     snapshot_store = SqliteSnapshotStore(tmp_path / "snapshots.db")
     with patch(_STORE_PATH, return_value=snapshot_store):
         yield snapshot_store

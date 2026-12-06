@@ -237,8 +237,12 @@ def test_prune_handler_scopes_retention_to_techtrade_datasets(monkeypatch) -> No
         _context(definition.name), PruneSnapshotsParams(keep_sessions=2)
     )
 
-    assert store.datasets == [*TECHTRADE_DATASETS, "techtrade.watchlist"]
-    assert result.summary["deleted"] == len(TECHTRADE_DATASETS) + 1
+    assert store.datasets == [
+        *TECHTRADE_DATASETS,
+        "techtrade.watchlist",
+        "techtrade.watchlistset",
+    ]
+    assert result.summary["deleted"] == len(TECHTRADE_DATASETS) + 2
 
 
 def test_eod_handler_raises_when_every_dataset_fails(

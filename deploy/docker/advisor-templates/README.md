@@ -75,6 +75,15 @@ projections (1,000 paths, at most 50 years), not advice. A goal with no
 funding is "unfunded / unknown"; missing inputs give "cannot project" with the
 reason. The example rows are synthetic.
 
+`watchlist.csv` (`symbol,tags,note`) is the AC-18 (#1509) owner watchlist.
+Import it as "Watchlist: symbols and tags (CSV)" (or use the `watchlist:`
+section of `household_config.yaml`). Tags are short ids separated by `;` (at
+most 5 per symbol). The `techtrade.watchlist_signals` job scores the first 25
+symbols of the version in force (`TECHTRADE_WATCHLIST_HOUSEHOLD`, default
+`household`); without a configured watchlist it falls back to
+`TECHTRADE_WATCHLIST_SYMBOLS`. The upload replaces the whole watchlist. The
+example rows are synthetic.
+
 ## Tax inputs (AC-14 #1505)
 
 Synthetic templates for the owner configuration imported through Document

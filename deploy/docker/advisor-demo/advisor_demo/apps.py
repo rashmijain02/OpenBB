@@ -146,6 +146,10 @@ REAL: dict[str, Real] = {
     # token-gated /tt/sizer and /tt/batches on the same backend. PAPER ONLY.
     "ti_plan_sizer": Real(PI, 16, 9, TICKER),
     "tt_batches": Real(PI, 16, 9),
+    # Indicator votes and the owner watchlist (#1509, AC-18): read-only,
+    # token-gated /tt/watchlist/votes and /tt/watchlist/signals snapshots.
+    "tt_votes": Real(PI, 16, 9, TICKER),
+    "ti_scr_watch": Real(PI, 40, 6, (OWNER, ACCOUNT)),
     # Document import wizard (#1488), the primary flow on Documents & Review.
     # The preview carries disableRetrievalForCopilot (it shows source rows);
     # the agent never requests it either (agent.NO_RETRIEVAL).

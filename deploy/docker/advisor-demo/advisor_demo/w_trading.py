@@ -89,34 +89,8 @@ def ti_paper_guard(_: Params) -> str:
 
 
 # === Screener & Signals ======================================================
-@widget(
-    "ti_scr_watch",
-    "Watchlist",
-    "table",
-    40,
-    6,
-    params=TI_SYM,
-    sub=SUB,
-    desc="Your watchlist with the latest confluence signal and whether it is held.",
-    columns=[
-        col("symbol", "Symbol"),
-        col("signal", "Signal"),
-        col("votes", "Votes L/S"),
-        col("held", "Held (advisor book)"),
-        col("note", "Note"),
-    ],
-)
-def ti_scr_watch(_: Params) -> list[dict[str, Any]]:
-    rows = [
-        ("NVDA", "LONG", "5/1", "yes", "near 20d high"),
-        ("JPM", "LONG", "4/2", "yes", "ADX weak"),
-        ("XOM", "SHORT", "1/4", "yes", "below 50d"),
-        ("AMD", "NEUTRAL", "3/3", "no", "earnings in 9 days"),
-    ]
-    return [
-        {"symbol": s, "signal": g, "votes": v, "held": h, "note": n}
-        for s, g, v, h, n in rows
-    ]
+# ti_scr_watch is real since #1509 (AC-18): Portfolio Intelligence backend,
+# /tt/watchlist/signals (owner watchlist, snapshot status and held flag).
 
 
 # === Trade Plans & Paper Orders ==============================================

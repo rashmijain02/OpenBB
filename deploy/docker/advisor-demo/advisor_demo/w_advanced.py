@@ -689,51 +689,8 @@ def tt_confluence(_: Params) -> list[dict[str, Any]]:
     ]
 
 
-@widget(
-    "tt_votes",
-    "Why Long? Indicator Votes",
-    "table",
-    16,
-    9,
-    params=ADV_SYM,
-    sub="TechTrade",
-    desc="Per-indicator vote for the selected symbol.",
-    columns=[
-        col("indicator", "Indicator"),
-        col("value", "Value"),
-        col("vote", "Vote"),
-        col("rule", "Rule"),
-    ],
-)
-def tt_votes(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "indicator": "EMA 20/50",
-            "value": "20 > 50",
-            "vote": "👍 long",
-            "rule": "cross up",
-        },
-        {
-            "indicator": "MACD",
-            "value": "+1.8 / signal +1.1",
-            "vote": "👍 long",
-            "rule": "MACD > signal",
-        },
-        {"indicator": "RSI 14", "value": "61", "vote": "👍 long", "rule": "50-70"},
-        {
-            "indicator": "OBV",
-            "value": "rising 10d",
-            "vote": "👍 long",
-            "rule": "slope > 0",
-        },
-        {"indicator": "ADX", "value": "27", "vote": "👍 long", "rule": "> 25 trend"},
-        {
-            "indicator": "Bollinger",
-            "value": "near upper",
-            "vote": "👎 extended",
-            "rule": "< upper band",
-        },
-    ]
+# tt_votes is real since #1509 (AC-18): Portfolio Intelligence backend,
+# /tt/watchlist/votes (per-indicator votes from the watchlist snapshot).
 
 
 @widget(

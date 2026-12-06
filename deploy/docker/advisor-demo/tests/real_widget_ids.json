@@ -452,6 +452,7 @@
   "pi_xray_country",
   "pi_xray_sector",
   "ti_plan_sizer",
+  "ti_scr_watch",
   "tt_audit_journal",
   "tt_batches",
   "tt_engine_status",
@@ -465,7 +466,8 @@
   "tt_signal_card",
   "tt_simulate_result",
   "tt_tuning_report",
-  "tt_validation_verdict"
+  "tt_validation_verdict",
+  "tt_votes"
  ],
  "Document Import": [
   "adv_acct_kpis",
