@@ -27,6 +27,7 @@ def _route_modules(backend_dir: Path) -> tuple[Path, ...]:
             "widgets_endpoints.py",
             "ops_health.py",
             "paper_sizer.py",
+            "backtest_lab.py",
         )
         if (backend_dir / name).is_file()
     )

@@ -3,12 +3,12 @@
   "summary": {
     "apps": 3,
     "placements": 96,
-    "widgets": 72,
+    "widgets": 77,
     "types": {
-      "chart": 15,
+      "chart": 17,
       "markdown": 16,
       "metric": 6,
-      "table": 35
+      "table": 38
     }
   },
   "apps": [
@@ -255,6 +255,102 @@
       "baselineState": "native-ready",
       "parameters": [],
       "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "bt_cpcv",
+      "name": "CPCV Paths",
+      "type": "table",
+      "category": "Backtesting",
+      "endpoint": "pi/backtest/lab/cpcv",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "bt_equity",
+      "name": "Backtest Equity Curves",
+      "type": "chart",
+      "category": "Backtesting",
+      "endpoint": "pi/backtest/lab/equity",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "run_id",
+          "type": "text",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": {
+        "plotly": true,
+        "raw": true,
+        "type": null,
+        "labelColumn": null,
+        "valueColumn": null
+      },
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "bt_runs",
+      "name": "Backtest Runs",
+      "type": "table",
+      "category": "Backtesting",
+      "endpoint": "pi/backtest/lab/runs",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "bt_verdicts",
+      "name": "PBO / DSR Verdicts",
+      "type": "table",
+      "category": "Backtesting",
+      "endpoint": "pi/backtest/lab/verdicts",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "contract-repair",
+      "parameters": [],
+      "chart": null,
+      "tableFields": [],
+      "placements": []
+    },
+    {
+      "id": "bt_walkforward",
+      "name": "Walk-forward Windows",
+      "type": "chart",
+      "category": "Backtesting",
+      "endpoint": "pi/backtest/lab/walkforward",
+      "endpointRegistered": true,
+      "source": "portfolio-intel",
+      "baselineState": "native-ready",
+      "parameters": [
+        {
+          "name": "run_id",
+          "type": "text",
+          "default": "",
+          "show": null
+        }
+      ],
+      "chart": {
+        "plotly": true,
+        "raw": true,
+        "type": null,
+        "labelColumn": null,
+        "valueColumn": null
+      },
       "tableFields": [],
       "placements": []
     },
@@ -3404,6 +3500,11 @@
   "unknownAppPlacements": [],
   "unplacedWidgets": [
     "adv_set_cache",
+    "bt_cpcv",
+    "bt_equity",
+    "bt_runs",
+    "bt_verdicts",
+    "bt_walkforward",
     "ops_cache_kpis",
     "ops_coverage",
     "ops_freshness",
