@@ -196,7 +196,9 @@ def _assert_equal(
             (v for k, v in (rtol or {}).items() if path_str.endswith(f".{k}")), 0.0
         )
         if diff > tol and diff > rel * abs(float(golden)):
-            raise AssertionError(f"{path_str}: {actual!r} != {golden!r} (abs tol {tol})")
+            raise AssertionError(
+                f"{path_str}: {actual!r} != {golden!r} (abs tol {tol})"
+            )
         return
 
     if golden != actual:

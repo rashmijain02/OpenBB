@@ -1738,9 +1738,7 @@ UNINSTALLED_TREE_PACKAGES = (
 )
 # Only these suites import the uninstalled packages above.
 UNINSTALLED_PACKAGES_BY_SUITE = {
-    "openbb_platform/extensions/mcp_server": (
-        "openbb_platform/tools/portfolio_utils",
-    ),
+    "openbb_platform/extensions/mcp_server": ("openbb_platform/tools/portfolio_utils",),
     "openbb_platform/extensions/techtrade": (
         "openbb_platform/tools/portfolio_snapshot_importer",
     ),

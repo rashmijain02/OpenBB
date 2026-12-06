@@ -36,12 +36,23 @@ def _rows(n: int = 220) -> list[dict]:
     open_ = close + rng.normal(0, 0.4, n)
     vol = rng.integers(1_000, 8_000, n).astype(float)
     rows = [
-        {"open": float(open_[i]), "high": float(high[i]), "low": float(low[i]),
-         "close": float(close[i]), "volume": float(vol[i])}
+        {
+            "open": float(open_[i]),
+            "high": float(high[i]),
+            "low": float(low[i]),
+            "close": float(close[i]),
+            "volume": float(vol[i]),
+        }
         for i in range(n)
     ]
     mid = rows[-2]["close"]
-    rows[-1] = {"open": mid, "high": mid + 2.0, "low": mid - 2.0, "close": mid, "volume": rows[-1]["volume"]}
+    rows[-1] = {
+        "open": mid,
+        "high": mid + 2.0,
+        "low": mid - 2.0,
+        "close": mid,
+        "volume": rows[-1]["volume"],
+    }
     return rows
 
 

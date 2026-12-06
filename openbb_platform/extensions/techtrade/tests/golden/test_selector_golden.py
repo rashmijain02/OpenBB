@@ -35,8 +35,13 @@ def _rows(n: int = 220, seed: int = 20240112) -> list[dict]:
     open_ = close + rng.normal(0, 0.4, n)
     vol = rng.integers(1_000, 8_000, n).astype(float)
     return [
-        {"open": float(open_[i]), "high": float(high[i]), "low": float(low[i]),
-         "close": float(close[i]), "volume": float(vol[i])}
+        {
+            "open": float(open_[i]),
+            "high": float(high[i]),
+            "low": float(low[i]),
+            "close": float(close[i]),
+            "volume": float(vol[i]),
+        }
         for i in range(n)
     ]
 
