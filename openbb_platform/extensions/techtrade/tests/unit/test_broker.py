@@ -135,6 +135,64 @@ def test_long_stop_triggers_intrabar_on_low_at_level_minus_slip():
     assert fill.order_ref == "TEST:exit_stop"
 
 
+def test_long_stop_gap_down_fills_at_open_not_stop_gh1479():
+    """Assert a long stop the bar OPENS below fills at the open (min(stop, open)), not the stop."""
+    fill = PaperBroker().submit(
+        _stop_order("sell"), _bar("115.00", "116", "114.00", "115.5")
+    )  # opens 115 < stop 117.60: a stop-market sells at ~the open
+    assert fill is not None
+    assert fill.price == Decimal("115.00") - _slip(Decimal("115.00"))
+    assert fill.slippage == _slip(Decimal("115.00")) * _QTY
+
+
+def test_short_stop_gap_up_fills_at_open_not_stop_gh1479():
+    """Assert a short stop the bar OPENS above fills at the open (max(stop, open)), not the stop."""
+    stop = Order(
+        symbol="TEST",
+        side="buy_to_cover",
+        quantity=_QTY,
+        order_type="stop",
+        stop_price=Decimal("125.20"),
+        tif="gtc",
+        intent="exit_stop",
+    )
+    fill = PaperBroker().submit(
+        stop, _bar("127.00", "128", "126.50", "127.5")
+    )  # opens 127 > stop 125.20
+    assert fill is not None
+    assert fill.price == Decimal("127.00") + _slip(Decimal("127.00"))
+
+
+def test_stop_without_gap_still_fills_at_stop_level_gh1479():
+    """Assert a stop touched intrabar after a normal open still fills at the stop level."""
+    long_fill = PaperBroker().submit(
+        _stop_order("sell"), _bar("117.60", "118", "116", "117")
+    )  # opens exactly AT the stop: min(stop, open) == stop
+    assert long_fill.price == _STOP - _slip(_STOP)
+    short = Order(
+        symbol="TEST",
+        side="buy_to_cover",
+        quantity=_QTY,
+        order_type="stop",
+        stop_price=Decimal("125.20"),
+        tif="gtc",
+        intent="exit_stop",
+    )
+    short_fill = PaperBroker().submit(short, _bar("124", "126", "123.5", "125"))
+    assert short_fill.price == Decimal("125.20") + _slip(Decimal("125.20"))
+
+
+def test_simulate_long_stop_gap_down_on_later_bar_fills_at_open_gh1479():
+    """Assert the simulate walk inherits the gap-through rule on a later bar."""
+    bars = [
+        _bar("121.40", "123", "120", "122"),  # t+1: entry, no touch
+        _bar("110.00", "112", "109", "111"),  # t+2: gaps down through 117.60
+    ]
+    fills = simulate([_entry("buy"), *_long_exits()], bars)
+    assert [f.order_ref for f in fills] == ["TEST:entry", "TEST:exit_stop"]
+    assert fills[1].price == Decimal("110.00") - _slip(Decimal("110.00"))
+
+
 def test_long_target_triggers_intrabar_on_high_at_level_minus_slip():
     """Assert a long target fills when bar high >= target, at target - adverse slippage (sell)."""
     fill = PaperBroker().submit(

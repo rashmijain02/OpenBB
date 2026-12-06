@@ -11,8 +11,9 @@ TechTrade's ``simulate`` conservative stop-wins tie-break; the design doc
 (``2026-07-06-fmp-day-trading-automation-design.md``) says nothing else.
 
 Gap-through: the fill price is whatever ``PaperBroker.submit`` decides for
-that bar. Today PaperBroker fills a triggered stop at its stop level and a
-target at its limit level, also when the bar opened through the level.
+that bar. Since #1479 a stop the bar opens through fills at the open
+(min(stop, open) for a long, max(stop, open) for a short); a target still
+fills at its limit level.
 """
 
 from __future__ import annotations
@@ -305,6 +306,28 @@ def test_gap_through_fills_once_at_the_broker_price(bar, intent):
     assert len(fills) == 1
     assert Decimal(fills[0]["fill_price"]) == expected.price
     assert [o["intent"] for o in _orders(events)] == [intent]
+    assert session.open_positions() == {}
+
+
+def test_long_stop_gap_down_fills_at_open_gh1479():
+    session = _session()
+    _enter(session)
+
+    events = _step(session, _bar(1, "90", "91", "88", "89"))  # opens below stop 95
+
+    assert [(f["side"], f["fill_price"]) for f in _fills(events)] == [("sell", "90")]
+    assert session.open_positions() == {}
+
+
+def test_short_stop_gap_up_fills_at_open_gh1479():
+    session = _session()
+    _enter(session, _open_plan("short"))
+
+    events = _step(session, _bar(1, "108", "109", "107", "108"))  # opens above 105
+
+    assert [(f["side"], f["fill_price"]) for f in _fills(events)] == [
+        ("buy_to_cover", "108")
+    ]
     assert session.open_positions() == {}
 
 

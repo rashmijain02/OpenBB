@@ -10,10 +10,11 @@ broker-style :class:`~openbb_techtrade.models.Order` legs into realized
 * :class:`PaperBroker` -- the v1 implementation. ``submit`` is the **only** place a fill price is
   decided: a ``market`` order fills at the supplied bar's ``open``; a ``stop`` / ``limit`` exit
   fills only when the bar touches its level *intrabar* (long stop on ``low <= stop``, target on
-  ``high >= limit``; short mirrored). Every fill carries an *adverse* per-share slippage (buys fill
-  higher, sells lower; default 5 bps) and a per-share commission (default zero), with a tz-aware
-  timestamp (from the bar's own ``timestamp`` when present, else the date-only session localized to
-  16:00 America/New_York -> UTC).
+  ``high >= limit``; short mirrored); a stop the bar opens through fills at the ``open``
+  (long ``min(stop, open)``, short ``max(stop, open)``, #1479). Every fill carries an
+  *adverse* per-share slippage (buys fill higher, sells lower; default 5 bps) and a per-share
+  commission (default zero), with a tz-aware timestamp (from the bar's own ``timestamp`` when
+  present, else the date-only session localized to 16:00 America/New_York -> UTC).
 * :func:`simulate` -- drives the broker across a forward OHLCV window (``bars[0]`` is the
   next-bar-open session *t+1*): it fills the entry at ``bars[0]`` then walks the contingent
   ``exit_stop`` / ``exit_target`` / ``exit_time`` legs bar-by-bar, taking the **first** exit with a
@@ -209,8 +210,9 @@ class PaperBroker:
         """Return the pre-slippage reference price, or ``None`` when a contingent exit is untouched.
 
         ``market`` -> bar ``open`` (always fills). ``stop`` -> the stop level when the bar trades
-        through it (long ``low <= stop`` / short ``high >= stop``). ``limit`` -> the target level
-        when reached (long ``high >= limit`` / short ``low <= limit``).
+        through it (long ``low <= stop`` / short ``high >= stop``), or the ``open`` when the bar
+        gaps through it (long ``min(stop, open)`` / short ``max(stop, open)``, #1479). ``limit`` ->
+        the target level when reached (long ``high >= limit`` / short ``low <= limit``).
         """
         if order.order_type == "market":
             return _dec(_get(candle, "open"))
@@ -222,7 +224,11 @@ class PaperBroker:
                 return None
             high, low = _dec(_get(candle, "high")), _dec(_get(candle, "low"))
             triggered = high >= level if is_buy else low <= level
-            return level if triggered else None
+            if not triggered:
+                return None
+            # A stop-market fills at ~the open when the bar gaps through it (#1479).
+            opened = _dec(_get(candle, "open"))
+            return max(opened, level) if is_buy else min(opened, level)
         if order.order_type == "limit":
             level = order.limit_price
             if level is None:

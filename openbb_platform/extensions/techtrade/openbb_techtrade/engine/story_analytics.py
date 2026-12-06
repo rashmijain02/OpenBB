@@ -262,6 +262,8 @@ def replay_recommendation(rec: Mapping[str, Any], bars: pd.DataFrame) -> dict[st
 
     Fills at the first bar's open; the first of stop or target touched on a
     later bar's range decides; otherwise the last close marks it to market.
+    A stop the bar opens through exits at the open (long ``min(stop, open)``,
+    short ``max(stop, open)``, #1479).
     ``bars`` has a datetime index and ``open``/``high``/``low``/``close``.
     """
     if bars is None or bars.empty:
@@ -279,15 +281,18 @@ def replay_recommendation(rec: Mapping[str, Any], bars: pd.DataFrame) -> dict[st
     is_long = rec.get("action", "") == "BUY"
     for ts, row in bars.iterrows():
         high, low = float(row["high"]), float(row["low"])
+        opened = float(row["open"])
         held = (ts.date() - start).days
         if is_long:
             if low <= stop:
-                return _exit("stop", stop, ts, (stop - fill) * quantity, held)
+                price = min(stop, opened)
+                return _exit("stop", price, ts, (price - fill) * quantity, held)
             if high >= target:
                 return _exit("target", target, ts, (target - fill) * quantity, held)
         else:
             if high >= stop:
-                return _exit("stop", stop, ts, (fill - stop) * quantity, held)
+                price = max(stop, opened)
+                return _exit("stop", price, ts, (fill - price) * quantity, held)
             if low <= target:
                 return _exit("target", target, ts, (fill - target) * quantity, held)
     final = float(bars.iloc[-1]["close"])
