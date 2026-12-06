@@ -334,6 +334,36 @@ def test_replay_hits_the_target_first() -> None:
     assert out["bars_held"] == 1
 
 
+def test_replay_long_stop_gap_down_exits_at_open_gh1479() -> None:
+    """A long whose later bar opens below the stop exits at that open, not the stop."""
+    bars = _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 90, 92, 88, 91)])
+    out = replay_recommendation(REC, bars)
+    assert out["status"] == "stop"
+    assert out["exit_price"] == pytest.approx(90.0)
+    assert out["realized"] == pytest.approx((90 - 101) * 10)
+
+
+def test_replay_short_stop_gap_up_exits_at_open_gh1479() -> None:
+    """A short whose later bar opens above the stop exits at that open, not the stop."""
+    rec = dict(REC, action="SELL_SHORT", stop_price=106.0, target_price=96.0)
+    bars = _bars(
+        [("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 112, 115, 111, 113)]
+    )
+    out = replay_recommendation(rec, bars)
+    assert out["status"] == "stop"
+    assert out["exit_price"] == pytest.approx(112.0)
+    assert out["realized"] == pytest.approx((101 - 112) * 10)
+
+
+def test_replay_stop_without_gap_exits_at_stop_gh1479() -> None:
+    """A stop touched intrabar after a normal open still exits at the stop level."""
+    bars = _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 98, 99, 93, 94)])
+    out = replay_recommendation(REC, bars)
+    assert out["status"] == "stop"
+    assert out["exit_price"] == pytest.approx(95.0)
+    assert out["realized"] == pytest.approx((95 - 101) * 10)
+
+
 def test_replay_summary_by_hand() -> None:
     """Two wins at 2R and one loss: win rate 2/3, expectancy 1.0R."""
     outcomes = [
@@ -363,6 +393,9 @@ def test_replay_matches_notebook() -> None:
         _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 103, 105, 101, 104)]),
         # One bar touches both legs: the stop is checked first and wins.
         _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 103, 120, 80, 100)]),
+        # Gaps through the long stop (95) and the short stop (106) at the open (#1479).
+        _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 90, 92, 88, 91)]),
+        _bars([("2026-10-01", 101, 104, 99, 103), ("2026-10-02", 112, 115, 111, 113)]),
     ]
     for action in ("BUY", "SELL_SHORT"):
         rec = dict(REC, action=action)
