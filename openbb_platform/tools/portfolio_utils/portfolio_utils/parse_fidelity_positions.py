@@ -1042,44 +1042,6 @@ def build_basket_drift_report(
         conn.close()
 
 
-def _build_portfolio_basket_rows(df: pd.DataFrame) -> list[dict]:
-    """Build symbol-level aggregated basket rows with portfolio weights."""
-    if df.empty:
-        return []
-
-    grouped = df.groupby("symbol", as_index=False).agg(
-        description=("description", "first"),
-        total_quantity=("quantity", "sum"),
-        total_cost_basis=("cost_basis_total", "sum"),
-        total_current_value=("current_value", "sum"),
-        total_gain_loss=("total_gain_loss", "sum"),
-    )
-
-    total_portfolio_value = float(grouped["total_current_value"].sum())
-    if total_portfolio_value > 0:
-        grouped["portfolio_weight_pct"] = (
-            grouped["total_current_value"] / total_portfolio_value * 100
-        )
-    else:
-        grouped["portfolio_weight_pct"] = 0.0
-
-    cost = grouped["total_cost_basis"].replace(0, float("nan"))
-    grouped["pct_return"] = (
-        ((grouped["total_gain_loss"] / cost) * 100).round(2).fillna(0)
-    )
-
-    for col in (
-        "total_quantity",
-        "total_cost_basis",
-        "total_current_value",
-        "total_gain_loss",
-        "portfolio_weight_pct",
-    ):
-        grouped[col] = grouped[col].astype(float)
-
-    return grouped.to_dict(orient="records")
-
-
 def _ensure_portfolio_positions_schema(cur) -> None:
     """Apply additive schema migrations for Portfolio_Positions."""
     cur.execute("SHOW COLUMNS FROM Portfolio_Positions LIKE 'basket_name'")

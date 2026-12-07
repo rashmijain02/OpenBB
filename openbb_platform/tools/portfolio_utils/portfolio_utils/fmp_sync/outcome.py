@@ -75,11 +75,6 @@ EXIT_CODES: dict[Outcome, int] = {
 }
 
 
-def exit_code_for(outcome: Outcome) -> int:
-    """Return the business exit code for an outcome."""
-    return EXIT_CODES[outcome]
-
-
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
