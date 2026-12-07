@@ -68,8 +68,6 @@ ignore = [
 # print() is its intended user interface, so T201 (flake8-print) is a
 # deliberate, per-file exemption rather than inline noqa on every line.
 "scripts/gen_selfsigned_cert.py" = ["T201"]
-# examples/ are CLI scripts — print() is their intended user interface.
-"openbb_platform/extensions/backtest/examples/*.py" = ["T201", "D301"]
 # fmp_cached equity_historical and its test carry pre-existing style debt
 # (PLR0912 branch count, PLW2901 loop-var reassignment, SIM103/SIM105
 # idiom, S110 try-except-pass, F841 unused var). Adding these suppressions
