@@ -92,8 +92,3 @@ def reviewed_tool_policy() -> ToolPolicy:
 def reviewed_tool_access() -> Mapping[str, frozenset[str]]:
     """Return ``"<server>:<tool>" -> reviewed access classes`` (fail closed)."""
     return reviewed_tool_policy().classes
-
-
-def policy_denied_tools() -> frozenset[str]:
-    """Return the ``"<server>:<tool>"`` keys the reviewed policy denies."""
-    return reviewed_tool_policy().denied

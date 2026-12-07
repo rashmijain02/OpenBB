@@ -317,18 +317,6 @@ class ReplayTsMismatch(ValueError):
     """
 
 
-class _StubSessionStatus:
-    """Minimal duck-typed session_status for :class:`StubbedDataProvider`.
-
-    The tick loop reads ``.is_market_open`` and ``.exchange``; anything
-    else is not touched. Dataclass-free to avoid adding a dependency.
-    """
-
-    def __init__(self, exchange: str, is_market_open: bool) -> None:
-        self.exchange = exchange
-        self.is_market_open = is_market_open
-
-
 # Module-level singleton used by ``run_tick`` when no provider is passed.
 # Instantiating once at module load matches the "backward compat" goal —
 # a caller writing ``run_tick(session, tick_ts)`` sees exactly the same
