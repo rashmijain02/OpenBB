@@ -2,7 +2,8 @@ Describe "Copilot API lifecycle" {
     BeforeAll {
         $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
         $StartSource = Join-Path $RepoRoot "copilot-api\src\start.ts"
-        $StartSourceText = Get-Content $StartSource -Raw
+        # copilot-api is a submodule; a checkout without it skips the source check.
+        $StartSourceText = Get-Content $StartSource -Raw -ErrorAction SilentlyContinue
         $RunScript = Join-Path $RepoRoot "scripts\run_copilot_api.ps1"
         $TestScript = Join-Path $RepoRoot "scripts\test_copilot_api.ps1"
         $StopScript = Join-Path $RepoRoot "scripts\stop_copilot_api.ps1"
@@ -37,7 +38,7 @@ Describe "Copilot API lifecycle" {
         )
     }
 
-    It "supports an explicit loopback host" {
+    It "supports an explicit loopback host" -Skip:(-not (Test-Path -LiteralPath $StartSource -PathType Leaf)) {
         $StartSourceText |
             Should Match 'DEFAULT_HOST\s*=\s*"127\.0\.0\.1"'
         $StartSourceText | Should Match 'default:\s*DEFAULT_HOST'

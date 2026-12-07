@@ -2,7 +2,7 @@ name: Portfolio unit tests
 
 # GH issue 1460. On PRs into portfolio, run the unit-test suites of every
 # package the PR touches (openbb_platform/{core,extensions/*,providers/*,
-# tools/*}, scripts/tests, Analysis/tests) and fail only on failures the merge
+# tools/*}, scripts/tests, Analysis/tests, deploy/docker) and fail only on failures the merge
 # base does not already have. Local CI (scripts/local_ci.py) is the merge gate
 # and replays this job with its own runner: temp HOME/USERPROFILE/APPDATA,
 # dummy DB_* and MYSQL_* settings, a fake FMP key, recorded HTTP replayed
@@ -21,6 +21,7 @@ on:
       - "openbb_platform/tools/**"
       - "scripts/**"
       - "Analysis/**"
+      - "deploy/docker/**"
       - ".github/workflows/portfolio-unit-tests.yml"
 
 concurrency:

@@ -77,7 +77,6 @@ ALL_ENDPOINTS = (
 #   - physical commodity trusts (GLD) get quote+info only — no equity holdings
 EQUITY_ETFS = frozenset({"QQQ", "VTI", "VNQ", "SPY", "DIA", "IWM", "VOO", "VEA"})
 BOND_ETFS = frozenset({"BND"})  # add AGG, BSV, VCLT, LQD, HYG as universe grows
-COMMODITY_TRUSTS = frozenset({"GLD"})  # no holdings-list endpoint on Yahoo
 
 
 def endpoints_for(ticker: str) -> list[str]:

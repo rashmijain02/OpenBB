@@ -64,7 +64,9 @@ Describe "OpenBB local LLM bootstrap profiles" {
         $command | Should Match "Ollama\\ollama.exe$"
     }
 
-    It "does not let no-download mode mask a verification request" {
+    # The script rejects an unsupported profile before it reads -Verify, so this
+    # check only means something on a machine that meets the 3090 profile.
+    It "does not let no-download mode mask a verification request" -Skip:(-not (Test-OpenBBLocalLlmPrerequisites -SelectedProfile (Get-OpenBBLocalLlmProfile -Name "nvidia-3090")).IsCompatible) {
         $script = Join-Path $RepoRoot "scripts\setup-local-llm.ps1"
         $pwsh = (Get-Command pwsh).Source
         $output = & $pwsh -NoProfile -File $script -Profile "nvidia-3090" -NoDownload -Verify 2>&1

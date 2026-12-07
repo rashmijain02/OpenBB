@@ -7,8 +7,8 @@
 **Source of truth (API surface):** `H:\masterswork\git\OpenBBTechnical\temp\fmp_api_docs\api-docs.md` (FMP stable, 635 KB)
 **Related:**
 - Architecture: [docs/OpenBBPlatform/architecture/providers/fmp-cached.md](../../OpenBBPlatform/architecture/providers/fmp-cached.md)
-- Prior audit: [scripts/audit_fmp_cached_coverage.py](../../../scripts/audit_fmp_cached_coverage.py), [docs/reports/2026-07-19-fmp-cached-coverage-audit.md](../../reports/2026-07-19-fmp-cached-coverage-audit.md)
-- Program epic: [scripts/fmp_cache_epic_body.md](../../../scripts/fmp_cache_epic_body.md)
+- Prior audit: `scripts/audit_fmp_cached_coverage.py` (deleted in #1530; see git history), [docs/reports/2026-07-19-fmp-cached-coverage-audit.md](../../reports/2026-07-19-fmp-cached-coverage-audit.md)
+- Program epic: `scripts/fmp_cache_epic_body.md` (deleted in #1530; see git history)
 
 ---
 
@@ -824,7 +824,7 @@ This effort spans **two providers**:
 **This document is the `fmp_cached` team's own roadmap** and the consolidation
 target for those gap issues. Each paired change (live + persistence) ships
 together. Cross-reference the program epic
-([scripts/fmp_cache_epic_body.md](../../../scripts/fmp_cache_epic_body.md)) as
+(`scripts/fmp_cache_epic_body.md` (deleted in #1530; see git history)) as
 the root tracking issue; each wave attaches as a child.
 
 ---
