@@ -1724,12 +1724,8 @@ TOP_LEVEL_SUITES = {
 NO_SUITE_ALLOWED_PREFIXES = ("docs/", "notebooks/", "cookiecutter/", "assets/")
 _PYTEST_PLUGIN = Path(__file__).with_name("local_ci_pytest_plugin.py")
 # Cross-package suites: they import many packages, so any platform change runs them.
-# In-tree package roots the portfolio venv does not install (see run_unit_suite).
-UNINSTALLED_TREE_PACKAGES = (
-    "openbb_platform/tools/portfolio_utils",
-    "openbb_platform/tools/portfolio_snapshot_importer",
-)
-# Only these suites import the uninstalled packages above.
+# In-tree package roots the portfolio venv does not install (see run_unit_suite),
+# keyed by the only suites that import them.
 UNINSTALLED_PACKAGES_BY_SUITE = {
     "openbb_platform/extensions/mcp_server": ("openbb_platform/tools/portfolio_utils",),
     "openbb_platform/extensions/techtrade": (
