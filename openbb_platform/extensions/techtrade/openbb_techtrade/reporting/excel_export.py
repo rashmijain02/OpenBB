@@ -15,8 +15,7 @@ The module is **pure + offline + deterministic** (design L6):
 * Single source of truth for layout: :data:`SHEET_SPEC` declares every sheet's
   ordered ``(column header, accessor)`` pairs; the per-sheet ``_build_*_df``
   helpers are thin DataFrame-builders over that spec. Adding / renaming /
-  reordering a column is a one-line edit to ``SHEET_SPEC`` (mirrors the
-  ``selector.SOURCE_TABLE`` discipline from #73).
+  reordering a column is a one-line edit to ``SHEET_SPEC``.
 * Single source of truth for conditional formatting: :data:`FORMAT_SPEC` declares
   every CF rule descriptor (target column, kind, thresholds / colors). Two thin
   engine appliers (:func:`_apply_openpyxl_cf`, :func:`_apply_xlsxwriter_cf`)
