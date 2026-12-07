@@ -17,8 +17,7 @@ day one.
 2. **Store interface, not global singleton.** Callers pass an
    ``AccountStore`` instance so tests hit an isolated store per
    fixture. In-memory implementation is ``InMemoryAccountStore``;
-   a MySQL implementation lives in a follow-up (backed by the schema
-   at ``portfolio_app/migrations/001_paper_trading.sql``).
+   the durable one is ``SqliteAccountStore`` in ``paper/sqlite_stores.py``.
 
 3. **user_id is load-bearing.** Every operation is scoped by user_id.
    ``get(account_id, *, user_id)`` returns None if the account belongs
@@ -39,8 +38,8 @@ day one.
 
 ## Out of scope (documented, deferred)
 
-- **MySQL binding** — a follow-up wires ``portfolio_app/db/paper_pool.py``
-  to a MySQL implementation of ``AccountStore``.
+- **MySQL binding** — there is no MySQL ``AccountStore``. The MySQL-backed
+  paper engine is techtrade's ``MysqlPaperEngine``.
 - **Deposit / withdraw**  — real cash movements are ledger entries
   (#545 owns paper_ledger), not account-level operations. This cut
   only supports the reset-to-starting-cash operation.
@@ -243,8 +242,8 @@ def _validate_config(config: AccountConfig) -> None:
 class InMemoryAccountStore:
     """Non-persistent AccountStore. Fine for unit tests + demo scaffolds.
 
-    A MySQL-backed implementation lives in a follow-up, wired to
-    ``portfolio_app/migrations/001_paper_trading.sql``.
+    ``SqliteAccountStore`` in ``paper/sqlite_stores.py`` is the durable
+    implementation.
 
     Concurrency: all mutations happen under ``self._lock``. Callers
     can share one store instance across threads safely; the lock

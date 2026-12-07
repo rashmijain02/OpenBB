@@ -229,8 +229,8 @@ Ships the core store surface per FRS §4 FR-1..FR-4 + the migration CLI.
 - `get_default_scan_store()` factory — honors `PI_SCAN_ENGINE` env var
   (`mysql` default, `sqlite` fallback); graceful WARNING+fallback on MySQL
   unreachable, mirroring `get_default_engine` in `paper_engine.py`.
-- `openbb_techtrade/engine/migrate_scan_to_mysql.py` — one-shot CLI mirroring
-  `migrate_paper_to_mysql.py`. Idempotent, `INSERT IGNORE`.
+- `openbb_techtrade/engine/migrate_scan_to_mysql.py` — one-shot CLI.
+  Idempotent, `INSERT IGNORE`.
 
 ## Non-goals
 

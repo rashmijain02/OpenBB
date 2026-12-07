@@ -1,12 +1,12 @@
 """Tests for T5 P3.c — MySQL-backed paper trading engine (#1790).
 
-Uses a **SQLite-backed fake connection pool** so the same test suite
-runs without a live MySQL, matching the pattern in
-``portfolio_snapshot_importer/tests/test_mysql_store.py``.
+Uses a **SQLite-backed fake connection pool** (``_mysql_paper_shim.py``)
+so the suite runs without a live MySQL.
 
-Every load-bearing scenario from ``test_paper_engine.py`` +
-``test_paper_engine_p3b.py`` is mirrored, PLUS a scope-isolation test
-that runs two engines against the same pool with different
+The scenarios shared with the SQLite engine run against both backends in
+``test_paper_engine_contract.py``. This file keeps the MySQL-specific
+ones: the connection-pool contract, the ``test_paper_engine_p3b.py``
+mirrors, and a scope-isolation test that runs two engines against the same pool with different
 ``(run_id, strategy_id, account_id)`` triples and verifies zero
 cross-contamination.
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,208 +29,27 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
-from uuid import UUID
 
 import pytest
 from openbb_fmp_cached.utils import database
 from openbb_techtrade.execution import mysql_paper_engine as mysql_paper_engine_module
 from openbb_techtrade.execution.mysql_paper_engine import (
-    _PI_PAPER_ACCOUNT_DDL,
-    _PI_PAPER_FILL_DDL,
-    _PI_PAPER_LOT_DDL,
-    _PI_PAPER_ORDER_DDL,
-    _PI_PAPER_ORDER_IDEMPOTENCY_INDEX_DDL,
-    _PI_PAPER_POSITION_DDL,
     MysqlPaperEngine,
 )
 from openbb_techtrade.execution.order_sink import OrderBatch, OrderTicket
 from openbb_techtrade.execution.paper_engine import (
     OrderStatus,
-    PaperEngine,
     PaperEngineError,
     PaperEquity,
 )
 
-# ---------------------------------------------------------------------------
-# SQLite-backed MySQL shim (see test_mysql_store.py for the pattern)
-# ---------------------------------------------------------------------------
-
-
-_DDL_MAP: dict[str, str] = {
-    _PI_PAPER_ACCOUNT_DDL: (
-        "CREATE TABLE IF NOT EXISTS pi_paper_account ("
-        " run_id TEXT NOT NULL DEFAULT 'live',"
-        " strategy_id TEXT NOT NULL DEFAULT 'default',"
-        " account_id TEXT NOT NULL DEFAULT 'paper',"
-        " starting_cash TEXT NOT NULL,"
-        " cash TEXT NOT NULL,"
-        " realized_pl TEXT NOT NULL,"
-        " created_at TEXT NOT NULL,"
-        " PRIMARY KEY (run_id, strategy_id, account_id)"
-        ")"
-    ),
-    _PI_PAPER_ORDER_DDL: (
-        "CREATE TABLE IF NOT EXISTS pi_paper_order ("
-        " order_id TEXT NOT NULL,"
-        " run_id TEXT NOT NULL DEFAULT 'live',"
-        " strategy_id TEXT NOT NULL DEFAULT 'default',"
-        " account_id TEXT NOT NULL DEFAULT 'paper',"
-        " symbol TEXT NOT NULL,"
-        " side TEXT NOT NULL,"
-        " quantity TEXT NOT NULL,"
-        " order_type TEXT NOT NULL,"
-        " limit_price TEXT,"
-        " status TEXT NOT NULL,"
-        " submitted_at TEXT NOT NULL,"
-        " plan_id TEXT NOT NULL DEFAULT '',"
-        " batch_sha256 TEXT NOT NULL DEFAULT '',"
-        " PRIMARY KEY (run_id, strategy_id, account_id, order_id)"
-        ")"
-    ),
-    _PI_PAPER_FILL_DDL: (
-        "CREATE TABLE IF NOT EXISTS pi_paper_fill ("
-        " fill_id TEXT NOT NULL,"
-        " run_id TEXT NOT NULL DEFAULT 'live',"
-        " strategy_id TEXT NOT NULL DEFAULT 'default',"
-        " account_id TEXT NOT NULL DEFAULT 'paper',"
-        " order_id TEXT NOT NULL,"
-        " symbol TEXT NOT NULL,"
-        " side TEXT NOT NULL,"
-        " filled_qty TEXT NOT NULL,"
-        " price TEXT NOT NULL,"
-        " commission TEXT NOT NULL,"
-        " filled_at TEXT NOT NULL,"
-        " fill_mode TEXT NOT NULL DEFAULT 'OPERATOR_RECORDED',"
-        " PRIMARY KEY (run_id, strategy_id, account_id, fill_id)"
-        ")"
-    ),
-    _PI_PAPER_POSITION_DDL: (
-        "CREATE TABLE IF NOT EXISTS pi_paper_position ("
-        " run_id TEXT NOT NULL DEFAULT 'live',"
-        " strategy_id TEXT NOT NULL DEFAULT 'default',"
-        " account_id TEXT NOT NULL DEFAULT 'paper',"
-        " symbol TEXT NOT NULL,"
-        " quantity TEXT NOT NULL,"
-        " avg_cost TEXT NOT NULL,"
-        " realized_pl TEXT NOT NULL,"
-        " last_updated TEXT NOT NULL,"
-        " PRIMARY KEY (run_id, strategy_id, account_id, symbol)"
-        ")"
-    ),
-    _PI_PAPER_LOT_DDL: (
-        "CREATE TABLE IF NOT EXISTS _pi_paper_lot ("
-        " lot_id TEXT NOT NULL,"
-        " run_id TEXT NOT NULL DEFAULT 'live',"
-        " strategy_id TEXT NOT NULL DEFAULT 'default',"
-        " account_id TEXT NOT NULL DEFAULT 'paper',"
-        " symbol TEXT NOT NULL,"
-        " qty TEXT NOT NULL,"
-        " cost_per_unit TEXT NOT NULL,"
-        " opened_at TEXT NOT NULL,"
-        " opening_fill_id TEXT NOT NULL,"
-        " closed_at TEXT,"
-        " closing_fill_id TEXT,"
-        " PRIMARY KEY (run_id, strategy_id, account_id, lot_id)"
-        ")"
-    ),
-    _PI_PAPER_ORDER_IDEMPOTENCY_INDEX_DDL: (
-        "CREATE INDEX IF NOT EXISTS ix_pi_paper_order_idempotency "
-        "ON pi_paper_order "
-        "(run_id, strategy_id, account_id, plan_id, batch_sha256, order_id)"
-    ),
-}
-
-
-def _rewrite(sql: str) -> str:
-    if sql in _DDL_MAP:
-        return _DDL_MAP[sql]
-    # Strip MySQL-only INDEX clauses in CREATE TABLE (not that we hit them
-    # since DDLs are mapped above), then rewrite placeholders.
-    out = sql.replace("%s", "?").replace(" FOR UPDATE", "")
-    out = out.replace(
-        "ON DUPLICATE KEY UPDATE account_id = account_id",
-        "ON CONFLICT(run_id, strategy_id, account_id) DO NOTHING",
-    )
-    out = out.replace(
-        "ON DUPLICATE KEY UPDATE order_id = order_id",
-        "ON CONFLICT(run_id, strategy_id, account_id, order_id) DO NOTHING",
-    )
-    # sqlite doesn't grok DATETIME/ENUM in generic SELECT/UPDATE; the DDLs
-    # already mapped. Nothing else to rewrite.
-    return out
-
-
-class _CursorShim:
-    def __init__(self, real: sqlite3.Cursor, statements: list[str]) -> None:
-        self._real = real
-        self._statements = statements
-
-    def execute(self, sql: str, params: tuple | None = None) -> Any:
-        self._statements.append(sql)
-        return self._real.execute(_rewrite(sql), params or ())
-
-    def executemany(self, sql: str, seq: list[tuple]) -> Any:
-        return self._real.executemany(_rewrite(sql), seq)
-
-    def fetchone(self) -> Any:
-        return self._real.fetchone()
-
-    def fetchall(self) -> Any:
-        return self._real.fetchall()
-
-    def close(self) -> None:
-        self._real.close()
-
-
-class _SqliteConn:
-    def __init__(
-        self,
-        conn: sqlite3.Connection,
-        events: list[str],
-        statements: list[str],
-        *,
-        owns_raw: bool = False,
-    ) -> None:
-        self._conn = conn
-        self._events = events
-        self._statements = statements
-        self._owns_raw = owns_raw
-
-    def cursor(self) -> Any:
-        return _CursorShim(self._conn.cursor(), self._statements)
-
-    def begin(self) -> None:
-        self._events.append("begin")
-        self._conn.execute("BEGIN")
-
-    def commit(self) -> None:
-        self._events.append("commit")
-        self._conn.commit()
-
-    def rollback(self) -> None:
-        self._events.append("rollback")
-        self._conn.rollback()
-
-    def close(self) -> None:
-        self._events.append("close")
-        if self._owns_raw:
-            self._conn.close()
-
-
-class _FakePool:
-    def __init__(self, path: Path | str = ":memory:") -> None:
-        self._conn = sqlite3.connect(str(path))
-        self._conn.row_factory = sqlite3.Row
-        self.events: list[str] = []
-        self.statements: list[str] = []
-
-    @contextmanager
-    def get_connection(self) -> Iterator[_SqliteConn]:
-        self.events.append("enter")
-        try:
-            yield _SqliteConn(self._conn, self.events, self.statements)
-        finally:
-            self.events.append("exit")
+# SQLite-backed MySQL shim, shared with test_paper_engine_contract.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _mysql_paper_shim import (  # noqa: E402  pylint: disable=wrong-import-position
+    _CursorShim,
+    _FakePool,
+    _SqliteConn,
+)
 
 
 class _InterleavingCursor(_CursorShim):
@@ -387,13 +207,6 @@ class TestAccountLifecycle:
             statement.startswith("CREATE TABLE") for statement in pool.statements
         )
 
-    def test_account_seeded_on_first_open(self, engine: MysqlPaperEngine) -> None:
-        acct = engine.get_account()
-        assert acct.account_id == "paper"
-        assert acct.starting_cash == Decimal("100000")
-        assert acct.cash == Decimal("100000")
-        assert acct.realized_pl == Decimal("0")
-
     def test_reopening_same_pool_preserves_account(self, pool: _FakePool) -> None:
         """R7.11 twin: dropping the no-op upsert clause in _ensure_account
         would raise a PK violation on the second open.
@@ -407,10 +220,6 @@ class TestAccountLifecycle:
         assert not any(
             "SELECT account_id FROM pi_paper_account" in sql for sql in pool.statements
         )
-
-    def test_protocol_conformance(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: renaming submit_batch breaks isinstance()."""
-        assert isinstance(engine, PaperEngine)
 
 
 class TestConnectionPoolContract:
@@ -638,14 +447,6 @@ class TestConnectionPoolContract:
 
 
 class TestSubmitBatch:
-    def test_batch_creates_pending_orders(self, engine: MysqlPaperEngine) -> None:
-        ids = engine.submit_batch(_batch(_tk("MSFT", qty="10"), _tk("AAPL", qty="20")))
-        assert len(ids) == 2
-        assert all(i.startswith("ord_") for i in ids)
-        assert all(UUID(i.removeprefix("ord_")).version == 4 for i in ids)
-        pending = engine.get_orders(status=OrderStatus.PENDING)
-        assert {o.symbol for o in pending} == {"MSFT", "AAPL"}
-
     def test_same_batch_submission_is_idempotent(
         self,
         engine: MysqlPaperEngine,
@@ -721,13 +522,6 @@ class TestSubmitBatch:
         [order] = engine.get_orders()
         assert order.plan_id == "plan-abc"
 
-    def test_missing_tickets_attr_raises(self, engine: MysqlPaperEngine) -> None:
-        class NotABatch:
-            pass
-
-        with pytest.raises(PaperEngineError, match=".tickets"):
-            engine.submit_batch(NotABatch())
-
 
 # ---------------------------------------------------------------------------
 # record_fill lifecycle
@@ -735,21 +529,6 @@ class TestSubmitBatch:
 
 
 class TestRecordFillLifecycle:
-    def test_full_fill_moves_to_filled(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.FILLED
-
-    def test_partial_fill_stays_partial(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: > vs == in the FILLED transition would flip a
-        partial to FILLED prematurely.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("6"), at=_t())
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.PARTIAL
-
     def test_second_fill_completes(self, engine: MysqlPaperEngine) -> None:
         [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
         engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("6"), at=_t())
@@ -767,59 +546,6 @@ class TestRecordFillLifecycle:
 
 
 class TestLoudRejections:
-    def test_unknown_order_id(self, engine: MysqlPaperEngine) -> None:
-        with pytest.raises(PaperEngineError, match="unknown order_id"):
-            engine.record_fill(
-                "ord_nope", price=Decimal("100"), filled_qty=Decimal("1"), at=_t()
-            )
-
-    def test_overfill(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: dropping the ordered_qty vs new_total check lets
-        overfill through, corrupting cash + position math.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="overfill"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("11"), at=_t()
-            )
-
-    def test_non_positive_price(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="price"):
-            engine.record_fill(
-                oid, price=Decimal("0"), filled_qty=Decimal("10"), at=_t()
-            )
-
-    def test_negative_commission(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="commission"):
-            engine.record_fill(
-                oid,
-                price=Decimal("400"),
-                filled_qty=Decimal("10"),
-                at=_t(),
-                commission=Decimal("-1"),
-            )
-
-    def test_fill_on_cancelled(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.cancel_order(oid)
-        with pytest.raises(PaperEngineError, match="CANCELLED"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t()
-            )
-
-    def test_fill_on_already_filled(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: without the FILLED short-circuit a duplicate fill
-        would double realized P&L.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        with pytest.raises(PaperEngineError, match="already FILLED"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("1"), at=_t()
-            )
-
     def test_invalid_fill_mode(self, engine: MysqlPaperEngine) -> None:
         [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
         with pytest.raises(PaperEngineError, match="fill_mode"):
@@ -829,53 +555,6 @@ class TestLoudRejections:
                 filled_qty=Decimal("10"),
                 at=_t(),
                 fill_mode="NOT_A_MODE",  # type: ignore[arg-type]
-            )
-
-
-# ---------------------------------------------------------------------------
-# Cash side effects
-# ---------------------------------------------------------------------------
-
-
-class TestCashSideEffects:
-    def test_buy_debits_cash(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        assert engine.get_account().cash == Decimal("96000")
-
-    def test_buy_debits_commission(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: dropping ``+ commission`` lets commission slip past."""
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            oid,
-            price=Decimal("400"),
-            filled_qty=Decimal("10"),
-            at=_t(),
-            commission=Decimal("5"),
-        )
-        assert engine.get_account().cash == Decimal("95995")
-
-    def test_sell_credits_cash_minus_commission(self, engine: MysqlPaperEngine) -> None:
-        [buy_id] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            buy_id, price=Decimal("400"), filled_qty=Decimal("10"), at=_t()
-        )
-        [sell_id] = engine.submit_batch(_batch(_tk("MSFT", action="Sell", qty="5")))
-        engine.record_fill(
-            sell_id,
-            price=Decimal("410"),
-            filled_qty=Decimal("5"),
-            at=_t(13),
-            commission=Decimal("2"),
-        )
-        assert engine.get_account().cash == Decimal("98048")
-
-    def test_buy_exceeds_cash_raises(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: dropping ``new_cash < 0`` silently allows negative cash."""
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="1000")))
-        with pytest.raises(PaperEngineError, match="cash negative"):
-            engine.record_fill(
-                oid, price=Decimal("200"), filled_qty=Decimal("1000"), at=_t()
             )
 
 
@@ -927,18 +606,6 @@ class TestFIFORealizedPL:
         )
         assert engine.get_account().realized_pl == Decimal("500")
 
-    def test_sell_exceeds_long_raises(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: dropping the ``remaining > 0`` check creates a
-        phantom short.
-        """
-        [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [s1] = engine.submit_batch(_batch(_tk("MSFT", action="Sell", qty="15")))
-        with pytest.raises(PaperEngineError, match="exceeds long position"):
-            engine.record_fill(
-                s1, price=Decimal("410"), filled_qty=Decimal("15"), at=_t(13)
-            )
-
 
 # ---------------------------------------------------------------------------
 # Materialized position
@@ -946,26 +613,6 @@ class TestFIFORealizedPL:
 
 
 class TestPositionMath:
-    def test_first_buy_creates_position(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [pos] = engine.get_positions()
-        assert pos.symbol == "MSFT"
-        assert pos.quantity == Decimal("10")
-        assert pos.avg_cost == Decimal("400")
-
-    def test_add_uses_weighted_average(self, engine: MysqlPaperEngine) -> None:
-        """R7.11 twin: replacing weighted with simple gives 420 not 410."""
-        [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [b2] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            b2, price=Decimal("420"), filled_qty=Decimal("10"), at=_t(13)
-        )
-        [pos] = engine.get_positions()
-        assert pos.quantity == Decimal("20")
-        assert pos.avg_cost == Decimal("410")
-
     def test_full_close_flattens(self, engine: MysqlPaperEngine) -> None:
         [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
         engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
@@ -982,44 +629,12 @@ class TestPositionMath:
 
 
 class TestCancel:
-    def test_cancel_pending(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.cancel_order(oid)
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.CANCELLED
-
     def test_cancel_is_idempotent(self, engine: MysqlPaperEngine) -> None:
         [oid] = engine.submit_batch(_batch(_tk("MSFT")))
         engine.cancel_order(oid)
         engine.cancel_order(oid, reason="retry")
         [order] = engine.get_orders()
         assert order.status == OrderStatus.CANCELLED
-
-    def test_cancel_filled_raises(self, engine: MysqlPaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        with pytest.raises(PaperEngineError, match="cannot cancel"):
-            engine.cancel_order(oid)
-
-
-# ---------------------------------------------------------------------------
-# get_fills / since
-# ---------------------------------------------------------------------------
-
-
-class TestGetFills:
-    def test_since_filters_older(self, engine: MysqlPaperEngine) -> None:
-        [oid1] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.record_fill(
-            oid1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t(10)
-        )
-        [oid2] = engine.submit_batch(_batch(_tk("AAPL")))
-        engine.record_fill(
-            oid2, price=Decimal("180"), filled_qty=Decimal("10"), at=_t(14)
-        )
-        recent = engine.get_fills(since=_t(12))
-        assert len(recent) == 1
-        assert recent[0].symbol == "AAPL"
 
 
 # ---------------------------------------------------------------------------

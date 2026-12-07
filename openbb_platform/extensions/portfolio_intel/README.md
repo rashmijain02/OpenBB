@@ -4,7 +4,7 @@ First-party OpenBB Platform extension delivering portfolio-level intelligence:
 X-Ray look-through, Event Calendar, Smart-Money overlay, Risk decomposition,
 Brinson attribution, What-If simulator, Paper Trading, and Alerts.
 
-Sits on top of the `fmp_cached` provider and the `portfolio_app` service.
+Sits on top of the `fmp_cached` provider and the sibling `techtrade` extension.
 
 ## Status
 

@@ -214,9 +214,10 @@ Reject-and-400 rather than silently coerce; the widget shows a Workspace-side er
 
 ## Follow-ups tracked separately
 
-- Account resolver — `xray_sector` currently returns demo data for any non-`demo` `account_id`; wire to `PositionStore` in a follow-up PR against the paper program.
-- What-If full plumbing — `whatif` returns a stub; the structured diff (#558) needs a positions store + price fetcher wired in.
-- Brinson live book — `attribution` uses a #935 golden fixture as the demo book; live wiring waits on the #543 index-constituent history feed.
+- What-If full plumbing — `whatif` still returns a preview stub. The structured diff needs a positions store and a price fetcher wired in.
+- Brinson live book — `attribution` still renders the #935 golden fixture (`bf-n11-seed2.json`) as a synthetic demo book. Live wiring needs index-constituent history.
+
+`xray_sector` is no longer on this list: it reads the real household or account book through the shared scope resolver (see "Real-account scope (#1494)" below).
 
 ## What this replaces
 

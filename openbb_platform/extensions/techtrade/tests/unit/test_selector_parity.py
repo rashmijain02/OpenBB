@@ -1,8 +1,8 @@
 """Parity oracle: pandas-ta-classic vs OpenBB-technical for the shared set (#73, PRD §8).
 
 Runs ONLY where openbb_technical is installed (CI); importorskip skips it cleanly
-on a checkout without the technical extension. For each indicator the selector
-sources from `technical`, the classic value must agree within tolerance -- proving
+on a checkout without the technical extension. For each indicator the technical leg
+computes, the classic value must agree within tolerance -- proving
 "the same" indicator never diverges between sources.
 """
 

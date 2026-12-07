@@ -4300,8 +4300,7 @@ def _render_paper_status(engine: Any, order_status: Any) -> str:
             f"**Orders**: {len(pending)} PENDING, {len(filled)} FILLED",
             "",
             "> Read-only view. Use the Execute Bridge widget to write "
-            "new batches; record fills via the widget action or a "
-            "Fidelity Activity CSV bulk import (P5).",
+            "new batches; record fills via the widget action.",
         ]
     )
     return "\n".join(lines)
