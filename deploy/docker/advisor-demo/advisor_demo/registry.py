@@ -272,34 +272,6 @@ def scale(p: Params) -> float:
     )
 
 
-PALETTE = ["#2a6fdb", "#e07b39", "#3aa676", "#8a5cd1", "#c94f6d", "#7d8b99", "#d1a93a"]
-
-
-def figure(traces: list[dict[str, Any]], title: str, **layout: Any) -> dict[str, Any]:
-    """Build Plotly figure JSON with a neutral, readable layout."""
-    base: dict[str, Any] = {
-        "title": {"text": title, "font": {"size": 13}},
-        "margin": {"l": 50, "r": 20, "t": 40, "b": 40},
-        "legend": {"orientation": "h", "y": -0.2},
-        "paper_bgcolor": "rgba(0,0,0,0)",
-        "plot_bgcolor": "rgba(0,0,0,0)",
-        "colorway": PALETTE,
-        "annotations": [
-            {
-                "text": "synthetic demo",
-                "xref": "paper",
-                "yref": "paper",
-                "x": 1,
-                "y": 1.08,
-                "showarrow": False,
-                "font": {"size": 10, "color": "#7d8b99"},
-            }
-        ],
-    }
-    base.update(layout)
-    return {"data": traces, "layout": base}
-
-
 def metric(label: str, value: Any, delta: Any = None) -> dict[str, Any]:
     """One metric card."""
     card: dict[str, Any] = {"label": label, "value": value}
