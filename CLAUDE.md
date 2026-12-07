@@ -868,9 +868,7 @@ When a feature branch must be cut on top of another unmerged PR's branch
 (e.g. needing the #1788 openapi fix to boot the backend), retarget the PR
 base from `portfolio` to the **stacked branch** so the diff/lint surface
 is only your files. GitHub auto-retargets to `portfolio` when the base PR
-merges. Note: `portfolio-intel-base-guard.yml` only triggers on PRs
-targeting `develop`/`main`, so a stacked-on-`feat/pi-*` base is not
-blocked, but the `portfolio`-gated checks (closes-syntax, harness) don't
+merges. The `portfolio`-gated checks (closes-syntax, harness) don't
 run until the auto-retarget happens.
 
 ## Configuration
