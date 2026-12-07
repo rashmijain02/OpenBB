@@ -2,7 +2,7 @@
 
 pyfolio-reloaded pins ``pandas<3.0`` and is intentionally **not installed** in this
 environment (installing it would downgrade pandas and break the fork), so these are
-skipped via ``importorskip``. They exist to assert that the pyfolio-backed path of
+skipped via ``importorskip``. They exist to assert that the in-house path of
 :func:`build_tearsheet` agrees with pyfolio's own drawdown table when the library is
 available; the in-house pandas path is the canonical, unit-tested source of truth.
 

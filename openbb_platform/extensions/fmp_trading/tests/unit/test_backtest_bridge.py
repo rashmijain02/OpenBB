@@ -221,10 +221,15 @@ def test_real_techtrade_scorer_end_to_end():
 @requires_bt
 def test_equivalent_threshold_spellings_hash_identically():
     t = bb.THRESHOLD_GRID[1]
-    a = run(bridge(), entry_threshold=Decimal(str(t)))
-    b = run(bridge(), entry_threshold=Decimal(str(t)) * Decimal("1.00"))
-    c = run(bridge(), entry_threshold=Decimal(f"{t:.4f}"))
-    assert str(Decimal(f"{t:.4f}")) != str(t) or str(b.entry_threshold if False else t)
+    plain = Decimal(str(t))
+    scaled = plain * Decimal("1.00")
+    padded = Decimal(f"{t:.4f}")
+    # The spellings must really differ, or the hash check below proves nothing.
+    assert str(scaled) != str(plain)
+    assert str(padded) != str(plain)
+    a = run(bridge(), entry_threshold=plain)
+    b = run(bridge(), entry_threshold=scaled)
+    c = run(bridge(), entry_threshold=padded)
     assert a.config_hash == b.config_hash == c.config_hash
 
 

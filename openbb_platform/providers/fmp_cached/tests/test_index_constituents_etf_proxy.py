@@ -200,8 +200,3 @@ def test_equity_filter_without_asset_category_uses_symbol_shape():
     with patch(HOLDINGS_FETCH, new=AsyncMock(return_value=rows)):
         out = _extract("iwm")
     assert [r["symbol"] for r in out] == ["AAPL"]
-
-
-@pytest.mark.integration
-def test_live_iwm_holdings_smoke():  # pragma: no cover - opt-in live check
-    pytest.skip("live smoke; run manually with a real key, never in CI")

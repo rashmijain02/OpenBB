@@ -1229,132 +1229,6 @@ def _get_basic_market_holidays(start_year: int, end_year: int) -> set[date]:
     return holidays
 
 
-# DEPRECATED: This function is no longer used. Holiday gaps are now excluded from
-# API calls entirely by _detect_missing_ranges() using the market_holidays table.
-# Holidays remain as natural gaps in the response for data accuracy.
-# Kept for reference only - may be removed in future cleanup.
-def _fill_holiday_gaps(
-    query: FMPCachedEquityHistoricalQueryParams,
-    cached_data: list[dict[str, Any]],
-    fetched_data: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Fill gaps for holidays/non-trading days with previous close or next open data.
-
-    DEPRECATED: No longer used. Holidays are now excluded from missing ranges.
-
-    Args:
-        query: The query parameters
-        cached_data: Existing cached data
-        fetched_data: Newly fetched data from API
-
-    Returns:
-        Enhanced fetched_data with filled gap records
-    """
-    # Combine all available data
-    all_data = cached_data + fetched_data
-    if not all_data:
-        return fetched_data
-
-    # Sort by date
-    all_data_sorted = sorted(
-        all_data, key=lambda x: datetime.strptime(x["date"], "%Y-%m-%d").date()
-    )
-
-    # Create a map of existing dates
-    existing_dates = {
-        datetime.strptime(d["date"], "%Y-%m-%d").date(): d for d in all_data_sorted
-    }
-
-    # Get holidays for the query range
-    holidays = _get_basic_market_holidays(query.start_date.year, query.end_date.year)
-
-    # Find dates that need filling (holidays and weekends within query range)
-    filled_records = []
-    current_date = query.start_date
-
-    while current_date <= query.end_date:
-        # Check if this date needs filling (is a holiday/weekend and not in data)
-        if current_date not in existing_dates:
-            is_weekend = current_date.weekday() >= 5
-            is_holiday = current_date in holidays
-
-            if is_weekend or is_holiday:
-                # Try to fill with previous close
-                prev_date = current_date - timedelta(days=1)
-                attempts = 0
-                while prev_date >= query.start_date and attempts < 7:
-                    if prev_date in existing_dates:
-                        # Found previous trading day data
-                        source_data = existing_dates[prev_date]
-                        filled_record = {
-                            "symbol": query.symbol,
-                            "date": current_date.strftime("%Y-%m-%d"),
-                            "open": source_data.get("open"),
-                            "high": source_data.get("high"),
-                            "low": source_data.get("low"),
-                            "close": source_data.get("close"),
-                            "volume": 0,  # No volume on non-trading days
-                            "change": 0.0,
-                            "changePercent": 0.0,
-                            "vwap": source_data.get("vwap"),
-                            # Metadata for tracking the fill
-                            "_is_filled": True,
-                            "_fill_source_date": prev_date.strftime("%Y-%m-%d"),
-                            "_fill_type": "previous_close",
-                        }
-                        filled_records.append(filled_record)
-                        existing_dates[current_date] = filled_record
-                        logger.debug(
-                            f"Filled {current_date} with previous close from {prev_date}"
-                        )
-                        break
-                    prev_date -= timedelta(days=1)
-                    attempts += 1
-
-                # If no previous data found, try next open
-                if current_date not in existing_dates:
-                    next_date = current_date + timedelta(days=1)
-                    attempts = 0
-                    while next_date <= query.end_date and attempts < 7:
-                        if next_date in existing_dates:
-                            # Found next trading day data
-                            source_data = existing_dates[next_date]
-                            filled_record = {
-                                "symbol": query.symbol,
-                                "date": current_date.strftime("%Y-%m-%d"),
-                                "open": source_data.get("open"),
-                                "high": source_data.get("high"),
-                                "low": source_data.get("low"),
-                                "close": source_data.get("close"),
-                                "volume": 0,  # No volume on non-trading days
-                                "change": 0.0,
-                                "changePercent": 0.0,
-                                "vwap": source_data.get("vwap"),
-                                # Metadata for tracking the fill
-                                "_is_filled": True,
-                                "_fill_source_date": next_date.strftime("%Y-%m-%d"),
-                                "_fill_type": "next_open",
-                            }
-                            filled_records.append(filled_record)
-                            existing_dates[current_date] = filled_record
-                            logger.debug(
-                                f"Filled {current_date} with next open from {next_date}"
-                            )
-                            break
-                        next_date += timedelta(days=1)
-                        attempts += 1
-
-        current_date += timedelta(days=1)
-
-    if filled_records:
-        logger.info(
-            f"Filled {len(filled_records)} holiday/weekend gaps for {query.symbol}"
-        )
-
-    # Return fetched data + filled records
-    return fetched_data + filled_records
-
-
 def _merge_rows(cached: list[dict], fresh: list[dict]) -> list[dict]:
     """Return ``cached`` + ``fresh`` rows, fresh winning on (symbol, date)."""
     merged: dict[tuple, dict] = {}
@@ -1420,7 +1294,7 @@ def _store_in_database_cache(
         else:
             continue
 
-        # Check if this is a filled record (has metadata from _fill_holiday_gaps)
+        # Legacy filled rows (the removed holiday-gap fill) keep their metadata.
         is_filled = row.get("_is_filled", False)
         fill_source_date = None
         fill_type = None
