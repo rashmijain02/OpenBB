@@ -969,6 +969,28 @@ def _pwsh() -> str | None:
     return shutil.which("pwsh")
 
 
+PESTER_COMMAND = (
+    "Import-Module Pester -RequiredVersion 4.10.1 -ErrorAction Stop; "
+    "Invoke-Pester scripts/tests -EnableExit"
+)
+
+
+def _pester_tests(ctx: Context, sel: Selected) -> Result:
+    """Replay ``pester-tests``: the ``scripts/tests`` suite under pwsh 7 + Pester 4.10.1."""
+    pwsh = _pwsh()
+    if not pwsh:
+        return Result(sel.key, NOT_REPRODUCIBLE, "needs pwsh 7")
+    env = ctx.env(
+        DB_HOST="127.0.0.1",
+        DB_PORT="1",
+        DB_USER="nobody",
+        DB_PASSWORD="x",  # noqa: S106 - dummy value for an offline run
+        DB_NAME="nonexistent",
+    )
+    argv = [pwsh, "-NoProfile", "-NonInteractive", "-Command", PESTER_COMMAND]
+    return run_steps(ctx, sel.key, [Step("pester", argv, ctx.tree, env)])
+
+
 def _reject_314(ctx: Context, sel: Selected) -> Result:
     python, pwsh = uv_python("3.14"), _pwsh()
     if not python or not pwsh:
@@ -1710,7 +1732,19 @@ _PACKAGE_PARENTS = (
 )
 # Repo-root files every pytest session reads: a change runs every suite.
 ROOT_CONFIG_FILES = ("conftest.py", "pytest.ini", "pyproject.toml")
-EXTRA_SUITES = ("scripts/tests", "Analysis/tests", "cli/tests")
+EXTRA_SUITES = (
+    "scripts/tests",
+    "Analysis/tests",
+    "cli/tests",
+    "deploy/docker/tests",
+    "deploy/docker/advisor-demo/tests",
+)
+# Deeper code dirs -> their suite root; checked before ``TOP_LEVEL_SUITES``,
+# longest prefix first.
+SUBDIR_SUITES = {
+    "deploy/docker/advisor-demo/": "deploy/docker/advisor-demo/tests",
+    "deploy/docker/": "deploy/docker/tests",
+}
 # Top-level code dir -> its suite root (``suite_dir`` keeps ``/tests`` as is).
 TOP_LEVEL_SUITES = {
     "scripts": "scripts/tests",
@@ -1797,6 +1831,9 @@ def suite_root(path: str) -> str | None:
     root = package_root(path)
     if root:
         return root
+    for prefix in sorted(SUBDIR_SUITES, key=len, reverse=True):
+        if path.startswith(prefix):
+            return SUBDIR_SUITES[prefix]
     top = path.split("/", 1)[0]
     if "/" in path and top in TOP_LEVEL_SUITES:
         return TOP_LEVEL_SUITES[top]
@@ -2829,6 +2866,7 @@ RUNNERS: dict[tuple[str, str], Callable[[Context, Selected], Result]] = {
     ("browser-test-harness", "standalone-harness"): _harness_job,
     ("browser-test-harness", "fixture-drift-check"): _harness_job,
     ("backtest-tests", "tests"): _backtest_tests,
+    ("pester-tests", "pester"): _pester_tests,
 }
 
 

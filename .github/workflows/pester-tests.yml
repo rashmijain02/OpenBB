@@ -1,0 +1,36 @@
+name: Pester tests
+
+# GH issue 1530. Runs the Pester suite in scripts/tests (workspace, Copilot
+# API, dual-MCP and local-LLM launcher scripts). The suite uses Pester v3/v4
+# assertions, so it needs pwsh 7 with Pester 4.10.1; Pester 5 rejects them.
+# Local CI (scripts/local_ci.py) is the merge gate and replays this job.
+
+on:
+  pull_request:
+    branches:
+      - portfolio
+    paths:
+      - "scripts/**.ps1"
+      - ".github/workflows/pester-tests.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pester:
+    name: Pester (scripts/tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Run the Pester suite
+        shell: pwsh
+        run: |
+          Install-Module Pester -RequiredVersion 4.10.1 -Force -SkipPublisherCheck -Scope CurrentUser
+          Import-Module Pester -RequiredVersion 4.10.1
+          Invoke-Pester scripts/tests -EnableExit
