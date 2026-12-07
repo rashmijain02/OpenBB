@@ -908,13 +908,6 @@ def _json_yaml(ctx: Context, sel: Selected) -> Result:
     return Result(sel.key, PASS, detail)
 
 
-def _bash_script_job(script: str) -> Callable[[Context, Selected], Result]:
-    def runner(ctx: Context, sel: Selected) -> Result:
-        return run_steps(ctx, sel.key, [Step(script, [find_bash(), script], ctx.tree)])
-
-    return runner
-
-
 def _lock_check(ctx: Context, sel: Selected) -> Result:
     uv_version = str(sel.workflow.env.get("UV_VERSION", ""))
     if not uv_version:
@@ -2833,9 +2826,6 @@ RUNNERS: dict[tuple[str, str], Callable[[Context, Selected], Result]] = {
     ),
     ("pr_description", "pr-description"): lambda ctx, sel: _rekey(
         run_pr_description(ctx.pr_body), sel
-    ),
-    ("portfolio-intel-auto-close-tests", "fixtures"): _bash_script_job(
-        ".github/scripts/test-auto-close-cited-issues.sh"
     ),
     ("dual-mcp-lock", "lock-check"): _lock_check,
     ("portfolio-mcp-coverage", "reject-unsupported-interpreter"): _reject_314,

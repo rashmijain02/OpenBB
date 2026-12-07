@@ -212,7 +212,7 @@ cite `bd-XX` identifiers in new work.
 4. Branch names embed the issue number: `feat/topic-gh-<NN>`,
    `fix/topic-gh-<NN>`, `docs/topic-gh-<NN>`.
 5. Every commit body cites its issue: `Refs #NN` (or `Closes #NN` on the
-   final commit / PR body for auto-close on merge).
+   final commit / PR body; the lead closes it on merge).
 6. PR title cites the issue: `<type>(<scope>): <what> (#NN)`.
 7. **PR body `Closes` clause grammar** — the CI check
    (`.github/scripts/closes-syntax-check.sh`) requires each `Closes|
@@ -237,7 +237,8 @@ cite `bd-XX` identifiers in new work.
    #<tracker>` in the body, `Refs #<parent-backlog>` on a separate
    line. Auto-close then satisfies the check without prematurely
    closing the backlog.
-8. When the PR merges, the auto-close workflow closes the issue AND the
+8. When the PR merges, the lead closes the cited issue with
+   `gh issue close` (no auto-close workflow runs on `portfolio`), and the
    Project 1 Status auto-transitions to `Done` (via the "closes an
    issue" workflow rule). No manual Status update needed on completion —
    just at claim time.
