@@ -9,12 +9,10 @@ module here is a stand-alone script/CLI:
 - ``fetch_position_history`` — brokerage position history collector
 - ``ingest_sec_13f`` — 13F filings ingest
 - ``load_espp_plan`` — ESPP plan calculator
-- ``make_venv_portable`` — venv portable-fication helper
 - ``mortgage_amortization`` — mortgage amort schedule
 - ``parse_fidelity_positions`` — Fidelity Positions CSV parser
 - ``populate_cusip_map`` — CUSIP map builder
 - ``populate_market_holidays`` — market holidays table populator
-- ``portfolio_stats`` — portfolio statistics summary
 - ``refresh_etf_holdings_cache`` — ETF holdings cache refresher
 - ``share_cost_basis`` — cost-basis helpers
 

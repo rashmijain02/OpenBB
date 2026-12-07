@@ -13,3 +13,10 @@ instructions. Agents must not treat them as live rules.
 
 Still live and not archived: `rules/DEVELOPMENT_RULES.md` and `rules/FINANCETOOLKIT_RULES.md`.
 The current process is `docs/dev-strategy.md`; binding rules are in `CLAUDE.md`.
+
+## Retired tool specs (#1530)
+
+| Path | Was |
+|---|---|
+| `portfolio_utils/portfolio_stats.md` | `openbb_platform/tools/portfolio_utils/docs_orig/specs/portfolio_stats.md` (script deleted; superseded by `pm/performance.py` and `pm/risk.py`) |
+| `portfolio_utils/make_venv_portable.md` | `openbb_platform/tools/portfolio_utils/docs_orig/specs/make_venv_portable.md` (script deleted) |
