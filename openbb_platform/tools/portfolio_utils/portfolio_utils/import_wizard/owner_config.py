@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from portfolio_utils.parse_fidelity_positions import mask_account_number
+from portfolio_utils.import_wizard.masking import mask_account_number
 
 from .importers import CONFIG_ITEM_TABLE, NOTE, Context, Extraction, StagedRecord
 from .masking import is_masked_ok, mask_label

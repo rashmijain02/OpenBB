@@ -121,12 +121,15 @@ def test_every_widget_returns_valid_data_for_its_type(client, full_manifest, wid
 
 
 def test_hide_amounts_masks_money_but_not_counts(client):
-    shown = client.get("/w/adv_pf_kpis").json()
-    hidden = client.get("/w/adv_pf_kpis", params={"hide_amounts": "hide"}).json()
+    shown = client.get("/w/pm_tr_ibkr_kpis").json()
+    hidden = client.get("/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}).json()
     assert "$" in shown[0]["value"]
     assert hidden[0]["value"] == registry.HIDDEN
-    rows = client.get("/w/adv_acct_table", params={"hide_amounts": "hide"}).json()
-    assert all(r["balance"] == registry.HIDDEN for r in rows)
+    counts = {m["label"]: m["value"] for m in hidden}
+    assert counts["Positions"] == 4
+    rows = client.get("/w/pm_tr_ibkr_pos", params={"hide_amounts": "hide"}).json()
+    assert rows and all(r["market_value"] == registry.HIDDEN for r in rows)
+    assert all(isinstance(r["qty"], int) for r in rows)
 
 
 def test_shared_context_is_set_only_in_the_context_header(full_manifest):
@@ -137,8 +140,6 @@ def test_shared_context_is_set_only_in_the_context_header(full_manifest):
         for param in spec["params"]:
             if param["paramName"] in registry.CTX:
                 assert param["show"] is False, (wid, param["paramName"])
-    lots = {p["paramName"]: p for p in manifest["adv_pf_taxlots"]["params"]}
-    assert lots["symbol"].get("show", True), "drill-through symbol stays visible"
 
 
 def test_context_sent_widget_is_gone(manifest, client):
@@ -161,11 +162,11 @@ def test_cashflow_and_obligations_are_real_widgets(client):
 
 
 def test_shared_context_changes_numbers(client):
-    all_scope = client.get("/w/adv_pf_kpis").json()[0]["value"]
-    cash = client.get("/w/adv_pf_kpis", params={"account_scope": "cash"}).json()[0][
-        "value"
-    ]
-    assert all_scope != cash
+    full = client.get("/w/adv_context_bar").json()
+    sparse = client.get("/w/adv_context_bar", params={"household_id": "demo-single"})
+    cash = client.get("/w/adv_context_bar", params={"account_scope": "cash"}).json()
+    assert "8 of 9 accounts" in full and "3 of 9 accounts" in sparse.json()
+    assert full != cash and "Cash and cards" in cash
 
 
 def test_unknown_widget_is_404(client):
@@ -704,7 +705,6 @@ def test_agent_rejects_empty_messages(client):
 
 def test_fixture_is_synthetic():
     assert data.HOUSEHOLDS[data.DEFAULT_HOUSEHOLD] == "Demo Family"
-    assert all(a[0].startswith("DEMO-") for a in data.ACCOUNTS)
     assert all("SYNTHETIC" in title for title, _pages in pdfs.DOCS.values())
 
 

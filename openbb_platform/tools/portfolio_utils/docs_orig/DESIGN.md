@@ -56,7 +56,6 @@ analysis.  All scripts share a common infrastructure pattern.
 
 | Script                              | Purpose                                                   | Writes        | Spec |
 |-------------------------------------|-----------------------------------------------------------|---------------|------|
-| `portfolio_stats.py`                | Print Portfolio_Positions stats by owner & account        | —             | [spec](specs/portfolio_stats.md) |
 | `export_basket_weight_comparison.py`| Basket intended vs current weights → Excel                | `.xlsx`       | [spec](specs/export_basket_weight_comparison.md) |
 | `share_cost_basis.py`               | Standalone cost-basis / gain-loss analyzer (TSV/CSV)      | —             | [spec](specs/share_cost_basis.md) |
 | `mortgage_amortization.py`          | Fixed-rate mortgage amortization calculator (library)     | CSV (opt)     | [spec](specs/mortgage_amortization.md) |
@@ -65,7 +64,6 @@ analysis.  All scripts share a common infrastructure pattern.
 
 | Script                                      | Purpose                                            | Spec |
 |---------------------------------------------|----------------------------------------------------|------|
-| `make_venv_portable.py`                     | Rewrite `.venv_win` `.pth` paths to repo-relative  | [spec](specs/make_venv_portable.md) |
 | `quant_scraper/scrape_quant_strategies.py`  | Clone every repo linked from `awesome-quant`       | [spec](specs/quant_scraper.md) |
 | `scheduler/run_fetch_position_history.ps1`  | Scheduled-task wrapper for `fetch_position_history`| [spec](specs/scheduler.md) |
 

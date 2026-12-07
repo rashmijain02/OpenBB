@@ -120,18 +120,6 @@ def anchor(doc_id: str, field: str) -> str:
     return f"{doc_id}#page=1"
 
 
-def parse_anchor(value: str) -> dict[str, Any]:
-    """Parse a ``pdf_anchor``; unknown or empty values fall back to DOC-0104 p.1."""
-    doc, _, frag = (value or "").partition("#")
-    doc = doc if doc in DOCS else DEFAULT_DOC
-    parts = dict(p.split("=", 1) for p in frag.split("&") if "=" in p)
-    try:
-        page = max(1, int(parts.get("page", "1")))
-    except ValueError:
-        page = 1
-    return {"doc": doc, "page": min(page, len(DOCS[doc][1])), "box": parts.get("box")}
-
-
 def _escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 

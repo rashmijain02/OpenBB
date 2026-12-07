@@ -20,12 +20,10 @@ pip install -e openbb_platform/tools/portfolio_utils
 | `fetch_position_history.py` | Collect brokerage position history |
 | `ingest_sec_13f.py` | 13F filings ingest |
 | `load_espp_plan.py` | ESPP plan calculator |
-| `make_venv_portable.py` | Venv portable-fication helper |
 | `mortgage_amortization.py` | Mortgage amortization schedule |
 | `parse_fidelity_positions.py` | Parse Fidelity Positions CSV |
 | `populate_cusip_map.py` | Build CUSIP map |
 | `populate_market_holidays.py` | Populate market holidays table |
-| `portfolio_stats.py` | Portfolio statistics summary |
 | `refresh_cusip_figi.py` | Age-based FIGI refresh (#12) |
 | `enrich_nport_isin_tickers.py` | N-PORT ISIN -> ticker via OpenFIGI (#66) |
 | `refresh_etf_holdings_cache.py` | Refresh ETF holdings cache |

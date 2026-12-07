@@ -1,9 +1,7 @@
 """Portfolio Manager app widgets (synthetic MOCKs for views nobody has built).
 
-Buckets roll up the synthetic holdings in ``data.HOLDINGS`` four ways (goal,
-strategy sleeve, account/tax bucket, tag). Every widget that shows a rollup
-honours the header's ``group_by`` pivot. The Trading Accounts widgets are
-walled off: they never take ``group_by`` and never offer an order control
+The bucket rollups are real now (served from ``pm/rollup.py``). The Trading
+Accounts widgets left here are walled off: they never take ``group_by`` and never offer an order control
 (the Live IBKR views are a read-only mirror).
 """
 
@@ -11,116 +9,20 @@ walled off: they never take ``group_by`` and never offer an order control
 # pylint: disable=missing-function-docstring
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any
 
-from . import data
 from .registry import (
     CTX,
-    CTX_PM,
     Params,
     amt,
     col,
-    figure,
     metric,
     money,
-    scale,
-    sparse,
     widget,
 )
 
 SUB = "Portfolio Manager"
 SUB_TR = "Portfolio Manager · Trading Accounts (walled off)"
-
-# symbol -> (goal bucket, strategy sleeve, account/tax bucket, tag, asset class)
-BUCKETS: dict[str, tuple[str, str, str, str, str]] = {
-    "VTI": ("Retirement", "Core equity", "Taxable", "core", "US equity"),
-    "VXUS": ("Retirement", "Core equity", "Taxable", "core", "Intl equity"),
-    "BND": ("Retirement", "Core bonds", "Taxable", "core", "Bonds"),
-    "EXMP": ("Near-term goals", "Employer stock", "Taxable", "employer", "US equity"),
-    "NVDA": ("Growth", "Satellite growth", "Taxable", "satellite", "US equity"),
-    "MSFT": ("Growth", "Satellite growth", "Taxable", "satellite", "US equity"),
-    "JNJ": ("Income", "Dividend income", "Taxable", "income", "US equity"),
-    "XOM": ("Income", "Dividend income", "Taxable", "income", "US equity"),
-    "JPM": ("Income", "Dividend income", "Taxable", "income", "US equity"),
-    "SCHD": ("Income", "Dividend income", "Tax-free (Roth)", "income", "US equity"),
-    "TDF2050": ("Retirement", "Target date", "Tax-deferred", "core", "Balanced fund"),
-}
-DIMS = {"goal": 0, "sleeve": 1, "account": 2, "tag": 3}
-DIM_LABEL = {
-    "goal": "Goal",
-    "sleeve": "Strategy sleeve",
-    "account": "Account / tax bucket",
-    "tag": "Tag",
-}
-# Target weights (fraction of managed assets) per pivot value.
-TARGETS: dict[str, dict[str, float]] = {
-    "goal": {
-        "Retirement": 0.62,
-        "Growth": 0.12,
-        "Income": 0.16,
-        "Near-term goals": 0.10,
-    },
-    "sleeve": {
-        "Core equity": 0.28,
-        "Core bonds": 0.12,
-        "Target date": 0.30,
-        "Satellite growth": 0.10,
-        "Dividend income": 0.14,
-        "Employer stock": 0.06,
-    },
-    "account": {"Taxable": 0.55, "Tax-deferred": 0.35, "Tax-free (Roth)": 0.10},
-    "tag": {"core": 0.68, "satellite": 0.10, "income": 0.16, "employer": 0.06},
-}
-BAND = 0.05  # +/- drift band, fraction of managed assets
-
-
-def _dim(p: Params) -> str:
-    g = p.get("group_by", "goal")
-    return g if g in DIMS else "goal"
-
-
-def _holdings(p: Params) -> list[dict[str, Any]]:
-    """Synthetic holdings with their bucket assignments, scaled by scope."""
-    k = scale(p)
-    rows = []
-    for sym, name, _sector, qty, _basis, price, acct in data.HOLDINGS:
-        if sparse(p) and sym not in ("VTI", "BND", "SCHD"):
-            continue
-        goal, sleeve, tax, tag, asset = BUCKETS[sym]
-        rows.append(
-            {
-                "symbol": sym,
-                "name": name,
-                "account": acct,
-                "goal": goal,
-                "sleeve": sleeve,
-                "tax": tax,
-                "tag": tag,
-                "asset": asset,
-                "value": round(qty * price * k),
-            }
-        )
-    return rows
-
-
-def _key(row: dict[str, Any], dim: str) -> str:
-    return row["tax"] if dim == "account" else row[dim]
-
-
-def _rollup(p: Params) -> list[tuple[str, float, float, int]]:
-    """(group, value, weight, holdings) for the selected pivot, largest first."""
-    dim = _dim(p)
-    rows = _holdings(p)
-    total = sum(r["value"] for r in rows) or 1.0
-    agg: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
-    for r in rows:
-        a = agg[_key(r, dim)]
-        a[0] += r["value"]
-        a[1] += 1
-    out = [(g, v, v / total, int(n)) for g, (v, n) in agg.items()]
-    return sorted(out, key=lambda t: -t[1])
-
 
 # === Overview ================================================================
 # Real since #1500 (AC-09): pm_ov_kpis, pm_ov_sunburst and pm_ov_groups are
