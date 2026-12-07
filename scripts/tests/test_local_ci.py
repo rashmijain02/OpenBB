@@ -1490,15 +1490,23 @@ def test_pester_job_runs_pinned_pester_on_scripts_tests(
         return local_ci.Result(key, local_ci.PASS, "")
 
     monkeypatch.setattr(local_ci, "_pwsh", lambda: "pwsh")
+    monkeypatch.setattr(
+        local_ci, "_pester_module_path", lambda pwsh: "C:/Modules/Pester.psd1"
+    )
     monkeypatch.setattr(local_ci, "run_steps", fake_steps)
     ctx = types.SimpleNamespace(tree=tmp_path, env=lambda **kw: dict(kw))
     sel = types.SimpleNamespace(key="pester-tests:pester")
     assert local_ci._pester_tests(ctx, sel).status == local_ci.PASS
     command = seen[0][-1]
     assert seen[0][0] == "pwsh"
-    assert "-RequiredVersion 4.10.1" in command
+    assert "Import-Module $ModulePath" in command
+    assert "$_.Version -eq '4.10.1'" in local_ci.PESTER_LOCATE
     assert "Invoke-Pester scripts/tests" in command
     assert "-EnableExit" in command
+    assert "-ModulePath 'C:/Modules/Pester.psd1'" in command
+
+    monkeypatch.setattr(local_ci, "_pester_module_path", lambda pwsh: None)
+    assert local_ci._pester_tests(ctx, sel).status == local_ci.NOT_REPRODUCIBLE
 
     monkeypatch.setattr(local_ci, "_pwsh", lambda: None)
     assert local_ci._pester_tests(ctx, sel).status == local_ci.NOT_REPRODUCIBLE

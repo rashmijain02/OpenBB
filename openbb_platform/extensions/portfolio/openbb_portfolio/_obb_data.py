@@ -20,6 +20,10 @@ Usage:
     )
 """
 
+# Lazy ``openbb.obb`` imports keep startup cheap; ``timeout`` stays in the public
+# signatures for callers even where the SDK call cannot honour it.
+# pylint: disable=import-outside-toplevel,unused-argument,too-many-positional-arguments
+
 from __future__ import annotations
 
 import asyncio

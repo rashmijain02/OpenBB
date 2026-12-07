@@ -15,6 +15,7 @@ Phases implemented:
     Phase 7  — decision scoring        (compute_decision_scores)
 """
 
+# pylint: disable=too-many-lines
 from __future__ import annotations
 
 import numpy as np
@@ -67,7 +68,7 @@ def _sanitise(value):
         return None
     try:
         f = float(value)
-        if not (f == f) or f == float("inf") or f == float("-inf"):  # nan or inf
+        if not np.isfinite(f):  # nan or inf
             return None
         return f
     except (TypeError, ValueError):
@@ -682,10 +683,11 @@ def build_close_matrix(hist_df: pd.DataFrame) -> pd.DataFrame:
         if "date" in close.columns:
             close["date"] = pd.to_datetime(close["date"], errors="coerce")
             close = close.set_index("date").sort_index()
-        if "close" in close.columns:
-            close = close[["close"]]
-        else:
-            close = close.apply(pd.to_numeric, errors="coerce")
+        close = (
+            close[["close"]]
+            if "close" in close.columns
+            else close.apply(pd.to_numeric, errors="coerce")
+        )
 
     return close.dropna(axis=1, how="all").dropna(how="all")
 
@@ -733,7 +735,7 @@ def _decision_label(score) -> str:
     return "Avoid/Sell"
 
 
-def compute_decision_scores(
+def compute_decision_scores(  # noqa: PLR0912  # pylint: disable=too-many-positional-arguments,too-many-locals,too-many-branches
     fundamental_kpis: dict,
     technical_kpis: dict,
     valuation_kpis: dict,
@@ -1030,7 +1032,7 @@ def compute_decision_scores(
     total_score: float | None
     if all_available:
         total_score = round(
-            sum(scores[k] * weights[k] for k in scores),  # type: ignore[operator,misc]
+            sum(v * weights[k] for k, v in scores.items()),  # type: ignore[operator,misc]
             2,
         )
     else:
@@ -1038,7 +1040,7 @@ def compute_decision_scores(
         available_weight = sum(weights[k] for k, v in scores.items() if v is not None)
         if available_weight > 0:
             total_score = round(
-                sum(scores[k] * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator,misc]
+                sum(v * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator,misc]
                 / available_weight
                 * sum(weights.values()),
                 2,
