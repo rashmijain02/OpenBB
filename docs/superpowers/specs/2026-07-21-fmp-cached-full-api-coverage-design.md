@@ -7,7 +7,7 @@
 **Source of truth (API surface):** `H:\masterswork\git\OpenBBTechnical\temp\fmp_api_docs\api-docs.md` (FMP stable, 635 KB)
 **Related:**
 - Architecture: [docs/OpenBBPlatform/architecture/providers/fmp-cached.md](../../OpenBBPlatform/architecture/providers/fmp-cached.md)
-- Prior audit: [scripts/audit_fmp_cached_coverage.py](../../../scripts/audit_fmp_cached_coverage.py), [docs/reports/2026-07-19-fmp-cached-coverage-audit.md](../../reports/2026-07-19-fmp-cached-coverage-audit.md)
+- Prior audit: [scripts/audit_fmp_cached_coverage.py](../../../scripts/audit_fmp_cached_coverage.py), [docs/reports/2026-07-19-fmp-cached-coverage-audit.md](../../archive/reports/2026-07-19-fmp-cached-coverage-audit.md)
 - Program epic: [scripts/fmp_cache_epic_body.md](../../../scripts/fmp_cache_epic_body.md)
 
 ---

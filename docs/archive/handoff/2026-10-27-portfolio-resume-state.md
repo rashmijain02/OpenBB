@@ -12,7 +12,7 @@ This file supersedes its §3, §4 and §6. Tracking issue: #2308 (Record
 - **The MCP capability-parity program is complete.** #2123 (Portfolio
   capability coverage and trusted MCP delivery) and all its epics are closed.
   The release record is
-  [docs/operations/portfolio-mcp-release.md](../operations/portfolio-mcp-release.md):
+  [docs/operations/portfolio-mcp-release.md](../../operations/portfolio-mcp-release.md):
   promotion decision, metadata readiness, rollback proof, the six program
   metrics and AC-01..AC-12 status.
 - **The Notebook MCP Companion program (#2195) is past its analytics,
@@ -73,7 +73,7 @@ Readiness now: 287 stages; 121 setup or narrative; 166 doing financial work,
 129 of them runnable on MCP tools; 37 waiting on N09 (23) and N10 (14); 11 of
 25 stories ready (Portfolio chapters 3, 4, 6 and 8, free-track chapter 6, and
 TechTrade chapters 1-6). The live table is in
-[notebook-mcp-story-coverage.md](../cross_repo_workflow/notebook-mcp-story-coverage.md).
+[notebook-mcp-story-coverage.md](../../cross_repo_workflow/notebook-mcp-story-coverage.md).
 
 Every N05 tool follows one pattern worth reusing for N08-N10:
 

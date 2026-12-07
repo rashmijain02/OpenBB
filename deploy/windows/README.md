@@ -71,4 +71,4 @@ To permanently delete logs, job state, configuration, and secrets:
 .\deploy\windows\uninstall-openbb-service.ps1 -PurgeData
 ```
 
-See the full [operator runbook](../../docs/operations/openbb-windows-service.md).
+See the full [operator runbook](../../docs/archive/windows-service/openbb-windows-service.md).
