@@ -42,9 +42,8 @@ takes user_id and returns only that user's entries — mirror of the
 
 ## Deferred
 
-- **MySQL binding** — paper_ledger table already drafted in
-  ``portfolio_app/migrations/001_paper_trading.sql``. A follow-up
-  swaps ``InMemoryLedgerStore`` → MySQL-backed impl.
+- **MySQL binding** — there is no MySQL ``LedgerStore``; the durable
+  implementation is ``SqliteLedgerStore`` in ``paper/sqlite_stores.py``.
 - **Corporate-action complexity** — this cut handles simple ratio
   splits and cash dividends. Spin-offs, mergers, and rights offerings
   land in a follow-up along with symbol renaming rules.

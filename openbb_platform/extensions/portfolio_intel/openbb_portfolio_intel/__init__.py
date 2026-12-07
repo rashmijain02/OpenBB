@@ -2,8 +2,8 @@
 
 Delivers portfolio-level analytics — X-Ray look-through, event calendar,
 smart-money overlay, risk decomposition, what-if simulator, paper trading,
-and alerts — on top of the ``fmp_cached`` provider and the existing
-``portfolio_app`` service.
+and alerts — on top of the ``fmp_cached`` provider and the sibling
+``techtrade`` extension.
 
 See ``docs/Specs/Portfolio-Intelligence-Engine-PRD.md`` for scope and
 ``docs/Specs/Portfolio-Intelligence-Engine-Execution-Plan.md`` for the
