@@ -105,9 +105,6 @@ from datetime import date, datetime
 import pandas as pd
 from bs4 import BeautifulSoup, Tag
 
-# Kept importable from here for existing callers; the rule lives in masking.py.
-from portfolio_utils.import_wizard.masking import mask_account_number  # noqa: F401
-
 # ---------------------------------------------------------------------------
 # Ensure fmp_cached provider is importable (for DatabaseConfig)
 # ---------------------------------------------------------------------------
@@ -155,6 +152,21 @@ DEFAULT_FORTRESS_CSV_PATH = os.environ.get(
 
 # ---------------------------------------------------------------------------
 # Parsing helpers
+
+
+def mask_account_number(val: str) -> str:
+    """Mask a brokerage account number, keeping only the last 4 digits.
+
+    Same rule as ``import_wizard.masking.mask_account_number``. This copy stays
+    because the module is also imported as a plain script (``sys.path`` set to
+    this folder), where the ``portfolio_utils`` package may not be importable.
+    """
+    if not val:
+        return ""
+    digits = re.sub(r"\D", "", val)
+    if len(digits) <= 4:
+        return "****"
+    return "****" + digits[-4:]
 
 
 # ---------------------------------------------------------------------------

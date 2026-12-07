@@ -1030,7 +1030,7 @@ def compute_decision_scores(
     total_score: float | None
     if all_available:
         total_score = round(
-            sum(scores[k] * weights[k] for k in scores),  # type: ignore[operator]
+            sum(scores[k] * weights[k] for k in scores),  # type: ignore[operator,misc]
             2,
         )
     else:
@@ -1038,7 +1038,7 @@ def compute_decision_scores(
         available_weight = sum(weights[k] for k, v in scores.items() if v is not None)
         if available_weight > 0:
             total_score = round(
-                sum(scores[k] * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator]
+                sum(scores[k] * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator,misc]
                 / available_weight
                 * sum(weights.values()),
                 2,

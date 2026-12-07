@@ -123,7 +123,10 @@ def test_shared_masking_helpers_keep_their_rules() -> None:
     assert masking.mask_account_number("123-456-789") == "****6789"
     assert masking.mask_account_number("12") == "****"
     assert masking.mask_account_number("") == ""
-    assert parse_fidelity_positions.mask_account_number is masking.mask_account_number
+    for raw in ("Z12345678", "123-456-789", "12", ""):
+        assert parse_fidelity_positions.mask_account_number(
+            raw
+        ) == masking.mask_account_number(raw)
     # Bucket labels: context kept, the digit span becomes ****NNNN.
     assert masking.mask_label_in_place("Joint 4111-1111-1111-1111") == "Joint ****1111"
     assert masking.mask_label_in_place("Brokerage ****12345678") == "Brokerage ****5678"
