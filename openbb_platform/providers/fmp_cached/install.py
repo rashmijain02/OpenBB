@@ -149,7 +149,7 @@ def main():
     print("1. Set up MySQL server if not already installed")
     print(f"2. Run the MySQL setup script: mysql -u root -p < {mysql_script}")
     print("3. Update MySQL credentials in ~/.openbb_platform/user_settings.json")
-    print('4. Test the provider with: python -m pytest openbb_platform/providers/fmp_cached/tests -m "not integration"')
+    print("4. Test the provider with: python test_fmp_cached.py")
     print("\nUsage:")
     print("  from openbb import obb")
     print("  data = obb.equity.price.historical('AAPL', provider='fmp_cached')")

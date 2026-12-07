@@ -248,7 +248,7 @@ async def main():
     print(f"   • Configuration: Read from OpenBB user settings")
     
     print("\n🎯 Next steps:")
-    print('   1. Run: python -m pytest openbb_platform/providers/fmp_cached/tests -m "not integration"')
+    print("   1. Run: python test_fmp_cached.py")
     print("   2. Test the provider in your code")
     
     return True

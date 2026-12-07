@@ -135,7 +135,9 @@ def compute_benchmark_stats(
 # --- rolling Sharpe -------------------------------------------------------
 
 
-def _rolling_sharpe(returns: pd.Series, window: int, sessions_per_year: int) -> list[float]:
+def _rolling_sharpe(
+    returns: pd.Series, window: int, sessions_per_year: int
+) -> list[float]:
     """Annualized rolling Sharpe over ``window`` sessions (non-NaN values only).
 
     Uses sample std (ddof=1) to match pandas' rolling default; the resulting
@@ -200,7 +202,9 @@ def _drawdown_periods(returns: pd.Series) -> list[DrawdownPeriod]:
     return episodes
 
 
-def _episode(idx, peak_val, peak_i, valley_i, valley_val, end_i) -> DrawdownPeriod:
+def _episode(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    idx, peak_val, peak_i, valley_i, valley_val, end_i
+) -> DrawdownPeriod:
     """Construct one :class:`DrawdownPeriod` from peak / valley / end indices."""
     depth = float(valley_val / peak_val - 1.0)
     return DrawdownPeriod(
@@ -223,7 +227,9 @@ def _monthly_returns(returns: pd.Series) -> list[MonthlyReturn]:
     out: list[MonthlyReturn] = []
     for stamp, val in monthly.items():
         ts = pd.Timestamp(stamp)
-        out.append(MonthlyReturn(year=int(ts.year), month=int(ts.month), ret=float(val)))
+        out.append(
+            MonthlyReturn(year=int(ts.year), month=int(ts.month), ret=float(val))
+        )
     return out
 
 
