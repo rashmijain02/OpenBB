@@ -12,11 +12,10 @@ benchmark is supplied — :class:`~openbb_backtest.models.BenchmarkStats`
 Dependency policy (see memory ``backtest-impl-env-constraints``):
 
 - **pyfolio-reloaded** pins ``pandas<3.0`` and is *not* installable in this fork's
-  environment, so the **in-house pandas implementation is canonical** and is what
-  the unit suite exercises. pyfolio is *lazy-imported* via
-  :func:`~openbb_backtest.analytics._common.optional_import`; when present it is
-  used as the drawdown-table source and validated by an importorskip integration
-  test, otherwise the in-house path runs.
+  environment, so the **in-house pandas implementation is the only path** and is
+  what the unit suite exercises. An importorskip integration test checks that its
+  worst drawdown agrees with ``pyfolio.timeseries.gen_drawdown_table`` when the
+  library happens to be installed.
 - **Privacy:** the input returns pass through
   :func:`~openbb_backtest.analytics._common.assert_normalized` first, and every
   field on the emitted :class:`TearSheet` is a normalized float — never a dollar
@@ -27,13 +26,12 @@ See ``docs/designs/backtest-design/07-analytics.md`` §2.
 
 from __future__ import annotations
 
-from types import ModuleType
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
-from openbb_backtest.analytics._common import assert_normalized, optional_import
+from openbb_backtest.analytics._common import assert_normalized
 from openbb_backtest.analytics.metrics import compute_metrics
 from openbb_backtest.models import (
     BenchmarkStats,
@@ -47,19 +45,6 @@ if TYPE_CHECKING:
 
 #: Default rolling-Sharpe lookback (sessions). One trading month ≈ 21 sessions.
 _DEFAULT_ROLLING_WINDOW = 21
-
-
-def _pyfolio() -> ModuleType | None:
-    """Return the ``pyfolio`` module, or ``None`` when it is not installed.
-
-    Lazy + swallowing so the tear sheet degrades to the in-house pandas path
-    rather than failing when the optional dependency is absent. Patched in unit
-    tests to force the in-house path deterministically.
-    """
-    try:
-        return optional_import("pyfolio")
-    except ImportError:
-        return None
 
 
 def build_tearsheet(
