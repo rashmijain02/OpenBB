@@ -105,6 +105,9 @@ from datetime import date, datetime
 import pandas as pd
 from bs4 import BeautifulSoup, Tag
 
+# Kept importable from here for existing callers; the rule lives in masking.py.
+from portfolio_utils.import_wizard.masking import mask_account_number  # noqa: F401
+
 # ---------------------------------------------------------------------------
 # Ensure fmp_cached provider is importable (for DatabaseConfig)
 # ---------------------------------------------------------------------------
@@ -152,23 +155,6 @@ DEFAULT_FORTRESS_CSV_PATH = os.environ.get(
 
 # ---------------------------------------------------------------------------
 # Parsing helpers
-
-
-def mask_account_number(val: str) -> str:
-    """Mask a brokerage account number, keeping only the last 4 digits.
-
-    Privacy: real account identifiers must never be propagated into rows,
-    CSV/parquet artifacts, or anything that could land in version control.
-    We mask at extraction time so downstream consumers can only ever see the
-    masked form. e.g. ``Z12345678`` -> ``****5678``. Empty/short values are
-    returned fully masked.
-    """
-    if not val:
-        return ""
-    digits = re.sub(r"\D", "", val)
-    if len(digits) <= 4:
-        return "****"
-    return "****" + digits[-4:]
 
 
 # ---------------------------------------------------------------------------

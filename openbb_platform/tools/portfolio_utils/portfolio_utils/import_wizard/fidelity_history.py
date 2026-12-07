@@ -47,14 +47,12 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from portfolio_utils.import_wizard.masking import mask_account_number
 from portfolio_utils.load_espp_plan import (
     parse_offering_period,
     parse_row as parse_espp_row,
 )
-from portfolio_utils.parse_fidelity_positions import (
-    mask_account_number,
-    parse_date_str,
-)
+from portfolio_utils.parse_fidelity_positions import parse_date_str
 
 from .importers import (
     ACTIVITY_TABLE,

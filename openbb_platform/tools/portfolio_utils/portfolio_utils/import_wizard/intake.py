@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from .importers import DOC_TYPES, INSTITUTION_LABELS
-from .masking import is_masked_ok, mask_label
+from .masking import is_masked_ok, last4_digits, mask_label
 from .store import EvidenceStore
 
 LOG = logging.getLogger("portfolio_utils.import_wizard")
@@ -64,11 +64,6 @@ _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 # Same character set as the wizard's owner field (service._TEXT_FIELD).
 _OWNER = re.compile(r"^[\w .,'&/()#*-]{0,64}$")
 _BLOCKS = re.compile(r"^[\w .,'&/()#:;-]{0,160}$")
-
-
-def _last4(label: str) -> str:
-    digits = re.sub(r"\D", "", label or "")
-    return digits[-4:] if len(digits) >= 4 else ""
 
 
 def doc_name(institution: str, doc_type: str) -> str:
@@ -125,7 +120,7 @@ def _receipt_docs(store: EvidenceStore) -> list[dict[str, Any]]:
                 "doc_type": rec.get("doc_type", ""),
                 "owner": rec.get("owner", ""),
                 "account": mask_label(label),
-                "last4": _last4(label),
+                "last4": last4_digits(label),
                 "period_start": str(period.get("start", ""))[:10],
                 "period_end": str(period.get("end", ""))[:10],
                 "accepted_at": rec.get("accepted_at", ""),

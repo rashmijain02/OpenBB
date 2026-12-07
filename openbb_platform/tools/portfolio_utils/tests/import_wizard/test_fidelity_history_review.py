@@ -112,6 +112,34 @@ def test_masking_helper_semantics() -> None:
     assert digits(mask_label("4111-1111-1111-1111")) == 4
 
 
+def test_shared_masking_helpers_keep_their_rules() -> None:
+    """The former per-module copies live in masking.py with unchanged rules."""
+    from portfolio_utils import parse_fidelity_positions
+    from portfolio_utils.import_wizard import intake, masking
+    from portfolio_utils.pm import rollup
+
+    # Fidelity account numbers: always masked, last 4 digits only.
+    assert masking.mask_account_number("Z12345678") == "****5678"
+    assert masking.mask_account_number("123-456-789") == "****6789"
+    assert masking.mask_account_number("12") == "****"
+    assert masking.mask_account_number("") == ""
+    assert parse_fidelity_positions.mask_account_number is masking.mask_account_number
+    # Bucket labels: context kept, the digit span becomes ****NNNN.
+    assert masking.mask_label_in_place("Joint 4111-1111-1111-1111") == "Joint ****1111"
+    assert masking.mask_label_in_place("Brokerage ****12345678") == "Brokerage ****5678"
+    assert masking.mask_label_in_place("College 2035") == "College 2035"
+    assert masking.mask_label_in_place(None) is None
+    assert rollup.mask_label is masking.mask_label_in_place
+    # Last-four helpers: raw digits vs a masked ****NNNN token.
+    assert masking.last4_digits("Acct 12-3456") == "3456"
+    assert masking.last4_digits("Acct 123") == ""
+    assert intake.last4_digits is masking.last4_digits
+    assert masking.masked_last4("Trust (****0001)") == "0001"
+    assert masking.masked_last4("Trust 0001") == ""
+    assert masking.masked_last4("Acct ****12345") == ""
+    assert rollup.masked_last4 is masking.masked_last4
+
+
 # ---- 3. parse_amount signs ---------------------------------------------------
 
 
