@@ -108,9 +108,8 @@ setup_copilot_claud/
 setup_playwright_mcp/
 vscode-extension/
 
-# Beads / Dolt: rules now live in .beads/.gitignore (tracks config + hooks,
-# ignores embeddeddolt/ runtime and the credential key). Issue data syncs via
-# `refs/dolt/data` on the git remote; see .beads/README.md.
+# Beads (retired, #1530): .beads/ keeps only the inert hook stubs and a
+# .gitignore that still ignores Dolt runtime state in old checkouts.
 
 # Temporary scratch files
 temp/

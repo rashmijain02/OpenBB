@@ -73,7 +73,7 @@ openbb-portfolio-custom = { path = "extensions/portfolio", develop = true, optio
 # above. Without these declarations, each new dev has to manually
 # `pip install -e` every extension after cloning, which is the root
 # cause of the "test failures on my machine but not yours" divergence
-# (see PR #758 review + docs/BD_MIGRATION_PLAN.md discussion 2026-07-14).
+# (see PR #758 review + docs/archive/beads/BD_MIGRATION_PLAN.md discussion 2026-07-14).
 #
 # Note: openbb-agents uses PEP 621 [project] + flit_core, not Poetry, so it
 # CANNOT be a Poetry path dep. It must be installed separately by hand:

@@ -416,23 +416,19 @@ Log detailed diagnostics at DEBUG level.
 
 ---
 
-## 9. Git Issues vs Beads Tasks
+## 9. Work Tracking: GitHub Issues Only
 
-**GitHub issues are for explicit user requests only.** Do not automatically create GitHub issues during development.
-
-| Use GitHub Issues (`gh issue create`) | Use Beads Tasks (`bd create`) |
-|---|---|
-| User explicitly asks to create a GitHub issue | Implementation sub-tasks during development |
-| Tracking work that needs external visibility | Test failures discovered during a session |
-| Feature specs, design docs, phase deliverables | Bugs found mid-implementation |
-| Work items discussed and approved with the user | Local investigation / debugging tasks |
+GitHub Issues are the only work tracker for this repository, on every branch.
+The Beads (`bd`) system is retired. Do not run `bd` commands, do not create
+`.beads/` state, and do not cite `bd-XX` identifiers in new work. The binding
+workflow is in `CLAUDE.md`, section "Coordination — GitHub Issues only".
 
 **Rules:**
-1. **Never auto-create GitHub issues** while implementing features — use `bd create` instead
-2. **Never start working on the next task** after completing one until beads tasks have been created for the local development work and shown to the user
-3. **Test failures → beads bugs only** — `bd create --type=bug --title="..."`, not GitHub issues
-4. **One beads issue per logical unit of work** — claim it before starting, close it when done
-5. **At session end:** report open beads, git status, and proposed next steps — do not auto-commit or auto-push
+1. **Every unit of work has a GitHub Issue** in `rashmijain02/OpenBB`. Find work with `gh issue list`.
+2. **Claim before starting:** self-assign the issue and set its Project 1 Status with `python scripts/pi_claim.py <NN> in-progress`. Heartbeat with `pi_claim.py <NN> heartbeat` while it is claimed.
+3. **Test failures and bugs found mid-implementation** go into a GitHub Issue (`gh issue create`), or into the current issue if they are in its scope.
+4. **Close the issue when the work is merged**, and reference it in the commit or PR (`Refs #NN` / `Closes #NN`).
+5. **At session end:** report open issues, git status, and proposed next steps. Do not auto-commit or auto-push.
 
 ---
 

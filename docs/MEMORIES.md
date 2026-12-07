@@ -39,7 +39,7 @@ before bootstrap, re-file them after.
 **Post-migration status (2026-07-13):** this failure mode is
 eliminated by GitHub Issues being the source of truth.
 `bd github sync --pull-only` on a fresh bd DB rebuilds the coord
-layer from GH's immutable IDs. See `docs/BD_MIGRATION_PLAN.md`.
+layer from GH's immutable IDs. See `docs/archive/beads/BD_MIGRATION_PLAN.md`.
 
 ---
 
@@ -140,7 +140,7 @@ plus the 7 filed follow-ups when priorities allow.
 ## bd-gh-migration-shipped-2026-07-13
 
 The bd → GitHub Issues coordination-layer migration is codified
-and executing per `docs/BD_MIGRATION_PLAN.md`:
+and executing per `docs/archive/beads/BD_MIGRATION_PLAN.md`:
 
 **Phase A (bd baseline + first-pass linkage) complete:**
 - 2026-07-12: bd github sync configured (owner + repo, no secrets)
@@ -165,7 +165,7 @@ and executing per `docs/BD_MIGRATION_PLAN.md`:
 
 **Phase C (protocol docs + agent-instruction updates) shipping**
 in this PR:
-- `docs/BEADS_HYGIENE.md` — day-to-day protocol
+- `docs/archive/beads/BEADS_HYGIENE.md` — day-to-day protocol
 - `docs/MEMORIES.md` — cross-session memory store (this file)
 - `CLAUDE.md` — pointer to new hygiene doc, retained bd rules as
   fallback semantics
@@ -1441,7 +1441,7 @@ no filter.
 ## portfolio-pause-handoff-2026-10-26
 
 Operator paused Portfolio work for several months on 2026-10-26. The full
-resume record is `docs/handoff/2026-10-26-portfolio-pause.md`: what shipped,
+resume record is `docs/archive/handoff/2026-10-26-portfolio-pause.md`: what shipped,
 board state, local-only state at risk, and an ordered resume checklist.
 
 - **Read it first on return.** The highest-risk item is `stash@{0}`, which
@@ -1460,7 +1460,7 @@ board state, local-only state at risk, and an ordered resume checklist.
 
 ## portfolio-resume-state-2026-10-27
 
-Current resume record: `docs/handoff/2026-10-27-portfolio-resume-state.md`.
+Current resume record: `docs/archive/handoff/2026-10-27-portfolio-resume-state.md`.
 It supersedes §3, §4 and §6 of the 2026-10-26 pause handoff.
 
 - **MCP capability parity (#2123) is closed.** The release record is
@@ -1483,7 +1483,7 @@ It supersedes §3, §4 and §6 of the 2026-10-26 pause handoff.
 ## notebook-companion-n05-complete-2026-10-27
 
 N05 (#2215) and NF2.1 (#2203) are closed. The record is §2-§3 of
-`docs/handoff/2026-10-27-portfolio-resume-state.md`.
+`docs/archive/handoff/2026-10-27-portfolio-resume-state.md`.
 
 - **14 `story_*` MCP tools** (PRs #2317-#2320) run over engines the notebooks
   share: `portfolio_intel.analytics.basket_lookthrough` and `trade_preview`,
@@ -1501,7 +1501,7 @@ N05 (#2215) and NF2.1 (#2203) are closed. The record is §2-§3 of
 ## notebook-companion-n07-complete-2026-10-28
 
 N07 (#2217) is closed (PR #2325). The record is §1-§3 and lessons 12-16 of
-`docs/handoff/2026-10-27-portfolio-resume-state.md`.
+`docs/archive/handoff/2026-10-27-portfolio-resume-state.md`.
 
 - **Seven `story_artifact_*` MCP tools** in
   `mcp_server/.../story_adapters/artifacts.py` (store and routes) and
@@ -1524,7 +1524,7 @@ N07 (#2217) is closed (PR #2325). The record is §1-§3 and lessons 12-16 of
 ## notebook-companion-n08-complete-2026-10-28
 
 N08 (#2218) is closed (PR #2328). The record is §1-§3 and lessons 17-20 of
-`docs/handoff/2026-10-27-portfolio-resume-state.md`.
+`docs/archive/handoff/2026-10-27-portfolio-resume-state.md`.
 
 - **Four `story_job_*` MCP tools** (`story_adapters/jobs.py`) only enqueue on
   the core `JobService`; the existing worker runs five allowlisted kinds
