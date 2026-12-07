@@ -125,7 +125,7 @@ if __name__ == "__main__":
             print("\n🎯 Next steps:")
             print("   1. Make sure MySQL server is running")
             print("   2. Create the database and user (run setup_database.py)")
-            print("   3. Test the configuration (run test_fmp_cached.py)")
+            print("   3. Test the configuration (run the fmp_cached unit tests)")
         else:
             print("❌ Settings verification failed!")
     else:

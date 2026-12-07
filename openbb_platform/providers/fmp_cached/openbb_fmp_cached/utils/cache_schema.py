@@ -6406,11 +6406,6 @@ def cleanup_expired_cache(
     return prune_expired_cache(dry_run=dry_run, batch_size=batch_size, tables=tables)
 
 
-def get_table_names():
-    """Get all table names for the cached provider."""
-    return list(FLATTENED_TABLES.keys())
-
-
 def table_exists(table_name: str) -> bool:
     """Check if a table exists in the schema."""
     return table_name in FLATTENED_TABLES
