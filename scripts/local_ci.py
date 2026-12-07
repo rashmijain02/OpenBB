@@ -969,10 +969,35 @@ def _pwsh() -> str | None:
     return shutil.which("pwsh")
 
 
+PESTER_VERSION = "4.10.1"
+# The job env redirects HOME/USERPROFILE to a temp dir, which hides the
+# CurrentUser module path (Documents\PowerShell\Modules) where Pester lives. So
+# the manifest path is resolved once from the real environment and passed to
+# Import-Module explicitly; PSModulePath is left alone.
+PESTER_LOCATE = (
+    f"(Get-Module -ListAvailable Pester | Where-Object {{ $_.Version -eq '{PESTER_VERSION}' }} "
+    "| Select-Object -First 1).Path"
+)
 PESTER_COMMAND = (
-    "Import-Module Pester -RequiredVersion 4.10.1 -ErrorAction Stop; "
+    "param([string]$ModulePath); "
+    "Import-Module $ModulePath -ErrorAction Stop; "
     "Invoke-Pester scripts/tests -EnableExit"
 )
+
+
+def _pester_module_path(pwsh: str) -> str | None:
+    """Return the Pester 4.10.1 manifest path as seen outside the job's HOME redirect."""
+    try:
+        out = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", PESTER_LOCATE],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out or None
 
 
 def _pester_tests(ctx: Context, sel: Selected) -> Result:
@@ -980,6 +1005,9 @@ def _pester_tests(ctx: Context, sel: Selected) -> Result:
     pwsh = _pwsh()
     if not pwsh:
         return Result(sel.key, NOT_REPRODUCIBLE, "needs pwsh 7")
+    module = _pester_module_path(pwsh)
+    if not module:
+        return Result(sel.key, NOT_REPRODUCIBLE, f"needs Pester {PESTER_VERSION}")
     env = ctx.env(
         DB_HOST="127.0.0.1",
         DB_PORT="1",
@@ -987,9 +1015,9 @@ def _pester_tests(ctx: Context, sel: Selected) -> Result:
         DB_PASSWORD="x",  # noqa: S106 - dummy value for an offline run
         DB_NAME="nonexistent",
     )
-    argv = [pwsh, "-NoProfile", "-NonInteractive", "-Command", PESTER_COMMAND]
+    script = f"& {{ {PESTER_COMMAND} }} -ModulePath '{module}'"
+    argv = [pwsh, "-NoProfile", "-NonInteractive", "-Command", script]
     return run_steps(ctx, sel.key, [Step("pester", argv, ctx.tree, env)])
-
 
 def _reject_314(ctx: Context, sel: Selected) -> Result:
     python, pwsh = uv_python("3.14"), _pwsh()
