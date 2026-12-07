@@ -23,8 +23,6 @@ Issues shipped:
 
 from __future__ import annotations
 
-from decimal import Decimal
-
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -226,13 +224,3 @@ def component_var(
     """
     mvar = marginal_var(weights, cov, confidence)
     return weights * mvar
-
-
-# ---------------------------------------------------------------------------
-# Decimal-friendly convenience wrappers (for callers passing Decimal weights).
-# ---------------------------------------------------------------------------
-
-
-def _to_float_array(decimals: list[Decimal]) -> np.ndarray:
-    """Convert a list of Decimal weights to a float numpy array."""
-    return np.array([float(d) for d in decimals], dtype=float)

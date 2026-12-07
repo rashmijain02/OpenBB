@@ -1,6 +1,7 @@
-"""Tests for T5 P3.a — paper trading engine.
+"""Tests for T5 P3.a — paper trading engine (SQLite-specific).
 
-Coverage:
+Scenarios shared with the MySQL engine run against both backends in
+``test_paper_engine_contract.py``. Overall coverage, across both files:
 
 - Account creation is idempotent (re-instantiating the engine opens the
   same account without duplicating).
@@ -32,14 +33,12 @@ import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 from openbb_techtrade.execution import paper_engine as paper_engine_module
 from openbb_techtrade.execution.order_sink import OrderBatch, OrderTicket
 from openbb_techtrade.execution.paper_engine import (
     OrderStatus,
-    PaperEngine,
     PaperEngineError,
     SqlitePaperEngine,
     _identity_key,
@@ -104,13 +103,6 @@ class TestAccountLifecycle:
             ).fetchall()
         assert tables == []
 
-    def test_account_seeded_on_first_open(self, engine: SqlitePaperEngine) -> None:
-        acct = engine.get_account()
-        assert acct.account_id == "paper"
-        assert acct.starting_cash == Decimal("100000")
-        assert acct.cash == Decimal("100000")
-        assert acct.realized_pl == Decimal("0")
-
     def test_reopening_same_db_preserves_account(self, db_path: Path) -> None:
         """R7.11 twin: dropping the SELECT-before-INSERT guard in
         ``_ensure_account`` would cause a duplicate PK error, or worse,
@@ -124,10 +116,6 @@ class TestAccountLifecycle:
         eng2 = SqlitePaperEngine(db_path, starting_cash=Decimal("999999"))
         acct = eng2.get_account()
         assert acct.starting_cash == Decimal("50000")
-
-    def test_protocol_conformance(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: renaming ``submit_batch`` breaks isinstance()."""
-        assert isinstance(engine, PaperEngine)
 
 
 # ---------------------------------------------------------------------------
@@ -199,14 +187,6 @@ class TestSubmitBatch:
     def test_order_identity_encoding_is_unambiguous(self) -> None:
         assert _identity_key("a:b", "c") != _identity_key("a", "b:c")
 
-    def test_batch_creates_pending_orders(self, engine: SqlitePaperEngine) -> None:
-        ids = engine.submit_batch(_batch(_tk("MSFT", qty="10"), _tk("AAPL", qty="20")))
-        assert len(ids) == 2
-        assert all(i.startswith("ord_") for i in ids)
-        assert all(UUID(i.removeprefix("ord_")).version == 4 for i in ids)
-        pending = engine.get_orders(status=OrderStatus.PENDING)
-        assert {o.symbol for o in pending} == {"MSFT", "AAPL"}
-
     def test_same_batch_submission_is_idempotent(
         self, engine: SqlitePaperEngine
     ) -> None:
@@ -275,17 +255,6 @@ class TestSubmitBatch:
         orders = engine.get_orders()
         assert orders[0].plan_id == "plan-abc"
 
-    def test_missing_tickets_attr_raises(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: without the duck-type guard, a bare list would
-        silently pass and later blow up on .tickets access mid-tx.
-        """
-
-        class NotABatch:
-            pass
-
-        with pytest.raises(PaperEngineError, match=".tickets"):
-            engine.submit_batch(NotABatch())
-
 
 # ---------------------------------------------------------------------------
 # record_fill happy path + status transitions
@@ -293,22 +262,6 @@ class TestSubmitBatch:
 
 
 class TestRecordFillLifecycle:
-    def test_full_fill_moves_pending_to_filled(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.FILLED
-
-    def test_partial_fill_stays_partial(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: if the status transition used > instead of ==
-        (new_total > ordered_qty → FILLED), a partial would be flagged
-        FILLED prematurely. Verified.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("6"), at=_t())
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.PARTIAL
-
     def test_second_fill_completes_partial(self, engine: SqlitePaperEngine) -> None:
         [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
         engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("6"), at=_t())
@@ -319,128 +272,6 @@ class TestRecordFillLifecycle:
         assert order.status == OrderStatus.FILLED
         fills = engine.get_fills()
         assert len(fills) == 2
-
-
-# ---------------------------------------------------------------------------
-# record_fill loud rejections
-# ---------------------------------------------------------------------------
-
-
-class TestRecordFillLoudRejects:
-    def test_unknown_order_id_raises(self, engine: SqlitePaperEngine) -> None:
-        with pytest.raises(PaperEngineError, match="unknown order_id"):
-            engine.record_fill(
-                "ord_nope", price=Decimal("100"), filled_qty=Decimal("1"), at=_t()
-            )
-
-    def test_overfill_raises(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: dropping the ordered_qty vs new_total check lets
-        overfill through — a real Fidelity fill for more than ordered
-        would corrupt cash and position math. Verified.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="overfill"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("11"), at=_t()
-            )
-
-    def test_non_positive_price_raises(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="price"):
-            engine.record_fill(
-                oid, price=Decimal("0"), filled_qty=Decimal("10"), at=_t()
-            )
-
-    def test_negative_commission_raises(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        with pytest.raises(PaperEngineError, match="commission"):
-            engine.record_fill(
-                oid,
-                price=Decimal("400"),
-                filled_qty=Decimal("10"),
-                at=_t(),
-                commission=Decimal("-1"),
-            )
-
-    def test_fill_on_cancelled_raises(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.cancel_order(oid)
-        with pytest.raises(PaperEngineError, match="CANCELLED"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t()
-            )
-
-    def test_fill_on_already_filled_raises(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: without the FILLED short-circuit, a duplicate
-        fill event would decrement position twice and double the
-        realized P&L. Verified.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        with pytest.raises(PaperEngineError, match="already FILLED"):
-            engine.record_fill(
-                oid, price=Decimal("400"), filled_qty=Decimal("1"), at=_t()
-            )
-
-
-# ---------------------------------------------------------------------------
-# Cash side effects
-# ---------------------------------------------------------------------------
-
-
-class TestCashSideEffects:
-    def test_buy_debits_cash(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        # 100000 - 4000 = 96000
-        assert engine.get_account().cash == Decimal("96000")
-
-    def test_buy_debits_commission_too(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: dropping ``+ fill.commission`` from cash_delta
-        lets commission slip past unpaid. Verified.
-        """
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            oid,
-            price=Decimal("400"),
-            filled_qty=Decimal("10"),
-            at=_t(),
-            commission=Decimal("5"),
-        )
-        assert engine.get_account().cash == Decimal("95995")
-
-    def test_sell_credits_cash_minus_commission(
-        self, engine: SqlitePaperEngine
-    ) -> None:
-        # Establish a long first: buy 10 @ 400.
-        [buy_id] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            buy_id, price=Decimal("400"), filled_qty=Decimal("10"), at=_t()
-        )
-        # Now sell 5 @ 410 with $2 commission.
-        [sell_id] = engine.submit_batch(_batch(_tk("MSFT", action="Sell", qty="5")))
-        engine.record_fill(
-            sell_id,
-            price=Decimal("410"),
-            filled_qty=Decimal("5"),
-            at=_t(13),
-            commission=Decimal("2"),
-        )
-        # Cash after buy: 96000. Sell adds 5*410 - 2 = 2048. Total 98048.
-        assert engine.get_account().cash == Decimal("98048")
-
-    def test_buy_exceeding_cash_raises(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: dropping the ``new_cash < 0`` guard silently lets
-        the paper engine hold a negative cash balance — hides the
-        real-world margin call that would have blown up manually.
-        Verified.
-        """
-        # Try to buy 1000 shares @ 200 = 200_000 with only 100_000 cash.
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="1000")))
-        with pytest.raises(PaperEngineError, match="cash negative"):
-            engine.record_fill(
-                oid, price=Decimal("200"), filled_qty=Decimal("1000"), at=_t()
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -478,21 +309,6 @@ class TestFIFORealizedPL:
         acct = engine.get_account()
         assert acct.realized_pl == Decimal("350")
 
-    def test_sell_exceeding_long_position_raises(
-        self, engine: SqlitePaperEngine
-    ) -> None:
-        """R7.11 twin: dropping the ``remaining > 0`` check silently
-        creates a phantom short — the sell would appear to succeed but
-        no lot would be closed. Verified.
-        """
-        [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [s1] = engine.submit_batch(_batch(_tk("MSFT", action="Sell", qty="15")))
-        with pytest.raises(PaperEngineError, match="exceeds long position"):
-            engine.record_fill(
-                s1, price=Decimal("410"), filled_qty=Decimal("15"), at=_t(13)
-            )
-
 
 # ---------------------------------------------------------------------------
 # Materialized position math
@@ -500,29 +316,6 @@ class TestFIFORealizedPL:
 
 
 class TestPositionMath:
-    def test_first_buy_creates_position(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [pos] = engine.get_positions()
-        assert pos.symbol == "MSFT"
-        assert pos.quantity == Decimal("10")
-        assert pos.avg_cost == Decimal("400")
-
-    def test_add_uses_weighted_average_cost(self, engine: SqlitePaperEngine) -> None:
-        """R7.11 twin: dropping the weighted-average formula (simple
-        replacement with new price) would give avg_cost=420 instead of
-        the correct 410. Verified.
-        """
-        [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        [b2] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
-        engine.record_fill(
-            b2, price=Decimal("420"), filled_qty=Decimal("10"), at=_t(13)
-        )
-        [pos] = engine.get_positions()
-        assert pos.quantity == Decimal("20")
-        assert pos.avg_cost == Decimal("410")
-
     def test_full_close_flattens_position(self, engine: SqlitePaperEngine) -> None:
         [b1] = engine.submit_batch(_batch(_tk("MSFT", qty="10")))
         engine.record_fill(b1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
@@ -541,12 +334,6 @@ class TestPositionMath:
 
 
 class TestCancel:
-    def test_cancel_pending_moves_to_cancelled(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.cancel_order(oid)
-        [order] = engine.get_orders()
-        assert order.status == OrderStatus.CANCELLED
-
     def test_cancel_is_idempotent(self, engine: SqlitePaperEngine) -> None:
         """R7.11 twin: without the ``if CANCELLED: return`` short-
         circuit, a second cancel would re-UPDATE the row (harmless) but
@@ -558,12 +345,6 @@ class TestCancel:
         engine.cancel_order(oid, reason="operator retry")  # no raise
         [order] = engine.get_orders()
         assert order.status == OrderStatus.CANCELLED
-
-    def test_cancel_filled_raises(self, engine: SqlitePaperEngine) -> None:
-        [oid] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.record_fill(oid, price=Decimal("400"), filled_qty=Decimal("10"), at=_t())
-        with pytest.raises(PaperEngineError, match="cannot cancel"):
-            engine.cancel_order(oid)
 
 
 # ---------------------------------------------------------------------------
@@ -639,23 +420,3 @@ class TestFactory:
         assert arg_target.exists()
         # The env-var-target must NOT be created.
         assert not Path("/nonexistent/should-not-be-used.db").exists()
-
-
-# ---------------------------------------------------------------------------
-# get_fills filtering
-# ---------------------------------------------------------------------------
-
-
-class TestGetFills:
-    def test_since_filters_out_older(self, engine: SqlitePaperEngine) -> None:
-        [oid1] = engine.submit_batch(_batch(_tk("MSFT")))
-        engine.record_fill(
-            oid1, price=Decimal("400"), filled_qty=Decimal("10"), at=_t(10)
-        )
-        [oid2] = engine.submit_batch(_batch(_tk("AAPL")))
-        engine.record_fill(
-            oid2, price=Decimal("180"), filled_qty=Decimal("10"), at=_t(14)
-        )
-        recent = engine.get_fills(since=_t(12))
-        assert len(recent) == 1
-        assert recent[0].symbol == "AAPL"

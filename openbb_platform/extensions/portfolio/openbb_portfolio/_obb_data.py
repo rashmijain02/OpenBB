@@ -20,12 +20,14 @@ Usage:
     )
 """
 
+# Lazy ``openbb.obb`` imports keep startup cheap; ``timeout`` stays in the public
+# signatures for callers even where the SDK call cannot honour it.
+# pylint: disable=import-outside-toplevel,unused-argument,too-many-positional-arguments
+
 from __future__ import annotations
 
 import asyncio
 import logging
-from functools import partial
-from typing import Optional
 
 import pandas as pd
 
@@ -37,6 +39,7 @@ _DEFAULT_PROVIDER = "fmp_cached"  # primary; OpenBB falls back automatically on 
 # --------------------------------------------------------------------------- #
 #  Internal helpers
 # --------------------------------------------------------------------------- #
+
 
 def _obb_to_df(result) -> pd.DataFrame:
     """Convert an OBBject result to a pandas DataFrame."""
@@ -60,19 +63,18 @@ def _run_sync(fn, *args, **kwargs) -> pd.DataFrame:
         result = fn(*args, **kwargs)
         return _obb_to_df(result)
     except Exception as exc:
-        logger.warning("OpenBB SDK call failed [%s]: %s", fn.__name__ if hasattr(fn, "__name__") else fn, exc)
+        logger.warning(
+            "OpenBB SDK call failed [%s]: %s",
+            fn.__name__ if hasattr(fn, "__name__") else fn,
+            exc,
+        )
         return pd.DataFrame()
-
-
-async def _async_run(fn, *args, **kwargs) -> pd.DataFrame:
-    """Execute a synchronous OpenBB SDK call in the default thread-pool executor."""
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, partial(fn, *args, **kwargs))
 
 
 # --------------------------------------------------------------------------- #
 #  Profile / quote / peers
 # --------------------------------------------------------------------------- #
+
 
 async def get_profile_df(
     symbol: str,
@@ -120,6 +122,7 @@ async def get_peers_df(
 #  Price history
 # --------------------------------------------------------------------------- #
 
+
 async def get_historical_df(
     symbol: str,
     start_date: str,
@@ -148,6 +151,7 @@ async def get_historical_df(
 # --------------------------------------------------------------------------- #
 #  Fundamental statements
 # --------------------------------------------------------------------------- #
+
 
 async def get_income_df(
     symbol: str,

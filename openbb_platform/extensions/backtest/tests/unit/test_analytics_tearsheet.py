@@ -50,21 +50,13 @@ def _year_returns(seed: int = 5, periods: int = 400) -> pd.Series:
     return pd.Series(vals, index=idx, name="returns")
 
 
-def _force_fallback(monkeypatch) -> None:
-    """Force :func:`build_tearsheet` onto the in-house (no-pyfolio) path."""
-    import openbb_backtest.analytics.tearsheet as t
-
-    monkeypatch.setattr(t, "_pyfolio", lambda: None)
+# ---- build_tearsheet (in-house path) --------------------------------------
 
 
-# ---- build_tearsheet (fallback path) -------------------------------------
-
-
-def test_build_tearsheet_is_populated(monkeypatch):
+def test_build_tearsheet_is_populated():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
     from openbb_backtest.models import PerformanceMetrics, TearSheet
 
-    _force_fallback(monkeypatch)
     returns = _year_returns()
     ts = build_tearsheet(returns, benchmark=None, trades=[], sessions_per_year=252)
 
@@ -77,21 +69,19 @@ def test_build_tearsheet_is_populated(monkeypatch):
     assert ts.benchmark_relative is None  # no benchmark given
 
 
-def test_build_tearsheet_embeds_compute_metrics(monkeypatch):
+def test_build_tearsheet_embeds_compute_metrics():
     from openbb_backtest.analytics.metrics import compute_metrics
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     returns = _year_returns()
     ts = build_tearsheet(returns, None, [], sessions_per_year=252)
     expected = compute_metrics(returns, None, [], sessions_per_year=252)
     assert ts.metrics == expected
 
 
-def test_drawdown_periods_are_worst_first(monkeypatch):
+def test_drawdown_periods_are_worst_first():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     # Two drawdowns: -10% (110->99) then a deeper -25% (120->90), both recover.
     returns = _returns_from_equity([100, 110, 99, 105, 120, 90, 130])
     ts = build_tearsheet(returns, None, [], sessions_per_year=252)
@@ -108,10 +98,9 @@ def test_drawdown_periods_are_worst_first(monkeypatch):
         assert d.start <= d.valley <= d.end
 
 
-def test_monthly_returns_compound_within_month(monkeypatch):
+def test_monthly_returns_compound_within_month():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     returns = _year_returns()
     ts = build_tearsheet(returns, None, [], sessions_per_year=252)
 
@@ -123,10 +112,9 @@ def test_monthly_returns_compound_within_month(monkeypatch):
         assert got[(stamp.year, stamp.month)] == pytest.approx(float(val), abs=1e-12)
 
 
-def test_rolling_sharpe_respects_window(monkeypatch):
+def test_rolling_sharpe_respects_window():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     returns = _year_returns(periods=120)
     window = 21
     ts = build_tearsheet(
@@ -139,11 +127,10 @@ def test_rolling_sharpe_respects_window(monkeypatch):
 # ---- benchmark-relative --------------------------------------------------
 
 
-def test_benchmark_relative_present_when_benchmark_given(monkeypatch):
+def test_benchmark_relative_present_when_benchmark_given():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
     from openbb_backtest.models import BenchmarkStats
 
-    _force_fallback(monkeypatch)
     returns = _year_returns(seed=1)
     bench = _year_returns(seed=2)
     ts = build_tearsheet(returns, bench, [], sessions_per_year=252)
@@ -151,10 +138,9 @@ def test_benchmark_relative_present_when_benchmark_given(monkeypatch):
     assert np.isfinite(ts.benchmark_relative.information_ratio)
 
 
-def test_information_ratio_positive_when_beating_benchmark(monkeypatch):
+def test_information_ratio_positive_when_beating_benchmark():
     from openbb_backtest.analytics.tearsheet import compute_benchmark_stats
 
-    _force_fallback(monkeypatch)
     bench = _year_returns(seed=9)
     # Strategy beats the benchmark by a noisy ~+6bps/session => positive, finite IR
     # (noise gives non-zero tracking error so the ratio is well-defined).
@@ -169,10 +155,9 @@ def test_information_ratio_positive_when_beating_benchmark(monkeypatch):
     assert np.isfinite(stats.beta)
 
 
-def test_information_ratio_negative_when_lagging_benchmark(monkeypatch):
+def test_information_ratio_negative_when_lagging_benchmark():
     from openbb_backtest.analytics.tearsheet import compute_benchmark_stats
 
-    _force_fallback(monkeypatch)
     bench = _year_returns(seed=9)
     rng = np.random.default_rng(12)
     active = rng.normal(-0.0006, 0.0008, len(bench))  # noisy underperformance
@@ -183,10 +168,9 @@ def test_information_ratio_negative_when_lagging_benchmark(monkeypatch):
     assert np.isfinite(stats.information_ratio)
 
 
-def test_compute_benchmark_stats_self_is_unit_beta_zero_alpha_ir(monkeypatch):
+def test_compute_benchmark_stats_self_is_unit_beta_zero_alpha_ir():
     from openbb_backtest.analytics.tearsheet import compute_benchmark_stats
 
-    _force_fallback(monkeypatch)
     returns = _year_returns(seed=4)
     stats = compute_benchmark_stats(returns, returns.copy(), sessions_per_year=252)
     assert stats.beta == pytest.approx(1.0, abs=1e-9)
@@ -198,10 +182,9 @@ def test_compute_benchmark_stats_self_is_unit_beta_zero_alpha_ir(monkeypatch):
 # ---- privacy gate --------------------------------------------------------
 
 
-def test_build_tearsheet_rejects_non_normalized_returns(monkeypatch):
+def test_build_tearsheet_rejects_non_normalized_returns():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     dollars = pd.Series(
         [100000.0, 101000.0, 99990.0],
         index=pd.date_range("2021-01-04", periods=3, freq="D", tz="UTC"),
@@ -210,10 +193,9 @@ def test_build_tearsheet_rejects_non_normalized_returns(monkeypatch):
         build_tearsheet(dollars, None, [], sessions_per_year=252)
 
 
-def test_build_tearsheet_rejects_decimal_returns(monkeypatch):
+def test_build_tearsheet_rejects_decimal_returns():
     from openbb_backtest.analytics.tearsheet import build_tearsheet
 
-    _force_fallback(monkeypatch)
     decimals = pd.Series([Decimal("0.01"), Decimal("-0.02")])
     with pytest.raises((TypeError, ValueError)):
         build_tearsheet(decimals, None, [], sessions_per_year=252)

@@ -127,11 +127,6 @@ def _validate_db_outside_repo(path: Path, repo_root: Path) -> None:
         )
 
 
-def _validate_snapshots_inside_package_LEGACY(path: Path, package_root: Path) -> None:
-    """Retained no-op stub — the primary check is above."""
-    return None
-
-
 def load_config(
     *,
     package_root: Path | None = None,

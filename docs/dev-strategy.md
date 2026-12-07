@@ -64,7 +64,7 @@ Copilot CLI's main agent for Phases 1 and 3 is `.github/agents/openbb-orchestrat
 | D14 | Lead/subagent operating model | Rules OM1–OM9 are canonical in [`docs/dev-cycle/STATE.md`](dev-cycle/STATE.md#operating-model). |
 | D15 | Lead-delegated authority profile | When the owner delegates a program to a lead, the lead may push, open PRs and merge into `portfolio` after clean local code/security/privacy reviews and local CI (OM7, OM8; local CI is always a merge gate, with evidence per OM8); subagents push and open PRs only when their brief says so. D6 stays the default (owner-interactive) profile. Table: canonical skill §3. Promotions are never delegated. Never push, open PRs, or write issues or comments to `prajoria/*`, `openbq-org/*`, `OpenBB-finance/*` or any upstream; `upstream` remotes are fetch-only. |
 | D16 | Canonical dev-cycle skill | `.claude/skills/openbb-dev-cycle/SKILL.md` is the source of truth for routes, authority profiles, gates and environment traps; the owner copies it to the user-level `~/.claude/skills` and `~/.copilot/skills` (not in git). Other entry points link to it. |
-| D17 | Gates beyond Python and the ops route | Pester under pwsh 7 + Pester 4.10.1, `dotnet test` for `services/windows`, a human-in-the-loop template for live acceptance needing elevation, and an ops/design-only route. Defined in the canonical skill §1 and §4. |
+| D17 | Gates beyond Python and the ops route | Pester under pwsh 7 + Pester 4.10.1 for `scripts/tests` (local CI job `pester-tests:pester`; the `services/windows` .NET gate was removed with the service in #1530), a human-in-the-loop template for live acceptance needing elevation, and an ops/design-only route. Defined in the canonical skill §1 and §4. |
 
 ### Notes from implementation (2026-11-20)
 

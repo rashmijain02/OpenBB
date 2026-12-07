@@ -85,9 +85,6 @@ def sample_panel(ohlcv_df: pd.DataFrame):
 class TestIndicatorsExtImportable:
     """Module + symbols must exist. Family PRs cannot start until this is true."""
 
-    def test_module_importable(self):
-        from openbb_techtrade.engine import indicators_ext  # noqa: F401
-
     def test_exports_four_family_functions(self):
         from openbb_techtrade.engine import indicators_ext
 
@@ -223,9 +220,6 @@ class TestIndicatorsExtDocstringDiscipline:
 
 
 class TestConfluenceExtImportable:
-    def test_module_importable(self):
-        from openbb_techtrade.engine import confluence_ext  # noqa: F401
-
     def test_exports_four_vote_functions(self):
         from openbb_techtrade.engine import confluence_ext
 

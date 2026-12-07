@@ -51,11 +51,6 @@ def configured_token() -> str:
     return os.environ.get(TOKEN_ENV, "").strip()
 
 
-def token_gate_enabled() -> bool:
-    """Whether a server-side token is configured."""
-    return bool(configured_token())
-
-
 def authorized(request: Request) -> bool:
     """Return True only for a request bearing the configured token.
 

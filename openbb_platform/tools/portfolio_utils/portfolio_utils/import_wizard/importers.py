@@ -26,8 +26,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from portfolio_utils.import_wizard.masking import mask_account_number
 from portfolio_utils.parse_fidelity_positions import (
-    mask_account_number,
     parse_currency,
     parse_date_str,
     parse_percent,

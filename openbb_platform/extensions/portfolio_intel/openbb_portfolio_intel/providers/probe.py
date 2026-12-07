@@ -89,15 +89,6 @@ DEFAULT_PROBE_TIMEOUT_S: float = 2.0
 Prober = Callable[[], Awaitable[None]]
 
 
-async def _default_prober() -> None:
-    """No-op probe used when a tier has no registered prober.
-
-    Immediately returns — the caller wraps this in ``asyncio.wait_for``
-    with a timeout so a hang still gets caught.
-    """
-    return None
-
-
 _PROBER_REGISTRY: dict[str, Prober] = {}
 
 
@@ -195,13 +186,16 @@ def _classify_probe_exception(exc: Exception) -> str:
         return "rate_limited"
     if "500" in msg or "502" in msg or "503" in msg or "504" in msg:
         return "http_5xx"
+    network_markers = (
+        "network",
+        "connect",  # httpx.ConnectError / builtin ConnectionError
+        "resolve",
+        "transport",  # httpx.TransportError base
+        "protocol",  # httpx.RemoteProtocolError
+    )
     if (
-        "network" in hay
-        or "connect" in hay  # httpx.ConnectError / builtin ConnectionError
+        any(marker in hay for marker in network_markers)
         or "dns" in msg
-        or "resolve" in hay
-        or "transport" in hay  # httpx.TransportError base
-        or "protocol" in hay  # httpx.RemoteProtocolError
         or "readerror" in type_blob  # httpx.ReadError
     ):
         return "network"

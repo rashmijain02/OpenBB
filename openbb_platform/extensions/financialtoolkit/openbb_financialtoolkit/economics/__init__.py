@@ -1,1 +1,0 @@
-"""FinancialToolkit economics domain."""

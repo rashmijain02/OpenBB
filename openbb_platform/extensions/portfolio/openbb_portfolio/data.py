@@ -33,8 +33,6 @@ in the service layer using DataFrame operations.
 
 import logging
 import math
-from datetime import date, datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 import numpy as np
@@ -140,18 +138,6 @@ def get_positions_df(snapshot_date: str | None = None) -> pd.DataFrame:
     return _to_df(query(sql, tuple(params)))
 
 
-def get_all_snapshots_df() -> pd.DataFrame:
-    """Fetch all position rows across every snapshot (for trend analysis)."""
-    sql = """
-        SELECT pp.account_name, pp.symbol, pp.quantity,
-               pp.cost_basis_total, pp.current_value, pp.total_gain_loss,
-               pp.snapshot_date
-        FROM Portfolio_Positions pp
-        ORDER BY pp.snapshot_date
-    """
-    return _to_df(query(sql))
-
-
 def get_portfolio_basket_df(snapshot_date: str | None = None) -> pd.DataFrame:
     """Fetch symbol-level sanitized portfolio basket rows."""
     sql = """
@@ -243,97 +229,6 @@ def get_equity_historical_df(
     except Exception as exc:
         logger.warning("Cache-only historical lookup failed for %s: %s", symbol, exc)
         return pd.DataFrame()
-
-
-def get_latest_prices_df(
-    symbols: list[str] | None = None,
-    *,
-    as_of_date=None,
-    verbose: bool = False,
-    progress_callback=None,
-) -> pd.DataFrame:
-    """Get the most recent close price for every requested symbol.
-
-    Uses cache-only mode: reads from ``equity_historical`` without triggering
-    live API fetches.
-
-    Parameters
-    ----------
-    symbols : list[str] | None
-        Ticker symbols to look up.  If ``None``, derives the list from
-        ``portfolio_basket``.
-    as_of_date : date | str | None
-        Return the most-recent close on or before this date.
-        Defaults to yesterday when ``None``.
-    verbose : bool
-        Unused — kept for API compatibility.
-    progress_callback : callable | None
-        Unused — kept for API compatibility.
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: ``symbol``, ``close``, ``price_date``.
-    """
-    if not symbols:
-        sym_rows = query("SELECT DISTINCT symbol FROM portfolio_basket ORDER BY symbol")
-        symbols = [r["symbol"] for r in sym_rows]
-        if not symbols:
-            return pd.DataFrame(columns=["symbol", "close", "price_date"])
-
-    if as_of_date is None:
-        cutoff = date.today() - timedelta(days=1)
-    elif isinstance(as_of_date, datetime):
-        cutoff = as_of_date.date()
-    elif isinstance(as_of_date, date):
-        cutoff = as_of_date
-    elif isinstance(as_of_date, str):
-        cutoff = date.fromisoformat(as_of_date)
-    else:
-        raise ValueError(
-            "as_of_date must be None, date, datetime, or YYYY-MM-DD string"
-        )
-
-    placeholders = ", ".join(["%s"] * len(symbols))
-    sql = f"""
-        SELECT eh.symbol, eh.close, eh.date AS price_date
-        FROM equity_historical eh
-        INNER JOIN (
-            SELECT symbol, MAX(date) AS max_date
-            FROM equity_historical
-            WHERE symbol IN ({placeholders})
-              AND date <= %s
-            GROUP BY symbol
-        ) latest
-          ON eh.symbol = latest.symbol
-         AND eh.date = latest.max_date
-        ORDER BY eh.symbol
-    """  # noqa: S608
-
-    params = tuple(symbols) + (cutoff,)
-    try:
-        rows = query(sql, params)
-    except Exception as exc:
-        logger.warning("Cache-only latest price lookup failed: %s", exc)
-        return pd.DataFrame(columns=["symbol", "close", "price_date"])
-
-    return _to_df(rows)
-
-
-def _normalise_fmp_rows(rows: list[dict[str, Any]]) -> list[dict]:
-    """Convert Decimal / date values returned by fmp_cached DictCursor."""
-    result: list[dict[str, Any]] = []
-    for row in rows or []:
-        d: dict[str, Any] = {}
-        for col, val in row.items():
-            if isinstance(val, Decimal):
-                d[col] = float(val)
-            elif isinstance(val, (date, datetime)):
-                d[col] = val.isoformat()
-            else:
-                d[col] = val
-        result.append(d)
-    return result
 
 
 def check_db() -> bool:

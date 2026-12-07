@@ -7,7 +7,6 @@ name: Portfolio-Intel Closes-Syntax Check
 # GitHub only recognizes `#NN` / `owner/repo#NN` grammar. This workflow
 # enforces the grammar so shipped work stays in sync with Project 1.
 #
-# Companion: .github/workflows/portfolio-intel-base-guard.yml
 # Script:    .github/scripts/closes-syntax-check.sh (function under test)
 # Tests:     .github/scripts/test-closes-syntax.sh (17 fixtures)
 

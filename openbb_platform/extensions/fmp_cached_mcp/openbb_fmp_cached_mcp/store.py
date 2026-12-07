@@ -314,17 +314,6 @@ class Store:
         sql = self._upsert_sql(table, list(row), keys)
         self.db.execute(sql, tuple(row.values()))
 
-    def _upsert_many(
-        self, table: str, rows: list[dict[str, Any]], keys: Iterable[str]
-    ) -> None:
-        if not rows:
-            return
-        cols = list(rows[0])
-        self.db.executemany(
-            self._upsert_sql(table, cols, keys),
-            [tuple(r[c] for c in cols) for r in rows],
-        )
-
     # -- documents and ephemeral answers --------------------------------------
 
     def get_response(self, table: str, key: str) -> StoredResponse | None:

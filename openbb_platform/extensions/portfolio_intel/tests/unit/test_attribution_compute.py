@@ -235,23 +235,3 @@ def test_r711_broken_allocation_formula_would_fail_verify() -> None:
     )
     with pytest.raises(ValueError, match=r"does not sum to active return"):
         verify_sums_to_active_return(result_bad)
-
-
-# ---------------------------------------------------------------------------
-# ±1bp Bloomberg acceptance — placeholder (blocked by #557)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-def test_bloomberg_reference_matches_within_1bp() -> None:
-    """Placeholder for the #559 acceptance criterion.
-
-    Skipped today because Bloomberg reference fixtures (#557) are not
-    yet available. When #557 lands, this test loads the fixture and
-    asserts every per-sector (allocation, selection) matches Bloomberg
-    to ±1bp. Marked ``integration`` so unit-only CI still passes.
-    """
-    pytest.skip(
-        "Bloomberg reference fixtures blocked by #557; will unblock when "
-        "reference values land under tests/fixtures/brinson/."
-    )

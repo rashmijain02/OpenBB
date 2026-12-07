@@ -373,11 +373,6 @@ def get_cache_manager() -> DatabaseManager:
     return get_database_manager()
 
 
-def get_flattened_cache_manager() -> DatabaseManager:
-    """Get database manager (alias for backward compatibility)."""
-    return get_database_manager()
-
-
 def generate_cache_key(endpoint: str, params: dict) -> str:
     """Generate a simple cache key from endpoint and parameters."""
     import hashlib

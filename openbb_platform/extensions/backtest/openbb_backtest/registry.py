@@ -62,8 +62,3 @@ def get_engine(name: str) -> type:
 def list_strategies() -> list[str]:
     """Return all registered strategy names."""
     return sorted(_STRATEGIES)
-
-
-def list_engines() -> list[str]:
-    """Return all registered engine names."""
-    return sorted(_ENGINES)

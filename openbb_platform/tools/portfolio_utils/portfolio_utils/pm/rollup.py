@@ -73,6 +73,10 @@ from typing import Any
 
 from portfolio_utils.import_wizard import config_store
 from portfolio_utils.import_wizard.importers import BANK_TABLE, POSITIONS_TABLE
+from portfolio_utils.import_wizard.masking import (
+    mask_label_in_place as mask_label,
+    masked_last4,
+)
 from portfolio_utils.import_wizard.owner_config import DIMENSIONS, TAX_TYPES
 
 LOG = logging.getLogger("portfolio_utils.pm")
@@ -98,27 +102,7 @@ _RETIREMENT_TAX = frozenset({"tax_deferred", "tax_free"})
 _CASH_TYPES = frozenset({"checking", "savings", "money_market", "cash"})
 STATUS_ORDER = ("ok", "stale", "unknown", "unavailable")
 
-_DIGIT = re.compile(r"\d")
-_LAST4 = re.compile(r"\*+(\d{4})(?!\d)")
 _WORD = re.compile(r"[a-z]+")
-
-
-def mask_label(text: str | None) -> str | None:
-    """Mask a label that carries more than 4 digits, keeping the last 4.
-
-    Digits are counted across the WHOLE label after removing separators, so
-    ``4111-1111-1111-1111``, ``1234 5678`` and ``1.234.567`` are all masked:
-    the span from the first to the last digit becomes ``****NNNN``. Mirrors
-    ``import_wizard/masking.py`` (AC-02); switch to it once it lands.
-    """
-    if text is None:
-        return None
-    digits = _DIGIT.findall(text)
-    if len(digits) <= 4:
-        return text
-    spans = [m.start() for m in _DIGIT.finditer(text)]
-    head = text[: spans[0]].rstrip("*")
-    return f"{head}****{''.join(digits[-4:])}{text[spans[-1] + 1 :]}"
 
 
 def worst(statuses: Iterable[str]) -> str:
@@ -322,11 +306,6 @@ def check_scope(account_scope: str | None) -> str:
 
 
 # -- account matching ------------------------------------------------------------
-def _last4(text: str) -> str:
-    found = _LAST4.search(text or "")
-    return found.group(1) if found else ""
-
-
 def _words(text: str) -> tuple[str, ...]:
     return tuple(_WORD.findall((text or "").lower()))
 
@@ -339,9 +318,9 @@ def match_account(stored: str, accounts: list[dict[str, Any]]) -> dict[str, Any]
     must also be equal. Labels without digits match on equal name words.
     Ambiguity is no match (the holding is then unassigned on ``account``).
     """
-    last4 = _last4(stored)
+    last4 = masked_last4(stored)
     if last4:
-        found = [a for a in accounts if _last4(a.get("label", "")) == last4]
+        found = [a for a in accounts if masked_last4(a.get("label", "")) == last4]
         if len(found) > 1:
             found = [a for a in found if _words(a["label"]) == _words(stored)]
     else:
@@ -350,7 +329,7 @@ def match_account(stored: str, accounts: list[dict[str, Any]]) -> dict[str, Any]
             a
             for a in accounts
             if words
-            and not _last4(a.get("label", ""))
+            and not masked_last4(a.get("label", ""))
             and _words(a.get("label", "")) == words
         ]
     return found[0] if len(found) == 1 else None

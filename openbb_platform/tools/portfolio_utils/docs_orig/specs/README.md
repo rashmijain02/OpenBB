@@ -20,13 +20,11 @@ flowchart LR
         FPH[fetch_position_history]
     end
     subgraph Read["Read / analysis"]
-        STATS[portfolio_stats]
         BASKET[export_basket_weight_comparison]
         SCB[share_cost_basis]
         MORT[mortgage_amortization]
     end
     subgraph Infra["Utilities / infra"]
-        VENV[make_venv_portable]
         QUANT[quant_scraper]
         SCHED[scheduler]
     end
@@ -49,11 +47,9 @@ flowchart LR
 | [ingest_sec_nport.md](ingest_sec_nport.md) | `ingest_sec_nport.py` | DB loader | `sec_nport_filings`, `sec_nport_holdings`, `sec_nport_ingest_runs` |
 | [ingest_sec_13f.md](ingest_sec_13f.md) | `ingest_sec_13f.py` | DB loader | `sec_13f_holdings`, `sec_13f_cusip_map`, `sec_13f_ingest_runs` |
 | [fetch_position_history.md](fetch_position_history.md) | `fetch_position_history.py` | DB loader (cache) | `equity_historical` (via `fmp_cached`) |
-| [portfolio_stats.md](portfolio_stats.md) | `portfolio_stats.py` | Read | none (prints) |
 | [export_basket_weight_comparison.md](export_basket_weight_comparison.md) | `export_basket_weight_comparison.py` | Read | Excel file |
 | [share_cost_basis.md](share_cost_basis.md) | `share_cost_basis.py` | Analysis | none |
 | [mortgage_amortization.md](mortgage_amortization.md) | `mortgage_amortization.py` | Analysis | CSV (optional) |
-| [make_venv_portable.md](make_venv_portable.md) | `make_venv_portable.py` | Infra | `.venv_win/**/*.pth` |
 | [quant_scraper.md](quant_scraper.md) | `quant_scraper/scrape_quant_strategies.py` | Infra | cloned repos on disk |
 | [scheduler.md](scheduler.md) | `scheduler/run_fetch_position_history.ps1` | Infra | log files |
 

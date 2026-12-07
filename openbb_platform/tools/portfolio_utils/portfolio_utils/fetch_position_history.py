@@ -76,6 +76,7 @@ for _p in _SRC_DIRS:
 
 try:
     from dotenv import load_dotenv
+
     load_dotenv(os.path.join(PROJECT_ROOT, ".env"), override=True)
 except ImportError:
     pass
@@ -108,11 +109,11 @@ if __name__ == "__main__":
 # CUSIPs and fund codes are identified by leading digits
 # Some OTC or very illiquid names may not have FMP coverage
 SKIP_SYMBOLS = {
-    "Cash",       # Cash balances, not equities
-    "NSAV",       # OTC penny stock, likely no FMP coverage
-    "MVVYF",      # OTC foreign, likely no FMP coverage
-    "EADSF",      # OTC ADR (Airbus), may not have FMP coverage
-    "NXDR",       # SPACs / defunct tickers
+    "Cash",  # Cash balances, not equities
+    "NSAV",  # OTC penny stock, likely no FMP coverage
+    "MVVYF",  # OTC foreign, likely no FMP coverage
+    "EADSF",  # OTC ADR (Airbus), may not have FMP coverage
+    "NXDR",  # SPACs / defunct tickers
     "NHX202764",  # Fidelity internal codes
     "NHX203309",  # Fidelity internal codes
 }
@@ -123,7 +124,9 @@ def _is_cusip(symbol: str) -> bool:
     return bool(symbol) and symbol[0].isdigit()
 
 
-def ensure_market_holidays(start_year: int, end_year: int, database: str | None = None) -> None:
+def ensure_market_holidays(
+    start_year: int, end_year: int, database: str | None = None
+) -> None:
     """Ensure US market_holidays rows exist for the requested year range.
 
     This runs as a pre-step to improve cache gap detection accuracy and avoid
@@ -167,7 +170,9 @@ def ensure_market_holidays(start_year: int, end_year: int, database: str | None 
         conn.close()
 
 
-def get_portfolio_symbols(database: str = None) -> tuple[list[str], list[tuple[str, str]]]:
+def get_portfolio_symbols(
+    database: str = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
     """Read distinct stock symbols from Portfolio_Positions, filtering out
     non-fetchable entries (CUSIPs, cash, OTC/delisted).
 
@@ -217,20 +222,6 @@ def _connect(database: str | None = None):
     return pymysql.connect(**params, cursorclass=pymysql.cursors.DictCursor)
 
 
-def _previous_trading_day(ref_date: datetime.date) -> datetime.date:
-    """Return the previous weekday (deprecated shim, #1345).
-
-    Weekday-only, no holidays, host-local date. Kept for external callers;
-    readiness uses
-    ``portfolio_utils.fmp_sync.sessions.target_session`` (XNYS, actual close +
-    publication grace).
-    """
-    d = ref_date - timedelta(days=1)
-    while d.weekday() >= 5:  # 5=Sat, 6=Sun
-        d -= timedelta(days=1)
-    return d
-
-
 def check_portfolio_app_readiness(  # pylint: disable=too-many-arguments
     symbols: list[str],
     database: str | None = None,
@@ -267,6 +258,7 @@ def _resolve_api_key() -> str | None:
     """Resolve FMP API key from user settings or environment."""
     try:
         from openbb_core.app.service.user_service import UserService
+
         user_service = UserService()
         user_settings = user_service.default_user_settings
         fmp_api_key = getattr(user_settings.credentials, "fmp_api_key", None)
@@ -360,7 +352,7 @@ def _fetch_one_symbol_history_in_scope(
         # FMP's /full endpoint returns all history regardless of
         # date params, so splitting by gap wastes API calls.
         overall_start = min(s for s, _ in missing_ranges)
-        overall_end   = max(e for _, e in missing_ranges)
+        overall_end = max(e for _, e in missing_ranges)
         total_gap_days = sum((e - s).days + 1 for s, e in missing_ranges)
         print(
             f"    {len(missing_ranges)} gap(s), ~{total_gap_days} days "
@@ -502,7 +494,9 @@ def fetch_history(
             elapsed = time.time() - t0
             err_msg = str(e)[:80]
             stats["failed"].append((symbol, err_msg))
-            print(f"  [{i:3d}/{total}] {symbol:<8s}  FAILED ({elapsed:.1f}s): {err_msg}")
+            print(
+                f"  [{i:3d}/{total}] {symbol:<8s}  FAILED ({elapsed:.1f}s): {err_msg}"
+            )
 
     return stats
 
@@ -557,7 +551,9 @@ class PositionHistoryWarmResult(BaseModel):
         the legacy job, they are reported as warnings. An empty ``readiness``
         (dry run) was not evaluated and is not a failure.
         """
-        return not self.readiness or self.readiness.get("data_status") in _READY_STATUSES
+        return (
+            not self.readiness or self.readiness.get("data_status") in _READY_STATUSES
+        )
 
     def to_summary(self) -> dict[str, Any]:
         """Return a bounded, JSON-safe summary suitable for a core ``JobResult``."""
@@ -601,7 +597,9 @@ def run_position_history_warm(
     holiday_prestep_fn: Callable[[int, int, str | None], None] = ensure_market_holidays,
     fetch_one_fn: Callable[..., dict[str, Any]] | None = None,
     api_key_resolver: Callable[[], str | None] = _resolve_api_key,
-    readiness_fn: Callable[[list[str], str | None], dict] = check_portfolio_app_readiness,
+    readiness_fn: Callable[
+        [list[str], str | None], dict
+    ] = check_portfolio_app_readiness,
     should_cancel: Callable[[], bool] | None = None,
 ) -> PositionHistoryWarmResult:
     """Resolve symbols, warm the ``equity_historical`` cache, and report readiness.
@@ -673,7 +671,9 @@ def _run_position_history_warm_locked(  # pylint: disable=too-many-arguments
         should_cancel=should_cancel,
     )
 
-    readiness: dict[str, Any] = {} if dry_run else readiness_fn(resolved_symbols, database)
+    readiness: dict[str, Any] = (
+        {} if dry_run else readiness_fn(resolved_symbols, database)
+    )
 
     return PositionHistoryWarmResult(
         requested_symbols=len(resolved_symbols),
@@ -756,7 +756,9 @@ def _print_plan(args, symbols: list[str], skipped: list[tuple[str, str]]) -> Non
     print(f"\n  Date range:    {start_date} -> {end_date} ({args.years} years)")
     print("  Interval:      1d (daily)")
     print("  Provider:      fmp_cached (auto-caching)")
-    print(f"  Holiday prep:  {'enabled' if not args.skip_holiday_prestep else 'skipped'}")
+    print(
+        f"  Holiday prep:  {'enabled' if not args.skip_holiday_prestep else 'skipped'}"
+    )
     print(f"  Symbols:       {len(symbols)}")
     if skipped:
         print(f"  Skipped:       {len(skipped)}")
@@ -773,9 +775,13 @@ def _print_plan(args, symbols: list[str], skipped: list[tuple[str, str]]) -> Non
 
     if args.dry_run:
         print("\n  DRY RUN — no API calls will be made.")
-        print(f"\n  Estimated API calls: {len(symbols)} (one per symbol, cached provider")
+        print(
+            f"\n  Estimated API calls: {len(symbols)} (one per symbol, cached provider"
+        )
         print("  handles gap detection and incremental fetching internally).")
-        print(f"\n  Expected rows per symbol: ~2,520 (252 trading days × {args.years} years)")
+        print(
+            f"\n  Expected rows per symbol: ~2,520 (252 trading days × {args.years} years)"
+        )
         print(f"  Expected total rows: ~{len(symbols) * 252 * args.years:,d}")
         print("\n  Note: fmp_cached will cache results in MySQL. Subsequent runs")
         print("  only fetch missing date ranges (incremental).")

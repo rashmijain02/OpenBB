@@ -102,16 +102,6 @@ class ArtifactRef(_Contract):
     size_bytes: int = Field(ge=0)
 
 
-class StageEvidence(_Contract):
-    """What one stage actually did, with citations."""
-
-    stage_id: str
-    status: Literal["succeeded", "failed", "unavailable", "approval_required"]
-    tool_call_ids: list[str]
-    artifacts: list[ArtifactRef]
-    limitations: list[str]
-
-
 class InputBinding(_Contract):
     """A typed input: an upstream stage output or another story's output."""
 
@@ -162,41 +152,6 @@ class Budget(_Contract):
     max_argument_repairs: int = Field(default=2, ge=0)
     max_wall_seconds: int = Field(default=900, ge=1)
     max_concurrent_mutations: Literal[1] = 1
-
-
-class RunPlan(_Contract):
-    """A deterministic, approved plan for one story run."""
-
-    plan_id: str
-    manifest_version: str
-    catalog_version: int
-    inputs: dict[str, str | int | float | bool]
-    provider_mode: Literal["fixture", "recorded", "live"]
-    sandbox: str | None = None
-    stage_order: list[Identifier] = Field(min_length=1)
-    budget: Budget = Budget()
-
-
-class RunState(_Contract):
-    """Server-side run state under optimistic concurrency."""
-
-    run_id: str
-    plan_id: str
-    state_version: int = Field(ge=0)
-    stage_status: dict[
-        Identifier,
-        Literal[
-            "pending",
-            "running",
-            "succeeded",
-            "failed",
-            "unavailable",
-            "approval_required",
-        ],
-    ]
-    job_ids: dict[Identifier, str]
-    evidence_ids: list[str]
-    pending_approval_ids: list[str]
 
 
 class ApprovalRequest(_Contract):

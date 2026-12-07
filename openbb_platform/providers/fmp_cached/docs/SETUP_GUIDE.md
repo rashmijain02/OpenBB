@@ -89,10 +89,10 @@ asyncio.run(setup())
 
 ### Step 5: Test the Provider
 
-Run the comprehensive test suite:
+Run the provider's unit tests (they use a scratch DB guard and recorded HTTP cassettes):
 
 ```bash
-python test_fmp_cached.py
+python -m pytest openbb_platform/providers/fmp_cached/tests -m "not integration"
 ```
 
 ## 🔧 Alternative Setup (Docker MySQL)
@@ -203,8 +203,6 @@ You'll know everything is working when:
 
 - `configure_mysql.py` - Sets up MySQL credentials in OpenBB settings
 - `setup_database.py` - Creates database and user (needs MySQL root)
-- `check_mysql.py` - Checks MySQL environment status
-- `test_fmp_cached.py` - Comprehensive test suite
 - `openbb_fmp_cached/utils/database.py` - Database configuration and connections
 - `openbb_fmp_cached/utils/cache_schema.py` - Cache table definitions
 - `openbb_fmp_cached/utils/cache_manager.py` - Cache operations

@@ -66,8 +66,3 @@ PLAN_LIMITED_ALIASES: dict[str, str] = {
     "indexes/nasdaq": "IndexConstituents",
     "indexes/dow-jones": "IndexConstituents",
 }
-
-
-def plan_limited_model(tool: str, endpoint: str) -> str | None:
-    """OpenBB model name to look up in the ``plan_limited`` registry, if any."""
-    return PLAN_LIMITED_ALIASES.get(f"{tool}/{endpoint}")

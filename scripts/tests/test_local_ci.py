@@ -14,6 +14,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -1457,9 +1458,58 @@ def test_portfolio_unit_tests_workflow_runs_for_portfolio_package_changes() -> N
     assert triggered("portfolio", ["openbb_platform/extensions/x/a.py"])
     assert triggered("portfolio", ["Analysis/stock_analysis.py"])
     assert triggered("portfolio", ["scripts/local_ci.py"])
+    assert triggered("portfolio", ["deploy/docker/seed_workspace.py"])
     assert not triggered("portfolio", ["docs/a.md"])
     assert not triggered("develop", ["openbb_platform/extensions/x/a.py"])
     assert ("portfolio-unit-tests", "changed-packages") in local_ci.RUNNERS
+
+
+def test_pester_job_triggers_on_powershell_changes() -> None:
+    """``pester-tests:pester`` runs the ``scripts/tests`` Pester suite on ``.ps1`` changes."""
+    workflows = local_ci.load_workflows(ROOT / ".github" / "workflows")
+    key = "pester-tests:pester"
+
+    def triggered(changed: list[str]) -> bool:
+        sel = local_ci.select_jobs(workflows, base_branch="portfolio", changed=changed)
+        return next(s for s in sel if s.key == key).triggered
+
+    assert triggered(["scripts/run_copilot_api.ps1"])
+    assert triggered(["scripts/tests/Start-DualMcp.Tests.ps1"])
+    assert not triggered(["scripts/local_ci.py"])
+    assert ("pester-tests", "pester") in local_ci.RUNNERS
+
+
+def test_pester_job_runs_pinned_pester_on_scripts_tests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The runner pins Pester 4.10.1 under pwsh and fails the job on any failure."""
+    seen: list[list[str]] = []
+
+    def fake_steps(ctx, key, steps):
+        seen.extend(step.argv for step in steps)
+        return local_ci.Result(key, local_ci.PASS, "")
+
+    monkeypatch.setattr(local_ci, "_pwsh", lambda: "pwsh")
+    monkeypatch.setattr(
+        local_ci, "_pester_module_path", lambda pwsh: "C:/Modules/Pester.psd1"
+    )
+    monkeypatch.setattr(local_ci, "run_steps", fake_steps)
+    ctx = types.SimpleNamespace(tree=tmp_path, env=lambda **kw: dict(kw))
+    sel = types.SimpleNamespace(key="pester-tests:pester")
+    assert local_ci._pester_tests(ctx, sel).status == local_ci.PASS
+    command = seen[0][-1]
+    assert seen[0][0] == "pwsh"
+    assert "Import-Module $ModulePath" in command
+    assert "$_.Version -eq '4.10.1'" in local_ci.PESTER_LOCATE
+    assert "Invoke-Pester scripts/tests" in command
+    assert "-EnableExit" in command
+    assert "-ModulePath 'C:/Modules/Pester.psd1'" in command
+
+    monkeypatch.setattr(local_ci, "_pester_module_path", lambda pwsh: None)
+    assert local_ci._pester_tests(ctx, sel).status == local_ci.NOT_REPRODUCIBLE
+
+    monkeypatch.setattr(local_ci, "_pwsh", lambda: None)
+    assert local_ci._pester_tests(ctx, sel).status == local_ci.NOT_REPRODUCIBLE
 
 
 def test_pytest_plugin_blocks_network_and_records_outcomes(tmp_path: Path) -> None:
@@ -2005,6 +2055,33 @@ def test_cli_only_change_selects_cli_suite(tmp_path: Path) -> None:
     """A cli-only change runs ``cli/tests`` and is not a no-suite pass."""
     roots = local_ci.affected_test_packages(tmp_path, ["cli/openbb_cli/cli.py"])
     assert roots == ["cli/tests"]
+
+
+@pytest.mark.parametrize(
+    ("path", "suite"),
+    [
+        ("deploy/docker/seed_workspace.py", "deploy/docker/tests"),
+        ("deploy/docker/tests/test_seed_workspace.py", "deploy/docker/tests"),
+        (
+            "deploy/docker/advisor-demo/advisor_demo/app.py",
+            "deploy/docker/advisor-demo/tests",
+        ),
+    ],
+)
+def test_deploy_changes_map_to_their_suites(path: str, suite: str) -> None:
+    """``deploy/docker`` code maps to its own suite; advisor-demo to its own."""
+    assert local_ci.suite_root(path) == suite
+    assert local_ci.suite_dir(suite) == suite
+    assert suite in local_ci.EXTRA_SUITES
+    assert local_ci.no_suite_result("k", [path]).status == local_ci.PASS
+
+
+def test_deploy_only_change_selects_deploy_suite(tmp_path: Path) -> None:
+    """A deploy-only change runs ``deploy/docker/tests`` and nothing else."""
+    roots = local_ci.affected_test_packages(
+        tmp_path, ["deploy/docker/seed_workspace.py"]
+    )
+    assert roots == ["deploy/docker/tests"]
 
 
 @pytest.mark.parametrize(

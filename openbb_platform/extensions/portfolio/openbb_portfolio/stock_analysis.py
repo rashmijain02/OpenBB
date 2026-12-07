@@ -15,15 +15,16 @@ Phases implemented:
     Phase 7  — decision scoring        (compute_decision_scores)
 """
 
+# pylint: disable=too-many-lines
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-
 # --------------------------------------------------------------------------- #
 #  Shared helpers
 # --------------------------------------------------------------------------- #
+
 
 def first_available_value(df: pd.DataFrame, candidates: list[str], default=None):
     """Return the first non-null value from any of the candidate columns."""
@@ -53,21 +54,6 @@ def latest_col_value(df: pd.DataFrame, candidates: list[str]) -> float:
     return np.nan
 
 
-def last_numeric(series_or_df) -> float:
-    """Return the last non-NaN numeric value from a Series or single-row DataFrame."""
-    if isinstance(series_or_df, pd.DataFrame):
-        numeric = series_or_df.select_dtypes(include=["number"])
-        if numeric.empty:
-            return np.nan
-        vals = numeric.tail(1).values.flatten()
-        vals = [v for v in vals if pd.notna(v)]
-        return float(vals[0]) if vals else np.nan
-    if isinstance(series_or_df, pd.Series):
-        ser = pd.to_numeric(series_or_df, errors="coerce").dropna()
-        return float(ser.iloc[-1]) if len(ser) else np.nan
-    return np.nan
-
-
 def _safe_float(value) -> float:
     try:
         num = float(value)
@@ -82,7 +68,7 @@ def _sanitise(value):
         return None
     try:
         f = float(value)
-        if not (f == f) or f == float("inf") or f == float("-inf"):  # nan or inf
+        if not np.isfinite(f):  # nan or inf
             return None
         return f
     except (TypeError, ValueError):
@@ -130,7 +116,9 @@ def _extract_close_series(df: pd.DataFrame, symbol: str) -> pd.Series:
     if "date" in temp.columns:
         temp["date"] = pd.to_datetime(temp["date"], errors="coerce")
         temp = temp.sort_values("date").set_index("date")
-    return pd.to_numeric(temp.get("close", pd.Series(dtype=float)), errors="coerce").dropna()
+    return pd.to_numeric(
+        temp.get("close", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
 
 
 # --------------------------------------------------------------------------- #
@@ -165,31 +153,45 @@ def build_phase1_summary(
 
     Returns a dict suitable for JSON serialisation.
     """
-    sector = first_available_value(profile_df, ["sector", "sector_name"], default="Unknown")
-    industry = first_available_value(profile_df, ["industry", "industry_name"], default="Unknown")
-    market_cap = first_available_value(quote_df, ["market_cap", "marketcap"], default=np.nan)
+    sector = first_available_value(
+        profile_df, ["sector", "sector_name"], default="Unknown"
+    )
+    industry = first_available_value(
+        profile_df, ["industry", "industry_name"], default="Unknown"
+    )
+    market_cap = first_available_value(
+        quote_df, ["market_cap", "marketcap"], default=np.nan
+    )
     name = first_available_value(
         profile_df,
         ["name", "company_name", "company", "long_name", "short_name"],
         default=symbol,
     )
-    description = first_available_value(profile_df, ["description", "business_description"], default="")
+    description = first_available_value(
+        profile_df, ["description", "business_description"], default=""
+    )
     ceo = first_available_value(profile_df, ["ceo"], default="")
-    employees = first_available_value(profile_df, ["full_time_employees", "employees"], default=np.nan)
+    employees = first_available_value(
+        profile_df, ["full_time_employees", "employees"], default=np.nan
+    )
     website = first_available_value(profile_df, ["website", "url"], default="")
-    last_price = first_available_value(quote_df, ["last_price", "price", "close"], default=np.nan)
-    change_pct = first_available_value(quote_df, ["change_percent", "change_pct", "percent_change"], default=np.nan)
+    last_price = first_available_value(
+        quote_df, ["last_price", "price", "close"], default=np.nan
+    )
+    change_pct = first_available_value(
+        quote_df, ["change_percent", "change_pct", "percent_change"], default=np.nan
+    )
     volume = first_available_value(quote_df, ["volume"], default=np.nan)
     peer_count = len(peers_df) if peers_df is not None else 0
 
     # Peer symbols list (up to 10)
     peer_symbols: list[str] = []
     if peers_df is not None and not peers_df.empty:
-        peer_cols = [c for c in peers_df.columns if c.lower() in ["symbol", "peer", "ticker"]]
+        peer_cols = [
+            c for c in peers_df.columns if c.lower() in ["symbol", "peer", "ticker"]
+        ]
         if peer_cols:
-            peer_symbols = (
-                peers_df[peer_cols[0]].dropna().astype(str).tolist()[:10]
-            )
+            peer_symbols = peers_df[peer_cols[0]].dropna().astype(str).tolist()[:10]
 
     sector_etfs = SECTOR_ETF_MAP.get(str(sector), ["SPY"])
 
@@ -216,6 +218,7 @@ def build_phase1_summary(
 #  Phase 2 — Fundamental KPIs
 # --------------------------------------------------------------------------- #
 
+
 def compute_fundamental_kpis(
     income_df: pd.DataFrame,
     balance_df: pd.DataFrame,
@@ -233,16 +236,17 @@ def compute_fundamental_kpis(
     cash_sorted = _sort_by_period(cash_df)
 
     kpis: dict[str, float] = {
-        "Revenue Growth (last)": _growth_from_two_rows(
-            income_sorted, ["revenue"]
-        ),
+        "Revenue Growth (last)": _growth_from_two_rows(income_sorted, ["revenue"]),
         "EPS Growth (last)": _growth_from_two_rows(
             income_sorted,
-            ["basic_earnings_per_share", "eps", "eps_diluted", "diluted_earnings_per_share"],
+            [
+                "basic_earnings_per_share",
+                "eps",
+                "eps_diluted",
+                "diluted_earnings_per_share",
+            ],
         ),
-        "FCF Growth (last)": _growth_from_two_rows(
-            cash_sorted, ["free_cash_flow"]
-        ),
+        "FCF Growth (last)": _growth_from_two_rows(cash_sorted, ["free_cash_flow"]),
         "Gross Margin (last)": latest_col_value(
             ratios_df, ["gross_profit_margin", "gross_margin"]
         ),
@@ -267,9 +271,7 @@ def compute_fundamental_kpis(
         revenue_now = latest_col_value(row0, ["revenue"])
         gross_now = latest_col_value(row0, ["gross_profit"])
         operating_now = latest_col_value(row0, ["operating_income"])
-        net_now = latest_col_value(
-            row0, ["net_income", "net_income_deductions"]
-        )
+        net_now = latest_col_value(row0, ["net_income", "net_income_deductions"])
 
         if (
             np.isnan(kpis["Gross Margin (last)"])
@@ -299,9 +301,7 @@ def compute_fundamental_kpis(
     if not balance_sorted.empty:
         row0_b = balance_sorted.iloc[[0]]
         debt_now = latest_col_value(row0_b, ["total_debt"])
-        equity_now = latest_col_value(
-            row0_b, ["total_equity", "total_common_equity"]
-        )
+        equity_now = latest_col_value(row0_b, ["total_equity", "total_common_equity"])
         if (
             np.isnan(kpis["Debt/Equity (last)"])
             and pd.notna(debt_now)
@@ -311,12 +311,15 @@ def compute_fundamental_kpis(
             kpis["Debt/Equity (last)"] = debt_now / equity_now
 
     # Convert any remaining np.nan floats consistently
-    return _sanitise_dict({k: (float(v) if pd.notna(v) else None) for k, v in kpis.items()})
+    return _sanitise_dict(
+        {k: (float(v) if pd.notna(v) else None) for k, v in kpis.items()}
+    )
 
 
 # --------------------------------------------------------------------------- #
 #  Phase 3 — Technical Indicators
 # --------------------------------------------------------------------------- #
+
 
 def compute_technical_kpis(price_df: pd.DataFrame) -> dict:
     """
@@ -342,10 +345,18 @@ def compute_technical_kpis(price_df: pd.DataFrame) -> dict:
         tmp["date"] = pd.to_datetime(tmp["date"], errors="coerce")
         tmp = tmp.sort_values("date").set_index("date")
 
-    close = pd.to_numeric(tmp.get("close", pd.Series(dtype=float)), errors="coerce").dropna()
-    high = pd.to_numeric(tmp.get("high", pd.Series(index=close.index, dtype=float)), errors="coerce").reindex(close.index)
-    low = pd.to_numeric(tmp.get("low", pd.Series(index=close.index, dtype=float)), errors="coerce").reindex(close.index)
-    volume = pd.to_numeric(tmp.get("volume", pd.Series(index=close.index, dtype=float)), errors="coerce").reindex(close.index)
+    close = pd.to_numeric(
+        tmp.get("close", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    high = pd.to_numeric(
+        tmp.get("high", pd.Series(index=close.index, dtype=float)), errors="coerce"
+    ).reindex(close.index)
+    low = pd.to_numeric(
+        tmp.get("low", pd.Series(index=close.index, dtype=float)), errors="coerce"
+    ).reindex(close.index)
+    volume = pd.to_numeric(
+        tmp.get("volume", pd.Series(index=close.index, dtype=float)), errors="coerce"
+    ).reindex(close.index)
 
     if close.empty:
         return {
@@ -423,6 +434,7 @@ def compute_technical_kpis(price_df: pd.DataFrame) -> dict:
 #  Phase 4 — Valuation
 # --------------------------------------------------------------------------- #
 
+
 def compute_valuation_kpis(
     ratios_df: pd.DataFrame,
     quote_df: pd.DataFrame,
@@ -433,6 +445,7 @@ def compute_valuation_kpis(
 
     Prefers ratios endpoint; falls back to manual calculation where possible.
     """
+
     def _r(candidates: list[str]) -> float | None:
         v = latest_col_value(ratios_df, candidates)
         return float(v) if pd.notna(v) else None
@@ -440,7 +453,12 @@ def compute_valuation_kpis(
     price_now = latest_col_value(quote_df, ["last_price", "price", "close"])
     eps_now = latest_col_value(
         income_df,
-        ["basic_earnings_per_share", "eps", "eps_diluted", "diluted_earnings_per_share"],
+        [
+            "basic_earnings_per_share",
+            "eps",
+            "eps_diluted",
+            "diluted_earnings_per_share",
+        ],
     )
 
     pe = _r(["price_earnings_ratio", "pe_ratio", "pe"])
@@ -451,25 +469,28 @@ def compute_valuation_kpis(
     if earnings_yield is None and pe is not None and pe != 0:
         earnings_yield = float(1.0 / pe)
 
-    return _sanitise_dict({
-        "Price (last)": float(price_now) if pd.notna(price_now) else None,
-        "EPS (last)": float(eps_now) if pd.notna(eps_now) else None,
-        "P/E (last)": pe,
-        "EV/EBITDA (last)": _r(["enterprise_value_multiple", "ev_to_ebitda"]),
-        "P/FCF (last)": _r(
-            ["price_to_free_cash_flow", "price_to_free_cash_flow_ratio", "p_fcf"]
-        ),
-        "P/S (last)": _r(["price_to_sales", "price_to_sales_ratio", "ps_ratio"]),
-        "Earnings Yield (last)": earnings_yield,
-        "WACC (last)": _r(["weighted_average_cost_of_capital", "wacc"]),
-        "Piotroski (last)": _r(["piotroski_score"]),
-        "Altman Z (last)": _r(["altman_z_score", "altman_z"]),
-    })
+    return _sanitise_dict(
+        {
+            "Price (last)": float(price_now) if pd.notna(price_now) else None,
+            "EPS (last)": float(eps_now) if pd.notna(eps_now) else None,
+            "P/E (last)": pe,
+            "EV/EBITDA (last)": _r(["enterprise_value_multiple", "ev_to_ebitda"]),
+            "P/FCF (last)": _r(
+                ["price_to_free_cash_flow", "price_to_free_cash_flow_ratio", "p_fcf"]
+            ),
+            "P/S (last)": _r(["price_to_sales", "price_to_sales_ratio", "ps_ratio"]),
+            "Earnings Yield (last)": earnings_yield,
+            "WACC (last)": _r(["weighted_average_cost_of_capital", "wacc"]),
+            "Piotroski (last)": _r(["piotroski_score"]),
+            "Altman Z (last)": _r(["altman_z_score", "altman_z"]),
+        }
+    )
 
 
 # --------------------------------------------------------------------------- #
 #  Phase 5 — Risk Metrics
 # --------------------------------------------------------------------------- #
+
 
 def compute_risk_kpis(
     asset_returns: pd.Series,
@@ -492,7 +513,12 @@ def compute_risk_kpis(
         "Ulcer Index": None,
     }
 
-    if asset_returns is None or asset_returns.empty or bench_returns is None or bench_returns.empty:
+    if (
+        asset_returns is None
+        or asset_returns.empty
+        or bench_returns is None
+        or bench_returns.empty
+    ):
         return _empty
 
     # Align on common dates
@@ -510,7 +536,9 @@ def compute_risk_kpis(
     bench_annual_ret = float(bench.mean() * 252)
 
     downside = asset[asset < 0]
-    downside_vol = float(downside.std() * np.sqrt(252)) if not downside.empty else np.nan
+    downside_vol = (
+        float(downside.std() * np.sqrt(252)) if not downside.empty else np.nan
+    )
 
     sharpe = (annual_ret - risk_free_rate) / annual_vol if annual_vol > 0 else np.nan
     sortino = (
@@ -529,7 +557,9 @@ def compute_risk_kpis(
     )
 
     var_95 = float(asset.quantile(0.05))
-    cvar_95 = float(asset[asset <= var_95].mean()) if (asset <= var_95).any() else np.nan
+    cvar_95 = (
+        float(asset[asset <= var_95].mean()) if (asset <= var_95).any() else np.nan
+    )
 
     equity_curve = (1 + asset).cumprod()
     drawdown = equity_curve / equity_curve.cummax() - 1
@@ -539,21 +569,24 @@ def compute_risk_kpis(
     def _n(v):
         return _sanitise(float(v)) if pd.notna(v) else None
 
-    return _sanitise_dict({
-        "Sharpe": _n(sharpe),
-        "Sortino": _n(sortino),
-        "Jensen Alpha": _n(jensen_alpha),
-        "Beta": _n(beta),
-        "VaR 95%": _n(var_95),
-        "CVaR 95%": _n(cvar_95),
-        "Max Drawdown": _n(max_drawdown),
-        "Ulcer Index": _n(ulcer_index),
-    })
+    return _sanitise_dict(
+        {
+            "Sharpe": _n(sharpe),
+            "Sortino": _n(sortino),
+            "Jensen Alpha": _n(jensen_alpha),
+            "Beta": _n(beta),
+            "VaR 95%": _n(var_95),
+            "CVaR 95%": _n(cvar_95),
+            "Max Drawdown": _n(max_drawdown),
+            "Ulcer Index": _n(ulcer_index),
+        }
+    )
 
 
 # --------------------------------------------------------------------------- #
 #  Phase 6 — Peer-Relative Table
 # --------------------------------------------------------------------------- #
+
 
 def compute_relative_table(
     close_matrix_df: pd.DataFrame,
@@ -569,14 +602,28 @@ def compute_relative_table(
     """
     if close_matrix_df is None or close_matrix_df.empty:
         return pd.DataFrame(
-            columns=["Annual Return", "Volatility", "Sharpe", "VaR 95%", "CVaR 95%", "Max Drawdown"]
+            columns=[
+                "Annual Return",
+                "Volatility",
+                "Sharpe",
+                "VaR 95%",
+                "CVaR 95%",
+                "Max Drawdown",
+            ]
         )
 
     close = close_matrix_df.copy()
     close = close.dropna(axis=1, how="all").dropna(how="all")
     if close.empty or close.shape[1] == 0:
         return pd.DataFrame(
-            columns=["Annual Return", "Volatility", "Sharpe", "VaR 95%", "CVaR 95%", "Max Drawdown"]
+            columns=[
+                "Annual Return",
+                "Volatility",
+                "Sharpe",
+                "VaR 95%",
+                "CVaR 95%",
+                "Max Drawdown",
+            ]
         )
 
     returns = close.pct_change().dropna(how="all")
@@ -618,7 +665,9 @@ def build_close_matrix(hist_df: pd.DataFrame) -> pd.DataFrame:
     if "date" not in temp.columns:
         idx_name = str(temp.index.name).lower()
         if idx_name == "date" or isinstance(temp.index, pd.DatetimeIndex):
-            temp = temp.reset_index().rename(columns={temp.reset_index().columns[0]: "date"})
+            temp = temp.reset_index().rename(
+                columns={temp.reset_index().columns[0]: "date"}
+            )
 
     if {"date", "symbol", "close"}.issubset(set(temp.columns)):
         temp["date"] = pd.to_datetime(temp["date"], errors="coerce")
@@ -634,10 +683,11 @@ def build_close_matrix(hist_df: pd.DataFrame) -> pd.DataFrame:
         if "date" in close.columns:
             close["date"] = pd.to_datetime(close["date"], errors="coerce")
             close = close.set_index("date").sort_index()
-        if "close" in close.columns:
-            close = close[["close"]]
-        else:
-            close = close.apply(pd.to_numeric, errors="coerce")
+        close = (
+            close[["close"]]
+            if "close" in close.columns
+            else close.apply(pd.to_numeric, errors="coerce")
+        )
 
     return close.dropna(axis=1, how="all").dropna(how="all")
 
@@ -652,7 +702,9 @@ def build_peer_universe(
     """Assemble the full comparison universe: stock + peers + sector ETFs + benchmark."""
     peer_candidates: list[str] = []
     if peers_df is not None and not peers_df.empty:
-        peer_cols = [c for c in peers_df.columns if c.lower() in ["symbol", "peer", "ticker"]]
+        peer_cols = [
+            c for c in peers_df.columns if c.lower() in ["symbol", "peer", "ticker"]
+        ]
         if peer_cols:
             peer_candidates = peers_df[peer_cols[0]].dropna().astype(str).tolist()
 
@@ -660,24 +712,15 @@ def build_peer_universe(
     peer_candidates = list(dict.fromkeys(peer_candidates))[:max_peers]
 
     sector_etfs = SECTOR_ETF_MAP.get(str(sector), ["SPY"])
-    universe = list(dict.fromkeys([symbol] + peer_candidates + sector_etfs + [benchmark]))
+    universe = list(
+        dict.fromkeys([symbol] + peer_candidates + sector_etfs + [benchmark])
+    )
     return universe
 
 
 # --------------------------------------------------------------------------- #
 #  Phase 7 — Decision Scoring
 # --------------------------------------------------------------------------- #
-
-def _score_band(value) -> str:
-    if value is None or (isinstance(value, float) and np.isnan(value)):
-        return "Unknown"
-    if value >= 4.2:
-        return "Strong"
-    if value >= 3.6:
-        return "Good"
-    if value >= 2.8:
-        return "Mixed"
-    return "Weak"
 
 
 def _decision_label(score) -> str:
@@ -692,7 +735,7 @@ def _decision_label(score) -> str:
     return "Avoid/Sell"
 
 
-def compute_decision_scores(
+def compute_decision_scores(  # noqa: PLR0912  # pylint: disable=too-many-positional-arguments,too-many-locals,too-many-branches
     fundamental_kpis: dict,
     technical_kpis: dict,
     valuation_kpis: dict,
@@ -708,6 +751,7 @@ def compute_decision_scores(
     Returns a dict with keys: business_quality, fundamentals, technicals,
     valuation, risk_fit, relative_peer_score, total_score, decision.
     """
+
     def _g(d: dict | None, key: str) -> float:
         if d is None:
             return np.nan
@@ -715,8 +759,12 @@ def compute_decision_scores(
         return _safe_float(v) if v is not None else np.nan
 
     # ── 1  Business quality (0-5) ─────────────────────────────────────────── #
-    market_cap = _safe_float(phase1_summary.get("market_cap")) if phase1_summary else np.nan
-    peer_count = _safe_float(phase1_summary.get("peer_count")) if phase1_summary else np.nan
+    market_cap = (
+        _safe_float(phase1_summary.get("market_cap")) if phase1_summary else np.nan
+    )
+    peer_count = (
+        _safe_float(phase1_summary.get("peer_count")) if phase1_summary else np.nan
+    )
     net_margin = _g(fundamental_kpis, "Net Margin (last)")
     roic = _g(fundamental_kpis, "ROIC (last)")
 
@@ -742,11 +790,21 @@ def compute_decision_scores(
 
     profitability_score = 1.0
     if pd.notna(net_margin) and pd.notna(roic):
-        nm = 1.0 if net_margin >= 0.15 else (0.8 if net_margin >= 0.08 else (0.5 if net_margin >= 0.03 else 0.2))
-        rc = 1.0 if roic >= 0.12 else (0.8 if roic >= 0.08 else (0.5 if roic >= 0.04 else 0.2))
+        nm = (
+            1.0
+            if net_margin >= 0.15
+            else (0.8 if net_margin >= 0.08 else (0.5 if net_margin >= 0.03 else 0.2))
+        )
+        rc = (
+            1.0
+            if roic >= 0.12
+            else (0.8 if roic >= 0.08 else (0.5 if roic >= 0.04 else 0.2))
+        )
         profitability_score = nm + rc
     elif pd.notna(net_margin):
-        profitability_score = 1.0 if net_margin >= 0.12 else (0.7 if net_margin >= 0.05 else 0.3)
+        profitability_score = (
+            1.0 if net_margin >= 0.12 else (0.7 if net_margin >= 0.05 else 0.3)
+        )
     elif pd.notna(roic):
         profitability_score = 1.0 if roic >= 0.10 else (0.7 if roic >= 0.05 else 0.3)
 
@@ -763,18 +821,28 @@ def compute_decision_scores(
     growth_score = 0.0
     for g in [rev_g, eps_g, fcf_g]:
         if pd.notna(g):
-            growth_score += 0.7 if g >= 0.10 else (0.5 if g >= 0.03 else (0.3 if g >= 0 else 0.1))
+            growth_score += (
+                0.7 if g >= 0.10 else (0.5 if g >= 0.03 else (0.3 if g >= 0 else 0.1))
+            )
         else:
             growth_score += 0.3
     growth_score = min(growth_score, 2.1)
 
     quality_score = 0.5
     if pd.notna(op_margin):
-        quality_score = 1.4 if op_margin >= 0.15 else (1.0 if op_margin >= 0.08 else (0.6 if op_margin >= 0.03 else 0.2))
+        quality_score = (
+            1.4
+            if op_margin >= 0.15
+            else (1.0 if op_margin >= 0.08 else (0.6 if op_margin >= 0.03 else 0.2))
+        )
 
     balance_score = 0.5
     if pd.notna(de_ratio) and pd.notna(cur_ratio):
-        de_part = 0.8 if de_ratio <= 0.8 else (0.6 if de_ratio <= 1.5 else (0.3 if de_ratio <= 2.5 else 0.1))
+        de_part = (
+            0.8
+            if de_ratio <= 0.8
+            else (0.6 if de_ratio <= 1.5 else (0.3 if de_ratio <= 2.5 else 0.1))
+        )
         cr_part = 0.7 if cur_ratio >= 1.5 else (0.5 if cur_ratio >= 1.0 else 0.2)
         balance_score = de_part + cr_part
     elif pd.notna(de_ratio):
@@ -808,28 +876,44 @@ def compute_decision_scores(
     ey = _g(valuation_kpis, "Earnings Yield (last)")
     ev_ebitda = _g(valuation_kpis, "EV/EBITDA (last)")
 
-    pe_score = 2.0 if pd.notna(pe) and pe <= 15 else (
-        1.6 if pd.notna(pe) and pe <= 22 else (
-            1.1 if pd.notna(pe) and pe <= 30 else (
-                0.6 if pd.notna(pe) and pe <= 40 else (
-                    0.2 if pd.notna(pe) else 0.9
+    pe_score = (
+        2.0
+        if pd.notna(pe) and pe <= 15
+        else (
+            1.6
+            if pd.notna(pe) and pe <= 22
+            else (
+                1.1
+                if pd.notna(pe) and pe <= 30
+                else (
+                    0.6 if pd.notna(pe) and pe <= 40 else (0.2 if pd.notna(pe) else 0.9)
                 )
             )
         )
     )
 
-    ey_score = 1.5 if pd.notna(ey) and ey >= 0.07 else (
-        1.1 if pd.notna(ey) and ey >= 0.045 else (
-            0.7 if pd.notna(ey) and ey >= 0.025 else (
-                0.3 if pd.notna(ey) else 0.7
+    ey_score = (
+        1.5
+        if pd.notna(ey) and ey >= 0.07
+        else (
+            1.1
+            if pd.notna(ey) and ey >= 0.045
+            else (
+                0.7 if pd.notna(ey) and ey >= 0.025 else (0.3 if pd.notna(ey) else 0.7)
             )
         )
     )
 
-    ev_score = 1.5 if pd.notna(ev_ebitda) and ev_ebitda <= 10 else (
-        1.1 if pd.notna(ev_ebitda) and ev_ebitda <= 16 else (
-            0.7 if pd.notna(ev_ebitda) and ev_ebitda <= 24 else (
-                0.3 if pd.notna(ev_ebitda) else 0.7
+    ev_score = (
+        1.5
+        if pd.notna(ev_ebitda) and ev_ebitda <= 10
+        else (
+            1.1
+            if pd.notna(ev_ebitda) and ev_ebitda <= 16
+            else (
+                0.7
+                if pd.notna(ev_ebitda) and ev_ebitda <= 24
+                else (0.3 if pd.notna(ev_ebitda) else 0.7)
             )
         )
     )
@@ -843,42 +927,58 @@ def compute_decision_scores(
     maxdd_v = _g(risk_kpis, "Max Drawdown")
 
     sharpe_score = (
-        2.0 if pd.notna(sharpe_v) and sharpe_v >= 1.5 else (
-            1.6 if pd.notna(sharpe_v) and sharpe_v >= 1.0 else (
-                1.1 if pd.notna(sharpe_v) and sharpe_v >= 0.5 else (
-                    0.6 if pd.notna(sharpe_v) and sharpe_v >= 0 else (
-                        0.2 if pd.notna(sharpe_v) else 0.8
-                    )
+        2.0
+        if pd.notna(sharpe_v) and sharpe_v >= 1.5
+        else (
+            1.6
+            if pd.notna(sharpe_v) and sharpe_v >= 1.0
+            else (
+                1.1
+                if pd.notna(sharpe_v) and sharpe_v >= 0.5
+                else (
+                    0.6
+                    if pd.notna(sharpe_v) and sharpe_v >= 0
+                    else (0.2 if pd.notna(sharpe_v) else 0.8)
                 )
             )
         )
     )
 
     sortino_score = (
-        1.5 if pd.notna(sortino_v) and sortino_v >= 2.0 else (
-            1.2 if pd.notna(sortino_v) and sortino_v >= 1.2 else (
-                0.8 if pd.notna(sortino_v) and sortino_v >= 0.6 else (
-                    0.3 if pd.notna(sortino_v) else 0.7
-                )
+        1.5
+        if pd.notna(sortino_v) and sortino_v >= 2.0
+        else (
+            1.2
+            if pd.notna(sortino_v) and sortino_v >= 1.2
+            else (
+                0.8
+                if pd.notna(sortino_v) and sortino_v >= 0.6
+                else (0.3 if pd.notna(sortino_v) else 0.7)
             )
         )
     )
 
     mdd_score = (
-        1.0 if pd.notna(maxdd_v) and maxdd_v >= -0.15 else (
-            0.7 if pd.notna(maxdd_v) and maxdd_v >= -0.30 else (
-                0.4 if pd.notna(maxdd_v) and maxdd_v >= -0.45 else (
-                    0.2 if pd.notna(maxdd_v) else 0.5
-                )
+        1.0
+        if pd.notna(maxdd_v) and maxdd_v >= -0.15
+        else (
+            0.7
+            if pd.notna(maxdd_v) and maxdd_v >= -0.30
+            else (
+                0.4
+                if pd.notna(maxdd_v) and maxdd_v >= -0.45
+                else (0.2 if pd.notna(maxdd_v) else 0.5)
             )
         )
     )
 
     beta_score = (
-        0.5 if pd.notna(beta_v) and 0.8 <= beta_v <= 1.2 else (
-            0.35 if pd.notna(beta_v) and 0.6 <= beta_v <= 1.5 else (
-                0.2 if pd.notna(beta_v) else 0.3
-            )
+        0.5
+        if pd.notna(beta_v) and 0.8 <= beta_v <= 1.2
+        else (
+            0.35
+            if pd.notna(beta_v) and 0.6 <= beta_v <= 1.5
+            else (0.2 if pd.notna(beta_v) else 0.3)
         )
     )
 
@@ -932,7 +1032,7 @@ def compute_decision_scores(
     total_score: float | None
     if all_available:
         total_score = round(
-            sum(scores[k] * weights[k] for k in scores),  # type: ignore[operator]
+            sum(v * weights[k] for k, v in scores.items()),  # type: ignore[operator,misc]
             2,
         )
     else:
@@ -940,7 +1040,7 @@ def compute_decision_scores(
         available_weight = sum(weights[k] for k, v in scores.items() if v is not None)
         if available_weight > 0:
             total_score = round(
-                sum(scores[k] * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator]
+                sum(v * weights[k] for k, v in scores.items() if v is not None)  # type: ignore[operator,misc]
                 / available_weight
                 * sum(weights.values()),
                 2,
@@ -948,8 +1048,10 @@ def compute_decision_scores(
         else:
             total_score = None
 
-    return _sanitise_dict({
-        **scores,
-        "total_score": total_score,
-        "decision": _decision_label(total_score),
-    })
+    return _sanitise_dict(
+        {
+            **scores,
+            "total_score": total_score,
+            "decision": _decision_label(total_score),
+        }
+    )

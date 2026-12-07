@@ -91,11 +91,6 @@ def mask_text(text: Any) -> str:
     return f"****{''.join(_DIGIT.findall(value))[-4:]}"
 
 
-def mask_cell(text: Any) -> str:
-    """Mask one source cell or label (same rule as :func:`mask_text`)."""
-    return mask_text(text)
-
-
 def _is_date_field(field: str) -> bool:
     return field.endswith("_date") or field == "acquired"
 
@@ -167,7 +162,7 @@ def doc_of(value: str) -> str:
 
 # -- source row view layout -------------------------------------------------
 def _row_text(record: dict[str, Any]) -> str:
-    cells = " | ".join(mask_cell(c) for c in record.get("source", []))
+    cells = " | ".join(mask_text(c) for c in record.get("source", []))
     text = f"L{record.get('line', '?')}: {cells}"
     return text[:LINE_CHARS]
 

@@ -1,6 +1,6 @@
 ---
 name: setup-memory-mcp
-description: Index a code repository into the codebase-memory-mcp knowledge graph so search_graph / trace_path / query_graph / get_code_snippet / get_architecture / search_code / detect_changes return real results for it. Use this whenever the user says "/setup-memory-mcp", "setup memory mcp", "index this repo", "index this codebase", "set up codebase memory", "load the codebase into the knowledge graph", "make this codebase searchable", "register this repo with codebase memory", "index it" (in a context that just established the codebase-memory MCP server), or asks to add the current checkout to the graph. Strongly prefer triggering this skill over running the raw MCP calls yourself — it handles the preflight, naming, beads tracking, mode selection, and post-index verification that one-off calls routinely skip. Do NOT trigger this skill for general questions about codebase-memory-mcp (what it is, how queries work, how to install the server) — those don't need indexing.
+description: Index a code repository into the codebase-memory-mcp knowledge graph so search_graph / trace_path / query_graph / get_code_snippet / get_architecture / search_code / detect_changes return real results for it. Use this whenever the user says "/setup-memory-mcp", "setup memory mcp", "index this repo", "index this codebase", "set up codebase memory", "load the codebase into the knowledge graph", "make this codebase searchable", "register this repo with codebase memory", "index it" (in a context that just established the codebase-memory MCP server), or asks to add the current checkout to the graph. Strongly prefer triggering this skill over running the raw MCP calls yourself — it handles the preflight, naming, mode selection, and post-index verification that one-off calls routinely skip. Do NOT trigger this skill for general questions about codebase-memory-mcp (what it is, how queries work, how to install the server) — those don't need indexing.
 ---
 
 # Setup Memory MCP — index a repo for graph queries
@@ -40,18 +40,7 @@ Optionally call `index_status(project=...)` first if it helps the user decide. R
 
 For an incremental "what changed since last index" view, recommend `detect_changes()` instead of a full re-index — much cheaper.
 
-### 3. File a beads task (only if the repo uses beads)
-
-If `<repo>/.beads/` exists, file and claim a tracked task before kicking off the index:
-
-```bash
-bd create --title "Index <repo-name> into codebase-memory-mcp" --type task --priority 2
-bd update <id> --status in_progress
-```
-
-Capture the issue ID for later. If `.beads/` doesn't exist, **skip beads entirely** — don't pollute repos that don't use it.
-
-### 4. Pick the mode
+### 3. Pick the mode
 
 Three modes are available:
 
@@ -63,7 +52,7 @@ Three modes are available:
 
 Default to `moderate`. Briefly mention the mode in your reply so the user can interrupt before it starts if they wanted something different.
 
-### 5. Run the index
+### 4. Run the index
 
 ```
 index_repository(
@@ -76,7 +65,7 @@ This is a single MCP call but it can take **30–90 minutes** on a large repo (~
 
 If the call returns immediately with `nodes: 0`, raises an error, or surfaces a permission denial, surface the error to the user. Don't paper over it with "looks good!" — that wastes hours when they later notice nothing's there.
 
-### 6. Verify and report
+### 5. Verify and report
 
 After success, pull a quick architecture snapshot to confirm the graph is actually useful, not just populated:
 
@@ -99,7 +88,7 @@ You can now: search_graph(project="<name>", query="..."), trace_path(...), get_c
 
 Pick out one or two unexpected things that show the indexer actually understood the code — for example: "found a backtest sub-cluster with 183 members including `VectorizedEngine` and `reconcile`", or "917 HTTP routes auto-detected". These prove it parsed semantics, not just counted files. Don't manufacture them — only include what's actually striking in the data.
 
-### 7. (Optional) Cross-repo intelligence
+### 6. (Optional) Cross-repo intelligence
 
 If the user already has another related repo indexed **and** mentions cross-service flows (one repo's HTTP/async/channel/gRPC/GraphQL/tRPC calls hitting another repo's handlers), offer to wire up cross-repo edges:
 
@@ -114,14 +103,6 @@ index_repository(
 This does **not** re-index — it only scans this repo's route/channel definitions and matches them against handlers in the target projects, creating `CROSS_HTTP_CALLS` / `CROSS_ASYNC_CALLS` / `CROSS_CHANNEL` / `CROSS_GRPC_CALLS` / `CROSS_GRAPHQL_CALLS` / `CROSS_TRPC_CALLS` edges. Takes seconds, not hours.
 
 **Skip this step if you suspect no actual runtime IPC exists between the repos.** Peer Python checkouts that share package names but don't make HTTP calls to each other will return 0 cross edges — that's correct, not a bug. Static Python imports don't count, only runtime IPC does. If you offer the cross-repo step and it returns 0 edges, explain that's expected when the repos are peer checkouts rather than communicating services.
-
-### 8. Close the bead
-
-If you filed one in step 3:
-
-```bash
-bd close <id> --reason "Indexed <repo>. Mode: moderate. Nodes: N, Edges: M. <one sentence on what the graph proved — e.g. 'backtest cluster (183 members) and 917 routes captured'>. All codebase-memory-mcp MCP tools now queryable; pass project='<name>'."
-```
 
 ---
 

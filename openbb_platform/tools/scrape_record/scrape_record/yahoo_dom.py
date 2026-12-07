@@ -74,24 +74,6 @@ async def _testid_text(page, testid: str) -> str | None:
         return None
 
 
-async def _testid_texts(page, testid: str, limit: int = 100) -> list[str]:
-    """Inner text of every element with the given data-testid."""
-    loc = page.locator(f'[data-testid="{testid}"]')
-    out: list[str] = []
-    try:
-        count = await loc.count()
-    except Exception:  # pragma: no cover
-        return out
-    for i in range(min(count, limit)):
-        try:
-            out.append((await loc.nth(i).inner_text(timeout=1_500)).strip())
-        except (
-            Exception
-        ):  # noqa: BLE001, S112 - per-locator miss is row-level; skip is intended
-            continue
-    return out
-
-
 async def _read_all_tables(page, max_tables: int = 20) -> list[list[list[str]]]:
     """Return every ``<table>`` on the page as a list of rows-of-cells.
 

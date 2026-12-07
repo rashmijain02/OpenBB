@@ -157,11 +157,9 @@ DEFAULT_FORTRESS_CSV_PATH = os.environ.get(
 def mask_account_number(val: str) -> str:
     """Mask a brokerage account number, keeping only the last 4 digits.
 
-    Privacy: real account identifiers must never be propagated into rows,
-    CSV/parquet artifacts, or anything that could land in version control.
-    We mask at extraction time so downstream consumers can only ever see the
-    masked form. e.g. ``Z12345678`` -> ``****5678``. Empty/short values are
-    returned fully masked.
+    Same rule as ``import_wizard.masking.mask_account_number``. This copy stays
+    because the module is also imported as a plain script (``sys.path`` set to
+    this folder), where the ``portfolio_utils`` package may not be importable.
     """
     if not val:
         return ""
@@ -1054,44 +1052,6 @@ def build_basket_drift_report(
         return df[display_cols].copy(), summary
     finally:
         conn.close()
-
-
-def _build_portfolio_basket_rows(df: pd.DataFrame) -> list[dict]:
-    """Build symbol-level aggregated basket rows with portfolio weights."""
-    if df.empty:
-        return []
-
-    grouped = df.groupby("symbol", as_index=False).agg(
-        description=("description", "first"),
-        total_quantity=("quantity", "sum"),
-        total_cost_basis=("cost_basis_total", "sum"),
-        total_current_value=("current_value", "sum"),
-        total_gain_loss=("total_gain_loss", "sum"),
-    )
-
-    total_portfolio_value = float(grouped["total_current_value"].sum())
-    if total_portfolio_value > 0:
-        grouped["portfolio_weight_pct"] = (
-            grouped["total_current_value"] / total_portfolio_value * 100
-        )
-    else:
-        grouped["portfolio_weight_pct"] = 0.0
-
-    cost = grouped["total_cost_basis"].replace(0, float("nan"))
-    grouped["pct_return"] = (
-        ((grouped["total_gain_loss"] / cost) * 100).round(2).fillna(0)
-    )
-
-    for col in (
-        "total_quantity",
-        "total_cost_basis",
-        "total_current_value",
-        "total_gain_loss",
-        "portfolio_weight_pct",
-    ):
-        grouped[col] = grouped[col].astype(float)
-
-    return grouped.to_dict(orient="records")
 
 
 def _ensure_portfolio_positions_schema(cur) -> None:

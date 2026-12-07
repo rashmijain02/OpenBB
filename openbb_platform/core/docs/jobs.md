@@ -25,15 +25,15 @@ given database.
 
 ## Windows
 
-The `OpenBBPortfolio` service starts the jobs worker before the API and UX.
-See `deploy/windows/README.md`. Legacy Task Scheduler wrappers now enqueue the
-same durable jobs and wait for completion:
+The bundled `OpenBBPortfolio` Windows service was retired (uninstalled
+2026-11-27; `deploy/windows` removed in #1530). Run the worker directly with
+the commands above. The Task Scheduler wrappers enqueue the same durable jobs
+and wait for completion:
 
 - `run_fetch_position_history.ps1` → `portfolio.position_history`
 - `run_refresh_etf_holdings_cache.ps1` → `portfolio.etf_holdings`
 
-Remove old scheduled tasks after the Windows Service is installed to avoid
-duplicate runs.
+Do not schedule the same job from two places, to avoid duplicate runs.
 
 ## Linux systemd
 

@@ -27,7 +27,6 @@ def test_package_imports():
 
 def test_core_modules_import():
     # Leaf and near-leaf modules must import without heavy dependencies.
-    import openbb_backtest.helpers  # noqa: F401
     import openbb_backtest.interfaces  # noqa: F401
     import openbb_backtest.models  # noqa: F401
     import openbb_backtest.registry  # noqa: F401
