@@ -1,6 +1,6 @@
 ---
 name: openbb-dev-cycle
-description: Canonical entry point for development in rashmijain02/OpenBB. Picks the route (full relay, small fix, tricky bug/refactor, portfolio validation, ops/design-only), applies the per-tool model policy and the active authority profile (owner-interactive or lead-delegated), and lists the phase gates (tests, local reviews, local CI, Pester under pwsh 7, .NET, live elevated acceptance), the batching rule and environment traps. Use when asked to start or resume a development cycle, or when a lead dispatches a subagent for an issue. Never use for other repositories.
+description: Canonical entry point for development in rashmijain02/OpenBB. Picks the route (full relay, small fix, tricky bug/refactor, portfolio validation, ops/design-only), applies the per-tool model policy and the active authority profile (owner-interactive or lead-delegated), and lists the phase gates (tests, local reviews, local CI, Pester under pwsh 7, live elevated acceptance), the batching rule and environment traps. Use when asked to start or resume a development cycle, or when a lead dispatches a subagent for an issue. Never use for other repositories.
 ---
 
 # openbb-dev-cycle (canonical)
@@ -70,14 +70,12 @@ alone do not pass a gate.
 |---|---|
 | Python | Focused pytest with `.venv_portfolio` (see §6 for worktrees); `black --check` and `ruff check` on changed files; the plan's real-path check (`openbb-execute` step 5) |
 | Docs / skills only | `uvx codespell@2.4.1 <files>`; every repo path and link in the diff resolves; no absolute user paths, usernames or secrets |
-| PowerShell (`deploy/windows/**`) | Pester under **pwsh 7 with Pester 4.10.1**: `pwsh -NoProfile -Command "Import-Module Pester -RequiredVersion 4.10.1; Invoke-Pester deploy/windows/tests -EnableExit"`. Windows PowerShell 5.1 ships Pester 3.4 and is not a valid runner. |
-| .NET (`services/windows/**`) | `dotnet test services/windows/OpenBB.ServiceHost/tests/OpenBB.ServiceHost.Tests` (builds the test child too) |
+| PowerShell (`scripts/**/*.ps1`) | Pester under **pwsh 7 with Pester 4.10.1**: `pwsh -NoProfile -Command "Import-Module Pester -RequiredVersion 4.10.1; Invoke-Pester scripts/tests -EnableExit"`. Windows PowerShell 5.1 ships Pester 3.4 and is not a valid runner. |
 | Anything needing admin/UAC or a real service/browser | Live acceptance, human in the loop (template below) |
 | Every PR before merge | Local code, security and privacy reviews (`local-code-review`, `local-security-review`, `local-privacy-review`, canonical at `.claude/skills/<name>/SKILL.md`; in Claude Code `/code-review` and `/security-review` cover the first two) on the PR diff vs its base; every finding fixed or filed |
 | Every batch before merge | Local CI: `scripts/local_ci.py --merged-with origin/portfolio` (OM8). Until `scripts/local_ci.py` is on `portfolio`, the lead runs, locally, every GitHub Actions job the PR's changed files would trigger (commands from `.github/workflows/*.yml`), posts the evidence in a PR comment, and names in that comment any job that cannot be reproduced (never counted as passed). No merge without that evidence. |
 
-No CI workflow runs the Pester or .NET suites (STATE.md gap G4), so they are mandatory locally when
-those paths change.
+Local CI runs the Pester suite as `pester-tests:pester` when `.ps1` files change.
 
 **Live elevated acceptance template.** Agents cannot answer UAC prompts. Write the steps into the
 PR body or the issue, then ask the owner to run them:

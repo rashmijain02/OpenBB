@@ -72,7 +72,7 @@ and set `PYTHONPATH` to the worktree's changed package dirs (canonical skill §6
    - TodoWrite may mirror `tasks.md` for this session only (D3). It is never the record.
    - A bug outside the task's scope becomes a new issue (`type-bug`), not a silent fix.
    - On a failure you cannot explain, switch to `superpowers:systematic-debugging`.
-5. **Quality.** Run the gate rows that apply in the canonical skill §4 (Pester, .NET and live
+5. **Quality.** Run the gate rows that apply in the canonical skill §4 (Pester and live
    acceptance included). For Python, with `$py`:
    - the plan's test suites, then `black --check` and `ruff` on changed files;
    - the **real-path check** named in `plan.md`: run the changed entry point for real (CLI command,
