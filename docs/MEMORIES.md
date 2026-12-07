@@ -56,8 +56,8 @@ to a Dolt schema bug (`depends_on_id` missing). Verified fixed on
 bd 1.0.5 (2026-07-12); `bd dep add` works cleanly. Bead
 `OpenBBTechnical-qy83.1.12` closed with reason.
 
-Batch scripts kept at `scripts/bd_pi_tasks.py` +
-`scripts/bd_pi_prefix.py` (on branch `portfolio`, not on develop).
+Batch scripts `scripts/bd_pi_tasks.py` + `scripts/bd_pi_prefix.py` were
+deleted in #1530 (Beads retired); see git history.
 
 Pushed to `origin refs/dolt/data` 2026-07-11.
 
@@ -1115,7 +1115,7 @@ public JSON returning 401 Invalid Crumb). Shipped as 5 PRs:
 
 - **PR #1383 (this one)** (closes #1379) — nightly drift-check CI
   + doc updates
-  - `.github/workflows/scrape-record-drift-check.yml` — nightly
+  - `.github/workflows/scrape-record-drift-check.yml` (removed in #1530) — nightly
     `scrape-record verify` on every snapshot; posts on sub-epic
     #1374 if drift
   - NB01 §4 updated to list all 6 fetchers using the pattern
