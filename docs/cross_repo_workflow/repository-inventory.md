@@ -57,7 +57,6 @@ sibling directories are not additional canonical projects:
 | `openbb_platform/extensions/portfolio_intel` | Portfolio intelligence, risk, events, paper trading | Depends on sibling `openbb-backtest` and `openbb-techtrade` |
 | `openbb_platform/extensions/agents` | Google ADK-based portfolio agents | Directly depends on the `adk-python` submodule and sibling Portfolio services |
 | `desktop` | Desktop shell | Packages local OpenBB-facing desktop behavior |
-| `apps/vscode-terminal-extension` | VS Code integration | Developer-facing client surface |
 | `copilot-api` | OpenAI-compatible model proxy submodule | Optional runtime for Portfolio Copilot and local agents |
 | `third_party` | Pinned adjacent projects, examples, docs, and references | Canonical cross-repository dependency view |
 
