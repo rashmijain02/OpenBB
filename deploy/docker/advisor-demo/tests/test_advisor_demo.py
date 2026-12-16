@@ -1088,3 +1088,19 @@ def test_market_overview_and_regime_are_real_1508(client, manifest):
     (as_of,) = [g for g in trading["groups"] if g.get("paramName") == "as_of"]
     assert {breadth, regime} <= set(as_of["widgetIds"])
     assert heat not in as_of["widgetIds"] and heat in apps.UNMAPPED_REAL
+
+
+def test_brinson_fixture_widget_is_placed_in_no_app(client):
+    """No app places the Brinson widget until it runs on real data (#1537).
+
+    Its only source is a synthetic fixture, so the Portfolio Manager
+    Performance tab (and every other app) leaves it out.
+    """
+    apps_json = client.get("/apps.json").json()
+    for app_ in apps_json:
+        assert "pi_brinson_attribution" not in _layout(app_), app_["name"]
+    pm = next(a for a in apps_json if a["name"] == "Portfolio Manager")
+    performance = [
+        t for t in pm["tabs"].values() if t["name"] == "Performance & Attribution"
+    ]
+    assert performance and "pm_pf_twr" in _layout({"tabs": {"p": performance[0]}})

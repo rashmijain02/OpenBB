@@ -128,3 +128,12 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("integration") and here in item.path.parents:
             item.add_marker(skip)
+
+
+@pytest.fixture
+def brinson_demo_only(monkeypatch):
+    """Select ``PI_DEMO_MODE=only``, the one mode that serves the Brinson fixture.
+
+    Production (``fallback`` / ``off``) refuses the synthetic book (#1537).
+    """
+    monkeypatch.setenv("PI_DEMO_MODE", "only")

@@ -106,7 +106,6 @@ REAL: dict[str, Real] = {
     "pi_lookthrough_top25": Real(PI, 24, 12, (OWNER, ACCOUNT)),
     "pi_concentration_gauge": Real(PI, 8, 6, (OWNER, ACCOUNT)),
     "pi_risk_dashboard": Real(PI, 12, 6, (OWNER, ACCOUNT)),
-    "pi_brinson_attribution": Real(PI, 40, 9),
     "pi_whatif_card": Real(PI, 20, 10, TICKER),
     "pi_institutional_ownership": Real(PI, 30, 10, TICKER),
     "pi_insider_trading": Real(PI, 40, 10, TICKER),
@@ -363,7 +362,6 @@ UNMAPPED_REAL: dict[str, str] = {
             "pi_backtest_button",
         )
     },
-    "pi_brinson_attribution": "window and benchmark_symbol (no header field)",
     "portfolio_snapshots": "no params",
     "espp_purchases": "no params",
     "tt_engine_status": "no params",
@@ -788,7 +786,6 @@ PM_APP = App(
                 CTX_BAR,
                 "pm_pf_twr",
                 "pm_pf_bench",
-                "pi_brinson_attribution",
                 "portfolio_performance",
                 "pm_pf_income",
             ],
