@@ -55,6 +55,7 @@ from . import (
     IMPORTER_VERSION,
     advisor_accounts,
     advisor_reads,
+    config_store,
     networth,
     tax_estimate,
     tax_lots,
@@ -65,6 +66,7 @@ from .evidence_widgets import build_router as build_evidence_router
 from .export_routes import register as register_exports
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
+from .masking import mask_label
 from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
@@ -417,6 +419,21 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
             {"label": o, "value": o} for o in sorted(owners - {""})
         ]
 
+    @app.get("/options/households")
+    def households_options() -> list[dict[str, str]]:
+        """Households with an owner configuration (AC-02), for the header (#1535).
+
+        Labels are masked (more than 4 digits: last 4 only); a store that
+        cannot be read answers 503, never an empty list.
+        """
+        try:
+            known = config_store.households(read_target())
+        except Exception as exc:  # pylint: disable=broad-except
+            LOG.warning("household options unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "owner configuration unavailable") from exc
+        LOG.info("household options: %d", len(known))
+        return [{"label": mask_label(h), "value": h} for h in known]
+
     @app.get("/advisor/income/monthly")
     def income_monthly(
         owner: str = "",
@@ -480,6 +497,7 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
         )
 
     register_intake(app, get_wizard)
+
     # -- Tax year status, estimate and contributions (#1505, AC-14) ---------
     def tax_year_route(name: str) -> None:
         fn = getattr(tax_estimate, name)

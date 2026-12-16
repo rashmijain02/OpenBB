@@ -35,7 +35,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from . import data, llm, prompts
-from .registry import PARAM_SPECS
+from .registry import household_name, param_default
 from .safe_markdown import MarkdownSanitizer
 from .widgets import REGISTRY
 
@@ -148,7 +148,7 @@ def header_context(
     for key in SHARED_KEYS:
         # Group-by exists only in Portfolio Manager; never invent it elsewhere.
         if key != "group_by":
-            shared.setdefault(key, PARAM_SPECS[key]["value"])
+            shared.setdefault(key, param_default(key))
     return shared
 
 
@@ -351,8 +351,10 @@ def _canned_answer(
     view: dict[str, Any], received: list[dict[str, Any]], question: str
 ) -> list[str]:
     shared = view.get("shared_context") or {}
-    household_id = shared.get("household_id", data.DEFAULT_HOUSEHOLD)
-    household = data.HOUSEHOLDS.get(household_id, household_id)
+    household_id = str(shared.get("household_id") or "")
+    household = data.HOUSEHOLDS.get(household_id) or household_name(
+        {"household_id": household_id}
+    )
     scenario = data.SCENARIOS.get(shared.get("scenario"), shared.get("scenario"))
     names = ", ".join(f"`{w['widget_id']}`" for w in received[:8]) or "none"
     lines = [

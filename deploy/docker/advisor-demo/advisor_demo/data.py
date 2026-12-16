@@ -7,17 +7,17 @@ database, a provider or a file outside this package.
 
 from __future__ import annotations
 
+# The header's households come from the owner configuration (#1535,
+# trust.py); these synthetic ones remain for the DEMO (mock) assistant only.
 HOUSEHOLDS = {
     "demo-family": "Demo Family",
     "demo-single": "Demo Single (sparse coverage)",
 }
 DEFAULT_HOUSEHOLD = "demo-family"
 DEFAULT_AS_OF = "2026-11-30"
+# Header scenarios: Baseline only until scenarios are configured (#1535).
 SCENARIOS = {
     "baseline": "Baseline (reviewed facts only)",
-    "rebalance-60-40": "What-if: rebalance to 60/40",
-    "sell-exmp-lots": "What-if: sell oldest EXMP lots",
-    "retire-at-58": "What-if: retire at 58",
 }
 ACCOUNT_SCOPES = {
     "all": "All approved accounts",

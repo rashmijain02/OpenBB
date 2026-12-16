@@ -34,7 +34,7 @@ from typing import Any, NamedTuple
 
 from . import prompts
 from .agent import AGENT_ID
-from .registry import PARAM_SPECS
+from .registry import PARAM_SPECS, param_default
 from .widgets import REGISTRY
 
 GRID_COLS = 40
@@ -933,7 +933,7 @@ def build_app(app: App) -> dict[str, Any]:
                 "name": gname,
                 "type": "param",
                 "paramName": param,
-                "defaultValue": PARAM_SPECS[param]["value"],
+                "defaultValue": param_default(param),
                 "widgetIds": members,
             }
         )

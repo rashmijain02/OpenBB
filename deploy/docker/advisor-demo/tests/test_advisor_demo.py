@@ -161,12 +161,12 @@ def test_cashflow_and_obligations_are_real_widgets(client):
         assert client.get(f"/w/{wid}").status_code == 404
 
 
-def test_shared_context_changes_numbers(client):
+def test_shared_context_changes_the_bar(client):
     full = client.get("/w/adv_context_bar").json()
-    sparse = client.get("/w/adv_context_bar", params={"household_id": "demo-single"})
     cash = client.get("/w/adv_context_bar", params={"account_scope": "cash"}).json()
-    assert "8 of 9 accounts" in full and "3 of 9 accounts" in sparse.json()
     assert full != cash and "Cash and cards" in cash
+    # Counters are real (#1535, test_trust.py): offline and unconfigured here.
+    assert "8 of 9 accounts" not in full and "SYNTHETIC" not in full
 
 
 def test_unknown_widget_is_404(client):
@@ -584,7 +584,8 @@ def test_agent_answers_from_full_widget_values_and_shows_them(client):
     assert "copilotCitationCollection" in kinds
     text = "".join(d["delta"] for e, d in events if e == "copilotMessageChunk")
     assert "Personal Financial Advisor > Portfolio" in text
-    assert "Demo Family" in text and "2026-11-30" in text
+    # No configured household offline (#1535): the header default is the marker.
+    assert "households not configured" in text and "2026-11-30" in text
     assert "HHI **0.117**" in text and "VTI 31.4%" in text
     # The visible "context sent" block holds exactly what arrived, values included.
     block = text.split("```json\n", 1)[1].split("\n```", 1)[0]
@@ -1022,7 +1023,6 @@ def test_report_list_and_manifest_are_real_and_match_their_backend():
         assert wid in apps.placed_ids()
 
 
-
 def test_goal_widgets_are_real_and_follow_the_header(client):
     """#1504 (AC-13): goals, progress and projections are real (not advice)."""
     sys.path.insert(0, str(IMPORT_WIZARD_PKG))
@@ -1046,7 +1046,6 @@ def test_goal_widgets_are_real_and_follow_the_header(client):
         (n,) = [i for i, layout in enumerate(layouts) if wid in layout]
         for param in apps.REAL[wid].params:
             assert wid in groups[n][param]["widgetIds"], (wid, param)
-
 
 
 def test_tax_year_widgets_are_real_and_follow_the_header(client):

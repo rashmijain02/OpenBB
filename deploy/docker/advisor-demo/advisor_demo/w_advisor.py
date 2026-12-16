@@ -1,4 +1,8 @@
-"""Widgets for the curated Personal Financial Advisor app (synthetic)."""
+"""Widgets for the curated Personal Financial Advisor app.
+
+The Context & Trust Bar reads its counters from the real backends (#1535,
+see :mod:`.trust`); the remaining mocks here are synthetic.
+"""
 
 # ruff: noqa: D103
 # pylint: disable=missing-function-docstring
@@ -6,16 +10,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import data, settings_status
+from . import data, settings_status, trust
 from .registry import (
     CTX_SYM,
     Params,
     col,
     hidden,
     household_name,
-    sparse,
     widget,
 )
+
 
 # --- global chrome -------------------------------------------------------
 @widget(
@@ -34,15 +38,14 @@ from .registry import (
 def context_bar(p: Params) -> str:
     scen = data.SCENARIOS.get(p["scenario"], p["scenario"])
     hypo = "" if p["scenario"] == "baseline" else " · ⚠️ **HYPOTHETICAL**"
-    cov = "3 of 9 accounts" if sparse(p) else "8 of 9 accounts (HSA: no statement)"
     mask = " · 🙈 amounts hidden" if hidden(p) else ""
+    found = trust.counters(p)
     return (
         f"**{household_name(p)}** · Accounts: {data.ACCOUNT_SCOPES.get(p['account_scope'])}"
         f" · **As of {p['as_of']}** · Scenario: {scen}{hypo} · Symbol: {p['symbol']}"
         f"{mask}  \n"
-        f"Coverage: {cov} · Freshness: 🟢 6 fresh 🟠 1 stale ⚪ 1 unknown · "
-        "Reviewed: ✅ 7 reviewed, 🔶 2 unreviewed · Route: 🔒 local/private · "
-        "`SYNTHETIC DEMO DATA`"
+        f"Coverage: {found['Coverage']} · Freshness: {found['Freshness']} · "
+        f"Reviewed: {found['Reviewed']} · Route: {found['Route']}"
     )
 
 

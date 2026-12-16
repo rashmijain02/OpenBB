@@ -535,3 +535,47 @@ def test_migration_apply_creates_missing_tables_only() -> None:
     )
     creates = [s for s in executed if s.startswith("CREATE")]
     assert len(creates) == 1 and "owner_config_item" in creates[0]
+
+
+# -- household options for the advisor header (#1535) ---------------------------
+def _accept_config(client: TestClient, data: bytes) -> None:
+    file_value = json.dumps(
+        {"name": "household_config.yaml", "data": base64.b64encode(data).decode()}
+    )
+    res = client.post(
+        "/upload",
+        json={"document": "owner:config_yaml", "file": file_value},
+        headers=AUTH,
+    )
+    assert res.status_code == 200, res.text
+    client.post("/decide", json={"accept": True}, headers=AUTH)
+
+
+def test_household_options_list_configured_households(client: TestClient) -> None:
+    url = "/options/households"
+    assert client.get(url).status_code == 403
+    assert client.get(url, headers=AUTH).json() == []
+    _accept_config(client, config_bytes())
+    _accept_config(client, config_bytes(household="second-household"))
+    assert client.get(url, headers=AUTH).json() == [
+        {"label": "second-household", "value": "second-household"},
+        {"label": "synthetic-household", "value": "synthetic-household"},
+    ]
+
+
+def test_household_options_mask_digits_and_fail_closed(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        config_store, "households", lambda _target: ["fam-4111-1111-1234"]
+    )
+    (opt,) = client.get("/options/households", headers=AUTH).json()
+    assert opt["label"] == "Account (****1234)"
+    assert opt["value"] == "fam-4111-1111-1234"
+
+    def down(_target):
+        raise OSError("store down")
+
+    monkeypatch.setattr(config_store, "households", down)
+    res = client.get("/options/households", headers=AUTH)
+    assert res.status_code == 503 and "store down" not in res.text
