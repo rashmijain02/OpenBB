@@ -83,8 +83,8 @@ def _check_shape(wtype: str, body, wid: str) -> None:
 
 def test_manifest_is_rich_and_well_formed(manifest):
     # Shrinks as components go real (#1487). After the backtest lab (#1512) and
-    # fund holdings (#1513), 14 demo widgets stay placed; only bt_nautilus and
-    # the four AC-26 IBKR widgets still carry a MOCK label.
+    # fund holdings (#1513), 14 demo widgets stay placed; bt_nautilus and
+    # the four AC-26 IBKR widgets are honest unavailable placeholders (#1534).
     assert len(manifest) >= 14
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
@@ -121,15 +121,18 @@ def test_every_widget_returns_valid_data_for_its_type(client, full_manifest, wid
 
 
 def test_hide_amounts_masks_money_but_not_counts(client):
-    shown = client.get("/w/pm_tr_ibkr_kpis").json()
-    hidden = client.get("/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}).json()
-    assert "$" in shown[0]["value"]
-    assert hidden[0]["value"] == registry.HIDDEN
-    counts = {m["label"]: m["value"] for m in hidden}
-    assert counts["Positions"] == 4
-    rows = client.get("/w/pm_tr_ibkr_pos", params={"hide_amounts": "hide"}).json()
-    assert rows and all(r["market_value"] == registry.HIDDEN for r in rows)
-    assert all(isinstance(r["qty"], int) for r in rows)
+    # No placed widget renders money through money()/amt() any more (the IBKR
+    # mirror, #1534, was the last), so the masking contract is tested directly.
+    assert registry.money(1234, {}) == "$1,234"
+    assert registry.money(-5, {}) == "-$5"
+    assert registry.money(1234, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.money(0, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.money(None, {"hide_amounts": "hide"}) == "unknown"
+    assert registry.amt(12.345, {}) == 12.34 or registry.amt(12.345, {}) == 12.35
+    assert registry.amt(12.345, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.amt(None, {"hide_amounts": "hide"}) is None
+    # Counts are never masked: hide_amounts only reaches money()/amt().
+    assert registry.hidden({"hide_amounts": "hide"}) and not registry.hidden({})
 
 
 def test_shared_context_is_set_only_in_the_context_header(full_manifest):
@@ -161,12 +164,12 @@ def test_cashflow_and_obligations_are_real_widgets(client):
         assert client.get(f"/w/{wid}").status_code == 404
 
 
-def test_shared_context_changes_numbers(client):
+def test_shared_context_changes_the_bar(client):
     full = client.get("/w/adv_context_bar").json()
-    sparse = client.get("/w/adv_context_bar", params={"household_id": "demo-single"})
     cash = client.get("/w/adv_context_bar", params={"account_scope": "cash"}).json()
-    assert "8 of 9 accounts" in full and "3 of 9 accounts" in sparse.json()
     assert full != cash and "Cash and cards" in cash
+    # Counters are real (#1535, test_trust.py): offline and unconfigured here.
+    assert "8 of 9 accounts" not in full and "SYNTHETIC" not in full
 
 
 def test_unknown_widget_is_404(client):
@@ -270,7 +273,7 @@ def test_real_widgets_first_and_mocks_are_labelled(client, manifest):
     # Real widgets are referenced by their own backend's id, never re-served here.
     assert real and not real & set(REGISTRY)
     assert mocks == set(manifest)
-    for wid in mocks - registry.CHROME - registry.LIVE:
+    for wid in mocks - registry.CHROME - registry.LIVE - registry.NOT_CONNECTED:
         assert manifest[wid]["name"].startswith("MOCK — not built yet"), wid
     for wid in (registry.CHROME | registry.LIVE) & mocks:
         assert not manifest[wid]["name"].startswith("MOCK"), wid
@@ -328,9 +331,8 @@ def test_trading_accounts_are_walled_off_and_read_only(client, manifest):
     assert "WALLED OFF" in client.get("/w/pm_tr_guard").json()
     assert not set(walled) & apps.ORDER_WIDGETS
     for wid in (w for w in walled if w.startswith("pm_tr_ibkr")):
-        assert "read-only" in manifest[wid]["name"].lower() or "view only" in (
-            manifest[wid]["name"].lower()
-        ), wid
+        assert "not connected" in manifest[wid]["name"].lower(), wid
+        assert "read-only" in manifest[wid]["description"].lower(), wid
     # No app places the live-execution bridge; only Trading's paper tabs place
     # the paper ticket, behind the PAPER ONLY guard.
     apps_json = client.get("/apps.json").json()
@@ -584,7 +586,8 @@ def test_agent_answers_from_full_widget_values_and_shows_them(client):
     assert "copilotCitationCollection" in kinds
     text = "".join(d["delta"] for e, d in events if e == "copilotMessageChunk")
     assert "Personal Financial Advisor > Portfolio" in text
-    assert "Demo Family" in text and "2026-11-30" in text
+    # No configured household offline (#1535): the header default is the marker.
+    assert "households not configured" in text and "2026-11-30" in text
     assert "HHI **0.117**" in text and "VTI 31.4%" in text
     # The visible "context sent" block holds exactly what arrived, values included.
     block = text.split("```json\n", 1)[1].split("\n```", 1)[0]
@@ -1022,7 +1025,6 @@ def test_report_list_and_manifest_are_real_and_match_their_backend():
         assert wid in apps.placed_ids()
 
 
-
 def test_goal_widgets_are_real_and_follow_the_header(client):
     """#1504 (AC-13): goals, progress and projections are real (not advice)."""
     sys.path.insert(0, str(IMPORT_WIZARD_PKG))
@@ -1046,7 +1048,6 @@ def test_goal_widgets_are_real_and_follow_the_header(client):
         (n,) = [i for i, layout in enumerate(layouts) if wid in layout]
         for param in apps.REAL[wid].params:
             assert wid in groups[n][param]["widgetIds"], (wid, param)
-
 
 
 def test_tax_year_widgets_are_real_and_follow_the_header(client):
@@ -1088,3 +1089,19 @@ def test_market_overview_and_regime_are_real_1508(client, manifest):
     (as_of,) = [g for g in trading["groups"] if g.get("paramName") == "as_of"]
     assert {breadth, regime} <= set(as_of["widgetIds"])
     assert heat not in as_of["widgetIds"] and heat in apps.UNMAPPED_REAL
+
+
+def test_brinson_fixture_widget_is_placed_in_no_app(client):
+    """No app places the Brinson widget until it runs on real data (#1537).
+
+    Its only source is a synthetic fixture, so the Portfolio Manager
+    Performance tab (and every other app) leaves it out.
+    """
+    apps_json = client.get("/apps.json").json()
+    for app_ in apps_json:
+        assert "pi_brinson_attribution" not in _layout(app_), app_["name"]
+    pm = next(a for a in apps_json if a["name"] == "Portfolio Manager")
+    performance = [
+        t for t in pm["tabs"].values() if t["name"] == "Performance & Attribution"
+    ]
+    assert performance and "pm_pf_twr" in _layout({"tabs": {"p": performance[0]}})

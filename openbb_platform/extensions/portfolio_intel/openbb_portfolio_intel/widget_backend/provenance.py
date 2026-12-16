@@ -59,6 +59,9 @@ UNKNOWN = "unknown"
 NO_SOURCE = "none"
 DEMO_MODE_ENV = "PI_DEMO_MODE"
 DEMO_MODES = ("off", "fallback", "only")
+#: Opt-in for the synthetic demo account (tests and onboarding only, #1494).
+DEMO_ACCOUNT_ENV = "PI_ALLOW_DEMO_ACCOUNT"
+_TRUE = frozenset({"1", "true", "yes", "on"})
 DEMO_OFF_REASON = (
     "no live provider answered and demo data is off (PI_DEMO_MODE=off); select "
     "the demo account or set PI_DEMO_MODE=fallback to see labelled sample data"
@@ -204,9 +207,41 @@ def demo_mode() -> str:
     return mode
 
 
+def demo_account_allowed() -> bool:
+    """Whether the synthetic demo account may be served (``PI_ALLOW_DEMO_ACCOUNT``).
+
+    Unset in production (#1536): there ``account_id=demo`` is only the
+    widgets' default parameter, not a book anyone can select.
+    """
+    return os.environ.get(DEMO_ACCOUNT_ENV, "").strip().lower() in _TRUE
+
+
 def explicit_demo(params: Mapping[str, Any]) -> bool:
-    """Return True when the request explicitly selected the demo book."""
+    """Return True when the request explicitly selected the demo book.
+
+    ``account_id=demo`` / ``basket_id=demo`` is the default of most widgets,
+    so it counts as a selection only where the demo account exists
+    (``PI_ALLOW_DEMO_ACCOUNT``). Without it, ``PI_DEMO_MODE=off`` withholds
+    the synthetic book like any other unrequested fallback (#1536).
+    """
+    if not demo_account_allowed():
+        return False
     return "demo" in (params.get("account_id"), params.get("basket_id"))
+
+
+def explicit_selection(holder: RequestProvenance, params: Mapping[str, Any]) -> bool:
+    """Return True when the request explicitly selected what it was served.
+
+    An endpoint's own ``mark`` counts, except a ``DEMO`` mark: that is a
+    selection only where the demo account exists (``PI_ALLOW_DEMO_ACCOUNT``),
+    otherwise ``account_id=demo`` is just the widgets' default (#1536).
+    """
+    marked = holder.marked
+    if marked is not None and (
+        marked.state is not DataState.DEMO or demo_account_allowed()
+    ):
+        return True
+    return explicit_demo(params)
 
 
 def gate_demo(record: Provenance, *, explicit: bool) -> tuple[Provenance, bool]:
@@ -289,8 +324,18 @@ def mark(
 
 
 def mark_unavailable(reason: str) -> None:
-    """Record that the endpoint has no real data for these parameters."""
-    mark(DataState.UNAVAILABLE, reason)
+    """Record that the endpoint has no real data for these parameters.
+
+    With no provider tier behind it the source is ``none``, never ``stub``:
+    nothing synthetic was served (#1536).
+    """
+    holder = _CURRENT.get()
+    tier = None if holder is None else holder.tier
+    mark(
+        DataState.UNAVAILABLE,
+        reason,
+        source=NO_SOURCE if tier in (None, STUB) else tier,
+    )
 
 
 def published() -> Provenance | None:
@@ -401,7 +446,7 @@ def widget(
     def finish(holder: RequestProvenance, result: Any, params: Mapping) -> Any:
         provenance = resolve(holder, demo=demo, source=source, reason=reason)
         provenance, withheld = gate_demo(
-            provenance, explicit=holder.marked is not None or explicit_demo(params)
+            provenance, explicit=explicit_selection(holder, params)
         )
         publish(provenance)
         return _render(kind, result, provenance, withheld)

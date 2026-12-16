@@ -11,7 +11,7 @@ The owner approved the three-app model on 2026-12-03 (local mockup):
 * **Portfolio Manager**: buckets (pivotable by goal, sleeve, account/tax
   bucket or tag through the header's Group-by), profiles and models,
   allocation and drift, risk, performance, tax lots, and the walled-off
-  Trading Accounts (paper, plus a read-only Live IBKR mirror).
+  Trading Accounts (paper, plus a read-only IBKR mirror (not connected)).
 
 Real widgets served by the stack's other backends (OpenBB Platform under
 ``/openbb``, Portfolio under ``/portfolio-api``, Portfolio Intelligence under
@@ -30,11 +30,13 @@ which also carries the app switcher.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import prompts
 from .agent import AGENT_ID
-from .registry import PARAM_SPECS
+from .registry import PARAM_SPECS, param_default
 from .widgets import REGISTRY
 
 GRID_COLS = 40
@@ -106,7 +108,6 @@ REAL: dict[str, Real] = {
     "pi_lookthrough_top25": Real(PI, 24, 12, (OWNER, ACCOUNT)),
     "pi_concentration_gauge": Real(PI, 8, 6, (OWNER, ACCOUNT)),
     "pi_risk_dashboard": Real(PI, 12, 6, (OWNER, ACCOUNT)),
-    "pi_brinson_attribution": Real(PI, 40, 9),
     "pi_whatif_card": Real(PI, 20, 10, TICKER),
     "pi_institutional_ownership": Real(PI, 30, 10, TICKER),
     "pi_insider_trading": Real(PI, 40, 10, TICKER),
@@ -363,7 +364,6 @@ UNMAPPED_REAL: dict[str, str] = {
             "pi_backtest_button",
         )
     },
-    "pi_brinson_attribution": "window and benchmark_symbol (no header field)",
     "portfolio_snapshots": "no params",
     "espp_purchases": "no params",
     "tt_engine_status": "no params",
@@ -712,7 +712,7 @@ PM_APP = App(
     prompts.PM,
     "Buckets, profiles, models, drift, risk, attribution and tax lots, pivoted "
     "by the header's Group-by. Rebalancing and harvesting are previews only. "
-    "Trading Accounts are walled off: paper plus a read-only Live IBKR mirror.",
+    "Trading Accounts are walled off: paper plus a read-only IBKR mirror (not connected).",
     [
         (
             "pm-overview",
@@ -788,7 +788,6 @@ PM_APP = App(
                 CTX_BAR,
                 "pm_pf_twr",
                 "pm_pf_bench",
-                "pi_brinson_attribution",
                 "portfolio_performance",
                 "pm_pf_income",
             ],
@@ -933,7 +932,7 @@ def build_app(app: App) -> dict[str, Any]:
                 "name": gname,
                 "type": "param",
                 "paramName": param,
-                "defaultValue": PARAM_SPECS[param]["value"],
+                "defaultValue": param_default(param),
                 "widgetIds": members,
             }
         )
@@ -988,3 +987,117 @@ def build_app(app: App) -> dict[str, Any]:
 def build_apps() -> list[dict[str, Any]]:
     """Return apps.json: the Advisor, Trading Intelligence and PM apps."""
     return [build_app(app) for app in APPS]
+
+
+# --- Template layout fingerprint and retired widgets (#1533) -----------------
+# A saved dashboard keeps the widgets its app template held when it was
+# opened. Tab ids alone do not show a template upgrade (the tab sets stayed
+# the same while mocks were swapped for real widgets), so each template gets a
+# fingerprint over its tab ids and every placed widget id with the gateway
+# prefix of the backend that serves it. The overlay (appReuse.ts) and
+# seed_workspace.py compute the same fingerprint for a saved dashboard and
+# migrate one that differs.
+
+# Gateway path prefix per backend (deploy/docker/gateway/Caddyfile and
+# seed_workspace.BACKENDS); mocks are served by this backend.
+OWN_PREFIX = "advisor-demo"
+BACKEND_PREFIX: dict[str, str] = {
+    OPENBB: "openbb",
+    PORTFOLIO: "portfolio-api",
+    PI: "intel",
+    IMPORT: "import",
+}
+
+# Earlier gateway prefixes per current backend prefix. A saved widget whose id
+# is unchanged is rebound to another backend only from the own (mock) prefix or
+# one of these; widgets of any other connection are the user's and are kept.
+# No backend has been renamed behind the gateway yet.
+PREVIOUS_PREFIXES: dict[str, list[str]] = {}
+
+# Widget ids that saved dashboards may still hold from an earlier template:
+# old id -> its current replacement, or None for a widget retired with no
+# replacement. Derived from the placed ids at bb7b4905d (#1487) versus the
+# current templates. Ids that kept their name but moved off the own (mock)
+# backend need no entry: the migration rebinds them (see PREVIOUS_PREFIXES).
+REPLACED: dict[str, str | None] = {
+    # AC-17 (#1508): Market Overview and the backtest regime card.
+    "ti_mkt_heat": "fmp_cached_sector_performance_snapshot_fmp_cached_obb",
+    "ti_mkt_breadth": "fmp_cached_market_breadth_custom_obb",
+    "ti_mkt_regime": "regime_history_fmp_cached_obb",
+    "bt_regime": "regime_history_fmp_cached_obb",
+    # AC-20 (#1511): intraday snapshot and session replay.
+    "id_snapshot": "equity_market_snapshots_fmp_cached_obb",
+    "id_replay": "techtrade_replay_custom_obb",
+    # Advanced: Portfolio Intelligence platform widgets.
+    "pi_congress": "equity_ownership_government_trades_fmp_cached_obb",
+    "pi_index_constituents": "index_constituents_fmp_cached_obb",
+    # Documents & Review: the import wizard's own duplicates widget.
+    "adv_doc_duplicates": "import_duplicates",
+}
+
+LAYOUT_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "workspace-patches"
+    / "overlay"
+    / "src"
+    / "advisor"
+    / "layoutManifest.json"
+)
+NAV_BAR = "navigation_bar"
+
+
+def fnv1a32(text: str) -> str:
+    """FNV-1a 32-bit hash of the UTF-8 text, as 8 hex digits."""
+    value = 0x811C9DC5
+    for byte in text.encode("utf-8"):
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def layout_fingerprint(entries: set[str]) -> str:
+    """Fingerprint of a set of layout entries (order independent)."""
+    return fnv1a32("\n".join(sorted(entries)))
+
+
+def template_entries(template: dict[str, Any], widgets: dict[str, str]) -> set[str]:
+    """``tab:<id>`` per tab and ``w:<id>@<prefix>`` per placed widget."""
+    entries: set[str] = set()
+    for tab_id, tab in (template.get("tabs") or {}).items():
+        entries.add(f"tab:{tab_id}")
+        for item in (tab or {}).get("layout") or []:
+            wid = str(item.get("i", ""))
+            if wid and wid != NAV_BAR:
+                entries.add(f"w:{wid}@{widgets.get(wid, OWN_PREFIX)}")
+    return entries
+
+
+def template_fingerprint(template: dict[str, Any], widgets: dict[str, str]) -> str:
+    """Fingerprint of one app template (see :func:`template_entries`)."""
+    return layout_fingerprint(template_entries(template, widgets))
+
+
+def layout_manifest() -> dict[str, Any]:
+    """Return the overlay's layoutManifest.json (prefixes, replacements, prints)."""
+    widgets = {
+        wid: (BACKEND_PREFIX[REAL[wid].backend] if wid in REAL else OWN_PREFIX)
+        for wid in sorted(placed_ids())
+    }
+    return {
+        "about": (
+            "Generated by advisor_demo.apps.layout_manifest() (#1533); "
+            "tests keep it in sync. Do not edit by hand."
+        ),
+        "ownPrefix": OWN_PREFIX,
+        "replaced": dict(sorted(REPLACED.items())),
+        "widgets": widgets,
+        "previousPrefixes": dict(sorted(PREVIOUS_PREFIXES.items())),
+        "fingerprints": {
+            t["name"]: template_fingerprint(t, widgets) for t in build_apps()
+        },
+    }
+
+
+def write_layout_manifest(path: Path = LAYOUT_MANIFEST_PATH) -> None:
+    """Regenerate the committed manifest."""
+    text = json.dumps(layout_manifest(), indent=2, ensure_ascii=False) + "\n"
+    path.write_text(text, encoding="utf-8", newline="\n")

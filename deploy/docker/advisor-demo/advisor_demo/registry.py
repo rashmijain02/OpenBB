@@ -20,9 +20,12 @@ PARAM_SPECS: dict[str, dict[str, Any]] = {
         "paramName": "household_id",
         "label": "Household",
         "type": "text",
-        "value": data.DEFAULT_HOUSEHOLD,
-        "description": "Household scope (synthetic). Shared across the app.",
-        "options": [{"label": v, "value": k} for k, v in data.HOUSEHOLDS.items()],
+        # Value and options are filled per request from the owner config
+        # (AC-02, #1535): see household_spec().
+        "value": "",
+        "description": "Configured household (owner configuration). Shared "
+        "across the app.",
+        "options": [],
     },
     "account_scope": {
         "paramName": "account_scope",
@@ -106,6 +109,16 @@ MOCK_TITLE = "MOCK — not built yet"
 CHROME = {"adv_context_bar", "nav_apps", "nav_pf_pm", "ti_paper_guard", "pm_tr_guard"}
 # Real stack-status widgets served by this backend (#1515 AC-24): read-only
 # /ops/settings/* views of the deployed stack, so no MOCK title.
+# Honest placeholders (#1534): the backend is not connected or not built, so
+# the widget returns no data, status "unavailable" and a reason. Nothing is
+# fabricated, so they carry no MOCK title.
+NOT_CONNECTED = {
+    "pm_tr_ibkr_kpis",
+    "pm_tr_ibkr_pos",
+    "pm_tr_ibkr_orders",
+    "pm_tr_ibkr_exec",
+    "bt_nautilus",
+}
 LIVE = {"adv_set_access", "adv_set_models", "adv_set_backup", "ops_feedback"}
 
 CTX = ("household_id", "account_scope", "as_of", "scenario", "hide_amounts")
@@ -133,7 +146,9 @@ class Widget:
         """Return this widget's widgets.json entry."""
         entry: dict[str, Any] = {
             "name": (
-                self.name if self.id in CHROME | LIVE else f"{MOCK_TITLE} · {self.name}"
+                self.name
+                if self.id in CHROME | LIVE | NOT_CONNECTED
+                else f"{MOCK_TITLE} · {self.name}"
             ),
             "description": self.description,
             "category": CATEGORY,
@@ -155,15 +170,16 @@ class Widget:
 
     def _param(self, name: str) -> dict[str, Any]:
         """Param spec; shared context is edited only in the context header."""
-        spec = dict(PARAM_SPECS[name])
+        spec = household_spec() if name == "household_id" else dict(PARAM_SPECS[name])
         if name in CTX_PM or self.id in CHROME:
             spec["show"] = False
         return spec
 
     def render(self, params: Params) -> Any:
         """Render with defaults filled in for missing params."""
-        merged = {p: str(PARAM_SPECS[p]["value"]) for p in self.params}
-        merged.update({k: v for k, v in params.items() if v not in (None, "")})
+        given = {k: v for k, v in params.items() if v not in (None, "")}
+        merged = {p: param_default(p) for p in self.params if p not in given}
+        merged.update(given)
         result = self.render_fn(merged)
         pct_fields = [
             c["field"]
@@ -255,14 +271,35 @@ def col(field_: str, header: str, kind: str = "text", **kw: Any) -> dict[str, An
     return spec
 
 
+def unavailable(reason: str) -> list[dict[str, str]]:
+    """Return the single status row of an unavailable table (no data rows)."""
+    return [{"state": "unavailable", "reason": reason}]
+
+
+def household_spec() -> dict[str, Any]:
+    """Household param: the configured households (AC-02), first as default."""
+    from . import trust  # pylint: disable=import-outside-toplevel  # import cycle
+
+    options = trust.household_options()
+    return {
+        **PARAM_SPECS["household_id"],
+        "options": options,
+        "value": options[0]["value"],
+    }
+
+
+def param_default(name: str) -> str:
+    """Default value of a shared param (the household is read per request)."""
+    if name == "household_id":
+        return str(household_spec()["value"])
+    return str(PARAM_SPECS[name]["value"])
+
+
 def household_name(p: Params) -> str:
-    """Display name of the selected household."""
-    return data.HOUSEHOLDS.get(p.get("household_id", ""), "Unknown household")
+    """Masked display name of the selected household."""
+    from . import trust  # pylint: disable=import-outside-toplevel  # import cycle
 
-
-def sparse(p: Params) -> bool:
-    """Return True for the sparse household (shows empty/unknown states)."""
-    return p.get("household_id") == "demo-single"
+    return trust.household_label(p.get("household_id", ""))
 
 
 def scale(p: Params) -> float:

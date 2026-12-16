@@ -228,11 +228,19 @@ class FakeWorkspace:
         self.dashboards: dict[str, dict] = {}
         self.dashboard_posts: list[list[str]] = []
         self.advisor_apps = list(seed_workspace.EXPECTED_APPS)
+        # #1533: full advisor templates and per-port widgets.json catalogues.
+        self.advisor_templates: list[dict] | None = None
+        self.catalogs: dict[str, dict] = {}
 
     def __call__(self, method, url, headers=None, body=None):  # noqa: PLR0911
         if url.endswith("/widgets.json"):
+            for port, catalog in self.catalogs.items():
+                if f":{port}/" in url:
+                    return {"w1": {}, **catalog}
             return {"w1": {}, "w2": {}}
         if url.endswith("/apps.json"):
+            if ":6130/" in url and self.advisor_templates is not None:
+                return self.advisor_templates
             if ":6130/" in url:  # the advisor-demo backend (local URL)
                 return [
                     {"name": n, "tabs": {f"{n[:2].lower()}-t": {}}}
@@ -616,3 +624,156 @@ def test_seed_refreshes_stale_widget_headers_once_and_prints_no_value(
     posts = len(fake.dashboard_posts)
     assert seed_workspace.seed({}, env_dir, wait=0) == 0
     assert len(fake.dashboard_posts) == posts, "second run must not write"
+
+
+# --- #1533: widget fingerprint report and --migrate-dashboards --------------
+TI = "Trading Intelligence"
+HEAT = "fmp_cached_sector_performance_snapshot_fmp_cached_obb"
+GW = "https://lanhost.example"
+TI_TEMPLATES = [
+    {"name": n, "tabs": {f"{n[:2].lower()}-t": {"id": "x", "layout": []}}}
+    for n in seed_workspace.EXPECTED_APPS
+    if n != TI
+] + [
+    {
+        "name": TI,
+        "tabs": {
+            "ti-market": {"id": "ti-market", "layout": [{"i": HEAT}, {"i": "tt_votes"}]}
+        },
+    }
+]
+
+
+def _w(inst, widget_id, prefix, tab="ti-market", **extra):
+    url = f"{GW}/{prefix}/w/{widget_id}"
+    return {
+        "id": inst,
+        "widgetId": widget_id,
+        "innerTab": tab,
+        "endpoint": {"url": url, "method": "GET"},
+        **extra,
+    }
+
+
+def _stale_dashboard():
+    src = "custom-0f7519f8-474d-5827-b254-95f48c33cd94"
+    return {
+        "data": {
+            "templateId": f"{src}-trading-intelligence",
+            "widgets": [
+                {
+                    "id": "nav",
+                    "widgetId": "navigation_bar",
+                    "storage": {"tabs": [{"id": "ti-market"}]},
+                },
+                _w("u1", "ti_mkt_heat", "advisor-demo"),
+                _w("u2", "tt_votes", "advisor-demo", storage={"params": {"n": 5}}),
+                _w("u3", "ti_gone_mock", "advisor-demo"),
+                _w("mine", "equity_price_historical_fmp_obb", "openbb", name="Mine"),
+            ],
+            "gridLayout": {"ti-market": [{"i": i} for i in ("u1", "u2", "u3", "mine")]},
+        }
+    }
+
+
+def _migration_fake():
+    fake = FakeWorkspace()
+    fake.advisor_templates = TI_TEMPLATES
+    fake.catalogs = {
+        "6900": {
+            HEAT: {
+                "name": "Sector heat",
+                "endpoint": "api/v1/heat",
+                "gridData": {"w": 20, "h": 9},
+                "params": [{"paramName": "date", "type": "date"}],
+            }
+        },
+        "6120": {
+            "tt_votes": {
+                "name": "Votes",
+                "endpoint": "/tt/watchlist/votes",
+                "params": [
+                    {
+                        "paramName": "list",
+                        "type": "endpoint",
+                        "optionsEndpoint": "options/lists",
+                    }
+                ],
+            }
+        },
+    }
+    fake.dashboards = {"d-stale": _stale_dashboard()}
+    return fake
+
+
+def test_same_tabs_with_replaced_widget_ids_are_reported_by_fingerprint(
+    env_dir, monkeypatch, capsys
+):
+    fake = _migration_fake()
+    monkeypatch.setattr(seed_workspace, "_request", fake)
+    assert seed_workspace.seed({}, env_dir, wait=0) == 0
+    out = capsys.readouterr().out
+    assert "0 dashboard(s) hold an older advisor-app layout" in out
+    assert "1 dashboard(s) differ from the template widget fingerprint" in out
+    assert "(2 to rebind, 1 to drop)" in out
+    widgets = fake.dashboards["d-stale"]["data"]["widgets"]
+    assert [w["widgetId"] for w in widgets][1] == "ti_mkt_heat", "report only"
+
+
+def test_report_dashboards_lists_planned_changes_and_writes_nothing(
+    env_dir, monkeypatch, capsys
+):
+    fake = _migration_fake()
+    monkeypatch.setattr(seed_workspace, "_request", fake)
+    assert seed_workspace.seed({}, env_dir, wait=0) == 0
+    capsys.readouterr()
+    before = json.loads(json.dumps(fake.dashboards))
+    posts = len(fake.dashboard_posts)
+    assert seed_workspace.seed({}, env_dir, 0, report=True) == 0
+    out = capsys.readouterr().out
+    assert "outdated dashboard d-stale: 2 to rebind, 1 to drop" in out
+    assert f"rebind ti_mkt_heat -> {HEAT}@openbb" in out
+    assert "rebind tt_votes -> tt_votes@intel" in out
+    assert "drop ti_gone_mock" in out
+    assert "nothing changed" in out and FAKE_ADVISOR_TOKEN not in out
+    assert fake.dashboards == before, "report only: no dashboard is changed"
+    assert len(fake.dashboard_posts) == posts, "report only: nothing is posted"
+
+
+def test_seed_plan_leaves_other_connections_and_instances_alone():
+    manifest = seed_workspace.load_layout_manifest()
+    edited = {"name": "Mine", "params": [{"paramName": "n", "value": 7}]}
+    content = _stale_dashboard()
+    content["data"]["widgets"] = [
+        content["data"]["widgets"][0],
+        _w("o1", "tt_votes", "partner-api", **edited),
+        {
+            **_w("o2", "ti_mkt_heat", "advisor-demo"),
+            "endpoint": {"url": "https://other.example/advisor-demo/w/ti_mkt_heat"},
+        },
+        {
+            **_w("o3", "tt_votes", "x"),
+            "endpoint": {"url": "http://10.0.0.5:8010/w/tt_votes"},
+        },
+        _w("own", "tt_votes", "advisor-demo", **edited),
+    ]
+    plan = seed_workspace.plan_migration(content, {**manifest, "origins": [GW]})
+    assert plan == {
+        "rebind": [{"id": "own", "to": "tt_votes", "prefix": "intel", "same": True}],
+        "drop": [],
+    }
+
+
+def test_report_flag_and_deprecated_migrate_alias(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(seed_workspace, "seed", lambda *a, **k: calls.append(k) or 0)
+    assert seed_workspace.main([]) == 0
+    assert seed_workspace.main(["--report-dashboards"]) == 0
+    assert "deprecated" not in capsys.readouterr().out
+    assert seed_workspace.main(["--migrate-dashboards"]) == 0
+    assert (
+        "--migrate-dashboards is deprecated and only reports" in capsys.readouterr().out
+    )
+    assert [c["report"] for c in calls] == [False, True, True]
+    assert not hasattr(seed_workspace, "migrate_advisor_dashboards")
+    assert not hasattr(seed_workspace, "backup_dashboards")

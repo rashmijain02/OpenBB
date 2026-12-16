@@ -23,18 +23,21 @@ from openbb_browser_test_harness.stories import STORIES
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "expected_responses"
 
 
-def test_brinson_fixture_uses_percentage_points() -> None:
-    """Brinson's Plotly figure fixture plots percentage points (#1267)."""
+def test_brinson_fixture_is_honestly_unavailable_outside_demo_only() -> None:
+    """The harness runs ``PI_DEMO_MODE=fallback``; Brinson refuses the demo book.
+
+    #1537 serves the synthetic Brinson book only with ``PI_DEMO_MODE=only``.
+    The percentage-point contract (#1267) is covered by the portfolio_intel
+    unit tests under ``brinson_demo_only``.
+    """
     fixture = json.loads(
         (_FIXTURE_ROOT / "W4.brinson.json").read_text(encoding="utf-8")
     )
-    traces = {trace["name"]: trace for trace in fixture["body"]["data"]}
-    first = {name: trace["y"][0] for name, trace in traces.items()}
-    assert {trace["x"][0] for trace in traces.values()} == {"S0"}
-    assert first["Allocation Effect (%)"] == pytest.approx(-0.06843181714558489)
-    assert first["Selection Effect (%)"] == pytest.approx(-0.05476594628924076)
-    assert first["Interaction Effect (%)"] == pytest.approx(0.02539967271489473)
-    assert first["Total Active Return (%)"] == pytest.approx(-0.09779809071993094)
+    meta = fixture["body"]["layout"]["meta"]
+    assert meta["state"] == "unavailable"
+    assert meta["source"] == "none"
+    assert "#1537" in meta["reason"]
+    assert all(not trace.get("y") for trace in fixture["body"]["data"])
 
 
 def _all_endpoint_steps() -> list:

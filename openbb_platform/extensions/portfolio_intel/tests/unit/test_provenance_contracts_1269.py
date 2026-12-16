@@ -244,6 +244,7 @@ def test_raw_chart_rows_keep_their_values_and_add_state_columns() -> None:
     assert {key for row in rows for key in row} == {"date", "close", *_ROW_FIELDS}
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_chart_meta_carries_the_full_record() -> None:
     """Chart meta has state, source, asOf and reason; demo has an annotation."""
     figure = _CLIENT.get("/pi/attribution").json()

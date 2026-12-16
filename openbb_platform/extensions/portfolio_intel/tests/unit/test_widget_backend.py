@@ -405,6 +405,7 @@ def test_whatif_invalid_delta_shares_handled_gracefully() -> None:
     assert "abc" not in body
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_attribution_returns_waterfall_rows() -> None:
     """Raw rows are percent points with allocation/selection/interaction/total."""
     resp = _client.get("/pi/attribution?window=1Y&benchmark_symbol=SPY&raw=true")

@@ -42,7 +42,11 @@ REAL_LOAD_POSITIONS = account_scope.load_positions  # before any monkeypatch
 API_TOKEN = "synthetic-portfolio-api-token"  # noqa: S105
 
 
-def _row(acct, owner, symbol, value, day="2026-12-01"):
+# Relative to today so the rows never age past the staleness window.
+RECENT_DAY = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+
+
+def _row(acct, owner, symbol, value, day=RECENT_DAY):
     return {
         "account_name": acct,
         "owner": owner,

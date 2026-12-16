@@ -474,6 +474,19 @@ def test_freshness_chart(wired):
     assert {r["family"] for r in raw} >= {"EOD prices", "Quotes"}
 
 
+def test_freshness_raw_keeps_families_without_rows(wired):
+    """#1535: raw rows list empty families (fresh_pct None) so callers count
+    them as other/unknown; the chart still plots measured families only.
+    """
+    raw = wired.get("/pi/ops/freshness?raw=true", headers=AUTH).json()
+    news = [r for r in raw if r.get("family") == "News"]
+    assert len(news) == 1 and news[0]["fresh_pct"] is None
+    assert isinstance(news[0]["state"], str)
+    fig = wired.get("/pi/ops/freshness", headers=AUTH).json()
+    assert "News" not in fig["data"][0]["x"]
+    assert None not in fig["data"][0]["y"]
+
+
 def test_jobs_rows_never_carry_error_text_or_hostnames(wired):
     resp = wired.get("/pi/ops/jobs", headers=AUTH)
     body = resp.text

@@ -37,6 +37,15 @@ differ, so the right-side copilot panel lists it. Finally it rewrites the admin'
 dashboards that still reference a backend's old plain-HTTP URL to the
 gateway URL (``POST /pro/dash/sync``), printing counts only.
 
+It reports advisor-app dashboards made from an older layout, by tab ids and by
+the widget layout fingerprint (#1533, ``layoutManifest.json``), and never
+changes them. ``--report-dashboards`` also lists each outdated dashboard (by
+id) with its planned rebinds and drops. Migrating is done only in the
+browser, by the header's "Outdated widgets: migrate" button, which rebuilds
+widgets with Workspace's own createSourceWidget (param normalisation, state,
+parameter groups). ``--migrate-dashboards`` is a deprecated alias of
+``--report-dashboards``.
+
 It logs in as the Workspace admin from
 ``$OPENBB_ENV_DIR/workspace/admin-credentials.json`` with the ``excel`` login
 source, so the owner's browser session is not invalidated. No credential or
@@ -474,8 +483,13 @@ def seed_agents(
     return failures
 
 
-def seed(env: dict[str, str], env_dir: Path, wait: int) -> int:
-    """Register every backend; return the number of backends that failed."""
+def seed(
+    env: dict[str, str],
+    env_dir: Path,
+    wait: int,
+    report: bool = False,
+) -> int:
+    """Register every backend; return the number of steps that failed."""
     generated = {
         **read_env_file(env_dir / "generated.env"),
         **read_token_files(env_dir),
@@ -519,7 +533,7 @@ def seed(env: dict[str, str], env_dir: Path, wait: int) -> int:
     failures += check_advisor_apps(reachable)
     migrate_dashboards(api, settings, {b["legacy_url"]: b["url"] for b in desired})
     sync_dashboard_headers(api, settings, reachable)
-    report_demo_dashboards(api, settings, reachable)
+    report_demo_dashboards(api, settings, reachable, detail=report)
     return failures
 
 
@@ -570,43 +584,279 @@ def _tab_ids(content: dict[str, Any]) -> set[str]:
 
 
 def report_demo_dashboards(
-    api: dict[str, str], settings: dict[str, str], reachable: list[dict[str, Any]]
+    api: dict[str, str],
+    settings: dict[str, str],
+    reachable: list[dict[str, Any]],
+    detail: bool = False,
 ) -> int:
     """Report dashboards made from an older layout of the advisor apps.
 
     The seed never creates dashboards, so every saved dashboard was made by a
-    person opening an app and may hold their edits. None is deleted: the
-    report prints counts only, and the header's app switcher opens the newest
-    dashboard of each app. Returns the number of outdated dashboards.
+    person opening an app and may hold their edits. Nothing is changed here:
+    the report prints counts only. A dashboard whose tab ids differ is opened
+    as "Older layout" by the header's app switcher; one with the current tabs
+    whose widget fingerprint differs and still holds retired or moved widgets
+    (#1533) is migrated only by the header's "Outdated widgets: migrate"
+    button. With ``detail`` (``--report-dashboards``) each such dashboard is
+    listed by id with its planned changes. Returns the number of outdated
+    dashboards.
     """
     try:
         apps = _advisor_apps(reachable) or []
     except SeedError:
         return 0
-    current = {
-        workspace_slug(str(a.get("name"))): set((a.get("tabs") or {}).keys())
-        for a in apps
-        if isinstance(a, dict)
-    }
+    manifest = load_layout_manifest()
+    if manifest is not None:
+        manifest = {**manifest, "origins": _origins(reachable)}
     url = f"{settings['backend_url']}/pro/dash/sync"
     owned = (_request("GET", url, api) or {}).get("owned") or {}
-    outdated = 0
-    for dash in owned.values():
+    tabs_old = widgets_old = rebinds = drops = 0
+    lines: list[str] = []
+    for dash_id, dash in owned.items():
         content = (dash or {}).get("content")
-        if not isinstance(content, dict) or not isinstance(content.get("data"), dict):
+        template = _app_template(content, apps)
+        if template is None:
             continue
-        template = str(content["data"].get("templateId") or "")
-        for slug, tabs in current.items():
-            if template.startswith("custom-") and template.endswith(f"-{slug}"):
-                held = _tab_ids(content)
-                if held and held != tabs:
-                    outdated += 1
+        held = _tab_ids(content)
+        if held and held != set((template.get("tabs") or {}).keys()):
+            tabs_old += 1
+        elif manifest and layout_status(content, template, manifest) == "widgets":
+            plan = plan_migration(content, manifest)
+            widgets_old += 1
+            rebinds += len(plan["rebind"])
+            drops += len(plan["drop"])
+            lines.extend(_plan_lines(str(dash_id), content, plan))
     print(
-        f"seed: {outdated} dashboard(s) hold an older advisor-app layout; left in "
+        f"seed: {tabs_old} dashboard(s) hold an older advisor-app layout; left in "
         "place (made by a user, not by seeding). The header's 'Older layout: open "
         "current' button or App switcher opens the current layout."
     )
-    return outdated
+    print(
+        f"seed: {widgets_old} dashboard(s) differ from the template widget "
+        f"fingerprint and hold outdated widgets ({rebinds} to rebind, {drops} to "
+        "drop); nothing changed. Migrate in the browser with the header's "
+        "'Outdated widgets: migrate' button."
+    )
+    if detail:
+        for line in lines:
+            print(line)
+    return tabs_old + widgets_old
+
+
+def _origins(reachable: list[dict[str, Any]]) -> list[str]:
+    """Origins of this deployment's backends (as the browser sees them)."""
+    found = []
+    for backend in reachable:
+        m = re.match(r"^[a-z][a-z0-9+.-]*://[^/?#]*", str(backend.get("url", "")), re.I)
+        if m and m.group(0).lower() not in found:
+            found.append(m.group(0).lower())
+    return found
+
+
+def _plan_lines(dash_id: str, content: Any, plan: dict[str, list[Any]]) -> list[str]:
+    """One line per planned change of an outdated dashboard (ids only)."""
+    old = {
+        str(w.get("id")): w.get("widgetId")
+        for w in _widgets(content)
+        if isinstance(w, dict)
+    }
+    lines = [
+        f"seed: outdated dashboard {dash_id}: {len(plan['rebind'])} to rebind, "
+        f"{len(plan['drop'])} to drop"
+    ]
+    for r in plan["rebind"]:
+        lines.append(f"seed:   rebind {old.get(r['id'])} -> {r['to']}@{r['prefix']}")
+    for inst in plan["drop"]:
+        lines.append(f"seed:   drop {old.get(inst)}")
+    return lines
+
+
+# --- Widget fingerprint and dashboard migration (#1533) ---------------------
+# Same rules as the overlay's appReuse.ts (planMigration, layoutStatus); the
+# manifest is generated by advisor_demo.apps.layout_manifest().
+LAYOUT_MANIFEST = (
+    Path(__file__).resolve().parent
+    / "workspace-patches"
+    / "overlay"
+    / "src"
+    / "advisor"
+    / "layoutManifest.json"
+)
+NAV_BAR = "navigation_bar"
+
+
+def load_layout_manifest(path: Path = LAYOUT_MANIFEST) -> dict[str, Any] | None:
+    """Return the overlay's layout manifest, or None when missing or invalid."""
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(manifest, dict) and all(
+        isinstance(manifest.get(k), dict) for k in ("replaced", "widgets")
+    )
+    return manifest if ok and isinstance(manifest.get("ownPrefix"), str) else None
+
+
+def fnv1a32(text: str) -> str:
+    """FNV-1a 32-bit hash of the UTF-8 text (advisor_demo.apps.fnv1a32)."""
+    value = 0x811C9DC5
+    for byte in text.encode("utf-8"):
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def _fingerprint(entries: set[str]) -> str:
+    return fnv1a32("\n".join(sorted(entries)))
+
+
+def widget_prefix(widget: Any) -> str:
+    """Gateway prefix of a saved widget: the first path segment of its URL."""
+    endpoint = widget.get("endpoint") if isinstance(widget, dict) else None
+    url = endpoint.get("url") if isinstance(endpoint, dict) else None
+    if not isinstance(url, str) or not url:
+        return ""
+    path = re.sub(r"^[a-z][a-z0-9+.-]*://[^/]*", "", url, flags=re.IGNORECASE)
+    return next((p for p in re.split(r"[/?#]", path) if p), "")
+
+
+def template_fingerprint(template: dict[str, Any], manifest: dict[str, Any]) -> str:
+    """Fingerprint of an apps.json template (appReuse.ts templateFingerprint)."""
+    entries: set[str] = set()
+    for tab_id, tab in (template.get("tabs") or {}).items():
+        entries.add(f"tab:{tab_id}")
+        for item in (tab or {}).get("layout") or []:
+            wid = str((item or {}).get("i", ""))
+            if wid and wid != NAV_BAR:
+                prefix = manifest["widgets"].get(wid, manifest["ownPrefix"])
+                entries.add(f"w:{wid}@{prefix}")
+    return _fingerprint(entries)
+
+
+def _widgets(content: Any) -> list[Any]:
+    data = content.get("data") if isinstance(content, dict) else None
+    widgets = data.get("widgets") if isinstance(data, dict) else None
+    return widgets if isinstance(widgets, list) else []
+
+
+def dashboard_fingerprint(content: dict[str, Any], manifest: dict[str, Any]) -> str:
+    """Fingerprint of a saved dashboard: its tabs and template-managed widgets."""
+    entries = {f"tab:{t}" for t in _tab_ids(content)}
+    for widget in _widgets(content):
+        wid = widget.get("widgetId") if isinstance(widget, dict) else None
+        if not isinstance(wid, str) or not wid or wid == NAV_BAR:
+            continue
+        prefix = widget_prefix(widget)
+        if (
+            wid in manifest["widgets"]
+            or wid in manifest["replaced"]
+            or prefix == manifest["ownPrefix"]
+        ):
+            entries.add(f"w:{wid}@{prefix}")
+    return _fingerprint(entries)
+
+
+def _widget_origin(widget: dict[str, Any]) -> str:
+    url = (widget.get("endpoint") or {}).get("url")
+    m = (
+        re.match(r"^[a-z][a-z0-9+.-]*://[^/?#]*", url, re.I)
+        if isinstance(url, str)
+        else None
+    )
+    return m.group(0).lower() if m else ""
+
+
+def _foreign(widget: dict[str, Any], manifest: dict[str, Any]) -> bool:
+    """Return whether the widget URL has an origin not in ``manifest["origins"]``."""
+    origin, origins = _widget_origin(widget), manifest.get("origins")
+    if not origin or not origins:
+        return False
+    return origin not in {str(o).rstrip("/").lower() for o in origins}
+
+
+def plan_migration(content: Any, manifest: dict[str, Any]) -> dict[str, list[Any]]:
+    """Rebinds and drops for a saved dashboard (appReuse.ts planMigration).
+
+    Only widgets of this deployment are planned: a retired id from one of its
+    backends, a placed id saved under the own (mock) prefix or the target
+    backend's earlier prefix, and an own widget no longer served. Widgets of
+    other connections, direct URLs or other instances are left alone.
+    """
+    placed, replaced = manifest["widgets"], manifest["replaced"]
+    previous = manifest.get("previousPrefixes") or {}
+    known = {manifest["ownPrefix"], *placed.values()}
+    for current, earlier in previous.items():
+        known.update([current, *(earlier or [])])
+    widgets = [w for w in _widgets(content) if isinstance(w, dict)]
+    held = {
+        f"{w.get('innerTab') or ''}|{w.get('widgetId')}"
+        for w in widgets
+        if placed.get(w.get("widgetId")) == widget_prefix(w)
+    }
+    plan: dict[str, list[Any]] = {"rebind": [], "drop": []}
+    for widget in widgets:
+        wid, inst = widget.get("widgetId"), widget.get("id")
+        if not isinstance(wid, str) or not wid or wid == NAV_BAR or not inst:
+            continue
+        if _foreign(widget, manifest):
+            continue
+        prefix = widget_prefix(widget)
+        if wid in replaced:
+            if prefix not in known:
+                continue
+            target = replaced[wid]
+            key = f"{widget.get('innerTab') or ''}|{target}"
+            if not target or target not in placed or key in held:
+                plan["drop"].append(str(inst))
+            else:
+                held.add(key)
+                plan["rebind"].append(
+                    {
+                        "id": str(inst),
+                        "to": target,
+                        "prefix": placed[target],
+                        "same": False,
+                    }
+                )
+        elif wid in placed:
+            if prefix != placed[wid] and (
+                prefix == manifest["ownPrefix"]
+                or prefix in previous.get(placed[wid], [])
+            ):
+                plan["rebind"].append(
+                    {"id": str(inst), "to": wid, "prefix": placed[wid], "same": True}
+                )
+        elif prefix == manifest["ownPrefix"]:
+            plan["drop"].append(str(inst))
+    return plan
+
+
+def layout_status(
+    content: dict[str, Any], template: dict[str, Any], manifest: dict[str, Any]
+) -> str:
+    """``tabs``, ``widgets`` or ``current`` (appReuse.ts layoutStatus)."""
+    if _tab_ids(content) != set((template.get("tabs") or {}).keys()):
+        return "tabs"
+    if dashboard_fingerprint(content, manifest) == template_fingerprint(
+        template, manifest
+    ):
+        return "current"
+    plan = plan_migration(content, manifest)
+    return "widgets" if plan["rebind"] or plan["drop"] else "current"
+
+
+def _app_template(content: Any, apps: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the advisor app template a saved dashboard was made from, if any."""
+    if not isinstance(content, dict) or not isinstance(content.get("data"), dict):
+        return None
+    template_id = str(content["data"].get("templateId") or "")
+    if not template_id.startswith("custom-"):
+        return None
+    for app in apps:
+        if isinstance(app, dict) and template_id.endswith(
+            f"-{workspace_slug(str(app.get('name')))}"
+        ):
+            return app
+    return None
 
 
 def rewrite_legacy_urls(content: Any, mapping: dict[str, str]) -> tuple[Any, int]:
@@ -741,10 +991,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--wait", type=int, default=120, help="seconds to wait for each backend"
     )
+    parser.add_argument(
+        "--report-dashboards",
+        action="store_true",
+        help=(
+            "list advisor-app dashboards that hold retired or moved widgets and "
+            "the planned changes; writes nothing (#1533)"
+        ),
+    )
+    parser.add_argument(
+        "--migrate-dashboards",
+        action="store_true",
+        help="deprecated alias of --report-dashboards",
+    )
     args = parser.parse_args(argv)
+    if args.migrate_dashboards:
+        print(
+            "seed: --migrate-dashboards is deprecated and only reports; migrate in "
+            "the browser with the header's 'Outdated widgets: migrate' button"
+        )
     env_dir = Path(os.environ.get("OPENBB_ENV_DIR") or Path.home() / "openbb-env")
     try:
-        failures = seed(dict(os.environ), env_dir, args.wait)
+        failures = seed(
+            dict(os.environ),
+            env_dir,
+            args.wait,
+            report=args.report_dashboards or args.migrate_dashboards,
+        )
     except SeedError as exc:
         print(f"seed: ERROR {exc}", file=sys.stderr)
         return 1

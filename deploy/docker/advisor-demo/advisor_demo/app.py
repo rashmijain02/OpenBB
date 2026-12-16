@@ -102,7 +102,7 @@ def health() -> dict[str, Any]:
         "synthetic": True,
         "agent_mode": agent.agent_mode(),
         "widgets": len(widgets.REGISTRY),
-        "apps": len(apps.build_apps()),
+        "apps": len(apps.APPS),  # no backend calls on /health (#1535)
     }
 
 

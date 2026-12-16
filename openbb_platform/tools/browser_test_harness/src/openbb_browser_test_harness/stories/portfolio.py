@@ -161,8 +161,9 @@ _STEPS: tuple[Step, ...] = (
         human_title="Step W4 — Brinson attribution waterfall",
         human_description="Read pi_brinson_attribution.",
         human_expected=(
-            "Demo-book chart by sector: allocation, selection, interaction bars "
-            "and total active return markers, in percentage points."
+            "An explicit 'Unavailable' figure: Brinson on the real portfolio is "
+            "not built yet (#1537); the synthetic demo book shows only with "
+            "PI_DEMO_MODE=only."
         ),
         endpoint="pi/attribution",
         params={"window": "1Y", "benchmark_symbol": "SPY"},

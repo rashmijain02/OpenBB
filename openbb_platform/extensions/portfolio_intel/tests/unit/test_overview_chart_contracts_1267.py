@@ -121,6 +121,7 @@ def test_xray_sector_unwired_account_is_an_explicit_unavailable_figure() -> None
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_brinson_raw_mode_keeps_the_percentage_point_rows() -> None:
     """``raw=true`` keeps the percentage-point attribution rows."""
     rows = _strip(_get("/pi/attribution?window=1Y&benchmark_symbol=SPY&raw=true"))
@@ -130,6 +131,7 @@ def test_brinson_raw_mode_keeps_the_percentage_point_rows() -> None:
     assert rows[0]["allocation"] == pytest.approx(-0.06843181714558489)
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_brinson_default_is_a_plotly_figure_built_from_the_same_rows() -> None:
     """Each trace plots one row field unchanged, with its label and help key."""
     rows = _get("/pi/attribution?window=1Y&benchmark_symbol=SPY&raw=true")
@@ -152,6 +154,7 @@ def test_brinson_default_is_a_plotly_figure_built_from_the_same_rows() -> None:
     )
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_brinson_figure_labels_the_synthetic_demo_book_and_parameters() -> None:
     """The annotation says the book is synthetic and echoes the params.
 
@@ -165,6 +168,7 @@ def test_brinson_figure_labels_the_synthetic_demo_book_and_parameters() -> None:
     assert "synthetic" in note.lower()
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_brinson_hover_carries_the_glossary_summaries() -> None:
     """Hover text carries the glossary definitions Workspace users rely on."""
     figure = _get("/pi/attribution?window=1Y&benchmark_symbol=SPY")

@@ -179,6 +179,12 @@ services:
       PI_WIDGET_BACKEND_ALLOWED_ORIGINS: https://${OPENBB_PUBLIC_HOST:-docker-host.example},http://${OPENBB_PUBLIC_HOST:-docker-host.example}:1420,http://${OPENBB_PUBLIC_IP:-127.0.0.1}:1420
       # Ops health (#1514): MCP servers the ops_mcp widget probes, by name.
       PI_OPS_MCP_TARGETS: openbb-mcp=http://mcp-server:8001/mcp
+      # Production demo posture (#1536, owner-approved): no synthetic fallback.
+      # A widget with no real answer is "unavailable" with a reason, never
+      # demo. The demo-account opt-in stays unset here; the empty value below
+      # overrides anything an env_file might set (environment: wins).
+      PI_DEMO_MODE: "off"
+      PI_ALLOW_DEMO_ACCOUNT: ""
     volumes:
       - openbb-data:/data
       - type: bind
@@ -293,8 +299,9 @@ services:
   # advisor-demo/register_workspace.py. Browser calls it directly, so CORS
   # allows only the Workspace origin.
   # The sidebar agent (#1489) answers with the owner's LiteLLM proxy through
-  # the relay (owner-approved route, no other hosted fallback). Its only
-  # secret is the LiteLLM key. Exporting ADVISOR_AGENT_MODE=mock before
+  # the relay (owner-approved route, no other hosted fallback). Its trust
+  # bar (#1535) reads the import wizard and Portfolio Intelligence with their
+  # tokens. Exporting ADVISOR_AGENT_MODE=mock before
   # ./compose.sh switches to the canned "DEMO (mock) assistant"; live is default.
   advisor-demo:
     image: openbb-advisor-demo:${OPENBB_RELEASE:?set by compose.sh}
@@ -311,6 +318,12 @@ services:
       # #1515: read-only feedback inbox (Settings & Health), the same
       # owner-created token SitePing uses; reported as present/absent only.
       - gitea_feedback_token
+      # #1535: the Context & Trust Bar and the header households read the
+      # import wizard's coverage, review KPIs and owner-config households.
+      - import_wizard_token
+      # #1535: the trust bar's cache freshness (/pi/ops/freshness). Only this
+      # token (init_secrets.py writes it); no env file with other values.
+      - pi_widget_backend_token
     environment:
       # PR #1491 F1: every route but /health needs this bearer token
       # (seed_workspace.py saves it on the connection and the agent).
@@ -325,6 +338,11 @@ services:
       GITEA_REPOSITORY: ${OPENBB_GITEA_FEEDBACK_REPO:-owner.example/openbb-feedback}
       GITEA_TOKEN_FILE: /run/secrets/gitea_feedback_token
       ADVISOR_BACKUP_STATUS_DIR: /backup-status
+      # Context & Trust Bar sources (#1535), compose service names on openbb-net.
+      ADVISOR_IMPORT_WIZARD_URL: http://import-wizard:6140
+      IMPORT_WIZARD_TOKEN_FILE: /run/secrets/import_wizard_token
+      ADVISOR_PI_URL: http://portfolio-intel-ux:6120
+      PI_WIDGET_BACKEND_TOKEN_FILE: /run/secrets/pi_widget_backend_token
     volumes:
       # backup.sh's status log only (timestamps and kinds), read-only.
       - ${OPENBB_BACKUP_DIR:-/mnt/data1/openbb-backups}/status:/backup-status:ro
@@ -678,6 +696,10 @@ secrets:
     file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/portfolio_api_token
   import_wizard_token:
     file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/import_wizard_token
+  # #1535: PI_WIDGET_BACKEND_TOKEN as a file, synced from generated.env by
+  # init_secrets.py on every deploy; mounted only into advisor-demo.
+  pi_widget_backend_token:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/pi_widget_backend_token
   # Owner-created (never generated or printed): Gitea token for feedback issues.
   gitea_feedback_token:
     file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/gitea_feedback_token

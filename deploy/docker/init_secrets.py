@@ -18,6 +18,10 @@ Creates, all mode 600 under OPENBB_ENV_DIR:
 * ``secrets/import_wizard_token``: the import wizard's bearer token (#1488),
   generated the same way; mounted only into import-wizard and added by
   seed_workspace.py to the Document Import connection's headers.
+* ``secrets/pi_widget_backend_token``: ``PI_WIDGET_BACKEND_TOKEN`` from
+  ``generated.env`` (#1535), re-synced on every run (empty when it has
+  none, so compose can start); mounted only into advisor-demo for its
+  trust bar, instead of the whole ``generated.env``.
 * ``secrets/advisor_demo_token``: the advisor demo's bearer token (PR #1491
   F1), generated the same way; mounted only into advisor-demo and added by
   seed_workspace.py to the Advisor Demo connection and custom agent headers.
@@ -99,6 +103,8 @@ SECRET_FILES = {
 # Generated (not derived from secrets.env), so render_runtime never rewrites it.
 PORTFOLIO_API_TOKEN_FILE = "portfolio_api_token"  # noqa: S105  # nosec B105
 IMPORT_WIZARD_TOKEN_FILE = "import_wizard_token"  # noqa: S105  # nosec B105
+# #1535: a copy of generated.env's PI_WIDGET_BACKEND_TOKEN, for advisor-demo.
+PI_WIDGET_TOKEN_FILE = "pi_widget_backend_token"  # noqa: S105  # nosec B105
 # Feedback service (#1490): generated inbox key; the Gitea token is the owner's.
 SITEPING_INBOX_KEY_FILE = "siteping_inbox_key"
 # PR #1491: advisor-demo bearer token and the feedback reporter token.
@@ -195,6 +201,27 @@ def ensure_token_file(env_dir: Path, name: str) -> bool:
         return False
     # No trailing newline: the value is read verbatim.
     _replace_private(path, _token(32))
+    return True
+
+
+def sync_pi_widget_token(env_dir: Path) -> bool:
+    """Write ``secrets/pi_widget_backend_token`` from ``generated.env`` (#1535).
+
+    Returns True when the file was created or changed. The value is never
+    printed or logged.
+    """
+    gen = env_dir / "generated.env"
+    value = ""
+    if gen.is_file():
+        value = parse_env(gen.read_text(encoding="utf-8")).get(
+            "PI_WIDGET_BACKEND_TOKEN", ""
+        )
+    path = env_dir / "secrets" / PI_WIDGET_TOKEN_FILE
+    if path.is_file() and path.read_text(encoding="utf-8") == value:
+        path.chmod(0o600)
+        return False
+    # No trailing newline: the value is read verbatim.
+    _replace_private(path, value)
     return True
 
 
@@ -344,6 +371,8 @@ def main() -> int:
         created.append("secrets/portfolio_api_token")
     if ensure_token_file(env_dir, IMPORT_WIZARD_TOKEN_FILE):
         created.append("secrets/import_wizard_token")
+    if sync_pi_widget_token(env_dir):
+        created.append(f"secrets/{PI_WIDGET_TOKEN_FILE} (synced)")
     if ensure_token_file(env_dir, SITEPING_INBOX_KEY_FILE):
         created.append("secrets/siteping_inbox_key")
     for name in (ADVISOR_DEMO_TOKEN_FILE, SITEPING_REPORTER_TOKEN_FILE):
