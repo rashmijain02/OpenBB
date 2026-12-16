@@ -2,7 +2,7 @@
 
 The bucket rollups are real now (served from ``pm/rollup.py``). The Trading
 Accounts widgets left here are walled off: they never take ``group_by`` and never offer an order control
-(the Live IBKR views are a read-only mirror).
+(the IBKR views are a read-only mirror, not connected).
 """
 
 # ruff: noqa: D103
@@ -14,10 +14,9 @@ from typing import Any
 from .registry import (
     CTX,
     Params,
-    amt,
     col,
     metric,
-    money,
+    unavailable,
     widget,
 )
 
@@ -101,127 +100,73 @@ def pm_tr_guard(_: Params) -> str:
         "## 🧱 TRADING ACCOUNTS · WALLED OFF\n"
         "These accounts are **excluded from every bucket, drift and rebalancing "
         "view** above. **Paper**: simulated orders, each batch needs your approval. "
-        "**Live IBKR**: a **read-only mirror** (positions, open orders, executions); "
+        "**IBKR**: a **read-only mirror**, not connected yet (#1517); "
         "there is no order ticket and no live order routing anywhere in this "
         "Workspace."
     )
 
 
+IBKR_REASON = "IBKR not connected (see #1517)"
+IBKR_TITLE = "IBKR mirror (not connected)"
+_STATUS_COLS = [col("state", "Status"), col("reason", "Reason")]
+
+
 @widget(
     "pm_tr_ibkr_kpis",
-    "Live IBKR Mirror (read-only)",
+    IBKR_TITLE,
     "metric",
     40,
     6,
     params=CTX,
     sub=SUB_TR,
-    desc="Read-only mirror of the live IBKR account: net liquidation, cash, "
-    "positions and last sync.",
+    desc="Read-only IBKR mirror, not connected (#1517): no balances, positions "
+    "or sync time are shown.",
 )
-def pm_tr_ibkr_kpis(p: Params) -> list[dict[str, Any]]:
-    return [
-        metric("Net liquidation", money(48_250, p)),
-        metric("Cash", money(12_400, p)),
-        metric("Positions", 4),
-        metric("Last sync", "2026-11-30 16:05 ET"),
-        metric("Mode", "READ-ONLY"),
-    ]
+def pm_tr_ibkr_kpis(_: Params) -> list[dict[str, Any]]:
+    return [metric("IBKR mirror", "unavailable", IBKR_REASON)]
 
 
 @widget(
     "pm_tr_ibkr_pos",
-    "Live IBKR Positions (read-only)",
+    f"{IBKR_TITLE} · Positions",
     "table",
     40,
     6,
     params=CTX,
     sub=SUB_TR,
-    desc="Positions mirrored from IBKR. Read-only.",
-    columns=[
-        col("symbol", "Symbol"),
-        col("qty", "Qty", "num"),
-        col("avg_cost", "Avg cost", "num"),
-        col("market_value", "Market value", "money"),
-        col("upnl", "Unrealized P&L", "money"),
-    ],
+    desc="Read-only IBKR positions, not connected (#1517): no rows.",
+    columns=_STATUS_COLS,
 )
-def pm_tr_ibkr_pos(p: Params) -> list[dict[str, Any]]:
-    rows = [("JPM", 40, 250.1, 10_756, 752), ("XOM", 60, 118.4, 6_756, -348)]
-    rows += [("MSFT", 20, 470.2, 9_566, 162), ("NVDA", 50, 176.0, 9_105, 305)]
-    return [
-        {
-            "symbol": s,
-            "qty": q,
-            "avg_cost": c,
-            "market_value": amt(v, p),
-            "upnl": amt(u, p),
-        }
-        for s, q, c, v, u in rows
-    ]
+def pm_tr_ibkr_pos(_: Params) -> list[dict[str, Any]]:
+    return unavailable(IBKR_REASON)
 
 
 @widget(
     "pm_tr_ibkr_orders",
-    "Live IBKR Open Orders (view only)",
+    f"{IBKR_TITLE} · Open orders",
     "table",
     20,
     6,
     params=CTX,
     sub=SUB_TR,
-    desc="Open orders as IBKR reports them. View only: no cancel, modify or submit.",
-    columns=[
-        col("order", "Order"),
-        col("symbol", "Symbol"),
-        col("side", "Side"),
-        col("qty", "Qty", "num"),
-        col("type", "Type"),
-        col("status", "Status"),
-    ],
+    desc="Read-only IBKR open orders, not connected (#1517): no rows. View "
+    "only: no cancel, modify or submit.",
+    columns=_STATUS_COLS,
 )
 def pm_tr_ibkr_orders(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "order": "IB-0001",
-            "symbol": "XOM",
-            "side": "SELL",
-            "qty": 60,
-            "type": "STP 109.50",
-            "status": "Submitted (at broker)",
-        }
-    ]
+    return unavailable(IBKR_REASON)
 
 
 @widget(
     "pm_tr_ibkr_exec",
-    "Live IBKR Executions (read-only)",
+    f"{IBKR_TITLE} · Executions",
     "table",
     20,
     6,
     params=CTX,
     sub=SUB_TR,
-    desc="Recent executions as IBKR reports them.",
-    columns=[
-        col("time", "Time"),
-        col("symbol", "Symbol"),
-        col("side", "Side"),
-        col("qty", "Qty", "num"),
-        col("price", "Price", "num"),
-    ],
+    desc="Read-only IBKR executions, not connected (#1517): no rows.",
+    columns=_STATUS_COLS,
 )
 def pm_tr_ibkr_exec(_: Params) -> list[dict[str, Any]]:
-    return [
-        {
-            "time": "2026-11-28 10:14",
-            "symbol": "NVDA",
-            "side": "BUY",
-            "qty": 50,
-            "price": 176.0,
-        },
-        {
-            "time": "2026-11-26 15:41",
-            "symbol": "MSFT",
-            "side": "BUY",
-            "qty": 20,
-            "price": 470.2,
-        },
-    ]
+    return unavailable(IBKR_REASON)

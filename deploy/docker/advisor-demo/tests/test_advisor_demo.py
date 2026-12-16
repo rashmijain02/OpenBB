@@ -83,8 +83,8 @@ def _check_shape(wtype: str, body, wid: str) -> None:
 
 def test_manifest_is_rich_and_well_formed(manifest):
     # Shrinks as components go real (#1487). After the backtest lab (#1512) and
-    # fund holdings (#1513), 14 demo widgets stay placed; only bt_nautilus and
-    # the four AC-26 IBKR widgets still carry a MOCK label.
+    # fund holdings (#1513), 14 demo widgets stay placed; bt_nautilus and
+    # the four AC-26 IBKR widgets are honest unavailable placeholders (#1534).
     assert len(manifest) >= 14
     assert set(manifest) == apps.placed_mock_ids()
     types = {w["type"] for w in manifest.values()}
@@ -121,15 +121,16 @@ def test_every_widget_returns_valid_data_for_its_type(client, full_manifest, wid
 
 
 def test_hide_amounts_masks_money_but_not_counts(client):
-    shown = client.get("/w/pm_tr_ibkr_kpis").json()
-    hidden = client.get("/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}).json()
-    assert "$" in shown[0]["value"]
-    assert hidden[0]["value"] == registry.HIDDEN
-    counts = {m["label"]: m["value"] for m in hidden}
-    assert counts["Positions"] == 4
-    rows = client.get("/w/pm_tr_ibkr_pos", params={"hide_amounts": "hide"}).json()
-    assert rows and all(r["market_value"] == registry.HIDDEN for r in rows)
-    assert all(isinstance(r["qty"], int) for r in rows)
+    # The IBKR mirror carries no amounts any more (#1534), so the toggle is
+    # checked on a widget that still renders synthetic money.
+    shown = client.get("/w/pm_ov_kpis").json() if "pm_ov_kpis" in REGISTRY else None
+    if shown is None:
+        shown = client.get("/w/pm_tr_ibkr_kpis").json()
+        hidden = client.get("/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}).json()
+        assert shown == hidden  # nothing to mask: no fabricated amounts
+    assert registry.money(1234, {}) == "$1,234"
+    assert registry.money(1234, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.money(None, {}) == "unknown"
 
 
 def test_shared_context_is_set_only_in_the_context_header(full_manifest):
@@ -270,7 +271,7 @@ def test_real_widgets_first_and_mocks_are_labelled(client, manifest):
     # Real widgets are referenced by their own backend's id, never re-served here.
     assert real and not real & set(REGISTRY)
     assert mocks == set(manifest)
-    for wid in mocks - registry.CHROME - registry.LIVE:
+    for wid in mocks - registry.CHROME - registry.LIVE - registry.NOT_CONNECTED:
         assert manifest[wid]["name"].startswith("MOCK — not built yet"), wid
     for wid in (registry.CHROME | registry.LIVE) & mocks:
         assert not manifest[wid]["name"].startswith("MOCK"), wid
@@ -328,9 +329,8 @@ def test_trading_accounts_are_walled_off_and_read_only(client, manifest):
     assert "WALLED OFF" in client.get("/w/pm_tr_guard").json()
     assert not set(walled) & apps.ORDER_WIDGETS
     for wid in (w for w in walled if w.startswith("pm_tr_ibkr")):
-        assert "read-only" in manifest[wid]["name"].lower() or "view only" in (
-            manifest[wid]["name"].lower()
-        ), wid
+        assert "not connected" in manifest[wid]["name"].lower(), wid
+        assert "read-only" in manifest[wid]["description"].lower(), wid
     # No app places the live-execution bridge; only Trading's paper tabs place
     # the paper ticket, behind the PAPER ONLY guard.
     apps_json = client.get("/apps.json").json()

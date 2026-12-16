@@ -63,18 +63,14 @@ ADV = ("household_id", "as_of")
     9,
     params=ADV,
     sub="Backtesting",
-    desc="MOCK, awaiting #1355 (HFP Nautilus track): strategy inputs handed "
-    "from analysis to Nautilus.",
+    desc="Not connected: the analysis-to-Nautilus handoff is built by the HFP "
+    "program (#1355). No inputs, readiness or draft state is shown.",
 )
 def bt_nautilus(_: Params) -> str:
     return (
-        "#### 🚧 Analysis → Nautilus strategy inputs\n"
-        "| Input | Source | State |\n|---|---|---|\n"
-        "| Universe | P7 ACCUMULATE list | ready (5 symbols) |\n"
-        "| Entry/stop levels | P7 verdict | ready |\n"
-        "| Position sizing | risk budget 0.75% | ready |\n"
-        "| Regime filter | regime widget | draft |\n\n"
-        "_MOCK, awaiting #1355: the Nautilus handoff is built by the HFP program._"
+        "#### Analysis → Nautilus strategy inputs\n"
+        "**Status: unavailable**\n\n"
+        "awaiting #1355 (HFP Nautilus runtime)"
     )
 
 
