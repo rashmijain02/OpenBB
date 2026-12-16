@@ -258,6 +258,8 @@ def ops_coverage(request: Request) -> list[dict[str, Any]]:
 
 
 def _freshness_figure(rows: Rows, ctx: ChartContext) -> dict[str, Any]:
+    # Families with no rows to measure stay in the raw rows only (#1535).
+    rows = [r for r in rows if r.get("fresh_pct") is not None]
     if ctx.provenance.state is DataState.UNAVAILABLE or not rows:
         return unavailable_figure(ctx.provenance, "cache freshness")
     trace = {
@@ -273,7 +275,12 @@ def _freshness_figure(rows: Rows, ctx: ChartContext) -> dict[str, Any]:
 @app.get("/pi/ops/freshness", response_model=None)
 @plotly_chart(_freshness_figure, demo="no demo data for ops health")
 def ops_freshness(request: Request) -> list[dict[str, Any]]:
-    """Share of rows within SLA per family (``ops_freshness``)."""
+    """Share of rows within SLA per family (``ops_freshness``).
+
+    Every family is a row; one with no rows to measure has ``fresh_pct``
+    None, so ``raw=true`` callers (the advisor trust bar, #1535) count it as
+    other/unknown. The chart plots measured families only.
+    """
     if not authorized(request):
         _blocked()
         return []
@@ -281,18 +288,18 @@ def ops_freshness(request: Request) -> list[dict[str, Any]]:
     rows = [
         {
             "family": f.label,
-            "fresh_pct": round(f.fresh_pct * 100, 1),
+            "fresh_pct": None if f.fresh_pct is None else round(f.fresh_pct * 100, 1),
             "sla_hours": f.sla_hours,
             "state": f.state,
         }
         for f in stats.families
-        if f.fresh_pct is not None
     ]
     _stats_state(stats)
-    if not stats.error and len(rows) < len(stats.families):
+    unmeasured = sum(1 for r in rows if r["fresh_pct"] is None)
+    if not stats.error and unmeasured:
         mark(
             DataState.PARTIAL,
-            f"{len(stats.families) - len(rows)} families have no rows to measure",
+            f"{unmeasured} families have no rows to measure",
             source=SOURCE,
             as_of=stats.observed,
         )

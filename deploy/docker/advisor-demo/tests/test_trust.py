@@ -51,9 +51,11 @@ KPIS = [
     {"label": "Corrections", "value": 1},
     {"label": "Accepted (2026)", "value": 5},
 ]
+# The import wizard answers opaque values (never the household name, #1535).
+HH_A, HH_B = "hh-aaaaaaaaaaaa", "hh-bbbbbbbbbbbb"
 HOUSEHOLDS = [
-    {"label": "jain-household", "value": "jain-household"},
-    {"label": "Account (****1234)", "value": "fam-4111-1111-1234"},
+    {"label": "jain-household", "value": HH_A},
+    {"label": "Account (****1234)", "value": HH_B},
 ]
 
 
@@ -77,6 +79,9 @@ class FakeStack:
         answer = self.answers.get(base)
         if answer is None or answer == "down":
             raise OSError("synthetic outage")
+        if callable(answer):
+            query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+            answer = answer(query)
         status, body = answer
         return status, json.dumps(body).encode()
 
@@ -133,8 +138,8 @@ def test_empty_config_shows_not_configured_never_constants(monkeypatch):
     )
     text = bar()
     assert "Coverage: not configured" in text
-    assert "Freshness: not configured" in text
-    assert "Reviewed: not configured" in text
+    assert "Freshness (all data): not configured" in text
+    assert "Reviewed (all accounts): not configured" in text
     assert "Route: not configured" in text
     for constant in ("8 of 9", "6 fresh", "7 reviewed", "local/private", "SYNTHETIC"):
         assert constant not in text
@@ -154,12 +159,12 @@ def test_scenarios_are_baseline_only():
 
 # --- synthetic fixtures (hand-computed) --------------------------------------
 def test_synthetic_counts_match_hand_computed(configured):
-    text = bar(household_id="jain-household", as_of="2026-11-30")
+    text = bar(household_id=HH_A, as_of="2026-11-30")
     # 9 counted accounts, 2 with no data on file -> 7 with accepted data.
     assert "Coverage: 7 of 9 accounts with accepted data · 1 excluded · 1 stale" in text
     # 3 fresh, 1 stale, 1 neither (plan-limited).
-    assert "Freshness: 🟢 3 fresh 🟠 1 stale ⚪ 1 other" in text
-    assert "Reviewed: ✅ 5 accepted (2026) · 🔶 2 need review" in text
+    assert "Freshness (all data): 🟢 3 fresh 🟠 1 stale ⚪ 1 other" in text
+    assert "Reviewed (all accounts): ✅ 5 accepted (2026) · 🔶 2 need review" in text
     assert "Route: 🔒 claude-sonnet-5.5" in text or "Route: 🔒 " in text
     assert "**jain-household**" in text
     assert "SYNTHETIC" not in text
@@ -169,11 +174,14 @@ def test_synthetic_counts_match_hand_computed(configured):
 
 
 def test_calls_carry_token_timeout_and_scope(configured):
-    bar(household_id="jain-household", as_of="2026-11-30")
+    bar(household_id="hh-0123456789ab", as_of="2026-11-30", account_scope="taxable")
     by_path = {urlsplit(u).path: (u, h, t) for u, h, t in configured.calls}
     url, headers, timeout = by_path["/advisor/accounts/coverage"]
     assert headers["Authorization"] == f"Bearer {IW_TOKEN}"
-    assert parse_qs(urlsplit(url).query)["as_of"] == ["2026-11-30"]
+    query = parse_qs(urlsplit(url).query)
+    assert query["as_of"] == ["2026-11-30"]
+    assert query["household_id"] == ["hh-0123456789ab"]
+    assert query["account_scope"] == ["taxable"]
     assert 0 < timeout <= trust.TIMEOUT
     url, headers, _ = by_path["/pi/ops/freshness"]
     assert headers["Authorization"] == f"Bearer {PI_TOKEN}"
@@ -186,19 +194,16 @@ def test_calls_carry_token_timeout_and_scope(configured):
 
 def test_header_lists_configured_households_masked(configured):
     param = household_param()
-    assert param["options"] == [
-        {"label": "jain-household", "value": "jain-household"},
-        {"label": "Account (****1234)", "value": "fam-4111-1111-1234"},
-    ]
-    assert param["value"] == "jain-household"
+    assert param["options"] == HOUSEHOLDS
+    assert param["value"] == HH_A
     groups = [
         g
         for app in apps.build_apps()
         for g in app.get("groups", [])
         if g.get("paramName") == "household_id"
     ]
-    assert groups and all(g["defaultValue"] == "jain-household" for g in groups)
-    text = bar(household_id="fam-4111-1111-1234")
+    assert groups and all(g["defaultValue"] == HH_A for g in groups)
+    text = bar(household_id=HH_B)
     assert "4111" not in text and "****1234" in text
 
 
@@ -224,15 +229,16 @@ def test_no_household_configured(configured):
 def test_one_source_down_marks_only_that_field(configured):
     configured.answers[PI + "/pi/ops/freshness"] = "down"
     text = bar()
-    assert "Freshness: unavailable" in text
-    assert "Coverage: 7 of 9" in text and "Reviewed: ✅ 5" in text
+    assert "Freshness (all data): unavailable" in text
+    assert "Coverage: 7 of 9" in text and "Reviewed (all accounts): ✅ 5" in text
 
 
 def test_import_wizard_errors_are_unavailable(configured):
     for path in ("/advisor/accounts/coverage", "/w/kpis", "/options/households"):
         configured.answers[IW + path] = (500, {"detail": "boom"})
     text = bar()
-    assert "Coverage: unavailable" in text and "Reviewed: unavailable" in text
+    assert "Coverage: unavailable" in text
+    assert "Reviewed (all accounts): unavailable" in text
     assert household_param()["options"] == [
         {"label": "household list unavailable", "value": trust.NO_HOUSEHOLD}
     ]
@@ -244,8 +250,8 @@ def test_malformed_answers_are_unavailable(configured):
     configured.answers[PI + "/pi/ops/freshness"] = (200, [{"state": "unavailable"}])
     text = bar()
     assert "Coverage: unavailable" in text
-    assert "Reviewed: unavailable" in text
-    assert "Freshness: unavailable" in text
+    assert "Reviewed (all accounts): unavailable" in text
+    assert "Freshness (all data): unavailable" in text
 
 
 def test_unknown_coverage_states(configured):
@@ -255,6 +261,7 @@ def test_unknown_coverage_states(configured):
         "No accounts registered yet: coverage is unknown.",
     )
     assert "Coverage: unknown (no accounts registered)" in bar()
+    trust.reset_cache()
     configured.answers[IW + "/advisor/accounts/coverage"] = (
         200,
         "**As of 2026-11-30**  \nAccount register unavailable: coverage cannot be shown.",
@@ -270,7 +277,7 @@ def test_route_down_is_unavailable(configured):
 def test_logs_carry_states_only(configured, caplog):
     caplog.set_level(logging.DEBUG)
     household_param()
-    bar(household_id="jain-household")
+    bar(household_id=HH_A)
     logged = caplog.text
     assert "jain-household" not in logged and IW_TOKEN not in logged
     assert "4111" not in logged and "Old Card" not in logged
@@ -297,7 +304,15 @@ def test_compose_wires_the_trust_bar_sources():
     assert "IMPORT_WIZARD_TOKEN_FILE: /run/secrets/import_wizard_token" in svc
     assert "ADVISOR_IMPORT_WIZARD_URL: http://import-wizard:6140" in svc
     assert "ADVISOR_PI_URL: http://portfolio-intel-ux:6120" in svc
-    assert "/generated.env" in svc and "/runtime.env" not in svc
+    # Only the PI widget token, as a dedicated secret: no env file that would
+    # hand the service every generated value.
+    assert "      - pi_widget_backend_token" in svc
+    assert "PI_WIDGET_BACKEND_TOKEN_FILE: /run/secrets/pi_widget_backend_token" in svc
+    assert "env_file" not in svc
+    assert "generated.env" not in svc and "/runtime.env" not in svc
+    top = compose.split("\nsecrets:\n", 1)[1].split("\nvolumes:\n", 1)[0]
+    assert "  pi_widget_backend_token:\n" in top
+    assert "/secrets/pi_widget_backend_token" in top
 
 
 def test_non_200_with_a_valid_body_is_unavailable(configured):
@@ -305,5 +320,65 @@ def test_non_200_with_a_valid_body_is_unavailable(configured):
     configured.answers[IW + "/advisor/accounts/coverage"] = (503, COVERAGE_MD)
     configured.answers[PI + "/pi/ops/freshness"] = (401, FRESHNESS_ROWS)
     text = bar()
-    assert "Coverage: unavailable" in text and "Reviewed: unavailable" in text
-    assert "Freshness: unavailable" in text
+    assert "Coverage: unavailable" in text
+    assert "Reviewed (all accounts): unavailable" in text
+    assert "Freshness (all data): unavailable" in text
+
+
+# --- cache (20 s, failures too) ---------------------------------------------
+def _backend_calls(stack: FakeStack, path: str) -> int:
+    return sum(1 for u, _h, _t in stack.calls if urlsplit(u).path == path)
+
+
+def test_two_renders_within_ttl_call_backends_once(configured, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(trust, "_now", lambda: now[0])
+    configured.answers[PI + "/pi/ops/freshness"] = "down"  # failures cached too
+    first = bar(household_id="hh-0123456789ab", as_of="2026-11-30")
+    now[0] += trust.COUNTER_TTL - 1
+    assert bar(household_id="hh-0123456789ab", as_of="2026-11-30") == first
+    for path in ("/advisor/accounts/coverage", "/w/kpis", "/pi/ops/freshness"):
+        assert _backend_calls(configured, path) == 1, path
+    # Another scope is another key; an expired entry is fetched again.
+    bar(household_id="hh-0123456789ab", as_of="2026-11-30", account_scope="cash")
+    assert _backend_calls(configured, "/advisor/accounts/coverage") == 2
+    now[0] += 2
+    bar(household_id="hh-0123456789ab", as_of="2026-11-30")
+    assert _backend_calls(configured, "/advisor/accounts/coverage") == 3
+    assert _backend_calls(configured, "/pi/ops/freshness") == 3
+
+
+# --- scope -------------------------------------------------------------------
+NARROW_MD = (
+    "**As of 2026-11-30** (valuation date)  \n"
+    "Included in net worth: 2 accounts  \n"
+    "Excluded by the register: 0 (none)  \n"
+    "Stale: 0 (none)  \n"
+    "Unknown (no data on file): 1 (Roth IRA)  \n"
+)
+
+
+def test_household_b_narrow_scope_differs_from_owner_wide(configured):
+    def coverage(query):
+        narrow = (
+            query.get("household_id") == HH_B
+            and query.get("account_scope") == "retirement"
+        )
+        return 200, NARROW_MD if narrow else COVERAGE_MD
+
+    configured.answers[IW + "/advisor/accounts/coverage"] = coverage
+    wide = bar(as_of="2026-11-30")
+    narrow = bar(household_id=HH_B, account_scope="retirement", as_of="2026-11-30")
+    assert "Coverage: 7 of 9 accounts" in wide
+    assert "Coverage: 1 of 2 accounts with accepted data · 0 excluded" in narrow
+    # The unscopable sources say so instead of pretending to follow the scope.
+    assert "Freshness (all data):" in narrow
+    assert "Reviewed (all accounts):" in narrow
+
+
+def test_no_raw_household_name_in_values_or_urls(configured):
+    values = [o["value"] for o in household_param()["options"]]
+    assert values == [HH_A, HH_B]
+    bar(household_id=HH_B, account_scope="taxable")
+    for url, _h, _t in configured.calls:
+        assert "jain-household" not in url and "4111" not in url

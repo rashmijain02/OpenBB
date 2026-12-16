@@ -3,9 +3,12 @@
 Everything here is read server-side from the existing token-gated backends:
 
 * Coverage: Document Import ``/advisor/accounts/coverage`` (AC-01 register
-  versus accounts with accepted data).
+  versus accounts with accepted data), for the header's household and
+  account scope.
 * Freshness: Portfolio Intelligence ``/pi/ops/freshness?raw=true`` (#1514).
+  Stack-wide (the cache is shared), so the bar labels it "all data".
 * Reviewed: Document Import ``/w/kpis`` (field review / intake, #1499).
+  Documents carry no household or account scope, so it is "all accounts".
 * Route: this service's own ``/ops/settings/models`` view (#1515).
 * Households: Document Import ``/options/households`` (AC-02 owner config).
 
@@ -16,6 +19,11 @@ Configuration (compose sets it): ``ADVISOR_IMPORT_WIZARD_URL`` with
 a source that fails, times out or answers an unexpected shape is
 ``unavailable``. Nothing is ever a constant. Only counts leave this module
 (household labels are digit-masked); logs carry states and counts only.
+
+Household values are the import wizard's opaque references (never the
+household name); it resolves them server-side. Counters are cached for
+``COUNTER_TTL`` seconds per (as-of, household, account scope), failures
+included, so a page of widgets or a down source is not hammered.
 """
 
 from __future__ import annotations
@@ -41,6 +49,8 @@ NOT_CONFIGURED = "not configured"
 UNAVAILABLE = "unavailable"
 NO_HOUSEHOLD = "no-household"
 HOUSEHOLD_TTL = 60.0
+COUNTER_TTL = 20.0
+MAX_COUNTER_KEYS = 64
 MAX_HOUSEHOLDS = 200
 MAX_VALUE = 64
 
@@ -92,9 +102,12 @@ def _count(pattern: str, text: str) -> int | None:
 
 
 # --- fields ------------------------------------------------------------------
-def coverage(as_of: str) -> str:
+def coverage(as_of: str, household_id: str = "", account_scope: str = "all") -> str:
     """Count counted accounts with accepted data versus all counted accounts."""
-    md = _get_json(IMPORT_WIZARD, "/advisor/accounts/coverage", {"as_of": as_of})
+    query = {"as_of": as_of, "account_scope": account_scope or "all"}
+    if household_id and household_id != NO_HOUSEHOLD:
+        query["household_id"] = household_id
+    md = _get_json(IMPORT_WIZARD, "/advisor/accounts/coverage", query)
     if not isinstance(md, str) or "register unavailable" in md:
         raise SourceUnavailable
     if "No accounts registered yet" in md:
@@ -173,10 +186,14 @@ def route() -> str:
     return UNAVAILABLE
 
 
+# Labels name the scope of sources that cannot follow the header's household
+# and accounts.
 FIELDS: dict[str, Callable[[dict[str, str]], str]] = {
-    "Coverage": lambda p: coverage(p.get("as_of", "")),
-    "Freshness": lambda _p: freshness(),
-    "Reviewed": lambda _p: reviewed(),
+    "Coverage": lambda p: coverage(
+        p.get("as_of", ""), p.get("household_id", ""), p.get("account_scope", "all")
+    ),
+    "Freshness (all data)": lambda _p: freshness(),
+    "Reviewed (all accounts)": lambda _p: reviewed(),
     "Route": lambda _p: route(),
 }
 
@@ -190,15 +207,41 @@ def _safe(fn: Callable[[dict[str, str]], str], params: dict[str, str]) -> str:
         return UNAVAILABLE
 
 
+_COUNTER_LOCK = threading.Lock()
+_COUNTERS: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
 def counters(params: dict[str, str]) -> dict[str, str]:
-    """Every trust-bar field, fetched in parallel; never raises."""
+    """Every trust-bar field, cached per scope for ``COUNTER_TTL``; never raises."""
+    key = (
+        str(params.get("as_of", "")),
+        str(params.get("household_id", "")),
+        str(params.get("account_scope", "all")),
+    )
+    with _COUNTER_LOCK:
+        hit = _COUNTERS.get(key)
+        if hit and _now() - hit[0] < COUNTER_TTL:
+            return dict(hit[1])
+    out = _fetch_counters(params)
+    with _COUNTER_LOCK:
+        if len(_COUNTERS) >= MAX_COUNTER_KEYS:
+            _COUNTERS.pop(min(_COUNTERS, key=lambda k: _COUNTERS[k][0]))
+        _COUNTERS[key] = (_now(), dict(out))
+    return out
+
+
+def _fetch_counters(params: dict[str, str]) -> dict[str, str]:
     with ThreadPoolExecutor(max_workers=len(FIELDS)) as pool:
         futures = {k: pool.submit(_safe, fn, params) for k, fn in FIELDS.items()}
         out = {k: f.result() for k, f in futures.items()}
     LOG.info(
         "context bar: %s",
         " ".join(
-            f"{k.lower()}={v if v in (NOT_CONFIGURED, UNAVAILABLE) else 'ok'}"
+            f"{k.split()[0].lower()}={v if v in (NOT_CONFIGURED, UNAVAILABLE) else 'ok'}"
             for k, v in out.items()
         ),
     )
@@ -211,9 +254,11 @@ _CACHE: dict[str, Any] = {}
 
 
 def reset_cache() -> None:
-    """Forget the cached household list (tests, config changes)."""
+    """Forget the cached households and counters (tests, config changes)."""
     with _LOCK:
         _CACHE.clear()
+    with _COUNTER_LOCK:
+        _COUNTERS.clear()
 
 
 def _fetch_households() -> tuple[str, list[dict[str, str]]]:

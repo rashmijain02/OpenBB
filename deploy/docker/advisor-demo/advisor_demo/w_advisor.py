@@ -44,8 +44,7 @@ def context_bar(p: Params) -> str:
         f"**{household_name(p)}** · Accounts: {data.ACCOUNT_SCOPES.get(p['account_scope'])}"
         f" · **As of {p['as_of']}** · Scenario: {scen}{hypo} · Symbol: {p['symbol']}"
         f"{mask}  \n"
-        f"Coverage: {found['Coverage']} · Freshness: {found['Freshness']} · "
-        f"Reviewed: {found['Reviewed']} · Route: {found['Route']}"
+        + " · ".join(f"{label}: {value}" for label, value in found.items())
     )
 
 

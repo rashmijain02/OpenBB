@@ -481,6 +481,43 @@ def test_import_wizard_token_is_generated_once(tmp_path):
     assert path.read_text(encoding="utf-8") == first
 
 
+def test_pi_widget_backend_token_secret_follows_generated_env(tmp_path):
+    """#1535: advisor-demo gets only the PI token, as its own secret file."""
+    secret = tmp_path / "secrets" / "pi_widget_backend_token"
+    # No generated.env value yet: an empty file so compose can start.
+    assert init_secrets.sync_pi_widget_token(tmp_path)
+    assert secret.read_text(encoding="utf-8") == ""
+    gen = tmp_path / "generated.env"
+    gen.write_text("A=1\nPI_WIDGET_BACKEND_TOKEN=synthetic-pi\n", encoding="utf-8")
+    assert init_secrets.sync_pi_widget_token(tmp_path)
+    assert secret.read_text(encoding="utf-8") == "synthetic-pi"
+    if os.name != "nt":
+        assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    assert not init_secrets.sync_pi_widget_token(tmp_path)  # unchanged
+    gen.write_text("PI_WIDGET_BACKEND_TOKEN=rotated-pi\n", encoding="utf-8")
+    assert init_secrets.sync_pi_widget_token(tmp_path)
+    assert secret.read_text(encoding="utf-8") == "rotated-pi"
+
+
+def test_init_secrets_main_writes_the_pi_widget_secret(tmp_path, monkeypatch, capsys):
+    release = tmp_path / "release"
+    template = release / "third_party/workspace/backend-api/backend/envs"
+    template.mkdir(parents=True)
+    (template / ".env.sqlite.example").write_text("A=1\n", encoding="utf-8")
+    env_dir = tmp_path / "env"
+    monkeypatch.setenv("OPENBB_ENV_DIR", str(env_dir))
+    monkeypatch.setenv("OPENBB_RELEASE_DIR", str(release))
+    assert init_secrets.main() == 0
+    generated = init_secrets.parse_env(
+        (env_dir / "generated.env").read_text(encoding="utf-8")
+    )
+    value = (env_dir / "secrets" / "pi_widget_backend_token").read_text(
+        encoding="utf-8"
+    )
+    assert value and value == generated["PI_WIDGET_BACKEND_TOKEN"]
+    assert value not in capsys.readouterr().out  # never printed
+
+
 # --- backup status folder (#1515) -------------------------------------------
 def _bash() -> str | None:
     """Return a real bash, never Windows' WSL relay (System32 bash.exe)."""

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from portfolio_utils.import_wizard import config_store, owner_config
+from portfolio_utils.import_wizard import advisor_accounts, config_store, owner_config
 from portfolio_utils.import_wizard.app import create_app
 from portfolio_utils.import_wizard.config_widgets import CONFIG_WIDGETS, readout
 from portfolio_utils.import_wizard.migrate_owner_config import (
@@ -557,10 +557,60 @@ def test_household_options_list_configured_households(client: TestClient) -> Non
     assert client.get(url, headers=AUTH).json() == []
     _accept_config(client, config_bytes())
     _accept_config(client, config_bytes(household="second-household"))
-    assert client.get(url, headers=AUTH).json() == [
-        {"label": "second-household", "value": "second-household"},
-        {"label": "synthetic-household", "value": "synthetic-household"},
+    options = client.get(url, headers=AUTH).json()
+    assert [o["label"] for o in options] == ["second-household", "synthetic-household"]
+    assert [o["value"] for o in options] == [
+        config_store.household_ref("second-household"),
+        config_store.household_ref("synthetic-household"),
     ]
+
+
+def test_household_option_values_are_opaque(client: TestClient) -> None:
+    """No raw household name ever leaves as an option value (#1535)."""
+    _accept_config(client, config_bytes())
+    _accept_config(client, config_bytes(household="second-household"))
+    options = client.get("/options/households", headers=AUTH).json()
+    assert len(options) == 2
+    for opt in options:
+        assert "household" not in opt["value"]
+        assert opt["value"].startswith("hh-") and len(opt["value"]) <= 64
+    # Stable across calls (the header keeps it in the dashboard).
+    assert client.get("/options/households", headers=AUTH).json() == options
+
+
+def test_opaque_household_resolved_server_side(client: TestClient, monkeypatch) -> None:
+    """Routes that take household_id receive the real name, resolved here."""
+    _accept_config(client, config_bytes(household="second-household"))
+    _accept_config(client, config_bytes())
+    seen: list[tuple] = []
+
+    def fake_snapshot(_target, day, account="", household="", keep=None):
+        seen.append((household, keep))
+        return advisor_accounts.Snapshot(as_of=day)
+
+    monkeypatch.setattr(advisor_accounts, "load_snapshot", fake_snapshot)
+    ref = config_store.household_ref("second-household")
+    res = client.get(
+        "/advisor/accounts/coverage",
+        params={"household_id": ref, "account_scope": "taxable"},
+        headers=AUTH,
+    )
+    assert res.status_code == 200, res.text
+    household, keep = seen[-1]
+    assert household == "second-household"
+    assert keep is not None and keep("brokerage", "taxable")
+    assert not keep("ira", "tax_deferred")
+    # Unknown refs resolve to nothing (never to another household).
+    client.get(
+        "/advisor/accounts/coverage",
+        params={"household_id": "hh-000000000000"},
+        headers=AUTH,
+    )
+    assert seen[-1] == ("", None)
+    bad = client.get(
+        "/advisor/accounts/coverage", params={"account_scope": "x"}, headers=AUTH
+    )
+    assert bad.status_code == 422
 
 
 def test_household_options_mask_digits_and_fail_closed(
@@ -571,7 +621,8 @@ def test_household_options_mask_digits_and_fail_closed(
     )
     (opt,) = client.get("/options/households", headers=AUTH).json()
     assert opt["label"] == "Account (****1234)"
-    assert opt["value"] == "fam-4111-1111-1234"
+    assert opt["value"] == config_store.household_ref("fam-4111-1111-1234")
+    assert "4111" not in opt["value"]
 
     def down(_target):
         raise OSError("store down")
