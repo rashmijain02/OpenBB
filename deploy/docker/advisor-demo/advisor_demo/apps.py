@@ -1011,11 +1011,17 @@ BACKEND_PREFIX: dict[str, str] = {
     IMPORT: "import",
 }
 
+# Earlier gateway prefixes per current backend prefix. A saved widget whose id
+# is unchanged is rebound to another backend only from the own (mock) prefix or
+# one of these; widgets of any other connection are the user's and are kept.
+# No backend has been renamed behind the gateway yet.
+PREVIOUS_PREFIXES: dict[str, list[str]] = {}
+
 # Widget ids that saved dashboards may still hold from an earlier template:
 # old id -> its current replacement, or None for a widget retired with no
 # replacement. Derived from the placed ids at bb7b4905d (#1487) versus the
-# current templates. Ids that kept their name but moved to another backend need
-# no entry: the migration rebinds any placed id whose saved backend differs.
+# current templates. Ids that kept their name but moved off the own (mock)
+# backend need no entry: the migration rebinds them (see PREVIOUS_PREFIXES).
 REPLACED: dict[str, str | None] = {
     # AC-17 (#1508): Market Overview and the backtest regime card.
     "ti_mkt_heat": "fmp_cached_sector_performance_snapshot_fmp_cached_obb",
@@ -1087,6 +1093,7 @@ def layout_manifest() -> dict[str, Any]:
         "ownPrefix": OWN_PREFIX,
         "replaced": dict(sorted(REPLACED.items())),
         "widgets": widgets,
+        "previousPrefixes": dict(sorted(PREVIOUS_PREFIXES.items())),
         "fingerprints": {
             t["name"]: template_fingerprint(t, widgets) for t in build_apps()
         },

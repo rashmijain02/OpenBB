@@ -181,6 +181,7 @@
     "tt_validation_verdict": "intel",
     "tt_votes": "intel"
   },
+  "previousPrefixes": {},
   "fingerprints": {
     "Personal Financial Advisor": "0e765cef",
     "Trading Intelligence": "c26f6047",

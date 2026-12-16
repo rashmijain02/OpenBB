@@ -10,8 +10,11 @@
 // A dashboard whose tabs match but which still holds retired or moved
 // widgets (#1533, widget fingerprint in appReuse.ts) offers "Migrate": on
 // the owner's confirmation it rebinds those widgets to their current
-// definitions and drops the ones no backend serves, keeping every other
-// widget, position and tab. Nothing else modifies or deletes a dashboard.
+// definitions (createSourceWidget), joins them to the template's parameter
+// groups and drops the ones no backend serves. Widgets of other connections
+// or instances, the user's edits, positions and tabs are kept. This is the
+// only migration path (seed_workspace.py --report-dashboards only reports);
+// nothing else modifies or deletes a dashboard.
 import { useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore } from "~/lib/state/app";
@@ -29,6 +32,7 @@ import {
   planMigration,
   switchTarget,
   templateTabs,
+  widgetOrigin,
   widgetPrefix,
 } from "./appReuse";
 import layoutManifest from "./layoutManifest.json";
@@ -64,13 +68,23 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
     [items, dashboardId],
   );
   const currentFound = current ? findTemplate(sources, current) : undefined;
+  // This deployment's backends: a saved widget from another origin belongs
+  // to another instance and is left alone.
+  const manifest = useMemo<LayoutManifest>(() => {
+    const own = new Set([MANIFEST.ownPrefix, ...Object.values(MANIFEST.widgets)]);
+    const origins = (sources ?? [])
+      .filter((s: any) => own.has(widgetPrefix({ endpoint: { url: s?.url } })))
+      .map((s: any) => widgetOrigin({ endpoint: { url: s?.url } }))
+      .filter(Boolean);
+    return origins.length ? { ...MANIFEST, origins } : MANIFEST;
+  }, [sources]);
   const status = currentFound
-    ? layoutStatus(items?.[dashboardId], currentFound.template, MANIFEST)
+    ? layoutStatus(items?.[dashboardId], currentFound.template, manifest)
     : "current";
   const outdated = status === "tabs";
   const plan = useMemo(
-    () => (status === "widgets" ? planMigration(items?.[dashboardId], MANIFEST) : undefined),
-    [status, items, dashboardId],
+    () => (status === "widgets" ? planMigration(items?.[dashboardId], manifest) : undefined),
+    [status, items, dashboardId, manifest],
   );
 
   /** The current definition of a widget from the connected backend with that prefix. */
@@ -91,7 +105,8 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
     );
     if (!ok) return;
     const before = new Map(item.data.widgets.map((w: any) => [w.id, w]));
-    for (const w of applyMigration(item.data.widgets, plan, build)) {
+    const context = { template: currentFound?.template, groups: item.data.groups };
+    for (const w of applyMigration(item.data.widgets, plan, build, context)) {
       if (before.get(w.id) !== w) updateWidget(dashboardId, w);
     }
     for (const id of plan.drop) removeWidget(dashboardId, id);
@@ -108,7 +123,7 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
       name,
       found?.template,
       creating.current.has(name),
-      MANIFEST,
+      manifest,
     );
     if (target.kind === "open") {
       navigate(`/app/${target.index}`);

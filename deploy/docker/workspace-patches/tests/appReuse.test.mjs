@@ -258,3 +258,76 @@ describe("widget fingerprint and migration (#1533)", () => {
     assert.deepEqual(planMigration(dup, MANIFEST), { rebind: [], drop: ["b"] });
   });
 });
+
+// #1533 review: a rebind must not take over widgets of other connections or
+// instances, must keep what the user edited and must join the template's
+// parameter groups.
+describe("migration keeps user widgets and edits (#1533 review)", () => {
+  const edited = (id, widgetId, prefix, extra = {}) =>
+    saved(id, widgetId, prefix, "ti-market", {
+      name: "My renamed card",
+      title: "My title",
+      params: [{ paramName: "n", value: 7 }],
+      storage: { params: { n: 7 } },
+      ...extra,
+    });
+  const buildWithParams = (widgetId, prefix) => ({
+    ...build(widgetId, prefix),
+    title: `real ${widgetId}`,
+    params: [
+      { paramName: "n", value: 3, label: "N" },
+      { paramName: "as_of", value: "2026-12-15", label: "As of" },
+    ],
+  });
+
+  it("leaves a placed id from a second connection or another instance untouched", () => {
+    const other = edited("o1", "tt_votes", "partner-api");
+    const elsewhere = {
+      ...edited("o2", "tt_votes", "advisor-demo"),
+      endpoint: { url: `https://other.example/advisor-demo/w/tt_votes`, method: "GET" },
+    };
+    const direct = {
+      ...edited("o3", "tt_votes", "x"),
+      endpoint: { url: "http://10.0.0.5:8010/w/tt_votes", method: "GET" },
+    };
+    const dash = tiDash("o", [other, elsewhere, direct]);
+    const manifest = { ...MANIFEST, origins: [HOST] };
+    const plan = planMigration(dash, manifest);
+    assert.deepEqual(plan, { rebind: [], drop: [] });
+    const after = applyMigration(dash.data.widgets, plan, buildWithParams);
+    assert.deepEqual(after, dash.data.widgets, "every widget untouched");
+  });
+
+  it("an own-gateway widget with an unchanged id keeps its edited title and params", () => {
+    const mine = edited("m1", "tt_votes", "advisor-demo");
+    const dash = tiDash("m", [mine]);
+    const plan = planMigration(dash, { ...MANIFEST, origins: [HOST] });
+    assert.equal(plan.rebind.length, 1, "own mock moved to intel is rebound");
+    const [w] = applyMigration(dash.data.widgets.slice(1), plan, buildWithParams);
+    assert.equal(w.endpoint.url, url("intel", "tt_votes"), "rebound to the current backend");
+    assert.equal(w.name, "My renamed card");
+    assert.equal(w.title, "My title");
+    assert.deepEqual(w.storage, { params: { n: 7 } });
+    assert.equal(w.params.find((p) => p.paramName === "n").value, 7, "edited value kept");
+    assert.equal(w.params.find((p) => p.paramName === "n").label, "N", "current definition");
+    assert.ok(w.params.some((p) => p.paramName === "as_of"), "new params added");
+  });
+
+  it("a rebound widget joins the template's parameter group (header as_of)", () => {
+    const template = {
+      ...TI_TEMPLATE,
+      tabs: {
+        ...TI_TEMPLATE.tabs,
+        "ti-market": {
+          id: "ti-market",
+          layout: [{ i: HEAT }, { i: BREADTH, groups: ["Group 2"] }, { i: REGIME, groups: ["Group 2"] }],
+        },
+      },
+    };
+    const groups = [{ id: "g-asof", name: "Group 2", type: "param", groupById: "as_of", value: "2026-12-15" }];
+    const widgets = [saved("u2", "ti_mkt_breadth", "advisor-demo"), saved("u3", "ti_mkt_regime", "advisor-demo")];
+    const plan = planMigration(tiDash("g", widgets), MANIFEST);
+    const after = applyMigration(widgets, plan, buildWithParams, { template, groups });
+    for (const w of after) assert.deepEqual(w.paramGroups, { as_of: "g-asof" }, w.widgetId);
+  });
+});

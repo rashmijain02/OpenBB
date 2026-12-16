@@ -304,10 +304,24 @@ hold only model, status, token counts and latency. `ADVISOR_AGENT_MODE=mock`
 (mock) assistant" for offline demos. The service has no DB and no provider
 access. Tests:
 `python -m pytest deploy/docker/advisor-demo/tests -q`. The seed checks that
-the backend publishes the three apps, and reports (never deletes) saved
-dashboards that still hold an older app layout; on such a dashboard the
+the backend publishes the three apps, and reports (never changes or deletes)
+saved dashboards that still hold an older app layout; on such a dashboard the
 header shows "Older layout: open current", which opens a dashboard with the
 current layout.
+
+A dashboard with the current tabs that still holds retired or moved widgets
+(#1533, widget fingerprint in `layoutManifest.json`) shows "Outdated widgets:
+migrate" in the header. After a confirm it rebinds those widgets with
+Workspace's own `createSourceWidget` (current params, `$currentDate` defaults,
+state), joins them to the template's parameter groups (for example the header
+`as_of` group) and drops the ones no backend serves. It only rebinds widgets
+this deployment's own backend served (or a backend's earlier gateway prefix);
+widgets from other connections, direct URLs or other instances are left
+untouched, and a rebound widget whose id is unchanged keeps its name, title
+and param values. This button is the only migration path:
+`seed_workspace.py --report-dashboards` lists each outdated dashboard (by id)
+with its planned rebinds and drops and writes nothing.
+`--migrate-dashboards` is a deprecated alias that prints a note and reports.
 
 The Workspace frontend is built with the copilot panel enabled
 (`VITE_AI_COPILOT_ENABLED=true`, OpenBB's hosted copilot off), so custom agents

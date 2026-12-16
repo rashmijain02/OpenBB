@@ -177,7 +177,15 @@ export type LayoutManifest = {
   ownPrefix: string;
   replaced: Record<string, string | null>;
   widgets: Record<string, string>;
+  /** Earlier gateway prefixes of a backend, by its current prefix. */
+  previousPrefixes?: Record<string, string[]>;
   fingerprints?: Record<string, string>;
+  /**
+   * Set at runtime, not in the file: the origins of this deployment's
+   * connected backends. A saved widget whose absolute URL has another origin
+   * belongs to another instance and is never migrated.
+   */
+  origins?: string[];
 };
 
 const NAV_BAR = "navigation_bar";
@@ -220,6 +228,40 @@ export function widgetPrefix(widget: any): string {
   return path.split(/[/?#]/).filter(Boolean)[0] ?? "";
 }
 
+/** Lower-cased origin of a saved widget's absolute URL ("" when relative). */
+export function widgetOrigin(widget: any): string {
+  const url = widget?.endpoint?.url;
+  const m = typeof url === "string" ? /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(url) : null;
+  return m ? m[0].toLowerCase() : "";
+}
+
+/** Whether a saved widget was served by another instance (see `origins`). */
+function foreign(widget: any, manifest: LayoutManifest): boolean {
+  const origin = widgetOrigin(widget);
+  if (!origin || !manifest.origins) return false;
+  return !manifest.origins.some((o) => o.replace(/\/+$/, "").toLowerCase() === origin);
+}
+
+/** Gateway prefixes of this deployment's backends, current and earlier. */
+function knownPrefixes(manifest: LayoutManifest): Set<string> {
+  const known = new Set<string>([manifest.ownPrefix, ...Object.values(manifest.widgets)]);
+  for (const [current, earlier] of Object.entries(manifest.previousPrefixes ?? {})) {
+    known.add(current);
+    for (const p of earlier ?? []) known.add(p);
+  }
+  return known;
+}
+
+/**
+ * Whether a placed id saved under `prefix` may be rebound to the backend at
+ * `target`: only from this backend's own (mock) prefix or the target
+ * backend's earlier gateway prefix. Another connection's widget with the same
+ * id is the user's and is kept.
+ */
+function rebindable(prefix: string, target: string, manifest: LayoutManifest): boolean {
+  return prefix === manifest.ownPrefix || (manifest.previousPrefixes?.[target] ?? []).includes(prefix);
+}
+
 function managed(widget: any, manifest: LayoutManifest): boolean {
   const id = widget?.widgetId;
   if (typeof id !== "string" || !id || id === NAV_BAR) return false;
@@ -244,18 +286,23 @@ export type MigrationPlan = { rebind: Rebind[]; drop: string[] };
 
 /**
  * What migrating a saved dashboard changes, by saved widget instance id:
- * - a retired id is rebound to its replacement, or dropped when it has none
- *   or the same tab already holds the replacement;
- * - a placed id saved against another backend is rebound to the backend the
- *   template uses now (same id);
+ * - a retired id saved from one of this deployment's backends is rebound to
+ *   its replacement, or dropped when it has none or the same tab already
+ *   holds the replacement;
+ * - a placed id saved under this backend's own prefix (a mock since moved)
+ *   or the target backend's earlier gateway prefix is rebound to the backend
+ *   the template uses now (same id);
  * - any other widget this backend served that it no longer serves is dropped
  *   (its `/advisor-demo/w/<id>` route is gone);
- * - everything else (user-added widgets, positions, sizes, tabs) is kept.
+ * - everything else is kept untouched: widgets from other connections,
+ *   direct URLs or other instances (`manifest.origins`), user-added widgets,
+ *   positions, sizes and tabs.
  */
 export function planMigration(item: DashItem | undefined, manifest: LayoutManifest): MigrationPlan {
   const widgets = item?.data?.widgets ?? [];
   const plan: MigrationPlan = { rebind: [], drop: [] };
   const held = new Set<string>();
+  const known = knownPrefixes(manifest);
   for (const w of widgets) {
     const id = w?.widgetId;
     if (typeof id === "string" && manifest.widgets[id] === widgetPrefix(w)) {
@@ -265,8 +312,10 @@ export function planMigration(item: DashItem | undefined, manifest: LayoutManife
   for (const w of widgets) {
     const id = w?.widgetId;
     if (typeof id !== "string" || !id || id === NAV_BAR || !w?.id) continue;
+    if (foreign(w, manifest)) continue;
     const prefix = widgetPrefix(w);
     if (id in manifest.replaced) {
+      if (!known.has(prefix)) continue;
       const to = manifest.replaced[id];
       const key = `${w?.innerTab ?? ""}|${to}`;
       if (!to || !(to in manifest.widgets) || held.has(key)) {
@@ -276,7 +325,7 @@ export function planMigration(item: DashItem | undefined, manifest: LayoutManife
         plan.rebind.push({ id: String(w.id), from: id, to, prefix: manifest.widgets[to], sameId: false });
       }
     } else if (id in manifest.widgets) {
-      if (prefix !== manifest.widgets[id]) {
+      if (prefix !== manifest.widgets[id] && rebindable(prefix, manifest.widgets[id], manifest)) {
         plan.rebind.push({ id: String(w.id), from: id, to: id, prefix: manifest.widgets[id], sameId: true });
       }
     } else if (prefix === manifest.ownPrefix) {
@@ -286,17 +335,62 @@ export function planMigration(item: DashItem | undefined, manifest: LayoutManife
   return plan;
 }
 
+/** A saved dashboard group (Workspace `data.groups`). */
+export type DashGroup = { id: string; name?: string; type?: string; groupById?: string };
+
+/**
+ * The template's parameter groups for widget `widgetId` on `tab` (by group
+ * name, as createCustomTemplateTab links them), as the dashboard's saved
+ * groups: `paramGroups` for param/endpoint groups and `groupId` for ticker.
+ */
+export function templateGroupLinks(
+  template: any,
+  groups: DashGroup[] | undefined,
+  widgetId: string,
+  tab: string | undefined,
+): { paramGroups: Record<string, string>; groupId?: string } {
+  const links: { paramGroups: Record<string, string>; groupId?: string } = { paramGroups: {} };
+  const tabs = Object.values<any>(template?.tabs ?? {});
+  const placed =
+    (template?.tabs?.[tab ?? ""]?.layout ?? []).find((l: any) => l?.i === widgetId) ??
+    tabs.flatMap((t) => t?.layout ?? []).find((l: any) => l?.i === widgetId);
+  for (const name of placed?.groups ?? []) {
+    const g = (groups ?? []).find((x) => x?.name === name && x?.id);
+    if (!g) continue;
+    if (g.type === "ticker") links.groupId = g.id;
+    else if (g.groupById) links.paramGroups[g.groupById] = g.id;
+  }
+  return links;
+}
+
+/** The current param definitions with the saved widget's values kept. */
+function keptParams(fresh: any[] | undefined, saved: any[] | undefined): any[] | undefined {
+  if (!Array.isArray(fresh)) return fresh;
+  const old = new Map(
+    (Array.isArray(saved) ? saved : []).filter((p) => p?.paramName).map((p) => [p.paramName, p]),
+  );
+  return fresh.map((p) => {
+    const o = old.get(p?.paramName);
+    return o && "value" in o ? { ...p, value: o.value } : p;
+  });
+}
+
 /**
  * The saved widgets after a migration. `build(widgetId, prefix)` returns the
  * current definition of a widget from the backend with that prefix
- * (Workspace's createSourceWidget); a rebind it cannot build is kept as is.
- * A rebound widget keeps its instance id (so its grid position), tab and
- * parameter-group links; its saved params are kept only for the same id.
+ * (Workspace's createSourceWidget, which normalises params such as
+ * `$currentDate`); a rebind it cannot build is kept as is. A rebound widget
+ * keeps its instance id (so its grid position), tab and parameter-group
+ * links, and joins the groups the `template` gives its new id (by name,
+ * among the dashboard's saved `groups`). When the id is unchanged it also
+ * keeps what the user edited: its name, title, saved param values and
+ * storage. Every widget not in the plan is returned as the same object.
  */
 export function applyMigration(
   widgets: any[],
   plan: MigrationPlan,
   build: (widgetId: string, prefix: string) => any | undefined,
+  context?: { template?: any; groups?: DashGroup[] },
 ): any[] {
   const drop = new Set(plan.drop);
   const rebind = new Map(plan.rebind.map((r) => [r.id, r]));
@@ -309,14 +403,25 @@ export function applyMigration(
       out.push(w);
       continue;
     }
-    out.push({
+    const links = context?.template
+      ? templateGroupLinks(context.template, context.groups, r.to, w.innerTab)
+      : { paramGroups: {} as Record<string, string> };
+    const paramGroups = { ...links.paramGroups, ...(w.paramGroups ?? {}) };
+    const groupId = w.groupId || links.groupId;
+    const next: any = {
       ...fresh,
       id: w.id,
       innerTab: w.innerTab,
-      ...(w.paramGroups && { paramGroups: w.paramGroups }),
-      ...(w.groupId && { groupId: w.groupId }),
-      ...(r.sameId && w.storage && { storage: w.storage }),
-    });
+      ...(Object.keys(paramGroups).length && { paramGroups }),
+      ...(groupId && { groupId }),
+    };
+    if (r.sameId) {
+      if (w.name !== undefined) next.name = w.name;
+      if (w.title !== undefined) next.title = w.title;
+      if (w.storage) next.storage = w.storage;
+      if (Array.isArray(fresh.params)) next.params = keptParams(fresh.params, w.params);
+    }
+    out.push(next);
   }
   return out;
 }

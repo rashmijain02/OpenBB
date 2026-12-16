@@ -93,13 +93,19 @@ def test_switcher_uses_reuse_rules_and_guards_double_clicks():
     )
     compact = re.sub(r"\s+", "", switcher)
     assert (
-        "switchTarget(items,name,found?.template,creating.current.has(name),MANIFEST,)"
+        "switchTarget(items,name,found?.template,creating.current.has(name),manifest,)"
         in compact
     )
     # #1533: the widget-level status drives the migrate offer, behind a confirm.
     assert (
-        "layoutStatus(items?.[dashboardId],currentFound.template,MANIFEST)" in compact
+        "layoutStatus(items?.[dashboardId],currentFound.template,manifest)" in compact
     )
+    # Review: only this deployment's origins, and rebound widgets join the
+    # template's parameter groups.
+    assert "{...MANIFEST,origins}" in compact
+    assert "applyMigration(item.data.widgets,plan,build,context)" in compact
+    assert "groups:item.data.groups" in compact
+    assert "createSourceWidget(" in switcher
     assert "window.confirm(" in switcher
     assert 'import layoutManifest from "./layoutManifest.json";' in switcher
     assert ".finally(() => creating.current.delete(name))" in switcher
@@ -113,10 +119,11 @@ def test_switcher_uses_reuse_rules_and_guards_double_clicks():
 def test_seed_never_creates_dashboards():
     seed = (DOCKER_DIR / "seed_workspace.py").read_text(encoding="utf-8")
     # The only dashboard writes update existing dashboards: the URL migration,
-    # the widget-header refresh (PR #1491 F1) and the opt-in widget migration
-    # (#1533); all post only `items` built from the GET of owned dashboards.
-    assert seed.count('_request("POST", url, api') == 3
+    # and the widget-header refresh (PR #1491 F1); both post only `items`
+    # built from the GET of owned dashboards. Widget migration (#1533) is
+    # done only in the browser; the seed reports it.
+    assert seed.count('_request("POST", url, api') == 2
     assert (
         seed.count('if items:\n        _request("POST", url, api, {"items": items})')
-        == 3
+        == 2
     )
