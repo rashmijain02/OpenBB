@@ -160,6 +160,7 @@ def test_audit_records_each_widget_and_prints_counts_only(
             str(out),
             "--base-url",
             stub_server,
+            "--allow-http",
             "--owner",
             SECRET_SCOPE,
         ]
@@ -208,6 +209,7 @@ def test_audit_writes_csv(stub_server: str, tmp_path: Path) -> None:
             str(out),
             "--base-url",
             stub_server,
+            "--allow-http",
         ]
     )
     with out.open(encoding="utf-8", newline="") as handle:
@@ -256,3 +258,169 @@ def test_production_posture_reports_zero_demo(monkeypatch, tmp_path: Path) -> No
     assert sum(counts.values()) == 23
     assert counts.get("demo", 0) == 0, counts
     assert not {"missing", "error", "no-provenance"} & set(counts), counts
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    """A server that records every request it receives (never answers 200)."""
+
+    hits: list[dict[str, Any]] = []
+
+    def log_message(self, *_args: Any) -> None:
+        return
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.hits.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        self.send_response(404)
+        self.end_headers()
+
+
+class _Redirector(_Recorder):
+    target = ""
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.hits.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        self.send_response(302)
+        self.send_header("Location", self.target)
+        self.end_headers()
+
+
+def _serve(handler: type[BaseHTTPRequestHandler]):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop(server, thread) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_http_base_url_is_refused_without_allow_http(
+    stub_server: str, tmp_path: Path, capsys
+) -> None:
+    """The bearer token is never sent in clear text unless explicitly allowed."""
+    token_file = _token_file(tmp_path, f"PI_WIDGET_BACKEND_TOKEN={TOKEN}\n")
+    args = ["--token-file", str(token_file), "--out", str(tmp_path / "o.json")]
+    code = audit.main([*args, "--base-url", stub_server])
+    assert code == 2
+    assert _Handler.seen == []  # nothing was sent
+    err = capsys.readouterr().err
+    assert "https" in err and TOKEN not in err
+    assert audit.main([*args, "--base-url", stub_server, "--allow-http"]) == 1
+
+
+def test_redirect_to_another_host_never_carries_the_token(tmp_path: Path) -> None:
+    """A 302 is not followed, so the token cannot leak to the redirect target."""
+    _Recorder.hits = []
+    _Redirector.hits = []
+    other, other_thread = _serve(_Recorder)
+    _Redirector.target = f"http://127.0.0.1:{other.server_address[1]}/evil"
+    origin, origin_thread = _serve(_Redirector)
+    try:
+        token_file = _token_file(tmp_path, f"PI_WIDGET_BACKEND_TOKEN={TOKEN}\n")
+        code = audit.main(
+            [
+                "--token-file",
+                str(token_file),
+                "--out",
+                str(tmp_path / "o.json"),
+                "--base-url",
+                f"http://127.0.0.1:{origin.server_address[1]}/intel",
+                "--allow-http",
+            ]
+        )
+    finally:
+        _stop(origin, origin_thread)
+        _stop(other, other_thread)
+    assert code == 2  # the catalogue could not be read
+    assert _Redirector.hits  # the origin was asked
+    assert _Recorder.hits == []  # the redirect target never saw a request
+
+
+def test_proxy_environment_is_ignored(
+    stub_server: str, tmp_path: Path, monkeypatch
+) -> None:
+    """HTTP(S)_PROXY must not route the token through a proxy."""
+    _Recorder.hits = []
+    proxy, proxy_thread = _serve(_Recorder)
+    url = f"http://127.0.0.1:{proxy.server_address[1]}"
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, url)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        token_file = _token_file(tmp_path, f"PI_WIDGET_BACKEND_TOKEN={TOKEN}\n")
+        code = audit.main(
+            [
+                "--token-file",
+                str(token_file),
+                "--out",
+                str(tmp_path / "o.json"),
+                "--base-url",
+                stub_server,
+                "--allow-http",
+            ]
+        )
+    finally:
+        _stop(proxy, proxy_thread)
+    assert code == 1  # reached the stub directly
+    assert _Recorder.hits == []
+
+
+def test_unreachable_gateway_exits_cleanly_without_the_token(
+    tmp_path: Path, capsys
+) -> None:
+    """A connection failure is a clear message (exit 2), never a traceback."""
+    token_file = _token_file(tmp_path, f"PI_WIDGET_BACKEND_TOKEN={TOKEN}\n")
+    code = audit.main(
+        [
+            "--token-file",
+            str(token_file),
+            "--out",
+            str(tmp_path / "o.json"),
+            "--base-url",
+            "http://127.0.0.1:1/intel",
+            "--allow-http",
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "unreachable" in err and TOKEN not in err
+
+
+def _backend_client(monkeypatch, tmp_path: Path, *, allow: str | None):
+    from fastapi.testclient import TestClient
+    from openbb_portfolio_intel.widget_backend.main import app
+
+    monkeypatch.setenv("PI_DEMO_MODE", "off")
+    if allow is None:
+        monkeypatch.delenv("PI_ALLOW_DEMO_ACCOUNT", raising=False)
+    else:
+        monkeypatch.setenv("PI_ALLOW_DEMO_ACCOUNT", allow)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.mark.parametrize("allow", [None, ""])
+def test_demo_mark_is_not_a_selection_when_demo_account_not_allowed(
+    monkeypatch, tmp_path: Path, allow
+) -> None:
+    """``account_id=demo`` with demo off and no opt-in is unavailable, not demo.
+
+    An empty ``PI_ALLOW_DEMO_ACCOUNT`` (the compose override) counts as unset.
+    """
+    client = _backend_client(monkeypatch, tmp_path, allow=allow)
+    response = client.get("/pi/context/book", params={"account_id": "demo"})
+    assert response.status_code == 200
+    assert response.headers["X-PI-Data-State"] == "unavailable"
+    assert response.headers["X-PI-Data-Source"] == "none"
+
+
+def test_demo_mark_is_a_selection_when_demo_account_allowed(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """With the opt-in the explicit demo book is still served as ``demo``."""
+    client = _backend_client(monkeypatch, tmp_path, allow="1")
+    response = client.get("/pi/context/book", params={"account_id": "demo"})
+    assert response.headers["X-PI-Data-State"] == "demo"

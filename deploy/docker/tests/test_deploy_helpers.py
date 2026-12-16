@@ -551,6 +551,8 @@ def test_portfolio_intel_runs_with_demo_fallbacks_off():
     compose = (DOCKER_DIR / "compose.yaml").read_text()
     pi = _service_block(compose, "portfolio-intel-ux")
     assert 'PI_DEMO_MODE: "off"' in pi
-    assert "PI_ALLOW_DEMO_ACCOUNT" not in compose
+    # environment: overrides env_file, so the opt-in is pinned empty here
+    assert 'PI_ALLOW_DEMO_ACCOUNT: ""' in pi
+    assert compose.count("PI_ALLOW_DEMO_ACCOUNT") == pi.count("PI_ALLOW_DEMO_ACCOUNT")
     for path in DOCKER_DIR.glob("*.env*"):
         assert "PI_ALLOW_DEMO_ACCOUNT" not in path.read_text(encoding="utf-8")

@@ -229,6 +229,21 @@ def explicit_demo(params: Mapping[str, Any]) -> bool:
     return "demo" in (params.get("account_id"), params.get("basket_id"))
 
 
+def explicit_selection(holder: RequestProvenance, params: Mapping[str, Any]) -> bool:
+    """Return True when the request explicitly selected what it was served.
+
+    An endpoint's own ``mark`` counts, except a ``DEMO`` mark: that is a
+    selection only where the demo account exists (``PI_ALLOW_DEMO_ACCOUNT``),
+    otherwise ``account_id=demo`` is just the widgets' default (#1536).
+    """
+    marked = holder.marked
+    if marked is not None and (
+        marked.state is not DataState.DEMO or demo_account_allowed()
+    ):
+        return True
+    return explicit_demo(params)
+
+
 def gate_demo(record: Provenance, *, explicit: bool) -> tuple[Provenance, bool]:
     """Apply ``PI_DEMO_MODE=off`` to a resolved record.
 
@@ -431,7 +446,7 @@ def widget(
     def finish(holder: RequestProvenance, result: Any, params: Mapping) -> Any:
         provenance = resolve(holder, demo=demo, source=source, reason=reason)
         provenance, withheld = gate_demo(
-            provenance, explicit=holder.marked is not None or explicit_demo(params)
+            provenance, explicit=explicit_selection(holder, params)
         )
         publish(provenance)
         return _render(kind, result, provenance, withheld)

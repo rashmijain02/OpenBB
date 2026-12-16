@@ -116,24 +116,48 @@ def read_token(path: Path) -> str:
     return token
 
 
-def make_fetch(token: str, ca_file: str | None = None) -> Fetch:
-    """Return a GET-only fetcher that sends the bearer token."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the token must only reach the chosen host."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:  # type: ignore[override]
+        return None
+
+
+def make_fetch(
+    token: str, ca_file: str | None = None, allow_http: bool = False
+) -> Fetch:
+    """Return a GET-only fetcher that sends the bearer token.
+
+    https only unless ``allow_http``; environment proxies are ignored and
+    redirects are never followed, so the token cannot be sent elsewhere.
+    """
     context = ssl.create_default_context(cafile=ca_file)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+        _NoRedirect,
+    )
 
     def fetch(url: str, params: Mapping[str, str]) -> tuple[int, dict, bytes]:
         query = urllib.parse.urlencode(params)
         full = f"{url}?{query}" if query else url
-        if not full.lower().startswith(("https://", "http://")):
-            raise AuditError("base url must be http(s)")
+        lowered = full.lower()
+        if not (
+            lowered.startswith("https://")
+            or (allow_http and lowered.startswith("http://"))
+        ):
+            raise AuditError(
+                "base url must be https (pass --allow-http for a trusted loopback)"
+            )
         request = urllib.request.Request(  # noqa: S310 - scheme checked above
             full,
             method="GET",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(  # noqa: S310  # nosec B310
-                request, timeout=TIMEOUT, context=context
-            ) as resp:
+            with opener.open(
+                request, timeout=TIMEOUT
+            ) as resp:  # noqa: S310  # nosec B310
                 return resp.status, dict(resp.headers.items()), resp.read(MAX_BODY)
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers.items()), exc.read(MAX_BODY)
@@ -256,7 +280,10 @@ def audit_widget(
 
 def load_catalogue(base_url: str, fetch: Fetch) -> dict[str, Any]:
     """Fetch the deployed backend's ``widgets.json``."""
-    status, _headers, body = fetch(base_url.rstrip("/") + "/widgets.json", {})
+    try:
+        status, _headers, body = fetch(base_url.rstrip("/") + "/widgets.json", {})
+    except (urllib.error.URLError, OSError) as exc:
+        raise AuditError(f"gateway unreachable ({type(exc).__name__})") from None
     if status != 200:
         raise AuditError(f"widgets.json answered HTTP {status}")
     try:
@@ -304,13 +331,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--ca-file", default=None, help="CA bundle for the gateway")
+    parser.add_argument(
+        "--allow-http",
+        action="store_true",
+        help="allow a plain-http base url (trusted loopback only)",
+    )
     for name in SCOPE_PARAMS:
         parser.add_argument(f"--{name}", default="", help=f"header {name} param")
     args = parser.parse_args(argv)
     scope = {name: getattr(args, name) for name in SCOPE_PARAMS}
     try:
         token = read_token(args.token_file)
-        counts = run(args.base_url, make_fetch(token, args.ca_file), args.out, scope)
+        fetch = make_fetch(token, args.ca_file, args.allow_http)
+        counts = run(args.base_url, fetch, args.out, scope)
+    except (urllib.error.URLError, OSError) as exc:
+        print(  # noqa: T201
+            f"audit failed: gateway unreachable ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return 2
     except AuditError as exc:
         print(f"audit failed: {exc}", file=sys.stderr)  # noqa: T201
         return 2

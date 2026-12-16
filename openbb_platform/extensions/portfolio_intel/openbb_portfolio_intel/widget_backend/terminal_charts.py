@@ -108,7 +108,7 @@ def plotly_chart(
                 reason = demo(params) if callable(demo) else demo
                 record, withheld = pv.gate_demo(
                     pv.resolve(holder, demo=reason),
-                    explicit=holder.marked is not None or pv.explicit_demo(params),
+                    explicit=pv.explicit_selection(holder, params),
                 )
                 if withheld:
                     rows = []
