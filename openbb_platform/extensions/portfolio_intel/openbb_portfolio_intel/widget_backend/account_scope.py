@@ -47,14 +47,16 @@ from openbb_portfolio_intel.basket_resolver import (
 )
 from openbb_portfolio_intel.widget_backend import _shared
 from openbb_portfolio_intel.widget_backend.provenance import (
+    DEMO_ACCOUNT_ENV,
     DataState,
+    demo_account_allowed,
     mark,
     mark_unavailable,
 )
 
 logger = logging.getLogger(__name__)
 
-DEMO_ENV = "PI_ALLOW_DEMO_ACCOUNT"
+DEMO_ENV = DEMO_ACCOUNT_ENV
 PRINCIPAL_ENV = "PI_PRINCIPAL_ACCOUNTS"
 PRINCIPAL_FILE_ENV = "PI_PRINCIPAL_ACCOUNTS_FILE"
 HOUSEHOLD_PREFIX = "household:"
@@ -74,13 +76,12 @@ NOT_SELECTED = (
 )
 FORBIDDEN_DETAIL = "account scope not authorized"
 
-_TRUE = {"1", "true", "yes", "on"}
 _MAX_NAME = 120
 
 
 def demo_allowed() -> bool:
     """Whether the synthetic demo account may be served (tests only)."""
-    return os.environ.get(DEMO_ENV, "").strip().lower() in _TRUE
+    return demo_account_allowed()
 
 
 def principal_accounts() -> frozenset[str] | None:
