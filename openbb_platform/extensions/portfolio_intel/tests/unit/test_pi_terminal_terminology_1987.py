@@ -480,6 +480,7 @@ def test_all_21_widgets_have_exact_label_and_glossary_contracts(
             )
 
 
+@pytest.mark.usefixtures("brinson_demo_only")
 def test_brinson_figure_carries_exact_labels_and_glossary_keys() -> None:
     """#1267 moved Brinson labels/glossary from manifest keys into the figure.
 

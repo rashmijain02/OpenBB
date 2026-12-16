@@ -52,6 +52,7 @@ from openbb_portfolio_intel.widget_backend._shared import (
 )
 from openbb_portfolio_intel.widget_backend.provenance import (
     DataState,
+    demo_mode,
     mark,
     mark_unavailable,
     widget,
@@ -239,6 +240,14 @@ def whatif(request: Request, symbol: str = "AAPL", delta_shares: str = "100") ->
     )
 
 
+#: Why ``/pi/attribution`` has no data outside ``PI_DEMO_MODE=only`` (#1537).
+BRINSON_UNAVAILABLE = (
+    "Brinson attribution on your portfolio is not built yet (#1537): the "
+    "benchmark's sector weights and returns have no source, so the synthetic "
+    "demo book is shown only with PI_DEMO_MODE=only"
+)
+
+
 def _brinson_demo(params: dict) -> str:
     """Name the synthetic Brinson book, window, and benchmark (#1267, #1269)."""
     benchmark = str(params.get("benchmark_symbol", "")).strip().upper()
@@ -266,6 +275,12 @@ def attribution(
         raise HTTPException(status_code=400, detail="benchmark_symbol invalid")
     if window not in {"1M", "3M", "6M", "1Y", "YTD", "MTD"}:
         raise HTTPException(status_code=400, detail=f"unknown window {window!r}")
+    if demo_mode() != "only":
+        # Production never sees the synthetic fixture (#1537): the real
+        # Brinson build needs the 60/40 benchmark's sector weights and
+        # returns, which no source provides yet.
+        mark_unavailable(BRINSON_UNAVAILABLE)
+        return []
     # pylint: disable=import-outside-toplevel
     import pandas as pd
 
