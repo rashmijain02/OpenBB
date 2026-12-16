@@ -392,7 +392,7 @@ def _canned_answer(
     elif "paper" in q or "signal" in q or "regime" in q or "ibkr" in q:
         lines.append(
             "Demo answer: trading here is PAPER only. Batches need your approval, "
-            "and the live IBKR account is a read-only mirror; I cannot place, "
+            "and the IBKR mirror (not connected) is read-only; I cannot place, "
             "modify or cancel orders.\n\n"
         )
     else:

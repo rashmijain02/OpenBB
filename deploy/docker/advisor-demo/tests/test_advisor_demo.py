@@ -121,18 +121,18 @@ def test_every_widget_returns_valid_data_for_its_type(client, full_manifest, wid
 
 
 def test_hide_amounts_masks_money_but_not_counts(client):
-    # The IBKR mirror carries no amounts any more (#1534), so the toggle is
-    # checked on a widget that still renders synthetic money.
-    shown = client.get("/w/pm_ov_kpis").json() if "pm_ov_kpis" in REGISTRY else None
-    if shown is None:
-        shown = client.get("/w/pm_tr_ibkr_kpis").json()
-        hidden = client.get(
-            "/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}
-        ).json()
-        assert shown == hidden  # nothing to mask: no fabricated amounts
+    # No placed widget renders money through money()/amt() any more (the IBKR
+    # mirror, #1534, was the last), so the masking contract is tested directly.
     assert registry.money(1234, {}) == "$1,234"
+    assert registry.money(-5, {}) == "-$5"
     assert registry.money(1234, {"hide_amounts": "hide"}) == registry.HIDDEN
-    assert registry.money(None, {}) == "unknown"
+    assert registry.money(0, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.money(None, {"hide_amounts": "hide"}) == "unknown"
+    assert registry.amt(12.345, {}) == 12.34 or registry.amt(12.345, {}) == 12.35
+    assert registry.amt(12.345, {"hide_amounts": "hide"}) == registry.HIDDEN
+    assert registry.amt(None, {"hide_amounts": "hide"}) is None
+    # Counts are never masked: hide_amounts only reaches money()/amt().
+    assert registry.hidden({"hide_amounts": "hide"}) and not registry.hidden({})
 
 
 def test_shared_context_is_set_only_in_the_context_header(full_manifest):
