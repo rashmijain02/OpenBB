@@ -106,6 +106,16 @@ MOCK_TITLE = "MOCK — not built yet"
 CHROME = {"adv_context_bar", "nav_apps", "nav_pf_pm", "ti_paper_guard", "pm_tr_guard"}
 # Real stack-status widgets served by this backend (#1515 AC-24): read-only
 # /ops/settings/* views of the deployed stack, so no MOCK title.
+# Honest placeholders (#1534): the backend is not connected or not built, so
+# the widget returns no data, status "unavailable" and a reason. Nothing is
+# fabricated, so they carry no MOCK title.
+NOT_CONNECTED = {
+    "pm_tr_ibkr_kpis",
+    "pm_tr_ibkr_pos",
+    "pm_tr_ibkr_orders",
+    "pm_tr_ibkr_exec",
+    "bt_nautilus",
+}
 LIVE = {"adv_set_access", "adv_set_models", "adv_set_backup", "ops_feedback"}
 
 CTX = ("household_id", "account_scope", "as_of", "scenario", "hide_amounts")
@@ -133,7 +143,9 @@ class Widget:
         """Return this widget's widgets.json entry."""
         entry: dict[str, Any] = {
             "name": (
-                self.name if self.id in CHROME | LIVE else f"{MOCK_TITLE} · {self.name}"
+                self.name
+                if self.id in CHROME | LIVE | NOT_CONNECTED
+                else f"{MOCK_TITLE} · {self.name}"
             ),
             "description": self.description,
             "category": CATEGORY,
@@ -253,6 +265,11 @@ def col(field_: str, header: str, kind: str = "text", **kw: Any) -> dict[str, An
         spec.update({"cellDataType": "text"})
     spec.update(kw)
     return spec
+
+
+def unavailable(reason: str) -> list[dict[str, str]]:
+    """Return the single status row of an unavailable table (no data rows)."""
+    return [{"state": "unavailable", "reason": reason}]
 
 
 def household_name(p: Params) -> str:

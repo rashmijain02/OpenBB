@@ -112,7 +112,7 @@ TAB_PROMPTS: dict[tuple[str, str], list[str]] = {
         "How much of the gains budget is left?",
     ],
     (PM, "Trading Accounts"): [
-        "What is in the live IBKR mirror?",
+        "What is in the IBKR mirror (not connected)?",
         "Which paper batches await approval?",
     ],
 }

@@ -289,7 +289,7 @@ A standalone FastAPI app with its own small image (FastAPI + uvicorn only):
 synthetic data for a fictional household, three apps (#1487): "Personal
 Financial Advisor" (Advanced tabs behind a switch), "Trading Intelligence"
 (paper only) and "Portfolio Manager" (Group-by pivot; walled-off Trading
-Accounts with a read-only Live IBKR mirror). Each app places the real widgets
+Accounts with a read-only IBKR mirror (not connected)). Each app places the real widgets
 of the other backends where one exists and "MOCK — not built yet" widgets for
 the gaps. The sidebar agent (#1489) answers with a real model through the
 owner's LiteLLM proxy (`LITELLM_BASE_URL` relay, key from the

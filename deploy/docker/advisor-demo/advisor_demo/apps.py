@@ -11,7 +11,7 @@ The owner approved the three-app model on 2026-12-03 (local mockup):
 * **Portfolio Manager**: buckets (pivotable by goal, sleeve, account/tax
   bucket or tag through the header's Group-by), profiles and models,
   allocation and drift, risk, performance, tax lots, and the walled-off
-  Trading Accounts (paper, plus a read-only Live IBKR mirror).
+  Trading Accounts (paper, plus a read-only IBKR mirror (not connected)).
 
 Real widgets served by the stack's other backends (OpenBB Platform under
 ``/openbb``, Portfolio under ``/portfolio-api``, Portfolio Intelligence under
@@ -712,7 +712,7 @@ PM_APP = App(
     prompts.PM,
     "Buckets, profiles, models, drift, risk, attribution and tax lots, pivoted "
     "by the header's Group-by. Rebalancing and harvesting are previews only. "
-    "Trading Accounts are walled off: paper plus a read-only Live IBKR mirror.",
+    "Trading Accounts are walled off: paper plus a read-only IBKR mirror (not connected).",
     [
         (
             "pm-overview",
