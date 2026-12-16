@@ -268,7 +268,7 @@ def col(field_: str, header: str, kind: str = "text", **kw: Any) -> dict[str, An
 
 
 def unavailable(reason: str) -> list[dict[str, str]]:
-    """The single status row of an unavailable table (no data rows)."""
+    """Return the single status row of an unavailable table (no data rows)."""
     return [{"state": "unavailable", "reason": reason}]
 
 

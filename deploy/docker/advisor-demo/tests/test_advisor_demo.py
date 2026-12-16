@@ -126,7 +126,9 @@ def test_hide_amounts_masks_money_but_not_counts(client):
     shown = client.get("/w/pm_ov_kpis").json() if "pm_ov_kpis" in REGISTRY else None
     if shown is None:
         shown = client.get("/w/pm_tr_ibkr_kpis").json()
-        hidden = client.get("/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}).json()
+        hidden = client.get(
+            "/w/pm_tr_ibkr_kpis", params={"hide_amounts": "hide"}
+        ).json()
         assert shown == hidden  # nothing to mask: no fabricated amounts
     assert registry.money(1234, {}) == "$1,234"
     assert registry.money(1234, {"hide_amounts": "hide"}) == registry.HIDDEN
@@ -1022,7 +1024,6 @@ def test_report_list_and_manifest_are_real_and_match_their_backend():
         assert wid in apps.placed_ids()
 
 
-
 def test_goal_widgets_are_real_and_follow_the_header(client):
     """#1504 (AC-13): goals, progress and projections are real (not advice)."""
     sys.path.insert(0, str(IMPORT_WIZARD_PKG))
@@ -1046,7 +1047,6 @@ def test_goal_widgets_are_real_and_follow_the_header(client):
         (n,) = [i for i, layout in enumerate(layouts) if wid in layout]
         for param in apps.REAL[wid].params:
             assert wid in groups[n][param]["widgetIds"], (wid, param)
-
 
 
 def test_tax_year_widgets_are_real_and_follow_the_header(client):
