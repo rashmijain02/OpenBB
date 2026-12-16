@@ -87,7 +87,6 @@
     "pi_alert_rules": "intel",
     "pi_alerts_panel": "intel",
     "pi_backtest_button": "intel",
-    "pi_brinson_attribution": "intel",
     "pi_charting": "intel",
     "pi_concentration_gauge": "intel",
     "pi_data_provenance": "intel",
@@ -185,6 +184,6 @@
   "fingerprints": {
     "Personal Financial Advisor": "0e765cef",
     "Trading Intelligence": "c26f6047",
-    "Portfolio Manager": "48089b84"
+    "Portfolio Manager": "20853990"
   }
 }
