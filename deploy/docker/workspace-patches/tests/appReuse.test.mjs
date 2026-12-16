@@ -5,9 +5,16 @@
 // the newest current-layout dashboard of an app and create one only when
 // none exists. Node >= 22.18 loads the .ts module by stripping its types.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
+  applyMigration,
   appSlug,
+  dashboardFingerprint,
+  fnv1a32,
+  layoutStatus,
+  planMigration,
+  templateFingerprint,
   dashboardTabs,
   isFromApp,
   newestAppDashboard,
@@ -104,5 +111,150 @@ describe("app dashboard reuse", () => {
     const fresh = dash("fresh", { tabs: ["overview", "accounts", "tax"] });
     fresh.data.lastUpdated = Date.parse("2026-12-06T00:00:00Z");
     assert.equal(newestAppDashboard({ ...ITEMS, fresh }, PFA, templateTabs(TEMPLATE)), "fresh");
+  });
+});
+
+// #1533: saved dashboards kept retired mock widgets after a template upgrade
+// that did not change any tab id (Trading Intelligence / Market Overview).
+const MANIFEST = JSON.parse(
+  readFileSync(new URL("../overlay/src/advisor/layoutManifest.json", import.meta.url), "utf8"),
+);
+const TI = "Trading Intelligence";
+const TI_ID = `custom-${SOURCE}-trading-intelligence`;
+const HOST = "https://lanhost.example";
+const HEAT = "fmp_cached_sector_performance_snapshot_fmp_cached_obb";
+const BREADTH = "fmp_cached_market_breadth_custom_obb";
+const REGIME = "regime_history_fmp_cached_obb";
+const TI_TEMPLATE = {
+  name: TI,
+  tabs: {
+    "ti-market": { id: "ti-market", layout: [{ i: HEAT }, { i: BREADTH }, { i: REGIME }, { i: "tt_votes" }] },
+    "ti-backtest": { id: "ti-backtest", layout: [{ i: REGIME }, { i: "bt_nautilus" }] },
+  },
+};
+
+function url(prefix, id) {
+  return `${HOST}/${prefix}/w/${id}`;
+}
+
+function saved(id, widgetId, prefix, innerTab = "ti-market", extra = {}) {
+  return { id, widgetId, innerTab, endpoint: { url: url(prefix, widgetId), method: "GET" }, ...extra };
+}
+
+function tiDash(index, widgets, created = "2026-12-10T00:00:00Z") {
+  return {
+    index,
+    created_date: created,
+    data: {
+      name: TI,
+      templateId: TI_ID,
+      widgets: [
+        { id: "nav", widgetId: "navigation_bar", storage: { tabs: [{ id: "ti-market" }, { id: "ti-backtest" }] } },
+        ...widgets,
+      ],
+    },
+  };
+}
+
+// The 2026-12-15 audit state: old mock ids under the unchanged tabs, plus a
+// widget the user added from another backend and one moved to another tab.
+const STALE = tiDash("stale", [
+  saved("u1", "ti_mkt_heat", "advisor-demo"),
+  saved("u2", "ti_mkt_breadth", "advisor-demo"),
+  saved("u3", "ti_mkt_regime", "advisor-demo"),
+  saved("u4", "tt_votes", "advisor-demo", "ti-backtest", { storage: { params: { n: 5 } } }),
+  saved("u5", "bt_regime", "advisor-demo", "ti-backtest"),
+  saved("u6", "bt_nautilus", "advisor-demo", "ti-backtest"),
+  saved("u7", "ti_gone_mock", "advisor-demo", "ti-backtest"),
+  saved("mine", "equity_price_historical_fmp_obb", "openbb", "ti-market", { name: "My chart" }),
+]);
+
+function build(widgetId, prefix) {
+  return { widgetId, endpoint: { url: url(prefix, widgetId), method: "GET" }, name: `real ${widgetId}` };
+}
+
+describe("widget fingerprint and migration (#1533)", () => {
+  it("hashes like apps.fnv1a32 (FNV-1a 32-bit vectors)", () => {
+    assert.equal(fnv1a32(""), "811c9dc5");
+    assert.equal(fnv1a32("a"), "e40c292c");
+    assert.equal(fnv1a32("foobar"), "bf9cf968");
+  });
+
+  it("detects a dashboard with the same tab ids but replaced widget ids", () => {
+    assert.equal(dashboardTabs(STALE), templateTabs(TI_TEMPLATE), "tabs alone look current");
+    assert.notEqual(dashboardFingerprint(STALE, MANIFEST), templateFingerprint(TI_TEMPLATE, MANIFEST));
+    assert.equal(layoutStatus(STALE, TI_TEMPLATE, MANIFEST), "widgets");
+    // The real switchTarget no longer opens it as if it were current.
+    assert.deepEqual(switchTarget({ stale: STALE }, TI, TI_TEMPLATE, false, MANIFEST), {
+      kind: "open",
+      index: "stale",
+      outdated: true,
+    });
+  });
+
+  it("prefers a current dashboard over a newer stale one", () => {
+    const plan = planMigration(STALE, MANIFEST);
+    const fixed = tiDash("fixed", applyMigration(STALE.data.widgets.slice(1), plan, build), "2026-12-01T00:00:00Z");
+    const newerStale = { ...STALE, created_date: "2026-12-14T00:00:00Z" };
+    assert.deepEqual(switchTarget({ fixed, stale: newerStale }, TI, TI_TEMPLATE, false, MANIFEST), {
+      kind: "open",
+      index: "fixed",
+    });
+  });
+
+  it("migration rebinds retired ids, drops obsolete ones and keeps user widgets", () => {
+    const plan = planMigration(STALE, MANIFEST);
+    const after = applyMigration(STALE.data.widgets, plan, build);
+    const byId = Object.fromEntries(after.map((w) => [w.id, w]));
+    assert.equal(byId.u1.widgetId, HEAT);
+    assert.equal(byId.u2.widgetId, BREADTH);
+    assert.equal(byId.u3.widgetId, REGIME);
+    // Same id moved to another backend: rebound, its saved params kept.
+    assert.equal(byId.u4.endpoint.url, url("intel", "tt_votes"));
+    assert.deepEqual(byId.u4.storage, { params: { n: 5 } });
+    assert.equal(byId.u4.innerTab, "ti-backtest", "the user's tab is kept");
+    // bt_regime -> regime history: ti-market already holds one, but the
+    // backtest tab gets its own instance.
+    assert.equal(byId.u5.widgetId, REGIME);
+    assert.equal(byId.u5.innerTab, "ti-backtest");
+    assert.ok(!byId.u7, "a widget advisor-demo no longer serves is dropped");
+    assert.equal(byId.u6.endpoint.url, url("advisor-demo", "bt_nautilus"), "still served: kept");
+    assert.deepEqual(byId.mine, STALE.data.widgets.find((w) => w.id === "mine"), "user widget untouched");
+    assert.ok(byId.nav, "navigation kept");
+    const migrated = { ...STALE, data: { ...STALE.data, widgets: after } };
+    assert.equal(layoutStatus(migrated, TI_TEMPLATE, MANIFEST), "current");
+    assert.deepEqual(planMigration(migrated, MANIFEST), { rebind: [], drop: [] }, "idempotent");
+  });
+
+  it("a migrated dashboard calls no removed /advisor-demo/w/ ids", () => {
+    const after = applyMigration(STALE.data.widgets, planMigration(STALE, MANIFEST), build);
+    const served = new Set(
+      Object.entries(MANIFEST.widgets)
+        .filter(([, prefix]) => prefix === MANIFEST.ownPrefix)
+        .map(([id]) => id),
+    );
+    for (const w of after) {
+      const m = /\/advisor-demo\/w\/([^/?#]+)/.exec(w?.endpoint?.url ?? "");
+      if (m) assert.ok(served.has(m[1]), `removed id still called: ${m[1]}`);
+      assert.ok(!(w.widgetId in MANIFEST.replaced), `retired id kept: ${w.widgetId}`);
+    }
+  });
+
+  it("does not flag a dashboard that only has user edits", () => {
+    const current = tiDash("cur", [
+      saved("a", HEAT, "openbb"),
+      saved("b", BREADTH, "openbb"),
+      saved("mine", "equity_price_historical_fmp_obb", "openbb"),
+    ]);
+    assert.equal(layoutStatus(current, TI_TEMPLATE, MANIFEST), "current");
+    assert.deepEqual(switchTarget({ cur: current }, TI, TI_TEMPLATE, false, MANIFEST), {
+      kind: "open",
+      index: "cur",
+    });
+  });
+
+  it("drops a retired id whose replacement the dashboard already holds", () => {
+    const dup = tiDash("dup", [saved("a", HEAT, "openbb"), saved("b", "ti_mkt_heat", "advisor-demo")]);
+    assert.deepEqual(planMigration(dup, MANIFEST), { rebind: [], drop: ["b"] });
   });
 });

@@ -7,20 +7,33 @@
 // createCustomTemplateTab path, which the overlay patch also makes reuse a
 // current-layout dashboard: Gitea openbb-feedback#2), so repeated clicks
 // never add copies and an older saved layout is never reused.
-// Saved dashboards are never modified or deleted.
+// A dashboard whose tabs match but which still holds retired or moved
+// widgets (#1533, widget fingerprint in appReuse.ts) offers "Migrate": on
+// the owner's confirmation it rebinds those widgets to their current
+// definitions and drops the ones no backend serves, keeping every other
+// widget, position and tab. Nothing else modifies or deletes a dashboard.
 import { useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore } from "~/lib/state/app";
 import { useBackendConnectorStore } from "~/lib/state/backendConnector";
+import { createSourceWidget } from "~/components/DataConnectors/common/helpers";
 import { createCustomTemplateTab } from "~/lib/utils/createTemplates";
 import {
   type DashItem,
+  type LayoutManifest,
+  applyMigration,
   dashboardTabs,
   isFromApp,
+  layoutStatus,
   newestAppDashboard,
+  planMigration,
   switchTarget,
   templateTabs,
+  widgetPrefix,
 } from "./appReuse";
+import layoutManifest from "./layoutManifest.json";
+
+const MANIFEST = layoutManifest as LayoutManifest;
 
 export { dashboardTabs, isFromApp, newestAppDashboard, templateTabs };
 
@@ -42,6 +55,8 @@ function findTemplate(sources: any[], name: string): { source: any; template: an
 export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
   const items = useAppStore((s) => s.items) as Record<string, DashItem> | undefined;
   const addTab = useAppStore((s) => (s as any).addTab);
+  const updateWidget = useAppStore((s) => (s as any).updateWidget);
+  const removeWidget = useAppStore((s) => (s as any).removeWidget);
   const sources = useBackendConnectorStore((s) => s.apiSources) as any[];
   const navigate = useNavigate();
   const current = useMemo(
@@ -49,9 +64,38 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
     [items, dashboardId],
   );
   const currentFound = current ? findTemplate(sources, current) : undefined;
-  const outdated =
-    !!currentFound &&
-    dashboardTabs(items?.[dashboardId]) !== templateTabs(currentFound.template);
+  const status = currentFound
+    ? layoutStatus(items?.[dashboardId], currentFound.template, MANIFEST)
+    : "current";
+  const outdated = status === "tabs";
+  const plan = useMemo(
+    () => (status === "widgets" ? planMigration(items?.[dashboardId], MANIFEST) : undefined),
+    [status, items, dashboardId],
+  );
+
+  /** The current definition of a widget from the connected backend with that prefix. */
+  const build = (widgetId: string, prefix: string) => {
+    const source = (sources ?? []).find(
+      (s: any) => widgetPrefix({ endpoint: { url: s?.url } }) === prefix && s?.widgets?.[widgetId],
+    );
+    return source ? createSourceWidget({ ...source.widgets[widgetId], widgetId }, source) : undefined;
+  };
+
+  const migrate = () => {
+    const item = items?.[dashboardId];
+    if (!plan || !item?.data?.widgets) return;
+    const ok = window.confirm(
+      `Migrate this dashboard to the current layout? ${plan.rebind.length} widget(s) are ` +
+        `rebound to their current version and ${plan.drop.length} retired widget(s) are ` +
+        "removed. Your other widgets, positions and tabs are kept.",
+    );
+    if (!ok) return;
+    const before = new Map(item.data.widgets.map((w: any) => [w.id, w]));
+    for (const w of applyMigration(item.data.widgets, plan, build)) {
+      if (before.get(w.id) !== w) updateWidget(dashboardId, w);
+    }
+    for (const id of plan.drop) removeWidget(dashboardId, id);
+  };
 
   // A create runs async (it saves, then navigates): a second click meanwhile
   // must not start another one.
@@ -59,7 +103,13 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
 
   const open = (name: string) => {
     const found = findTemplate(sources, name);
-    const target = switchTarget(items, name, found?.template, creating.current.has(name));
+    const target = switchTarget(
+      items,
+      name,
+      found?.template,
+      creating.current.has(name),
+      MANIFEST,
+    );
     if (target.kind === "open") {
       navigate(`/app/${target.index}`);
       return;
@@ -114,6 +164,17 @@ export default function AppSwitcher({ dashboardId }: { dashboardId: string }) {
           onClick={() => open(current)}
         >
           Older layout: open current
+        </button>
+      )}
+      {plan && (
+        <button
+          type="button"
+          data-advisor-overlay="migrate-layout"
+          className="h-7 rounded border border-amber-500 bg-amber-500/20 px-2 font-semibold text-amber-600"
+          title="This dashboard still holds widgets an older layout of this app used. Migrate rebinds them to the current widgets and keeps your own."
+          onClick={migrate}
+        >
+          Outdated widgets: migrate
         </button>
       )}
     </div>
