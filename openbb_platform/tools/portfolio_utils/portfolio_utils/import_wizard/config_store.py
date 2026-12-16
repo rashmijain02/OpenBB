@@ -20,7 +20,9 @@ SQL text is built only from module constants and ``%s`` placeholders.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -92,6 +94,33 @@ def households(target: Any) -> list[str]:
         f"SELECT DISTINCT household FROM {CONFIG_VERSION_TABLE}",  # noqa: S608
     )
     return sorted(str(r[0]) for r in rows)
+
+
+HOUSEHOLD_REF = re.compile(r"hh-[0-9a-f]{12}")
+
+
+def household_ref(household: str) -> str:
+    """Opaque, stable reference of a household, for params and URLs (#1535).
+
+    The header and every widget carry this, never the household name; routes
+    resolve it server-side with :func:`resolve_household_ref`.
+    """
+    digest = hashlib.sha256(f"household:{household}".encode()).hexdigest()
+    return "hh-" + digest[:12]
+
+
+def is_household_ref(value: str) -> bool:
+    """Return True when ``value`` has the shape of :func:`household_ref`."""
+    return bool(HOUSEHOLD_REF.fullmatch(value or ""))
+
+
+def resolve_household_ref(target: Any, value: str) -> str:
+    """Return the household a reference names (``""``: unknown or unreadable)."""
+    try:
+        known = households(target)
+    except Exception:  # pylint: disable=broad-except
+        return ""
+    return next((h for h in known if household_ref(h) == value), "")
 
 
 def versions(target: Any, household: str) -> list[dict[str, Any]]:

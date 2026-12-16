@@ -20,9 +20,12 @@ PARAM_SPECS: dict[str, dict[str, Any]] = {
         "paramName": "household_id",
         "label": "Household",
         "type": "text",
-        "value": data.DEFAULT_HOUSEHOLD,
-        "description": "Household scope (synthetic). Shared across the app.",
-        "options": [{"label": v, "value": k} for k, v in data.HOUSEHOLDS.items()],
+        # Value and options are filled per request from the owner config
+        # (AC-02, #1535): see household_spec().
+        "value": "",
+        "description": "Configured household (owner configuration). Shared "
+        "across the app.",
+        "options": [],
     },
     "account_scope": {
         "paramName": "account_scope",
@@ -167,15 +170,16 @@ class Widget:
 
     def _param(self, name: str) -> dict[str, Any]:
         """Param spec; shared context is edited only in the context header."""
-        spec = dict(PARAM_SPECS[name])
+        spec = household_spec() if name == "household_id" else dict(PARAM_SPECS[name])
         if name in CTX_PM or self.id in CHROME:
             spec["show"] = False
         return spec
 
     def render(self, params: Params) -> Any:
         """Render with defaults filled in for missing params."""
-        merged = {p: str(PARAM_SPECS[p]["value"]) for p in self.params}
-        merged.update({k: v for k, v in params.items() if v not in (None, "")})
+        given = {k: v for k, v in params.items() if v not in (None, "")}
+        merged = {p: param_default(p) for p in self.params if p not in given}
+        merged.update(given)
         result = self.render_fn(merged)
         pct_fields = [
             c["field"]
@@ -272,14 +276,30 @@ def unavailable(reason: str) -> list[dict[str, str]]:
     return [{"state": "unavailable", "reason": reason}]
 
 
+def household_spec() -> dict[str, Any]:
+    """Household param: the configured households (AC-02), first as default."""
+    from . import trust  # pylint: disable=import-outside-toplevel  # import cycle
+
+    options = trust.household_options()
+    return {
+        **PARAM_SPECS["household_id"],
+        "options": options,
+        "value": options[0]["value"],
+    }
+
+
+def param_default(name: str) -> str:
+    """Default value of a shared param (the household is read per request)."""
+    if name == "household_id":
+        return str(household_spec()["value"])
+    return str(PARAM_SPECS[name]["value"])
+
+
 def household_name(p: Params) -> str:
-    """Display name of the selected household."""
-    return data.HOUSEHOLDS.get(p.get("household_id", ""), "Unknown household")
+    """Masked display name of the selected household."""
+    from . import trust  # pylint: disable=import-outside-toplevel  # import cycle
 
-
-def sparse(p: Params) -> bool:
-    """Return True for the sparse household (shows empty/unknown states)."""
-    return p.get("household_id") == "demo-single"
+    return trust.household_label(p.get("household_id", ""))
 
 
 def scale(p: Params) -> float:

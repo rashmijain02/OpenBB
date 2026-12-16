@@ -43,10 +43,12 @@ import os
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from portfolio_utils.pm.rebalance import ConfigError as PMConfigError
 from portfolio_utils.pm.widgets import render as pm_render
@@ -55,6 +57,7 @@ from . import (
     IMPORTER_VERSION,
     advisor_accounts,
     advisor_reads,
+    config_store,
     networth,
     tax_estimate,
     tax_lots,
@@ -65,6 +68,7 @@ from .evidence_widgets import build_router as build_evidence_router
 from .export_routes import register as register_exports
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
+from .masking import mask_label
 from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
@@ -179,6 +183,35 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
             store.ensure()
             state["wizard"] = Wizard(store, build_target(Path(root)), limits)
         return state["wizard"]
+
+    def resolve_household_refs(query: str) -> str:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        try:
+            target = get_wizard().target
+        except HTTPException:
+            target = None
+        out: list[tuple[str, str]] = []
+        for key, value in pairs:
+            if key == "household_id" and config_store.is_household_ref(value):
+                found = ""
+                if target is not None:
+                    found = config_store.resolve_household_ref(target, value)
+                out.append((key, found))
+            else:
+                out.append((key, value))
+        return urlencode(out)
+
+    # #1535: the header and widgets carry an opaque household reference
+    # (/options/households); every route that takes ``household_id`` gets the
+    # household it names, resolved here (unknown: empty). Registered before
+    # the token gate, so it runs after it.
+    @app.middleware("http")
+    async def household_refs(request: Request, call_next):  # type: ignore[no-untyped-def]
+        query = request.scope.get("query_string", b"").decode("latin-1")
+        if "household_id=hh-" in query:
+            resolved = await run_in_threadpool(resolve_household_refs, query)
+            request.scope["query_string"] = resolved.encode("latin-1")
+        return await call_next(request)
 
     @app.middleware("http")
     async def token_gate(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -302,11 +335,31 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
 
     @app.get("/advisor/accounts/coverage")
     def accounts_coverage(
-        snapshot_date: str = "", as_of: str = "", account: str = ""
+        snapshot_date: str = "",
+        as_of: str = "",
+        account: str = "",
+        household_id: str = "",
+        account_scope: str = "all",
     ) -> str:
-        return advisor_accounts.coverage_markdown(
-            account_context(snapshot_date, as_of, account)[1]
+        """Coverage for one household and account scope (trust bar, #1535)."""
+        scope = (account_scope or "all").strip()
+        if scope not in networth.SCOPES:
+            raise HTTPException(
+                422, {"message": f"account_scope must be one of {networth.SCOPES}"}
+            )
+        keep = (
+            None
+            if scope == "all"
+            else lambda kind, tax: networth.kind_in_scope(kind, tax, scope)
         )
+        snap = advisor_accounts.load_snapshot(
+            get_wizard().target,
+            advisor_accounts.parse_as_of(snapshot_date or as_of),
+            (account or "").strip()[:100],
+            household_id.strip()[:64],
+            keep=keep,
+        )
+        return advisor_accounts.coverage_markdown(snap)
 
     @app.get("/advisor/accounts/reconciliation")
     def accounts_reconciliation(
@@ -417,6 +470,26 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
             {"label": o, "value": o} for o in sorted(owners - {""})
         ]
 
+    @app.get("/options/households")
+    def households_options() -> list[dict[str, str]]:
+        """Households with an owner configuration (AC-02), for the header (#1535).
+
+        Values are opaque references (never the name; resolved server-side by
+        the household_refs middleware). Labels are masked (more than 4
+        digits: last 4 only); a store that cannot be read answers 503, never
+        an empty list.
+        """
+        try:
+            known = config_store.households(read_target())
+        except Exception as exc:  # pylint: disable=broad-except
+            LOG.warning("household options unavailable: %s", type(exc).__name__)
+            raise HTTPException(503, "owner configuration unavailable") from exc
+        LOG.info("household options: %d", len(known))
+        return [
+            {"label": mask_label(h), "value": config_store.household_ref(h)}
+            for h in known
+        ]
+
     @app.get("/advisor/income/monthly")
     def income_monthly(
         owner: str = "",
@@ -480,6 +553,7 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
         )
 
     register_intake(app, get_wizard)
+
     # -- Tax year status, estimate and contributions (#1505, AC-14) ---------
     def tax_year_route(name: str) -> None:
         fn = getattr(tax_estimate, name)

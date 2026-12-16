@@ -19,6 +19,7 @@ balances. Reconciliation deltas are the one money value shown, by design.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
@@ -142,9 +143,16 @@ def register_rows(
 
 
 def load_snapshot(
-    target: SqlTarget, as_of: date, account: str = "", household: str = ""
+    target: SqlTarget,
+    as_of: date,
+    account: str = "",
+    household: str = "",
+    keep: Callable[[str, str], bool] | None = None,
 ) -> Snapshot:
-    """Read the register and the latest data date per account at ``as_of``."""
+    """Read the register and the latest data date per account at ``as_of``.
+
+    ``keep(account_type, tax_type)`` narrows the register to an account scope.
+    """
     snap = Snapshot(as_of=as_of)
     rows = register_rows(target, as_of, household)
     if rows is None:
@@ -171,8 +179,10 @@ def load_snapshot(
             if day and day > last.get(str(name), ""):
                 last[str(name)] = day
     for r in rows:
-        label, inst, kind, _tax, _role, liab, in_nw, cadence = r
+        label, inst, kind, tax, _role, liab, in_nw, cadence = r
         if account and label != account:
+            continue
+        if keep is not None and not keep(str(kind), str(tax)):
             continue
         if not label_is_masked(str(label)):
             # Never emit an unmasked label, even one written around the loader.

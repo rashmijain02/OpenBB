@@ -310,14 +310,21 @@ def _manual_entries(target: Any, household: str, at: date) -> list[dict[str, Any
     return [i["payload"] for i in items]
 
 
-def _in_scope(line: Line, scope: str) -> bool:
+def kind_in_scope(kind: str, tax_type: str, scope: str) -> bool:
+    """Return True when an account type and tax type fall in ``scope``."""
     if scope == "cash":
-        return line.kind in CASH_TYPES or line.liquid
+        return kind in CASH_TYPES
     if scope == "taxable":
-        return line.tax_type == "taxable"
+        return tax_type == "taxable"
     if scope == "retirement":
-        return line.tax_type in RETIREMENT_TAX or line.kind in ("retirement", "hsa")
+        return tax_type in RETIREMENT_TAX or kind in ("retirement", "hsa")
     return True
+
+
+def _in_scope(line: Line, scope: str) -> bool:
+    return kind_in_scope(line.kind, line.tax_type, scope) or (
+        scope == "cash" and line.liquid
+    )
 
 
 def _register_line(  # pylint: disable=too-many-arguments

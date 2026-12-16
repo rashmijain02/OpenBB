@@ -180,7 +180,12 @@ export function defaultAsOf(current: string, snapshots: string[]): string | null
   return snapshots[0] ?? null;
 }
 
-/** The real value a header value maps to (owners/accounts loaded at runtime). */
+/**
+ * The real value a header value maps to (owners/accounts loaded at runtime).
+ * Household values are opaque references from /options/households (#1535),
+ * never names: they are matched by position here, and backends that take
+ * `household_id` resolve them server-side.
+ */
 export function mapToReal(
   param: string,
   value: string,
