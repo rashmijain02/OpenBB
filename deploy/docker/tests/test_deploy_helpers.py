@@ -544,3 +544,15 @@ def test_remote_up_precreates_backup_status_dir_before_compose():
     up = body.split("cmd_up() {", 1)[1].split("\n}\n", 1)[0]
     assert "ensure_dirs" in up
     assert up.index("ensure_dirs") < up.index("start_stack")
+
+
+def test_portfolio_intel_runs_with_demo_fallbacks_off():
+    """Production serves no synthetic fallback and no demo account (#1536)."""
+    compose = (DOCKER_DIR / "compose.yaml").read_text()
+    pi = _service_block(compose, "portfolio-intel-ux")
+    assert 'PI_DEMO_MODE: "off"' in pi
+    # environment: overrides env_file, so the opt-in is pinned empty here
+    assert 'PI_ALLOW_DEMO_ACCOUNT: ""' in pi
+    assert compose.count("PI_ALLOW_DEMO_ACCOUNT") == pi.count("PI_ALLOW_DEMO_ACCOUNT")
+    for path in DOCKER_DIR.glob("*.env*"):
+        assert "PI_ALLOW_DEMO_ACCOUNT" not in path.read_text(encoding="utf-8")
