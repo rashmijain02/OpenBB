@@ -133,6 +133,37 @@ def legacy_view(name: str, legacy_schema: str) -> Table:
     return Table(name, ddl, _view_guard(name))
 
 
+def definer_setup_lines() -> list[str]:
+    """Phase-1 text shared by every definer-view migration (#1553, #1569).
+
+    The locked ``pdp_view_definer`` account and the short-lived, owner-run
+    ``pdp_view_creator`` role (CREATE VIEW + SET_ANY_DEFINER, no DROP, no write).
+    Idempotent (``IF NOT EXISTS``; re-granting is a no-op).
+    """
+    return [
+        f"CREATE USER IF NOT EXISTS {DEFINER} ACCOUNT LOCK;",
+        f"CREATE ROLE IF NOT EXISTS '{CREATOR_ROLE}';",
+        "-- View creator: CREATE VIEW only (no DROP, no write). A DEFINER other than",
+        "-- the creator needs SET_ANY_DEFINER (MySQL 8.2+; SET_USER_ID before), a",
+        "-- global privilege: grant this role ONLY to a short-lived owner-run",
+        "-- account, never to pdp_migrator or an app.",
+        f"GRANT CREATE VIEW ON {DB}.* TO '{CREATOR_ROLE}';",
+        f"GRANT SET_ANY_DEFINER ON *.* TO '{CREATOR_ROLE}';",
+        "-- schema_migrations: CREATE (IF NOT EXISTS check), SELECT, INSERT.",
+        f"GRANT CREATE, SELECT, INSERT ON {DB}.schema_migrations TO '{CREATOR_ROLE}';",
+    ]
+
+
+def view_head(name: str) -> str:
+    """``CREATE DEFINER = <locked definer> SQL SECURITY DEFINER VIEW <name> AS``."""
+    return _view_head(name)
+
+
+def view_guard(name: str) -> tuple[str, tuple[str, ...]]:
+    """``information_schema`` guard: skip the view when it already exists."""
+    return _view_guard(name)
+
+
 def view_names() -> tuple[str, ...]:
     """Every view this migration creates, in creation order."""
     return tuple(LEGACY_VIEW_COLUMNS)
@@ -147,16 +178,7 @@ def build_migration(legacy_schema: str) -> Migration:
     def roles_sql() -> str:
         lines = [
             "-- Compat views (FS-012b). Text only; owner applies. Phase 1, before --apply.",
-            f"CREATE USER IF NOT EXISTS {DEFINER} ACCOUNT LOCK;",
-            f"CREATE ROLE IF NOT EXISTS '{CREATOR_ROLE}';",
-            "-- View creator: CREATE VIEW only (no DROP, no write). A DEFINER other than",
-            "-- the creator needs SET_ANY_DEFINER (MySQL 8.2+; SET_USER_ID before), a",
-            "-- global privilege: grant this role ONLY to a short-lived owner-run",
-            "-- account, never to pdp_migrator or an app.",
-            f"GRANT CREATE VIEW ON {DB}.* TO '{CREATOR_ROLE}';",
-            f"GRANT SET_ANY_DEFINER ON *.* TO '{CREATOR_ROLE}';",
-            "-- schema_migrations: CREATE (IF NOT EXISTS check), SELECT, INSERT.",
-            f"GRANT CREATE, SELECT, INSERT ON {DB}.schema_migrations TO '{CREATOR_ROLE}';",
+            *definer_setup_lines(),
         ]
         lines.append(
             "-- CREATE VIEW needs the creator to hold SELECT on what the view reads"
