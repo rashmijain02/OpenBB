@@ -18,75 +18,149 @@ import pytest
 from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.publish import SqlTarget, sandbox_target
 from portfolio_utils.pm import canonical, drift, rebalance, rollup
+from portfolio_utils.pm.asset_class import CLASSES
 from portfolio_utils.pm.widgets import render
 
+from .test_drift import StubFunds
 from .test_rollup import AS_OF, HOUSEHOLD, add_positions, publish  # noqa: F401
 
 OWNER = "owner-1"
 NOW = datetime(2026, 7, 1, 12, 0, 0)
-VIEW_DDL = (
-    "CREATE TABLE compat_portfolio_positions (owner_id TEXT, account_id TEXT, "
-    "generation_id TEXT, generation_no INTEGER, source_kind TEXT, "
-    "completeness TEXT, snapshot_date TEXT, observed_at TEXT, account_name TEXT, "
-    "symbol TEXT, current_value TEXT, current_value_state TEXT, "
-    "quantity TEXT, quantity_state TEXT)"
+DDL = (
+    "CREATE TABLE canonical_generations (id TEXT, owner_id TEXT, account_id TEXT, "
+    "resource TEXT, generation_no INTEGER, snapshot_id TEXT, effective_marker INT)",
+    "CREATE TABLE account_snapshots (id TEXT, owner_id TEXT, source_kind TEXT, "
+    "completeness TEXT, row_count INT, valid_as_of TEXT, observed_at TEXT)",
+    "CREATE TABLE accounts (id TEXT, owner_id TEXT, legacy_label TEXT, "
+    "masked_label TEXT, lifecycle TEXT)",
+    "CREATE TABLE position_snapshots (owner_id TEXT, snapshot_id TEXT, "
+    "cash_equivalent INT, counted_in_cash TEXT)",
+    "CREATE TABLE balances (owner_id TEXT, snapshot_id TEXT, component TEXT, "
+    "currency TEXT, amount TEXT, amount_state TEXT, sign_convention TEXT)",
+    "CREATE TABLE compat_portfolio_positions (owner_id TEXT, generation_id TEXT, "
+    "symbol TEXT, current_value TEXT, current_value_state TEXT, currency TEXT, "
+    "counted_in_cash TEXT)",
 )
 BROKERAGE = "Brokerage (****0001)"
 ROTH = "Roth IRA (****0003)"
 
 
-def _row(
+def pos(
+    symbol="VTI", value="600.00", *, state="value", ccy="USD", counted="no", cash_eq=0
+):
+    return {
+        "symbol": symbol,
+        "value": value,
+        "state": state,
+        "ccy": ccy,
+        "counted": counted,
+        "cash_eq": cash_eq,
+    }
+
+
+def gen(
     account=BROKERAGE,
-    symbol="VTI",
-    value="600.00",
+    resource="positions",
+    rows=None,
     *,
-    gen="g1",
+    gid=None,
     no=1,
     completeness="complete",
-    snapshot="2026-06-30 00:00:00",
+    day="2026-06-30",
     observed="2026-06-30 20:00:00",
-    state="value",
-    acct_id=None,
+    effective=1,
+    count=None,
+    cash=None,
 ):
-    return (
-        OWNER,
-        acct_id or account,
-        gen,
-        no,
-        "snaptrade",
-        completeness,
-        snapshot,
-        observed,
-        account,
-        symbol,
-        value,
-        state,
-        "10",
-        "value",
-    )
+    """One generation: ``rows`` (positions) or ``cash`` [(ccy, amount, state, sign)]."""
+    rows = [pos()] if rows is None and resource == "positions" else (rows or [])
+    return {
+        "account": account,
+        "resource": resource,
+        "rows": rows,
+        "gid": gid,
+        "no": no,
+        "completeness": completeness,
+        "day": day,
+        "observed": observed,
+        "effective": effective,
+        "count": count,
+        "cash": cash or [],
+    }
 
 
-def _store(tmp_path: Path, rows) -> SqlTarget:
+def _store(tmp_path: Path, gens) -> SqlTarget:
     path = str(tmp_path / "canonical.sqlite")
-
-    def connect():
-        return sqlite3.connect(path)
-
     conn = sqlite3.connect(path)
-    conn.execute(VIEW_DDL)
-    conn.executemany(
-        "INSERT INTO compat_portfolio_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        rows,
-    )
+    for ddl in DDL:
+        conn.execute(ddl)
+    for n, g in enumerate(gens):
+        gid, snap = g["gid"] or f"g{n}", f"s{n}"
+        rows = g["rows"] if g["resource"] == "positions" else g["cash"]
+        count = len(rows) if g["count"] is None else g["count"]
+        conn.execute(
+            "INSERT INTO canonical_generations VALUES (?,?,?,?,?,?,?)",
+            (gid, OWNER, g["account"], g["resource"], g["no"], snap, g["effective"]),
+        )
+        conn.execute(
+            "INSERT INTO account_snapshots VALUES (?,?,?,?,?,?,?)",
+            (
+                snap,
+                OWNER,
+                "snaptrade",
+                g["completeness"],
+                count,
+                g["day"],
+                g["observed"],
+            ),
+        )
+        if not conn.execute(
+            "SELECT 1 FROM accounts WHERE id = ?", (g["account"],)
+        ).fetchone():
+            conn.execute(
+                "INSERT INTO accounts VALUES (?,?,?,?,?)",
+                (g["account"], OWNER, g["account"], "x", "active"),
+            )
+        for r in g["rows"] if g["resource"] == "positions" else []:
+            conn.execute(
+                "INSERT INTO position_snapshots VALUES (?,?,?,?)",
+                (OWNER, snap, r["cash_eq"], r["counted"]),
+            )
+            if g["effective"]:
+                conn.execute(
+                    "INSERT INTO compat_portfolio_positions VALUES (?,?,?,?,?,?,?)",
+                    (
+                        OWNER,
+                        gid,
+                        r["symbol"],
+                        r["value"],
+                        r["state"],
+                        r["ccy"],
+                        r["counted"],
+                    ),
+                )
+        for ccy, amount, state, sign in g["cash"]:
+            conn.execute(
+                "INSERT INTO balances VALUES (?,?,?,?,?,?,?)",
+                (OWNER, snap, "cash", ccy, amount, state, sign),
+            )
     conn.commit()
     conn.close()
-    return SqlTarget("canonical-sandbox", connect, "sqlite")
+    return SqlTarget("canonical-sandbox", lambda: sqlite3.connect(path), "sqlite")
 
 
-def _source(tmp_path, rows, **kw) -> canonical.CanonicalPositions:
+def _source(tmp_path, gens, **kw) -> canonical.CanonicalPositions:
     return canonical.CanonicalPositions(
-        _store(tmp_path, rows), OWNER, clock=lambda: NOW, **kw
+        _store(tmp_path, gens), OWNER, clock=lambda: NOW, **kw
     )
+
+
+def cash(amount="50.00", ccy="USD", state="value", sign="asset_positive"):
+    return [(ccy, amount, state, sign)]
+
+
+def bal(account=BROKERAGE, rows=None, **kw):
+    return gen(account, "balances", cash=cash() if rows is None else rows, **kw)
 
 
 @pytest.fixture
@@ -96,71 +170,124 @@ def legacy(tmp_path):
     return target
 
 
-def test_reads_the_effective_generation_with_full_provenance(tmp_path):
+def vals(got):
+    return {(p.account, p.symbol): p.value for p in got.positions}
+
+
+def test_reads_effective_generation_with_full_provenance(tmp_path):
     src = _source(
         tmp_path,
-        [_row(), _row(symbol="BND", value="340.00"), _row(ROTH, "SCHD", "60.00")],
+        [
+            gen(rows=[pos(), pos("BND", "340.00")]),
+            bal(),
+            gen(ROTH, rows=[pos("SCHD", "60.00")], no=4),
+            bal(ROTH, no=2),
+        ],
     )
     got = src.read("2026-07-01")
-    assert {(p.account, p.symbol, p.value) for p in got.positions} == {
-        (BROKERAGE, "VTI", 600.0),
-        (BROKERAGE, "BND", 340.0),
-        (ROTH, "SCHD", 60.0),
+    assert vals(got) == {
+        (BROKERAGE, "VTI"): 600.0,
+        (BROKERAGE, "BND"): 340.0,
+        (BROKERAGE, "CASH"): 50.0,
+        (ROTH, "SCHD"): 60.0,
+        (ROTH, "CASH"): 50.0,
     }
     prov = got.provenance.as_dict()
     assert prov["source"] == "snaptrade"
     assert prov["cache_state"] == "hit"
     assert prov["as_of"] == "2026-06-30"
     assert prov["privacy_classification"] == ai_privacy.PRIVATE_NO_MODEL
-    assert prov["coverage"] == [
-        {"account": BROKERAGE, "generation_no": 1, "completeness": "complete"},
-        {"account": ROTH, "generation_no": 1, "completeness": "complete"},
-    ]
+    assert [c["account"] for c in prov["coverage"]] == [BROKERAGE, ROTH]
+    assert prov["coverage"][1]["generation_no"] == 4
+    assert prov["coverage"][1]["balances_generation_no"] == 2
+    assert prov["coverage"][0]["cash"] == "present"
     assert not got.provenance.blocking
 
 
-def test_two_generations_of_one_account_are_refused_never_summed(tmp_path):
-    src = _source(tmp_path, [_row(gen="g1", no=1), _row(gen="g2", no=2)])
+def test_two_effective_generations_of_one_account_are_refused(tmp_path):
+    src = _source(tmp_path, [gen(gid="a", no=1), gen(gid="b", no=2), bal()])
     got = src.read("2026-07-01")
     assert got.positions == []
     assert got.provenance.cache_state == "conflict"
     assert got.provenance.blocking
 
 
-def test_generations_of_different_accounts_are_each_effective(tmp_path):
-    src = _source(tmp_path, [_row(gen="g1", no=3), _row(ROTH, gen="g9", no=1)])
-    got = src.read("2026-07-01")
-    assert len(got.positions) == 2
-    assert got.provenance.cache_state == "hit"
+def test_superseded_generation_is_never_read(tmp_path):
+    old = gen(rows=[pos(value="9999.00")], no=1, effective=0)
+    new = gen(rows=[pos(value="600.00")], no=2)
+    got = _source(tmp_path, [old, new, bal()]).read("2026-07-01")
+    assert vals(got)[(BROKERAGE, "VTI")] == 600.0
 
 
-def test_no_rows_is_a_loud_miss_not_an_empty_household(tmp_path):
+def test_row_count_disagreeing_with_header_is_a_conflict(tmp_path):
+    got = _source(tmp_path, [gen(count=5), bal()]).read("2026-07-01")
+    assert got.provenance.cache_state == "conflict"
+
+
+def test_no_generation_at_all_is_a_loud_miss(tmp_path):
     got = _source(tmp_path, []).read("2026-07-01")
     assert got.positions == []
     assert got.provenance.cache_state == "miss"
     assert got.provenance.blocking
 
 
+def test_complete_empty_is_a_real_zero_not_a_miss(tmp_path):
+    src = _source(tmp_path, [gen(rows=[], completeness="complete_empty"), bal(rows=[])])
+    got = src.read("2026-07-01")
+    assert got.positions == []
+    assert got.provenance.cache_state == "hit"
+    assert got.provenance.coverage[0]["completeness"] == "complete_empty"
+    assert not got.provenance.blocking
+
+
+@pytest.mark.parametrize("completeness", ["partial", "legacy_unverified"])
+def test_zero_row_partial_generation_still_counts_as_an_account(tmp_path, completeness):
+    src = _source(
+        tmp_path,
+        [
+            gen(rows=[pos()]),
+            bal(),
+            gen(ROTH, rows=[], completeness=completeness),
+            bal(ROTH),
+        ],
+    )
+    got = src.read("2026-07-01")
+    assert got.provenance.cache_state == "partial"
+    assert got.provenance.blocking
+    roth = [c for c in got.provenance.coverage if c["account"] == ROTH][0]
+    assert roth["completeness"] == completeness
+
+
 @pytest.mark.parametrize("completeness", ["partial", "legacy_unverified"])
 def test_partial_coverage_is_loud(tmp_path, completeness):
-    got = _source(tmp_path, [_row(completeness=completeness)]).read("2026-07-01")
+    got = _source(tmp_path, [gen(completeness=completeness), bal()]).read("2026-07-01")
     assert got.provenance.cache_state == "partial"
     assert got.provenance.blocking
 
 
+def test_partial_balances_generation_is_partial(tmp_path):
+    got = _source(tmp_path, [gen(), bal(completeness="partial")]).read("2026-07-01")
+    assert got.provenance.cache_state == "partial"
+
+
 def test_generation_after_as_of_is_not_used(tmp_path):
-    got = _source(tmp_path, [_row(snapshot="2026-08-01 00:00:00")]).read("2026-07-01")
+    got = _source(tmp_path, [gen(day="2026-08-01"), bal(day="2026-08-01")]).read(
+        "2026-07-01"
+    )
     assert got.positions == []
     assert got.provenance.cache_state == "miss"
 
 
 def test_unknown_value_state_is_unknown_not_zero(tmp_path):
-    got = _source(tmp_path, [_row(value=None, state="unavailable")]).read("2026-07-01")
-    assert got.positions[0].value is None
+    got = _source(
+        tmp_path, [gen(rows=[pos(value=None, state="unavailable")]), bal()]
+    ).read("2026-07-01")
+    assert vals(got)[(BROKERAGE, "VTI")] is None
 
 
 def test_stale_generation_is_served_and_labelled(tmp_path):
-    got = _source(tmp_path, [_row(observed="2026-06-20 00:00:00")]).read("2026-07-01")
+    old = "2026-06-20 00:00:00"
+    got = _source(tmp_path, [gen(observed=old), bal(observed=old)]).read("2026-07-01")
     assert got.provenance.cache_state == "stale"
     assert got.positions and not got.provenance.blocking
 
@@ -177,12 +304,74 @@ def test_store_failure_is_unavailable(tmp_path):
     assert got.provenance.blocking
 
 
+# -- cash (AT-11) and currency --------------------------------------------------------
+def test_brokerage_cash_is_folded_in_exactly_once(tmp_path):
+    got = _source(tmp_path, [gen(), bal()]).read("2026-07-01")
+    assert sum(1 for p in got.positions if p.symbol == "CASH") == 1
+    assert vals(got)[(BROKERAGE, "CASH")] == 50.0
+
+
+def test_missing_balances_generation_makes_cash_coverage_loud(tmp_path):
+    got = _source(tmp_path, [gen()]).read("2026-07-01")
+    assert got.provenance.cache_state == "partial"
+    assert got.provenance.coverage[0]["cash"] == "missing"
+
+
+def test_deposit_account_with_only_balances_is_present(tmp_path):
+    got = _source(tmp_path, [bal("Checking (****0002)")]).read("2026-07-01")
+    assert vals(got) == {("Checking (****0002)", "CASH"): 50.0}
+    assert got.provenance.cache_state == "hit"
+
+
+def test_counted_in_cash_sweep_is_not_double_counted(tmp_path):
+    sweep = pos("SPAXX", "50.00", counted="yes", cash_eq=1)
+    got = _source(tmp_path, [gen(rows=[pos(), sweep]), bal()]).read("2026-07-01")
+    assert (BROKERAGE, "SPAXX") not in vals(got)
+    assert vals(got)[(BROKERAGE, "CASH")] == 50.0
+    assert sum(v for v in vals(got).values() if v) == 650.0
+
+
+def test_unresolved_cash_equivalent_is_flagged_for_the_sweep_resolver(tmp_path):
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=1)
+    got = _source(tmp_path, [gen(rows=[pos(), sweep]), bal()]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "unresolved"
+    assert got.provenance.cache_state == "partial"
+
+
+def test_non_asset_sign_or_unknown_cash_is_unknown(tmp_path):
+    got = _source(tmp_path, [gen(), bal(rows=cash(sign="liability_positive"))]).read(
+        "2026-07-01"
+    )
+    assert vals(got)[(BROKERAGE, "CASH")] is None
+
+
+def test_mixed_currencies_are_never_summed(tmp_path):
+    src = _source(
+        tmp_path,
+        [gen(), bal(rows=cash("70.00", "CAD"))],
+    )
+    got = src.read("2026-07-01")
+    assert got.provenance.cache_state == "mixed_currency"
+    assert got.provenance.blocking
+    assert all(p.value is None for p in got.positions)
+
+
+def test_single_non_usd_currency_is_summed(tmp_path):
+    got = _source(
+        tmp_path, [gen(rows=[pos(ccy="CAD")]), bal(rows=cash("5.00", "CAD"))]
+    ).read("2026-07-01")
+    assert got.provenance.cache_state == "hit"
+
+
 # -- rollup / drift / rebalance / widgets ------------------------------------------
+def household(*extra):
+    return [gen(rows=[pos(), pos("BND", "340.00")]), bal(), *extra]
+
+
 def test_rollup_load_uses_canonical_and_carries_provenance(tmp_path, legacy):
-    src = _source(tmp_path, [_row(), _row(symbol="BND", value="340.00")])
-    inputs = rollup.load(legacy, as_of=AS_OF, canonical=src)
+    inputs = rollup.load(legacy, as_of=AS_OF, canonical=_source(tmp_path, household()))
     result = rollup.build(inputs, "goal")
-    assert result.total_value == 940.0
+    assert result.total_value == 990.0
     doc = result.as_dict()
     assert doc["provenance"]["cache_state"] == "hit"
     assert doc["provenance"]["source"] == "snaptrade"
@@ -199,39 +388,44 @@ def test_csv_only_behaviour_is_unchanged(tmp_path, legacy):
 
 def test_canonical_does_not_blend_with_legacy_csv_rows(tmp_path, legacy):
     add_positions(legacy)  # 3550 of legacy rows
-    src = _source(tmp_path, [_row()])
+    src = _source(tmp_path, [gen(), bal()])
     result = rollup.compute(legacy, as_of=AS_OF, canonical=src)
-    assert result.total_value == 600.0
+    assert result.total_value == 650.0
 
 
 def test_missing_coverage_makes_rollup_status_unknown(tmp_path, legacy):
     result = rollup.compute(legacy, as_of=AS_OF, canonical=_source(tmp_path, []))
-    assert result.status in ("unknown", "unavailable")
+    assert result.status == "unknown"
     assert result.as_dict()["provenance"]["cache_state"] == "miss"
 
 
+def test_partial_coverage_alone_makes_rollup_status_unknown(tmp_path, legacy):
+    """Every value is known; only the blocking coverage can lower the status."""
+    src = _source(tmp_path, [gen(completeness="partial"), bal()])
+    result = rollup.compute(legacy, as_of=AS_OF, canonical=src)
+    assert all(h.value is not None for h in result.holdings)
+    assert result.status == "unknown"
+
+
 def test_lineage_is_private_and_view_is_stamped(tmp_path, legacy):
-    src = _source(tmp_path, [_row()])
-    with rollup.use_canonical(src):
+    with rollup.use_canonical(_source(tmp_path, household())):
         out = render(legacy, "rollup", {"as_of": AS_OF, "household_id": HOUSEHOLD})
     assert out[ai_privacy.CLASSIFICATION_KEY] == ai_privacy.PRIVATE_NO_MODEL
     assert out["provenance"]["privacy_classification"] == ai_privacy.PRIVATE_NO_MODEL
 
 
+BAND = {
+    "target_band": [{"dimension": "goal", "bucket": "Retirement", "target_pct": 50}]
+}
+
+
 def test_drift_rows_with_partial_coverage_are_not_confident(tmp_path, legacy):
-    src = _source(tmp_path, [_row(completeness="partial")])
+    src = _source(tmp_path, [gen(completeness="partial"), bal()])
     with rollup.use_canonical(src):
-        inputs, result = drift.compute(
+        _inputs, result = drift.compute(
             legacy, {"as_of": AS_OF, "household_id": HOUSEHOLD}
         )
-    rows = drift.drift_rows(
-        result,
-        {
-            "target_band": [
-                {"dimension": "goal", "bucket": "Retirement", "target_pct": 50}
-            ]
-        },
-    )
+    rows = [r for r in drift.drift_rows(result, BAND) if r["target"] is not None]
     assert rows
     for row in rows:
         assert row["band_status"] == "unknown"
@@ -239,19 +433,141 @@ def test_drift_rows_with_partial_coverage_are_not_confident(tmp_path, legacy):
         assert row["cache_state"] == "partial"
 
 
-def test_rebalance_refuses_to_propose_without_coverage(tmp_path, legacy):
-    src = _source(tmp_path, [])
+def test_target_drift_view_with_partial_coverage_is_not_confident(tmp_path, legacy):
+    src = _source(tmp_path, [gen(completeness="partial"), bal()])
     with rollup.use_canonical(src):
+        inputs, result = drift.compute(
+            legacy, {"as_of": AS_OF, "household_id": HOUSEHOLD}
+        )
+    inputs.config["asset_class_target"] = [
+        {"asset_class": CLASSES[0], "target_pct": 1, "band_pp": 0.5}
+    ]
+    doc = drift._target_doc(result, inputs, drift._classifier(inputs, StubFunds()))
+    assert doc["cache_state"] == "partial"
+    assert all(r["band_status"] != "out of band" for r in doc["rows"])
+    assert any(r["drift_pp"] is None for r in doc["rows"] if r["target"] is not None)
+
+
+def test_rebalance_refuses_to_propose_without_coverage(tmp_path, legacy):
+    with rollup.use_canonical(_source(tmp_path, [])):
         doc = rebalance.proposal(legacy, {"as_of": AS_OF, "household_id": HOUSEHOLD})
-    assert doc["status"] in ("unknown", "unavailable")
+    assert doc["status"] == "unknown"
     assert "coverage" in doc["rows"][0]["reason"]
     assert doc["cache_state"] == "miss"
+
+
+def test_rebalance_refuses_to_propose_on_partial_coverage(tmp_path, legacy):
+    src = _source(tmp_path, [gen(completeness="partial"), bal()])
+    with rollup.use_canonical(src):
+        doc = rebalance.proposal(legacy, {"as_of": AS_OF, "household_id": HOUSEHOLD})
+    assert [r["action"] for r in doc["rows"]] == ["cannot propose"]
+    assert "coverage" in doc["rows"][0]["reason"]
+    assert doc["cache_state"] == "partial"
 
 
 def test_performance_history_stays_legacy_csv(tmp_path, legacy):
     from portfolio_utils.pm import performance  # noqa: PLC0415
 
     add_positions(legacy)
-    with rollup.use_canonical(_source(tmp_path, [_row()])):
+    with rollup.use_canonical(_source(tmp_path, [gen(), bal()])):
         run = performance._run(legacy, {"as_of": AS_OF})
     assert run.base.provenance is None
+
+
+# -- AT-30: advisor / PM / reporting parity ----------------------------------------
+def test_three_readers_agree_on_totals_and_coverage(tmp_path, legacy):
+    """Same synthetic generation, three views: one total, one coverage."""
+    src = _source(
+        tmp_path, household(gen(ROTH, rows=[pos("SCHD", "60.00")]), bal(ROTH))
+    )
+    params = {"as_of": AS_OF, "household_id": HOUSEHOLD}
+    with rollup.use_canonical(src):
+        pm_doc = render(legacy, "rollup", params)  # PM bucket view
+        _inputs, result = drift.compute(legacy, params)  # advisor allocation reader
+        report = rollup.compute(legacy, as_of=AS_OF)  # reporting reader
+    assert pm_doc["total_value"] == result.total_value == report.total_value == 1100.0
+    cov = [pm_doc["provenance"]["coverage"], result.provenance.as_dict()["coverage"]]
+    assert cov[0] == cov[1] == report.as_dict()["provenance"]["coverage"]
+    assert (
+        pm_doc["provenance"]["cache_state"]
+        == result.provenance.cache_state
+        == report.provenance.cache_state
+    )
+
+
+# -- opt-in wiring -------------------------------------------------------------------
+def test_from_env_is_off_by_default():
+    assert canonical.from_env({}) is None
+    assert canonical.from_env({"PDP_PORTFOLIO_DB_HOST": "h"}) is None
+
+
+def test_from_env_enabled_without_settings_fails_loud_and_never_uses_db_env():
+    env = {
+        canonical.ENABLE_ENV: "1",
+        "DB_HOST": "h",
+        "DB_USER": "u",
+        "DB_PASSWORD": "p",
+        "DB_NAME": "n",
+    }
+    with pytest.raises(canonical.CanonicalConfigError):
+        canonical.from_env(env)
+    env["PDP_READ_API_OWNER_ID"] = "0" * 8 + "-0000-0000-0000-" + "0" * 12
+    with pytest.raises(canonical.CanonicalConfigError):  # no DB_* fallback
+        canonical.from_env(env)
+
+
+def test_from_env_builds_a_source():
+    env = {
+        canonical.ENABLE_ENV: "true",
+        "PDP_READ_API_OWNER_ID": "0" * 8 + "-0000-0000-0000-" + "0" * 12,
+        "PDP_PORTFOLIO_DB_HOST": "127.0.0.1",
+        "PDP_PORTFOLIO_DB_PORT": "1",
+        "PDP_PORTFOLIO_DB_USER": "u",
+        "PDP_PORTFOLIO_DB_PASSWORD": "p",
+        "PDP_PORTFOLIO_DB_NAME": "openbb_portfolio",
+    }
+    assert isinstance(canonical.from_env(env), canonical.CanonicalPositions)
+
+
+# -- app wiring (opt-in, off by default) ---------------------------------------------
+@pytest.fixture
+def client(tmp_path, monkeypatch, legacy):
+    from fastapi.testclient import TestClient  # noqa: PLC0415
+    from portfolio_utils.import_wizard.app import create_app  # noqa: PLC0415
+    from portfolio_utils.import_wizard.service import Wizard  # noqa: PLC0415
+    from portfolio_utils.import_wizard.store import EvidenceStore  # noqa: PLC0415
+
+    monkeypatch.setenv("IMPORT_WIZARD_TOKEN", "synthetic-test-token")
+    monkeypatch.delenv("IMPORT_WIZARD_TOKEN_FILE", raising=False)
+    monkeypatch.delenv(canonical.ENABLE_ENV, raising=False)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.ensure()
+    add_positions(legacy)
+    return TestClient(create_app(Wizard(store, legacy)))
+
+
+AUTH = {"Authorization": "Bearer synthetic-test-token"}
+Q = {"as_of": AS_OF, "household_id": HOUSEHOLD}
+
+
+def test_route_is_csv_when_the_setting_is_off(client):
+    got = client.get("/pm/rollup", params=Q, headers=AUTH).json()
+    assert got["total_value"] == 3550.0
+    assert "provenance" not in got
+
+
+def test_route_enabled_without_settings_is_503_not_csv(client, monkeypatch):
+    monkeypatch.setenv(canonical.ENABLE_ENV, "1")
+    for name in ("PDP_READ_API_OWNER_ID", "PDP_PORTFOLIO_DB_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    for path in ("/pm/rollup", "/advisor/target_drift", "/advisor/goals"):
+        assert client.get(path, params=Q, headers=AUTH).status_code == 503
+
+
+def test_route_enabled_serves_the_canonical_generation(client, tmp_path, monkeypatch):
+    src = _source(tmp_path, [gen(), bal()])
+    monkeypatch.setattr(canonical, "from_env", lambda *_a, **_k: src)
+    got = client.get("/pm/rollup", params=Q, headers=AUTH).json()
+    assert got["total_value"] == 650.0
+    assert got["provenance"]["cache_state"] == "hit"
+    assert got[ai_privacy.CLASSIFICATION_KEY] == ai_privacy.PRIVATE_NO_MODEL

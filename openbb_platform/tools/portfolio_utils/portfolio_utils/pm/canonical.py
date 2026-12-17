@@ -1,33 +1,49 @@
-"""Portfolio Manager reader over the effective canonical generation (#1574).
+"""Portfolio Manager reader over the effective canonical generations (#1574).
 
-Reads ``compat_portfolio_positions`` (the #1569 projection of the **effective**
-positions generation of each account in ``openbb_portfolio``) and hands the PM
-rollup :class:`~portfolio_utils.pm.rollup.Position` rows plus a
-:class:`Provenance` record. DB-only: it never imports the SnapTrade adapter and
-never calls a broker.
+Reads ``openbb_portfolio`` DB-only (never the SnapTrade adapter, never a
+broker) in ONE read-only consistent-snapshot transaction:
 
-Rules (PRD 12.2 PM rows, FR-036):
+1. the **effective generation list** (``canonical_generations`` with
+   ``effective_marker = 1``, resources ``positions`` and ``balances``) joined
+   to its snapshot header: the accounts are known from generations, never
+   inferred from position rows, so a zero-row generation is still an account;
+2. the position rows of those generations (``compat_portfolio_positions``,
+   #1569);
+3. the ``cash`` component of the effective ``balances`` generations.
 
-* **One generation per account, never mixed.** The view already restricts each
-  account to its effective generation; a result carrying two generations of
-  one account (a view or publisher fault) is refused, never summed
-  (``cache_state`` ``conflict``).
-* **Coverage is loud.** No rows is ``miss`` (not "an empty household"); a
-  ``partial`` / ``legacy_unverified`` generation is ``partial``; an
-  unreadable store is ``unavailable``; an account whose generation is dated
-  after ``as_of`` is excluded and also makes the read ``partial`` when others
-  remain. :attr:`Provenance.blocking` is true for all of those: drift and
-  rebalance must not show confident output.
+Rules (PRD 12.2 PM rows, FR-036, AT-11):
+
+* **One generation per resource per account, never mixed.** A second
+  effective generation, a position or balance row count that disagrees with
+  its snapshot header, or a generation that changed between reads is refused
+  (``cache_state`` ``conflict``), never summed.
+* **Coverage is per account and loud.** ``complete_empty`` is a real zero (the
+  account is present, no rows). ``partial`` / ``legacy_unverified`` (even with
+  zero rows) makes the read ``partial``. No effective generation at all is
+  ``miss``; an unreadable store is ``unavailable``; a generation dated after
+  ``as_of`` is excluded and makes the read ``partial``.
+* **Cash exactly once.** The effective ``balances`` ``cash`` component is
+  folded in as one ``CASH`` row per account. A position row with
+  ``counted_in_cash = 'yes'`` is already inside that balance and is left out
+  of the sum. A cash-equivalent position still ``unresolved`` cannot be
+  reconciled without the core-sweep resolver, so that account's cash coverage
+  is ``unresolved`` (``partial``). TODO(#1572): replace this conservative rule
+  with the shared resolver. An investment account with no ``balances``
+  generation has cash coverage ``missing`` (``partial``).
+* **Currencies are never summed together.** More than one currency across the
+  read gives ``mixed_currency``: no value is summed (all values unknown) and
+  the read is blocking.
 * **Unknown is not zero.** A value whose state is not ``value`` is ``None``.
-* **Privacy.** Provenance is stamped ``private_no_model`` and carries masked
-  account labels, generation numbers and completeness only, no amounts.
+* **Privacy.** Provenance is ``private_no_model`` and carries masked labels,
+  generation numbers and completeness only, no amounts.
 """
 
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
-from collections.abc import Callable
+import os
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -41,11 +57,43 @@ LOG = logging.getLogger("portfolio_utils.pm")
 VIEW = "compat_portfolio_positions"
 DEFAULT_STALE_AFTER = timedelta(hours=36)  # PRD 16, as the read service
 PRIVATE_SOURCE = "openbb_portfolio"
-_BLOCKING = frozenset({"miss", "partial", "unavailable", "conflict"})
-_SQL = (
-    "SELECT account_id, generation_id, generation_no, source_kind, completeness, "  # noqa: S608
-    "snapshot_date, observed_at, account_name, symbol, current_value, "
-    f"current_value_state FROM {VIEW} WHERE owner_id = %s"
+ENABLE_ENV = "IMPORT_WIZARD_PM_CANONICAL"
+OWNER_ENV = "PDP_READ_API_OWNER_ID"  # shared with the read API
+CASH_SYMBOL = "CASH"
+_BLOCKING = frozenset({"miss", "partial", "unavailable", "conflict", "mixed_currency"})
+_PARTIAL = ("partial", "legacy_unverified")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+# S608: fixed text, every value is a %s parameter.
+_GENERATIONS_SQL = (  # noqa: S608
+    "SELECT g.account_id, g.resource, g.id, g.generation_no, s.source_kind, "
+    "s.completeness, s.row_count, s.valid_as_of, s.observed_at, "
+    "COALESCE(a.legacy_label, a.masked_label), "
+    "(SELECT COUNT(*) FROM position_snapshots p WHERE p.owner_id = g.owner_id "
+    "AND p.snapshot_id = g.snapshot_id AND p.cash_equivalent = 1 "
+    "AND p.counted_in_cash = 'unresolved') "
+    "FROM canonical_generations g JOIN account_snapshots s "
+    "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
+    "JOIN accounts a ON a.owner_id = g.owner_id AND a.id = g.account_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 "
+    "AND g.resource IN ('positions', 'balances') AND a.lifecycle <> 'excluded'"
+)
+_POSITIONS_SQL = (
+    "SELECT generation_id, symbol, current_value, current_value_state, "  # noqa: S608
+    f"currency, counted_in_cash FROM {VIEW} WHERE owner_id = %s"
+)
+_BALANCES_SQL = (  # noqa: S608
+    "SELECT g.id, b.currency, b.amount, b.amount_state, b.sign_convention "
+    "FROM canonical_generations g JOIN balances b "
+    "ON b.owner_id = g.owner_id AND b.snapshot_id = g.snapshot_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 "
+    "AND g.resource = 'balances' AND b.component = 'cash'"
+)
+_BALANCE_ROWS_SQL = (  # noqa: S608
+    "SELECT g.id, COUNT(*) FROM canonical_generations g JOIN balances b "
+    "ON b.owner_id = g.owner_id AND b.snapshot_id = g.snapshot_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 "
+    "AND g.resource = 'balances' GROUP BY g.id"
 )
 
 
@@ -53,9 +101,9 @@ _SQL = (
 class Provenance:
     """Source, as-of, coverage and cache state of one canonical read."""
 
-    cache_state: str  # hit, stale, miss, partial, conflict, unavailable
+    cache_state: str  # hit, stale, miss, partial, conflict, mixed_currency, ...
     source: str = PRIVATE_SOURCE
-    as_of: str | None = None  # oldest account snapshot date
+    as_of: str | None = None  # oldest generation date
     coverage: tuple[dict[str, Any], ...] = ()
     excluded_after_as_of: int = 0
 
@@ -85,8 +133,31 @@ class CanonicalRead:
 
     @property
     def positions_as_of(self) -> str | None:
-        """Oldest account snapshot date (the rollup's ``positions_as_of``)."""
+        """Oldest generation date (the rollup's ``positions_as_of``)."""
         return self.provenance.as_of
+
+
+@dataclass
+class _Gen:  # one effective generation of one resource of one account
+    gen_id: str
+    no: Any
+    source: str
+    completeness: str
+    row_count: int
+    day: str
+    observed: datetime | None
+    cash_unresolved: int
+
+
+@dataclass
+class _Account:
+    label: str
+    positions: _Gen | None = None
+    balances: _Gen | None = None
+
+
+class Conflict(Exception):
+    """Two generations (or a changed generation) in one read."""
 
 
 def _day(value: Any) -> str:
@@ -114,7 +185,7 @@ def _value(raw: Any, state: Any) -> float | None:
 
 
 class CanonicalPositions:
-    """Reads the effective positions generations of one owner."""
+    """Reads the effective positions and cash generations of one owner."""
 
     def __init__(
         self,
@@ -124,81 +195,203 @@ class CanonicalPositions:
         clock: Callable[[], datetime] | None = None,
         stale_after: timedelta = DEFAULT_STALE_AFTER,
     ) -> None:
-        """``target`` offers ``read_rows(sql, params)`` (``%s`` placeholders)."""
+        """``target``: ``connect()``/``cursor(conn)`` over ``openbb_portfolio``."""
         self._target = target
         self._owner = owner_id
         self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
         self._stale_after = stale_after
 
-    def read(self, as_of: str) -> CanonicalRead:
-        """Positions of each account's effective generation dated <= ``as_of``."""
+    # -- store -----------------------------------------------------------------
+    def _fetch(self) -> tuple[list, list, list, list]:
+        conn = self._target.connect()
         try:
-            rows = self._target.read_rows(_SQL, (self._owner,))
+            cur = self._target.cursor(conn)
+            if getattr(self._target, "dialect", "") == "mysql":
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            out = []
+            for sql in (
+                _GENERATIONS_SQL,
+                _POSITIONS_SQL,
+                _BALANCES_SQL,
+                _BALANCE_ROWS_SQL,
+            ):
+                cur.execute(sql, (self._owner,))
+                out.append(list(cur.fetchall()))
+            return tuple(out)  # type: ignore[return-value]
+        finally:
+            for action in ("rollback", "close"):
+                try:
+                    getattr(conn, action)()
+                except Exception:  # pylint: disable=broad-except  # noqa: BLE001
+                    LOG.debug("canonical reader cleanup failed")
+
+    def read(self, as_of: str) -> CanonicalRead:
+        """Effective generations dated <= ``as_of`` (see the module docstring)."""
+        try:
+            gens, rows, cash, bal_counts = self._fetch()
         except Exception as exc:  # pylint: disable=broad-except
             LOG.warning("canonical positions unavailable: %s", type(exc).__name__)
             return CanonicalRead(provenance=Provenance("unavailable"))
-        by_account: dict[str, list[tuple]] = defaultdict(list)
-        for row in rows:
-            by_account[str(row[0])].append(row)
-        if not by_account:
+        try:
+            accounts = self._accounts(gens)
+        except Conflict:
+            LOG.warning("canonical read refused: mixed generations")
+            return CanonicalRead(provenance=Provenance("conflict"))
+        if not accounts:
             return CanonicalRead(provenance=Provenance("miss"))
-        for acct_rows in by_account.values():
-            if len({r[1] for r in acct_rows}) > 1:  # never sum two generations
-                LOG.warning("canonical read refused: mixed generations")
-                return CanonicalRead(provenance=Provenance("conflict"))
-        return self._build(by_account, as_of)
-
-    def _build(self, by_account: dict[str, list[tuple]], as_of: str) -> CanonicalRead:
-        positions: list[Position] = []
-        coverage: list[dict[str, Any]] = []
-        sources: set[str] = set()
-        days: list[str] = []
-        excluded = 0
-        partial = False
-        stale = False
-        reference = self._clock()
-        current = _day(as_of) >= reference.date().isoformat()
-        for acct_rows in by_account.values():
-            first = acct_rows[0]
-            day = _day(first[5])
-            if day > _day(as_of):
-                excluded += 1
-                continue
-            days.append(day)
-            sources.add(str(first[3]))
-            completeness = str(first[4])
-            partial = partial or completeness in ("partial", "legacy_unverified")
-            seen = _instant(first[6])
-            stale = stale or bool(
-                current and seen and reference - seen > self._stale_after
-            )
-            label = str(first[7] or "")
-            coverage.append(
-                {
-                    "account": mask_label(label) or "",
-                    "generation_no": first[2],
-                    "completeness": completeness,
-                }
-            )
-            positions += self._positions(label, day, acct_rows)
-        if not days:
-            return CanonicalRead(
-                provenance=Provenance("miss", excluded_after_as_of=excluded)
-            )
-        state = "partial" if partial or excluded else ("stale" if stale else "hit")
-        source = ",".join(sorted(sources))
-        coverage.sort(key=lambda c: c["account"])
-        return CanonicalRead(
-            positions,
-            Provenance(state, source, min(days), tuple(coverage), excluded),
-        )
+        try:
+            return self._build(accounts, rows, cash, dict(bal_counts), as_of)
+        except Conflict:
+            LOG.warning("canonical read refused: generation changed")
+            return CanonicalRead(provenance=Provenance("conflict"))
 
     @staticmethod
-    def _positions(label: str, day: str, rows: list[tuple]) -> list[Position]:
+    def _accounts(gens: list[tuple]) -> dict[str, _Account]:
+        accounts: dict[str, _Account] = {}
+        for acct, resource, gid, no, src, comp, count, valid, seen, label, cu in gens:
+            entry = accounts.setdefault(str(acct), _Account(str(label or "")))
+            if getattr(entry, resource) is not None:
+                raise Conflict  # two effective generations: never summed
+            setattr(
+                entry,
+                resource,
+                _Gen(
+                    str(gid),
+                    no,
+                    str(src),
+                    str(comp),
+                    int(count or 0),
+                    _day(valid),
+                    _instant(seen),
+                    int(cu or 0),
+                ),
+            )
+        return accounts
+
+    def _build(  # pylint: disable=too-many-locals
+        self,
+        accounts: dict[str, _Account],
+        rows: list[tuple],
+        cash: list[tuple],
+        bal_counts: dict[Any, Any],
+        as_of: str,
+    ) -> CanonicalRead:
+        by_gen: dict[str, list[tuple]] = {}
+        for row in rows:
+            by_gen.setdefault(str(row[0]), []).append(row)
+        cash_by_gen: dict[str, list[tuple]] = {}
+        for row in cash:
+            cash_by_gen.setdefault(str(row[0]), []).append(row)
+        bound = _day(as_of)
+        reference = self._clock()
+        current = bound >= reference.date().isoformat()
+        state = _Acc()
+        for acct in sorted(accounts.values(), key=lambda a: a.label):
+            self._account(acct, by_gen, cash_by_gen, bal_counts, bound, state)
+        if not state.covered:
+            return CanonicalRead(
+                provenance=Provenance("miss", excluded_after_as_of=state.excluded)
+            )
+        stale = current and any(
+            seen and reference - seen > self._stale_after for seen in state.observed
+        )
+        if len(state.currencies) > 1:
+            cache = "mixed_currency"
+            positions = [
+                Position(p.account, p.symbol, None, p.lots, p.as_of, p.source)
+                for p in state.positions
+            ]
+        else:
+            cache = (
+                "partial"
+                if state.partial or state.excluded
+                else ("stale" if stale else "hit")
+            )
+            positions = state.positions
+        state.coverage.sort(key=lambda c: c["account"])
+        return CanonicalRead(
+            positions,
+            Provenance(
+                cache,
+                ",".join(sorted(state.sources)) or PRIVATE_SOURCE,
+                min(state.days) if state.days else None,
+                tuple(state.coverage),
+                state.excluded,
+            ),
+        )
+
+    # pylint: disable-next=too-many-arguments,too-many-positional-arguments
+    def _account(self, acct, by_gen, cash_by_gen, bal_counts, bound, st) -> None:
+        label = mask_label(acct.label) or ""
+        entry: dict[str, Any] = {"account": label}
+        pos, bal = acct.positions, acct.balances
+        usable = []
+        for gen in (pos, bal):
+            if gen is None:
+                continue
+            if gen.day > bound:
+                st.excluded += 1
+                continue
+            usable.append(gen)
+            st.days.append(gen.day)
+            st.sources.add(gen.source)
+            st.observed.append(gen.observed)
+            if gen.completeness in _PARTIAL:
+                st.partial = True
+        if pos is not None and pos in usable:
+            entry |= {"generation_no": pos.no, "completeness": pos.completeness}
+            mine = by_gen.get(pos.gen_id, [])
+            if len(mine) != pos.row_count:
+                raise Conflict  # header and rows disagree: a generation moved
+        if bal is not None and bal in usable:
+            entry |= {
+                "balances_generation_no": bal.no,
+                "balances_completeness": bal.completeness,
+            }
+            if int(bal_counts.get(bal.gen_id, 0)) != bal.row_count:
+                raise Conflict
+        if not usable:
+            return
+        st.covered = True
+        have_cash = bal is not None and bal in usable
+        cash_rows = cash_by_gen.get(bal.gen_id, []) if have_cash else []
+        sweep_in_cash = bool(cash_rows)  # rows counted_in_cash='yes' are inside it
+        if pos is not None and pos in usable:
+            mine = by_gen.get(pos.gen_id, [])
+            skipped = [r for r in mine if r[5] == "yes" and sweep_in_cash]
+            kept = [r for r in mine if r not in skipped]
+            st.currencies.update(str(r[4] or "XXX") for r in kept)
+            st.positions += self._rows(label, pos.day, kept)
+            if pos.cash_unresolved and sweep_in_cash:
+                # TODO(#1572): use the shared core-sweep resolver. Until then a
+                # cash-equivalent position that may be inside the cash balance
+                # makes the cash coverage unresolved (loud, never double counted).
+                entry["cash"] = "unresolved"
+                st.partial = True
+            elif not have_cash:
+                entry["cash"] = "missing"  # AT-11: cash absent, not zero
+                st.partial = True
+        if have_cash:
+            entry.setdefault("cash", "present" if cash_rows else "none")
+            for _gid, ccy, amount, amount_state, sign in cash_rows:
+                value = _value(amount, amount_state)
+                if sign != "asset_positive":
+                    value = None  # a cash balance is an asset; anything else unknown
+                st.currencies.add(str(ccy or "XXX"))
+                st.positions.append(
+                    Position(
+                        label, CASH_SYMBOL, value, 1, bal.day, PRIVATE_SOURCE, "ok"
+                    )
+                )
+        st.coverage.append(entry)
+
+    @staticmethod
+    def _rows(label: str, day: str, rows: list[tuple]) -> list[Position]:
         agg: dict[str, list[Any]] = {}
         for row in rows:
-            val = _value(row[9], row[10])
-            slot = agg.setdefault(str(row[8]), [0.0, 0, False])
+            val = _value(row[2], row[3])
+            slot = agg.setdefault(str(row[1]), [0.0, 0, False])
             slot[0] += val or 0.0
             slot[1] += 1
             slot[2] = slot[2] or val is None
@@ -215,4 +408,55 @@ class CanonicalPositions:
         ]
 
 
-__all__ = ["CanonicalPositions", "CanonicalRead", "Provenance"]
+@dataclass
+class _Acc:  # accumulator of one read
+    positions: list[Position] = field(default_factory=list)
+    coverage: list[dict[str, Any]] = field(default_factory=list)
+    sources: set[str] = field(default_factory=set)
+    days: list[str] = field(default_factory=list)
+    observed: list[datetime | None] = field(default_factory=list)
+    currencies: set[str] = field(default_factory=set)
+    excluded: int = 0
+    partial: bool = False
+    covered: bool = False
+
+
+class CanonicalConfigError(ValueError):
+    """The opt-in canonical PM source is enabled but not configured."""
+
+
+def from_env(env: Mapping[str, str] | None = None) -> CanonicalPositions | None:
+    """Build the opt-in source (``IMPORT_WIZARD_PM_CANONICAL``), or None when off.
+
+    Connection settings are ``PDP_PORTFOLIO_DB_*`` only (no ``DB_*`` fallback)
+    and the owner is ``PDP_READ_API_OWNER_ID``. Enabled but misconfigured
+    raises :class:`CanonicalConfigError` (names only, never values).
+    """
+    env = os.environ if env is None else env
+    if (env.get(ENABLE_ENV) or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    from portfolio_utils.import_wizard.publish import (  # noqa: PLC0415
+        SqlTarget,
+    )
+    from portfolio_utils.portfolio_db.read_api.settings import (  # noqa: PLC0415
+        ReaderConfigError,
+        ReaderSettings,
+    )
+
+    owner = (env.get(OWNER_ENV) or "").strip()
+    if not _UUID.fullmatch(owner):
+        raise CanonicalConfigError(f"{OWNER_ENV} is missing or not an id")
+    try:
+        settings = ReaderSettings.from_env(env)
+    except ReaderConfigError as exc:
+        raise CanonicalConfigError(str(exc)) from None
+    return CanonicalPositions(SqlTarget("canonical", settings.connect, "mysql"), owner)
+
+
+__all__ = [
+    "CanonicalConfigError",
+    "CanonicalPositions",
+    "CanonicalRead",
+    "Provenance",
+    "from_env",
+]

@@ -288,8 +288,13 @@ def _target_doc(result: Rollup, inputs: Inputs, clf: Classifier) -> dict[str, An
         row = _band(row, targets.get(cls))
         band_pp = row["band_pp"]
         if isinstance(band_pp, float):
-            if classification == "unavailable" or share_pp > band_pp:
-                # The mix itself is uncertain: no drift, so no false alert.
+            if (
+                classification == "unavailable"
+                or share_pp > band_pp
+                or result.coverage_blocked
+            ):
+                # The mix itself is uncertain (or canonical coverage is
+                # missing/partial): no drift, so no false alert.
                 row |= {"drift_pp": None, "band_status": "unknown"}
             else:
                 computed = True
