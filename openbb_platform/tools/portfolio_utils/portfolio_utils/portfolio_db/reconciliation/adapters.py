@@ -19,12 +19,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from portfolio_utils.import_wizard.importers import CORRECTION, StagedRecord
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.activity_types import (
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.activity_types import (
     STATUS_CONFLICT,
     NormalizedActivity,
 )
-from portfolio_utils.snaptrade.normalize.positions import (
+from portfolio_utils.snaptrade_normalize.positions import (
     NormalizedInstrument,
     PositionsSnapshot,
 )
