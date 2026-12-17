@@ -8,7 +8,7 @@ wizard backend, built only from the already-landed backends:
   the connector control plane (#1558) and the restricted mirror read API's
   metadata (#1561): provider, read-only mode, configured and connection
   state, gate reason, last successful retrieval and publication, freshness
-  (PRD 16: warn after 36 h, stale after 72 h), a generic error category and
+  (PRD 16: warn at 36 h, escalate at 72 h), a generic error category and
   non-financial operational counts. No credential, account number or value.
 * ``snaptrade_accounts`` (Accounts): the owner's mapping review over the
   mapping engine (#1557). One row per discovered account with its masked
@@ -58,6 +58,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 
 from portfolio_utils import ai_privacy
+from portfolio_utils.portfolio_db import freshness as shared_freshness
 from portfolio_utils.portfolio_db.connector_control import (
     PROVIDERS,
     ConnectorControl,
@@ -92,9 +93,6 @@ PANEL_PATHS = (STATUS_PATH, ACCOUNTS_PATH, DECISION_PATH)
 STATUS_ROUTE = "/advisor/connectors/{provider}/status"
 ACCOUNTS_ROUTE = "/advisor/connectors/{provider}/accounts"
 DECISION_ROUTE = "/connectors/{provider}/accounts/{account_ref}/decision"
-# PRD 16: warn after 36 hours without a newer sync, escalate after 72.
-WARN_AFTER = timedelta(hours=36)
-STALE_AFTER = timedelta(hours=72)
 # privacy.py ERROR_CATEGORIES (the D5 allowlist); anything else is "unknown".
 ERROR_CATEGORIES = frozenset(
     {"auth", "rate_limited", "timeout", "unavailable", "configuration", "validation"}
@@ -192,19 +190,18 @@ def _iso(value: datetime | None) -> str | None:
 def freshness(
     last_success: datetime | None, now: datetime, *, known: bool = True
 ) -> str | None:
-    """``never``, ``fresh``, ``warn`` (> 36 h), ``stale`` (> 72 h) or ``None``.
+    """``never``, ``fresh``, ``warn`` (>= 36 h), ``escalate`` (>= 72 h) or ``None``.
+
+    Thresholds and the inclusive ``>=`` rule come from the shared
+    :mod:`portfolio_utils.portfolio_db.freshness` (#1620); this panel keeps no copy.
 
     ``None`` (unknown) when there is no timestamp and the mirror could not be
     read: absence of evidence is not "never".
     """
     if last_success is None:
         return "never" if known else None
-    age = now - last_success
-    if age > STALE_AFTER:
-        return "stale"
-    if age > WARN_AFTER:
-        return "warn"
-    return "fresh"
+    state = shared_freshness.classify(last_success, now)
+    return None if state == "unknown" else state  # a future timestamp is unknown
 
 
 def error_category(error_class: Any) -> str:
