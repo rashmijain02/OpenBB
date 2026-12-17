@@ -191,15 +191,26 @@ def test_reconciler_cannot_write_an_owner_decision(owned: Owned):
     assert o.w.count("reconciliation_decisions") == 1
 
 
-def test_owner_control_no_longer_writes_decisions(owned: Owned):
+def test_owner_control_cannot_write_a_reviewed_owner_decision(owned: Owned):
+    # it keeps a column INSERT for #1611 account-mapping rows only
     o = owned
+    ref = "snapshot:" + "2" * 64
     conn = o.conn(o.control)
     conn.autocommit(True)
     try:
         _rejected(
             conn,
             SQL_WITH_REVIEW,
-            (_uid(), o.w.owner, "snapshot:" + "2" * 64, "accepted", "owner", "a" * 64),
+            (_uid(), o.w.owner, ref, "accepted", "owner", "a" * 64),
+            ER_COLUMNACCESS_DENIED,
+        )
+        _rejected(
+            conn, SQL_AUTO, (_uid(), o.w.owner, ref, "accepted", "owner"), ER_SIGNAL
+        )
+        _rejected(
+            conn,
+            "UPDATE reconciliation_decisions SET outcome='rejected'",
+            None,
             ER_TABLEACCESS_DENIED,
         )
     finally:

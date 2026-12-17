@@ -577,5 +577,10 @@ def test_grants_reconciler_insert_only_on_decisions():
         for ln in every.splitlines()
         if "INSERT" in ln and "reconciliation_decisions" in ln
     ]
-    # (owner rows: pdp_owner_reviewer, migrate_owner_decisions, #1571)
-    assert all("'pdp_reconciler'" in ln for ln in writers)
+    # owner_control keeps a column INSERT for #1611 account-mapping rows, never
+    # the review column (reviewed owner rows: pdp_owner_reviewer, #1571)
+    assert all(
+        "'pdp_reconciler'" in ln
+        or ("'pdp_owner_control'" in ln and "GRANT INSERT (" in ln)
+        for ln in writers
+    )

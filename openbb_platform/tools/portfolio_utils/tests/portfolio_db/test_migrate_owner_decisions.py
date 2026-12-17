@@ -54,7 +54,23 @@ def test_owner_rows_need_the_review_binding_and_auto_rows_must_not_carry_it():
     assert "BEFORE INSERT ON reconciliation_decisions" in ddl
     assert "NEW.decided_by = 'owner' AND NEW.owner_review_sha256 IS NULL" in ddl
     assert "NEW.decided_by <> 'owner' AND NEW.owner_review_sha256 IS NOT NULL" in ddl
-    assert ddl.count("SIGNAL SQLSTATE '45000'") == 2
+    assert ddl.count("SIGNAL SQLSTATE '45000'") == 3
+
+
+def test_account_mapping_owner_rows_name_a_source_account_without_a_review():
+    # #1611: the mapping repository's owner rows carry no review hash, so the
+    # trigger admits them only as account_mapping rows on a snaptrade: ref
+    ddl = _ddl(mo.OWNER_TRIGGER)
+    body = ddl.split("BEGIN", 1)[1]
+    mapping = body.index("NEW.discrepancy_class = 'account_mapping'")
+    assert mapping < body.index("ELSEIF NEW.decided_by = 'owner'")
+    assert (
+        "NEW.owner_review_sha256 IS NOT NULL OR NEW.candidate_ref NOT LIKE "
+        "'snaptrade:%'" in body
+    )
+    # the publication namespaces never match the mapping prefix
+    for ref in ("snapshot:" + "0" * 64, "activity:" + "0" * 64):
+        assert not ref.startswith(mo.MAPPING_REF_PREFIX)
 
 
 def test_decisions_are_never_updated():
@@ -88,12 +104,20 @@ def test_reconciler_insert_is_column_restricted_without_the_review_column():
     assert tuple(cols) == dp.INSERT_COLUMNS
 
 
-def test_owner_control_no_longer_writes_decisions():
-    grants = mo.table_grants_sql()
-    assert (
+def test_owner_control_writes_only_mapping_columns():
+    grants = mo.table_grants_sql().splitlines()
+    revoke = grants.index(
         "REVOKE IF EXISTS INSERT, UPDATE ON openbb_portfolio.reconciliation_decisions "
-        "FROM 'pdp_owner_control';" in grants
+        "FROM 'pdp_owner_control';"
     )
+    own = [ln for ln in grants if "'pdp_owner_control'" in ln]
+    assert len(own) == 2
+    line = next(ln for ln in own if ln.startswith("GRANT INSERT ("))
+    assert grants.index(line) > revoke
+    cols = re.search(r"INSERT \(([^)]*)\)", line).group(1).split(", ")
+    assert tuple(cols) == mp.OWNER_CONTROL_DECISION_COLUMNS
+    for forbidden in (od.REVIEW_COLUMN, "approval_policy_id", "tolerance"):
+        assert forbidden not in cols
 
 
 def test_reviewer_role_is_narrow():
@@ -122,7 +146,8 @@ def test_reviewer_insert_columns_match_the_writer_and_exclude_policy():
 
 def test_trigger_definer_can_read_the_new_column():
     assert (
-        "GRANT SELECT (decided_by, owner_review_sha256) ON "
+        "GRANT SELECT (candidate_ref, decided_by, discrepancy_class, "
+        "owner_review_sha256) ON "
         "openbb_portfolio.reconciliation_decisions TO 'pdp_migrator';"
         in mo.table_grants_sql()
     )
@@ -139,7 +164,11 @@ def test_publication_grants_agree_for_fresh_installs():
         "openbb_portfolio.reconciliation_decisions TO 'pdp_reconciler';" in pub
     )
     own = [ln for ln in pub.splitlines() if "'pdp_owner_control'" in ln]
-    assert not [ln for ln in own if "reconciliation_decisions" in ln and "INSERT" in ln]
+    inserts = [ln for ln in own if "reconciliation_decisions" in ln and "INSERT" in ln]
+    assert inserts == [
+        "GRANT INSERT (" + ", ".join(mp.OWNER_CONTROL_DECISION_COLUMNS) + ") ON "
+        "openbb_portfolio.reconciliation_decisions TO 'pdp_owner_control';"
+    ]
     assert not [ln for ln in own if "reconciliation_decisions" in ln and "UPDATE" in ln]
 
 

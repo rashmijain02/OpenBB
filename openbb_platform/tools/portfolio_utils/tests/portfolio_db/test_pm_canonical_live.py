@@ -10,6 +10,7 @@ a user holding only ``pdp_reader``. All data is synthetic.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta
 
 import pytest
@@ -68,7 +69,10 @@ def test_generation_list_cash_and_partial_zero_row_account(world: World, monkeyp
     w = world
     a, b, _c = w.inst
     roth = _second_account(w)
-    w.publish(cand(w, [pos(a, "10", "100"), pos(b, "1", "50")]))
+    held = {"cash_equivalent": False, "counted_in_cash": "no"}  # #1572: explicit
+    rows = [dataclasses.replace(pos(a, "10", "100"), **held)]
+    rows.append(dataclasses.replace(pos(b, "1", "50"), **held))
+    w.publish(cand(w, rows))
     w.publish(_cash(w, w.account, "25.5"))
     # A zero-row partial generation is invisible to the positions view. The
     # publisher refuses partial (FR-032; only the legacy importer writes it), so
@@ -111,3 +115,54 @@ def test_superseded_generation_is_not_read(world: World):
 
 def test_no_generation_is_a_miss(world: World):
     assert _source(world).read("2026-12-02").provenance.cache_state == "miss"
+
+
+def _legacy_world(w: World, monkeypatch):
+    """Stand-in for a legacy-import account: csv_legacy, ``legacy_unverified``.
+
+    The publisher refuses both (only the legacy importer writes them, and it
+    publishes no generation), so let this one candidate through, as above.
+    """
+    monkeypatch.setattr(
+        sp, "PUBLISHABLE_SOURCES", (*sp.PUBLISHABLE_SOURCES, "csv_legacy")
+    )
+    monkeypatch.setattr(sp, "COMPLETE", "legacy_unverified")
+    a, b, _c = w.inst
+    unknown = {"cash_equivalent": None, "counted_in_cash": "unresolved"}
+    rows = [
+        dataclasses.replace(pos(a, "10", "100"), **unknown),
+        dataclasses.replace(pos(b, "1", "50"), **unknown),
+    ]
+    w.publish(
+        cand(
+            w,
+            rows,
+            source_kind="csv_legacy",
+            completeness="legacy_unverified",
+            adapter_version="legacy_import/1",
+        )
+    )
+
+
+def test_legacy_account_cash_is_a_labelled_source_not_missing(
+    world: World, monkeypatch
+):
+    """#1613: no balances generation; the CSV sweep rows are counted once."""
+    _legacy_world(world, monkeypatch)
+    got = _source(world).read("2026-12-02")
+    cov = got.provenance.coverage[0]
+    assert cov["cash"] == "legacy_positions"
+    assert cov["completeness"] == "legacy_unverified"
+    assert {p.symbol: p.value for p in got.positions} == {"AAA": 100.0, "BBB": 50.0}
+    assert got.provenance.source == "csv_legacy" and got.provenance.blocking
+
+
+def test_legacy_rows_with_unknown_flag_and_a_balance_are_unresolved(
+    world: World, monkeypatch
+):
+    _legacy_world(world, monkeypatch)
+    monkeypatch.setattr(sp, "COMPLETE", "complete")  # a verified balance
+    world.publish(_cash(world, world.account, "25.5"))
+    got = _source(world).read("2026-12-02")
+    assert got.provenance.coverage[0]["cash"] == "unresolved"
+    assert got.provenance.blocking

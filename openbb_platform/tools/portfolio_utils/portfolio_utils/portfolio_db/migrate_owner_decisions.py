@@ -7,14 +7,20 @@ item 2), and decisions immutable:
   candidate the owner reviewed. Only an owner row carries it;
 * ``trg_reconciliation_decisions_owner_bi`` refuses an INSERT with
   ``decided_by='owner'`` and no review hash, or any other ``decided_by`` with
-  one;
+  one. The one exception is the account-mapping decision (#1611,
+  ``discrepancy_class='account_mapping'``): it carries no review hash and must
+  name a source account (``snaptrade:`` ref), never a publication candidate;
 * ``trg_reconciliation_decisions_immutable_bu`` refuses every UPDATE: decisions
   are append-only for every account, including the owner's;
 * grants (phase 2): ``pdp_reconciler`` loses table-level INSERT and gets a
   column-restricted INSERT on exactly the columns the #1606 persister writes,
   **without** ``owner_review_sha256``. It therefore cannot write an owner row:
   naming the column is a privilege error (1143), omitting it trips the trigger.
-  ``pdp_owner_control`` loses INSERT and UPDATE on the table (keeps SELECT).
+  ``pdp_owner_control`` loses table-level INSERT and UPDATE and gets a
+  column-restricted INSERT without ``owner_review_sha256``,
+  ``approval_policy_id`` or ``tolerance``: enough for the #1611 mapping
+  repository's ``account_mapping`` rows, while the trigger refuses any other
+  owner row from it (no review hash), so it cannot approve a sync batch.
   The new narrow role ``pdp_owner_reviewer`` (SELECT and a column-restricted
   INSERT on the table without ``approval_policy_id``/``tolerance``, SELECT on
   ``policy_epochs``, no UPDATE or DELETE) is the only owner-decision
@@ -53,6 +59,7 @@ from .migrate_facts import HASH
 from .migrate_publication import (
     MIGRATION_NAME as PUBLICATION_NAME,
     MIGRATION_VERSION as PUBLICATION_VERSION,
+    OWNER_CONTROL_DECISION_COLUMNS,
     RECONCILER_INSERT_COLUMNS,
 )
 
@@ -79,6 +86,10 @@ OWNER_REVIEW_INSERT_COLUMNS = (
     REVIEW_COLUMN,
 )
 IMMUTABLE_TRIGGER = "trg_reconciliation_decisions_immutable_bu"
+# The #1611 account-mapping decision: an owner row without a review hash, which
+# names a source account (``mapping.source_key``), never a publication candidate.
+MAPPING_CLASS = "account_mapping"
+MAPPING_REF_PREFIX = "snaptrade:"
 
 _COLUMN_EXISTS = (
     "SELECT 1 FROM information_schema.COLUMNS WHERE "
@@ -89,7 +100,13 @@ _COLUMN_EXISTS = (
 def _owner_body() -> str:
     # fixed DDL text, no external input
     return (
-        f"    IF NEW.decided_by = 'owner' AND NEW.{REVIEW_COLUMN} IS NULL THEN\n"
+        f"    IF NEW.decided_by = 'owner' AND NEW.discrepancy_class = '{MAPPING_CLASS}'"
+        " THEN\n"
+        f"        IF NEW.{REVIEW_COLUMN} IS NOT NULL OR NEW.candidate_ref NOT LIKE "
+        f"'{MAPPING_REF_PREFIX}%' THEN\n"
+        f"            {signal('an account-mapping decision names a source account')}\n"
+        "        END IF;\n"
+        f"    ELSEIF NEW.decided_by = 'owner' AND NEW.{REVIEW_COLUMN} IS NULL THEN\n"
         f"        {signal('owner decision needs the owner review binding')}\n"
         "    END IF;\n"
         f"    IF NEW.decided_by <> 'owner' AND NEW.{REVIEW_COLUMN} IS NOT NULL THEN\n"
@@ -135,14 +152,17 @@ def table_grants_sql() -> str:
             "-- openbb_portfolio owner-decision grants (#1571, #1618). Run AFTER "
             "--apply.",
             "-- the owner trigger's definer reads these columns",
-            f"GRANT SELECT (decided_by, {REVIEW_COLUMN}) ON {DB}.{TABLE} "
-            "TO 'pdp_migrator';",
+            f"GRANT SELECT (candidate_ref, decided_by, discrepancy_class, "
+            f"{REVIEW_COLUMN}) ON {DB}.{TABLE} TO 'pdp_migrator';",
             "-- the reconciler writes automatic rows only: no review column",
             f"REVOKE IF EXISTS INSERT ON {DB}.{TABLE} FROM 'pdp_reconciler';",
             f"GRANT INSERT ({cols}) ON {DB}.{TABLE} TO 'pdp_reconciler';",
-            "-- owner decisions are written by the owner-review path only",
+            "-- reviewed owner decisions come from the owner-review path only; the",
+            "-- control plane keeps a column INSERT for #1611 account-mapping rows",
             f"REVOKE IF EXISTS INSERT, UPDATE ON {DB}.{TABLE} "
             "FROM 'pdp_owner_control';",
+            f"GRANT INSERT ({', '.join(OWNER_CONTROL_DECISION_COLUMNS)}) ON "
+            f"{DB}.{TABLE} TO 'pdp_owner_control';",
             f"GRANT SELECT ON {DB}.{TABLE} TO 'pdp_owner_reviewer';",
             f"GRANT INSERT ({', '.join(OWNER_REVIEW_INSERT_COLUMNS)}) ON "
             f"{DB}.{TABLE} TO 'pdp_owner_reviewer';",

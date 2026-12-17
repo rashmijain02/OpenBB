@@ -401,8 +401,10 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=%s",
         (applied.core_db,),
     )
-    assert core_triggers == len(migrate_facts.TRIGGERS) + len(
-        migrate_publication.TRIGGERS
+    assert core_triggers == (
+        len(migrate_core.TRIGGERS)
+        + len(migrate_facts.TRIGGERS)
+        + len(migrate_publication.TRIGGERS)
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(
