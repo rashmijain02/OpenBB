@@ -263,7 +263,7 @@ class ReadService:
             data, page = self._page(
                 rows, limit, _account, lambda r: [r["id"]], "accounts", None
             )
-        return _envelope(data, "hit", {"resource": "accounts"}, page)
+            return _envelope(data, "hit", {"resource": "accounts"}, page)
 
     def get_account(self, owner_id: str, account_id: str) -> dict[str, Any]:
         """One account (unknown and foreign ids are the same ``not found``)."""
@@ -290,6 +290,11 @@ class ReadService:
         as_of_db = self._as_of(as_of)
         if resource not in SUPPORTED_KINDS:
             raise NotFound()
+        if resource == "activities" and as_of is not None:
+            # As-known-at activity reads need per-generation revision
+            # resolution (data-model 3.6); refused rather than answered with
+            # today's revisions.
+            raise InvalidRequest("as_of is not supported for activities yet")
         if resource != "activities" and (start_date or end_date):
             raise InvalidRequest("start_date/end_date apply to activities only")
         if start_date and end_date and start_date > end_date:
@@ -320,7 +325,15 @@ class ReadService:
             if account["account_kind"] not in SUPPORTED_KINDS[resource]:
                 return _envelope(None, "unsupported", meta)
             gen = s.generation(owner_id, account_id, resource, as_of_db)
-            if after is not None and (gen is None or gen["id"] != pinned):
+            if gen is not None and resource == "activities":
+                # Activities have no immutable snapshot: pin the generation
+                # AND the effective revision set, so a correction published
+                # without a new generation still refuses the next page.
+                mark = s.activities_watermark(owner_id, account_id)
+                gen = {**gen, "pin": f"{gen['id']}:{mark}"}
+            if after is not None and (
+                gen is None or gen.get("pin", gen["id"]) != pinned
+            ):
                 raise GenerationChanged()
             if gen is None:
                 return _envelope(None, "miss", meta)
@@ -357,7 +370,10 @@ class ReadService:
             rows = getattr(s, method)(owner_id, gen["snapshot_id"], after, limit)
         else:
             rows = s.activities(owner_id, account_id, *window, after, limit)
-        data, page = self._page(rows, limit, encode, key, scope, gen["id"])
+        data, page = self._page(
+            rows, limit, encode, key, scope, gen.get("pin", gen["id"])
+        )
+        page["generation_id"] = gen["id"]
 
         completeness = gen.get("completeness")
         meta.update(
@@ -374,7 +390,10 @@ class ReadService:
         )
         warnings: list[dict[str, Any]] = []
         if completeness == "complete_empty" or (
-            resource == "activities" and after is None and not data
+            resource == "activities"
+            and after is None
+            and not data
+            and window == (None, None)  # a date window was never proven synced
         ):
             state = "verified-empty"
         else:

@@ -282,3 +282,88 @@ def test_live_reader_role_cannot_write(world: World) -> None:
             _exec(conn, "SELECT secret_ref FROM connector_bindings")
     finally:
         conn.close()
+
+
+def _activity_with_revision(conn, db, owner, account, day, amount) -> tuple[str, str]:
+    aid, rid = _uid(), _uid()
+    _exec(
+        conn,
+        f"INSERT INTO `{db}`.activities (id, owner_id, account_id, activity_class,"
+        " trade_date, status) VALUES (%s,%s,%s,'dividend',%s,'staged')",
+        (aid, owner, account, day),
+    )
+    _revision(conn, db, owner, aid, rid, 1, amount)
+    _exec(
+        conn,
+        f"UPDATE `{db}`.activities SET status='effective', effective_revision_id=%s"
+        " WHERE id=%s",
+        (rid, aid),
+    )
+    return aid, rid
+
+
+def _revision(conn, db, owner, activity, rid, number, amount, supersedes=None):
+    _exec(
+        conn,
+        f"INSERT INTO `{db}`.activity_revisions (id, owner_id, activity_id,"
+        " revision_no, valid_as_of, observed_at, original_type, amount,"
+        " amount_state, currency, content_sha256, supersedes_revision_id)"
+        " VALUES (%s,%s,%s,%s,%s,%s,'DIV',%s,'value','USD',SHA2(%s,256),%s)",
+        (rid, owner, activity, number, T_OBSERVED, T_OBSERVED, amount, rid, supersedes),
+    )
+
+
+def test_live_activity_correction_mid_pagination_refused(world: World) -> None:
+    db = world.schemas.core_db
+    admin = world.schemas.admin(db)
+    try:
+        ids = [
+            _activity_with_revision(
+                admin, db, world.owner, world.account, f"2026-11-0{d}", "1.25"
+            )
+            for d in (1, 2, 3)
+        ]
+        _publish(admin, db, world.owner, world.account, "activities", None, 1, T_GEN1)
+    finally:
+        admin.close()
+    first = world.svc.read_resource(world.owner, world.account, "activities", limit=2)
+    assert [r["amount"] for r in first["data"]] == ["1.25000000", "1.25000000"]
+    cursor = first["pagination"]["next_cursor"]
+    nxt = world.svc.read_resource(
+        world.owner, world.account, "activities", cursor=cursor, limit=2
+    )
+    assert len(nxt["data"]) == 1  # unchanged set: pages continue
+
+    admin = world.schemas.admin(db)
+    try:  # correction: revision 2 of the first activity, same generation
+        activity, old = ids[0]
+        new = _uid()
+        _revision(admin, db, world.owner, activity, new, 2, "9.5", supersedes=old)
+        _exec(
+            admin,
+            f"UPDATE `{db}`.activities SET effective_revision_id=%s WHERE id=%s",
+            (new, activity),
+        )
+    finally:
+        admin.close()
+    with pytest.raises(errors.GenerationChanged):
+        world.svc.read_resource(
+            world.owner, world.account, "activities", cursor=cursor, limit=2
+        )
+
+
+def test_live_excluded_account_is_not_found(world: World) -> None:
+    db = world.schemas.core_db
+    admin = world.schemas.admin(db)
+    try:
+        _exec(
+            admin,
+            f"UPDATE `{db}`.accounts SET lifecycle='excluded' WHERE id=%s",
+            (world.account,),
+        )
+    finally:
+        admin.close()
+    with pytest.raises(errors.NotFound):
+        world.svc.get_account(world.owner, world.account)
+    with pytest.raises(errors.NotFound):
+        world.svc.read_resource(world.owner, world.account, "positions")

@@ -338,3 +338,69 @@ def test_accounts_list_is_owner_scoped_and_paged(svc):
 def test_account_detail(svc):
     env = svc.get_account(OWNER, ACCOUNT)
     assert env["data"]["id"] == ACCOUNT and env["cache_state"] == "hit"
+
+
+def _published_activities(store, n=3):
+    store.generations[(OWNER, ACCOUNT, "activities")] = generation(
+        4, snapshot_id=None, completeness=None, row_count=None, source_kind=None
+    )
+    store.activities[(OWNER, ACCOUNT)] = [
+        _activity(i, date(2026, 11, i)) for i in range(1, n + 1)
+    ]
+
+
+def test_activity_correction_mid_pagination_is_refused(store, svc):
+    _published_activities(store)
+    first = svc.read_resource(OWNER, ACCOUNT, "activities", limit=2)
+    # a correction flips one activity to revision 2 under the SAME generation
+    rows = store.activities[(OWNER, ACCOUNT)]
+    rows[2] = {**rows[2], "revision_no": 2, "amount": Decimal("9.00000000")}
+    with pytest.raises(errors.GenerationChanged):
+        svc.read_resource(
+            OWNER,
+            ACCOUNT,
+            "activities",
+            cursor=first["pagination"]["next_cursor"],
+            limit=2,
+        )
+
+
+def test_activity_pages_continue_when_nothing_changed(store, svc):
+    _published_activities(store)
+    first = svc.read_resource(OWNER, ACCOUNT, "activities", limit=2)
+    assert first["pagination"]["generation_id"] == generation(4)["id"]
+    nxt = svc.read_resource(
+        OWNER, ACCOUNT, "activities", cursor=first["pagination"]["next_cursor"]
+    )
+    assert len(nxt["data"]) == 1
+
+
+def test_activities_as_of_is_refused_not_answered_with_todays_revisions(store, svc):
+    _published_activities(store)
+    with pytest.raises(errors.InvalidRequest):
+        svc.read_resource(
+            OWNER,
+            ACCOUNT,
+            "activities",
+            as_of=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        )
+
+
+def test_empty_date_window_is_not_claimed_verified_empty(store, svc):
+    _published_activities(store)
+    env = svc.read_resource(
+        OWNER,
+        ACCOUNT,
+        "activities",
+        start_date=date(2020, 1, 1),
+        end_date=date(2020, 2, 1),
+    )
+    assert env["data"] == [] and env["cache_state"] == "hit"
+
+
+def test_excluded_account_is_not_found_by_id(store, svc):
+    store.accounts[OWNER][0] = {**store.accounts[OWNER][0], "lifecycle": "excluded"}
+    with pytest.raises(errors.NotFound):
+        svc.get_account(OWNER, ACCOUNT)
+    with pytest.raises(errors.NotFound):
+        svc.read_resource(OWNER, ACCOUNT, "positions")

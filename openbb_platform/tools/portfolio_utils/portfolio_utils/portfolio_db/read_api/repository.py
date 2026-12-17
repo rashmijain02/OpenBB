@@ -33,7 +33,7 @@ _ACCOUNT_COLUMNS = (
 )
 _ACCOUNT_FROM = (
     "FROM accounts a JOIN owners o ON o.owner_id = %s AND o.id = a.owner_id "
-    "AND o.status = 'active' WHERE a.owner_id = %s"
+    "AND o.status = 'active' WHERE a.owner_id = %s AND a.lifecycle <> 'excluded'"
 )
 _GENERATION_SELECT = (
     "SELECT g.id, g.generation_no, g.snapshot_id, g.valid_as_of, g.published_at, "
@@ -68,7 +68,7 @@ _VSTATE_ACTIVITY = ", ".join(
 
 QUERIES: dict[str, str] = {
     "accounts": f"SELECT {_ACCOUNT_COLUMNS} {_ACCOUNT_FROM} "
-    "AND a.lifecycle <> 'excluded' AND a.id > %s ORDER BY a.id LIMIT %s",
+    "AND a.id > %s ORDER BY a.id LIMIT %s",
     "account": f"SELECT {_ACCOUNT_COLUMNS} {_ACCOUNT_FROM} AND a.id = %s",
     "generation_effective": f"{_GENERATION_SELECT} AND g.effective_marker = 1",
     "generation_as_of": f"{_GENERATION_SELECT} AND g.published_at <= %s "
@@ -88,6 +88,12 @@ QUERIES: dict[str, str] = {
     "WHERE b.owner_id = %s AND b.snapshot_id = %s "
     "AND (b.component, b.currency) > (%s, %s) "
     "ORDER BY b.component, b.currency LIMIT %s",
+    "activities_watermark": "SELECT COUNT(*) AS n, COALESCE(BIT_XOR(CONV(LEFT("
+    "SHA2(CONCAT(a.id, ':', r.id), 256), 15), 16, 10)), 0) AS x "
+    "FROM activities a JOIN activity_revisions r "
+    "ON r.owner_id = %s AND r.owner_id = a.owner_id "
+    "AND r.id = a.effective_revision_id AND r.activity_id = a.id "
+    "WHERE a.owner_id = %s AND a.account_id = %s AND a.status = 'effective'",
     "activities": "SELECT a.id, a.activity_class, a.trade_date, a.trade_at, "
     "a.time_precision, a.settle_date, a.instrument_id, r.revision_no, "
     f"r.valid_as_of, r.observed_at, r.original_type, {_VSTATE_ACTIVITY}, "
@@ -157,6 +163,11 @@ class SqlSession:
             "balances", (owner_id, snapshot_id, key[0], key[1], limit + 1)
         )
 
+    def activities_watermark(self, owner_id: str, account_id: str) -> str:
+        """Return a digest of the account's effective activity revision set."""
+        row = self._rows("activities_watermark", (owner_id, owner_id, account_id))[0]
+        return f"{int(row['n'])}.{int(row['x'])}"
+
     def activities(
         self,
         owner_id: str,
@@ -211,6 +222,8 @@ class PortfolioReadRepository:
             if not row or row[0] != self._database:
                 logger.warning("portfolio reader connected to an unexpected schema")
                 raise Unavailable()
+            # The consistent snapshot only holds under REPEATABLE READ.
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             yield SqlSession(cur)
         except ReadApiError:

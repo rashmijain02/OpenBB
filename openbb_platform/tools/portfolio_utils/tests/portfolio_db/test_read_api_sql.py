@@ -97,9 +97,10 @@ def test_session_is_read_only_consistent_snapshot_and_closed():
         s.account(OWNER, "a")
     sqls = [sql for sql, _ in conn.log]
     assert sqls[0] == "SELECT DATABASE()"
-    assert sqls[1] == "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+    assert sqls[1] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    assert sqls[2] == "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
     assert conn.rolled_back and conn.closed
-    for sql in sqls[2:]:
+    for sql in sqls[3:]:
         assert sql.lstrip().upper().startswith("SELECT"), sql
 
 
@@ -244,3 +245,8 @@ def test_boundary_checker_sees_relative_and_absolute_imports(tmp_path):
     probe = tmp_path / "probe.py"
     probe.write_text("import requests\nfrom portfolio_utils.snaptrade import client\n")
     assert _imports(probe) == ["requests", "portfolio_utils.snaptrade"]
+
+
+def test_account_reads_exclude_excluded_accounts():
+    for name in ("account", "accounts"):
+        assert "a.lifecycle <> 'excluded'" in repo_mod.QUERIES[name], name

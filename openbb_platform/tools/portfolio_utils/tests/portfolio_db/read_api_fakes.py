@@ -112,7 +112,7 @@ class FakeSession:
     def account(self, owner_id: str, account_id: str):
         self.s.calls.append("account")
         for row in self.s.accounts.get(owner_id, []):
-            if row["id"] == account_id:
+            if row["id"] == account_id and row["lifecycle"] != "excluded":
                 return row
         return None
 
@@ -150,6 +150,10 @@ class FakeSession:
         self.s.calls.append("balances")
         rows = self.s.balances.get((owner_id, snapshot_id), [])
         return self._page(rows, lambda r: (r["component"], r["currency"]), after, limit)
+
+    def activities_watermark(self, owner_id, account_id):
+        rows = self.s.activities.get((owner_id, account_id), [])
+        return str(sorted((r["id"], r["revision_no"]) for r in rows))
 
     def activities(self, owner_id, account_id, start, end, after, limit):
         self.s.calls.append("activities")
