@@ -1,7 +1,9 @@
 # Pinned official SnapTrade Python SDK (FS-006, #1546). Installed ONLY for the
 # SnapTrade worker environment; not part of the shared venv and not a hard
 # import for any existing package. Install with:
-#   pip install --require-hashes -r requirements-snaptrade-sdk.txt
+#   pip install --require-hashes --no-deps -r requirements-snaptrade-sdk.txt
+# (--no-deps because only the SDK itself is hash-locked; its dependencies are
+# installed and reviewed separately by the FS-007 adapter worker.)
 # package: snaptrade-python-sdk (PyPI, MIT)
 # upload-date: 2026-12-02
 # pinned-on: 2026-12-17
