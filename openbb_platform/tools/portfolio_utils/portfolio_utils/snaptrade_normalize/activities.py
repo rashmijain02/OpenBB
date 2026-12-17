@@ -58,15 +58,15 @@ from decimal import Decimal
 from typing import Any
 
 from portfolio_utils.import_wizard.masking import mask_account_number
-from portfolio_utils.snaptrade.normalize import activity_types as at
-from portfolio_utils.snaptrade.normalize._common import parse_amount
-from portfolio_utils.snaptrade.normalize.activity_types import (
+from portfolio_utils.snaptrade_normalize import activity_types as at
+from portfolio_utils.snaptrade_normalize._common import parse_amount
+from portfolio_utils.snaptrade_normalize.activity_types import (
     ActivityBatch,
     ActivityNormalizationError,
     NormalizedActivity,
     Raw,
 )
-from portfolio_utils.snaptrade.normalize.types import (
+from portfolio_utils.snaptrade_normalize.types import (
     MISSING,
     FieldState,
     NormalizationError,

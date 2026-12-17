@@ -3,10 +3,10 @@
 import copy
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.accounts import normalize_accounts
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.accounts import normalize_accounts
 
-from ..isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT
+from ..snaptrade.isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def test_hash_includes_normalizer_version(raw, monkeypatch):
     """Hash includes normalizer version."""
     h1 = normalize_accounts(raw).content_hash
     monkeypatch.setattr(t, "NORMALIZER_VERSION", "other")
-    from portfolio_utils.snaptrade.normalize import _common
+    from portfolio_utils.snaptrade_normalize import _common
 
     monkeypatch.setattr(_common, "NORMALIZER_VERSION", "other")
     assert normalize_accounts(raw).content_hash != h1
