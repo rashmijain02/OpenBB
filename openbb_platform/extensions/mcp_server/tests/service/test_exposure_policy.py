@@ -67,9 +67,10 @@ def test_all_317_audited_operations_classify_exactly_once(policy):
         decision.rule_id.startswith("deny-unreviewed") for decision in decisions
     )
     assert Counter(decision.disposition for decision in decisions) == {
-        "direct": 298,
+        # #1624: portfolio summary, performance and snapshots are restricted
+        "direct": 295,
         "metadata_only": 10,
-        "restricted": 9,
+        "restricted": 12,
     }
 
 

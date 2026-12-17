@@ -58,8 +58,8 @@ BASELINES = (
     ProfileBaseline(
         name="portfolio-read",
         profile="portfolio-read",
-        category="portfolio",
-        callable_tool="portfolio_portfolio_summary",
+        category="espp",
+        callable_tool="portfolio_espp_purchases",
         callable_arguments={},
         expected_result=None,
         denied_tool="backtest_bundle_ingest",
@@ -189,18 +189,17 @@ async def test_profile_initialize_activate_list_call_and_deny(
             [
                 {
                     "symbol": "SYNTH",
-                    "total_current_value": 123.0,
-                    "pct_return": 0.1,
-                    "portfolio_weight_pct": 100.0,
+                    "purchase_quantity": 1.0,
                     "owner": "PRIVATE",
                     "account_name": "PRIVATE",
+                    "purchase_deposit_to": "PRIVATE",
                 }
             ]
         )
         backend = (
             patch.object(
                 portfolio_router,
-                "get_portfolio_basket_df",
+                "get_espp_df",
                 return_value=frame,
             )
             if baseline.profile == "portfolio-read"

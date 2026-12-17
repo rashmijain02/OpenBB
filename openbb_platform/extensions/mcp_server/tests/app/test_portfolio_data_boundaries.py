@@ -98,17 +98,19 @@ def test_database_unavailability_is_not_reported_as_empty_success(path, patch_na
 
 
 @pytest.mark.asyncio
-async def test_sanitized_portfolio_summary_invokes_through_mcp():
-    """An admitted private read completes MCP conversion without leaking identifiers."""
+async def test_sanitized_espp_purchases_invoke_through_mcp():
+    """An admitted private read completes MCP conversion without leaking identifiers.
+
+    The portfolio summary is no longer admitted (#1624: canonical facts).
+    """
     frame = pd.DataFrame(
         [
             {
                 "symbol": "SYNTH",
-                "total_current_value": 123.0,
-                "pct_return": 0.1,
-                "portfolio_weight_pct": 100.0,
+                "purchase_quantity": 1.0,
                 "owner": "PRIVATE",
                 "account_name": "PRIVATE",
+                "purchase_deposit_to": "PRIVATE",
             }
         ]
     )
@@ -125,10 +127,10 @@ async def test_sanitized_portfolio_summary_invokes_through_mcp():
     )
     with patch.object(
         portfolio_router,
-        "get_portfolio_basket_df",
+        "get_espp_df",
         return_value=frame,
     ):
-        result = await mcp.call_tool("portfolio_portfolio_summary", {})
+        result = await mcp.call_tool("portfolio_espp_purchases", {})
     payload = str(result)
     assert "SYNTH" in payload
     assert "PRIVATE" not in payload
