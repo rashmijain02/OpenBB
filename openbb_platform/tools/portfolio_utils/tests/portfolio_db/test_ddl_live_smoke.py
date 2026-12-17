@@ -40,6 +40,7 @@ import socket
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 import pymysql.connections
@@ -47,10 +48,14 @@ import pytest
 from portfolio_utils.portfolio_db import (
     _migrate,
     migrate_core,
+    migrate_erasure,
     migrate_facts,
     migrate_publication,
 )
-from portfolio_utils.snaptrade_cache import migrate_source_mirror as mirror
+from portfolio_utils.snaptrade_cache import (
+    migrate_mirror_erasure as mirror_erasure,
+    migrate_source_mirror as mirror,
+)
 
 pytestmark = pytest.mark.integration  # registered in the repo pytest.ini
 
@@ -244,8 +249,14 @@ def schemas(smoke: Smoke) -> Iterator[Schemas]:
         admin.close()
 
 
-def _run_mirror(schemas: Schemas, user=None, password=None) -> int:
-    """Run the mirror migration CLI against the scratch schema (admin default)."""
+def _run_mirror(
+    schemas: Schemas, user=None, password=None, module: Any = mirror
+) -> int:
+    """Run a mirror migration CLI against the scratch schema (admin default).
+
+    ``module`` is ``migrate_source_mirror`` or ``migrate_mirror_erasure`` (#1580),
+    which resolves its target through the same ``TARGET_DATABASE``.
+    """
     target = mirror.TARGET_DATABASE
 
     def connect(_database: str):
@@ -258,7 +269,7 @@ def _run_mirror(schemas: Schemas, user=None, password=None) -> int:
     original = mirror.TARGET_DATABASE
     mirror.TARGET_DATABASE = schemas.mirror_db
     try:
-        return mirror.run(
+        return module.run(
             ["--apply", "--yes", "--database", schemas.mirror_db], connect=connect
         )
     finally:
@@ -270,6 +281,7 @@ PORTFOLIO = (
     migrate_core.MIGRATION,
     migrate_facts.MIGRATION,
     migrate_publication.MIGRATION,
+    migrate_erasure.MIGRATION,
 )
 
 
@@ -328,6 +340,7 @@ def _run_portfolio(schemas: Schemas, migration: _migrate.Migration) -> int:
 
 def _apply_all(schemas: Schemas) -> None:
     assert _run_mirror(schemas) == 0
+    assert _run_mirror(schemas, module=mirror_erasure) == 0
     for migration in PORTFOLIO:
         assert _run_portfolio(schemas, migration) == 0
 
@@ -378,13 +391,17 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=%s",
         (applied.mirror_db,),
     )
-    assert tables == len(mirror.TABLES) + 1  # + schema_migrations
+    assert tables == len(mirror.TABLES) + 2  # + schema_migrations, source_erasures
     triggers = _count(
         conn,
         "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=%s",
         (applied.mirror_db,),
     )
-    assert triggers == sum(1 for s in mirror.statements() if s.kind == "trigger")
+    assert triggers == (
+        sum(1 for s in mirror.statements() if s.kind == "trigger")
+        + len(mirror_erasure.erasure_table_triggers())
+        + len(mirror_erasure.insert_guards())
+    )  # the erasure delete triggers replace the originals (same names)
     core = _count(
         conn,
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=%s",
@@ -394,6 +411,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         len(migrate_core.TABLE_NAMES)
         + len(migrate_facts.TABLE_NAMES)
         + len(migrate_publication.NEW_TABLE_NAMES)
+        + len(migrate_erasure.TABLES)
         + 1
     )
     core_triggers = _count(
@@ -405,6 +423,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         len(migrate_core.TRIGGERS)
         + len(migrate_facts.TRIGGERS)
         + len(migrate_publication.TRIGGERS)
+        + len(migrate_erasure.TRIGGERS)
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(

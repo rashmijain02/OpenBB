@@ -117,6 +117,8 @@ class ExportApproval(BaseModel):
 
     export_id: str
     role: str = "owner"
+    # the preview's lineage id; required when the export reads canonical data
+    lineage_id: str = ""
 
 
 def view_fetcher(app: FastAPI) -> rx.Fetch:
@@ -215,6 +217,7 @@ def register(
                 body.role.strip(),
                 catalog(),
                 fetch,
+                body.lineage_id,
             )
         except rx.ExportError as exc:
             raise _http(exc) from exc

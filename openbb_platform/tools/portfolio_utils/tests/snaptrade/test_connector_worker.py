@@ -58,6 +58,8 @@ def _env(tmp_path: Path, **over: str) -> dict[str, str]:
         "PDP_SYNC_DB_HOST": "127.0.0.1",
         "PDP_SYNC_DB_PORT": "1",
         "PDP_SYNC_DB_USER": "pdp_sync_writer",
+        # FS-039: the empty tombstone ledger the tests conftest creates
+        "PDP_ERASURE_LEDGER": os.environ["PDP_ERASURE_LEDGER"],
     }
     env.update(over)
     return {k: v for k, v in env.items() if v is not None}
@@ -806,3 +808,77 @@ def test_worker_runs_when_the_credential_matches(tmp_path):
 def test_credential_ref_is_required_and_validated(tmp_path, bad):
     with pytest.raises(w.WorkerRefused):
         w.WorkerConfig.from_env(_env(tmp_path, SNAPTRADE_WORKER_CREDENTIAL_REF=bad))
+
+
+# --- FS-039 #1580: erasure tombstones and the backup-restore fence ---------------
+def _tombstone(tid: str, binding: str, key_name: str):
+    from portfolio_utils.portfolio_db import erasure_ledger as el  # noqa: PLC0415
+    from portfolio_utils.portfolio_db.connector_control import (  # noqa: PLC0415
+        Tombstone,
+    )
+
+    return Tombstone(
+        id=tid,
+        owner_id=OWNER,
+        provider="snaptrade",
+        binding_id=binding,
+        secret_ref_sha256=el.secret_ref_digest(key_name),
+        preview_sha256="c" * 64,
+        erased_at=datetime(2026, 12, 17, tzinfo=timezone.utc),
+    )
+
+
+def _ledger():
+    from portfolio_utils.portfolio_db import erasure_ledger as el  # noqa: PLC0415
+
+    return el.ledger_from_env()
+
+
+def _health(tmp_path) -> dict:
+    return json.loads((tmp_path / "state" / "health.json").read_text())
+
+
+def test_restored_backup_fences_the_worker_until_tombstones_are_reapplied(tmp_path):
+    """PRD 21: a restored DB lacks the tombstone; the worker fetches nothing."""
+    _ledger().append(_tombstone("t-1", "old-binding", "old-key"))
+    control = _control()  # restored: ready binding, active consent
+    sync = FakeSync()
+    worker = _worker(tmp_path, control=control, sync=sync)
+    assert worker.run_once() == "blocked"
+    assert sync.jobs == [] and _health(tmp_path)["reason"] == "restore_fence_closed"
+    control.repo.erasures.append(_tombstone("t-1", "old-binding", "old-key"))
+    assert _worker(tmp_path, control=control, sync=sync).run_once() == "complete"
+
+
+@pytest.mark.parametrize(
+    ("binding", "key_name", "reason"),
+    [
+        (BINDING, "some-other-key", "connector_erased"),
+        ("another-binding", CRED_REF, "credential_erased"),
+    ],
+)
+def test_a_restored_secret_or_binding_never_resurrects_access(
+    tmp_path, binding, key_name, reason
+):
+    """Erased binding id or erased credential name: refused even when 'ready'."""
+    tomb = _tombstone("t-1", binding, key_name)
+    _ledger().append(tomb)
+    control = _control()
+    control.repo.erasures.append(tomb)  # tombstones applied, fence open
+    sync = FakeSync()
+    assert _worker(tmp_path, control=control, sync=sync).run_once() == "blocked"
+    assert sync.jobs == [] and _health(tmp_path)["reason"] == reason
+
+
+def test_a_damaged_ledger_blocks_the_worker(tmp_path):
+    path = Path(os.environ["PDP_ERASURE_LEDGER"])
+    path.write_text(path.read_text() + "{broken\n")
+    sync = FakeSync()
+    assert _worker(tmp_path, sync=sync).run_once() == "blocked"
+    assert sync.jobs == [] and _health(tmp_path)["reason"] == "ledger_corrupt"
+
+
+@pytest.mark.parametrize("bad", ["", "relative/ledger"])
+def test_erasure_ledger_is_required_and_absolute(tmp_path, bad):
+    with pytest.raises(w.WorkerRefused):
+        w.WorkerConfig.from_env(_env(tmp_path, PDP_ERASURE_LEDGER=bad))

@@ -46,6 +46,12 @@ class State:
     # approval_policies.effective_to by id (#1578): None is open; an
     # ``auto_policy`` decision seeded without a policy names DEFAULT_POLICY
     policies: dict[str, Any] = field(default_factory=lambda: {DEFAULT_POLICY: None})
+    # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
+    tombstones: list[tuple[str, str]] = field(default_factory=list)
+    binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
+    # #1630: source kinds of the account's open included account_source_links
+    link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
+    link_params: list[tuple] = field(default_factory=list)
 
 
 class Cursor:
@@ -137,8 +143,15 @@ class Cursor:
             ]
         elif sql == sp.SQL_EPOCHS:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == sp.SQL_TOMBSTONES:
+            self._rows = list(s.tombstones)
+        elif sql == sp.SQL_BINDING_IDS:
+            self._rows = [(b,) for b in s.binding_ids]
         elif sql == sp.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
+        elif sql == sp.SQL_SOURCE_LINK_KINDS:
+            s.link_params.append(tuple(params))
+            self._rows = [(k,) for k in s.link_kinds]
         elif sql == sp.SQL_ACTIVE_CONSENT:
             self._rows = []
             if s.consent_active:

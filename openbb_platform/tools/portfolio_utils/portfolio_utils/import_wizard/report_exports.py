@@ -16,6 +16,12 @@
   as-of, cache state or the ``private_no_model`` classification (the opt-in
   canonical advisor readers) keeps them as ``lineage``; the preview shows it
   before approval and the file carries it. Sections without one are unchanged.
+* **Approved lineage** (#1624): a canonical section's lineage also lists the
+  generation ids it was read from and the per-account coverage. The preview
+  shows a ``lineage id`` (a hash of every section's lineage); approving such an
+  export requires that id, so the approval refuses data that changed after the
+  preview (409) and the written file, whose hash the approval records, carries
+  exactly the lineage that was approved.
 * **Retention**: :func:`prune` deletes export files older than 30 days
   (``prune_exports`` is the command; ``remote.sh prune-exports`` runs it daily).
 
@@ -184,19 +190,58 @@ def sections(
         found = _lineage(rows)
         if found:
             sec["lineage"] = found
+        masked = [
+            {str(mask_value(str(f))): mask_value(r.get(f)) for f in fields}
+            for r in rows
+        ]
         sec.update(
             status=INCLUDED if rows else MISSING,
             fields=[str(mask_value(str(f))) for f in fields],
-            rows=[
-                {str(mask_value(str(f))): mask_value(r.get(f)) for f in fields}
-                for r in rows[:limit]
-            ],
+            rows=masked[:limit],
             row_count=len(rows),
+            # every masked row, whatever ``limit`` is: the preview and the
+            # approval read different row counts but must agree (#1624)
+            rows_sha256=_digest(masked),
         )
     return out
 
 
 _LINEAGE_KEYS = ("source", "as_of", "cache_state")
+LINEAGE_ID_LEN = 16
+_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+
+
+def _digest(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _generation_text(gid: Any) -> str:
+    """Return a generation id as shown: opaque, never masked as an account.
+
+    A canonical id is a UUID: shown whole (it carries no account digits). Any
+    other id that masking would change is shown as a stable hash prefix, so
+    two ids never collapse into one ``Account (****NNNN)``.
+    """
+    text = str(gid)
+    if _UUID.match(text) or mask_value(text) == text:
+        return text
+    return "gen-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _provenance(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [r["provenance"] for r in rows if isinstance(r.get("provenance"), dict)]
+
+
+def _coverage_text(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    # each value masked on its own: a label's digits are never counted with
+    # the generation numbers beside it
+    parts = [f"{k}={mask_value(v)}" for k, v in sorted(entry.items()) if k != "account"]
+    return f"{mask_value(str(entry.get('account', '')))} ({', '.join(parts)})"
 
 
 def _lineage(rows: list[dict[str, Any]]) -> dict[str, str]:
@@ -218,8 +263,46 @@ def _lineage(rows: list[dict[str, Any]]) -> dict[str, str]:
         )
         if values:
             out[key] = ", ".join(values)
+    found = _provenance(rows)
+    ids = sorted(
+        {_generation_text(g) for p in found for g in p.get("generation_ids") or ()}
+    )
+    if ids:
+        out["generation_ids"] = ", ".join(ids)
+    coverage = sorted(
+        {
+            _coverage_text(c)
+            for p in found
+            for c in p.get("coverage") or ()
+            if _coverage_text(c)
+        }
+    )
+    if coverage:
+        out["coverage"] = "; ".join(coverage)
     out[ai_privacy.CLASSIFICATION_KEY] = ai_privacy.PRIVATE_NO_MODEL
     return out
+
+
+def lineage_id(secs: list[dict[str, Any]]) -> str:
+    """Hash of what an approval approves (#1624); ``""`` when no section has lineage.
+
+    Covers, per section: its lineage (generation ids, as-of, coverage), its
+    status, row count and a hash of every masked row. So a value that changed,
+    or a section that became unavailable, changes the id.
+    """
+    if not any(s.get("lineage") for s in secs):
+        return ""
+    found = [
+        (
+            s.get("widget_id"),
+            s.get("lineage") or {},
+            s.get("status"),
+            s.get("row_count"),
+            s.get("rows_sha256", ""),
+        )
+        for s in secs
+    ]
+    return _digest(found)[:LINEAGE_ID_LEN]
 
 
 def _lineage_text(sec: dict[str, Any]) -> str:
@@ -309,6 +392,11 @@ def preview_markdown(run: dict[str, Any], secs: list[dict[str, Any]]) -> str:
         if more > 0:
             lines.append(f"\n_{more} more rows in the export._")
     if any(sec.get("lineage") for sec in secs):
+        lines += [
+            "",
+            f"**Lineage id:** {lineage_id(secs)} (approving this export needs "
+            "this id; it changes when the canonical data changes)",
+        ]
         # a section read from a private/no-model source: the whole preview is
         # classified (#1573; the agent drops text carrying the marker)
         lines.insert(0, ai_privacy.TEXT_MARKER)
@@ -520,17 +608,39 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
     role: str,
     catalog: dict[str, dict[str, Any]],
     fetch: Fetch,
+    approved_lineage: str = "",
 ) -> dict[str, Any]:
-    """Approve ``export_id`` once (role and time) and write its file once."""
+    """Approve ``export_id`` once (role and time) and write its file once.
+
+    The sections are read BEFORE the one-time claim, and ``approved_lineage``
+    must equal their :func:`lineage_id` (shown in the preview; ``""`` when no
+    section carries canonical lineage). Any difference is 409 and the export
+    stays pending: a value, a generation or a section's status changed after
+    the preview, the preview was never seen, or an id is supplied for an
+    export that has no lineage (or the canonical sections are now
+    unavailable). The file is rendered from exactly the sections that were
+    checked (#1624).
+    """
     if role not in ROLES:
         raise ExportError(422, "role must be owner or advisor")
     row = _export_row(target, export_id)
     if row is None:
         raise ExportError(404, "unknown export")
     report_id, fmt = str(row[0]), str(row[1])
+    if str(row[2]) != PENDING:
+        raise ExportError(409, "export already decided: approval is one-time")
     run = run_info(target, report_id)
     if run is None:
         raise ExportError(404, "the report run of this export no longer exists")
+    secs = sections(run, catalog, fetch)
+    current = lineage_id(secs)
+    if approved_lineage.strip() != current:
+        LOG.info("reports: export %s lineage not approved", export_id)
+        raise ExportError(
+            409,
+            "the canonical data differs from the approved preview: preview the "
+            "report again and approve its lineage id",
+        )
     now = _now()
     claimed = _update(
         target,
@@ -553,7 +663,9 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
             "approved_role": role,
             "delete_after": _stamp(expires) + " UTC",
         }
-        sha = _write_once(store, fmt, render(fmt, meta, sections(run, catalog, fetch)))
+        if current:
+            meta["lineage_id"] = current
+        sha = _write_once(store, fmt, render(fmt, meta, secs))
         _update(
             target,
             f"UPDATE {EXPORT_TABLE} SET file_sha256 = %s, expires_at = %s "  # noqa: S608
@@ -569,7 +681,7 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
         )
         raise ExportError(500, "export could not be written") from exc
     LOG.info("reports: export approved %s %s", export_id, sha)
-    return {
+    out: dict[str, Any] = {
         "export_id": export_id,
         "state": APPROVED,
         "role": role,
@@ -577,6 +689,13 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
         "expires_at": _stamp(expires),
         "sha256": sha,
     }
+    if current:
+        # what was approved: generation ids, as-of, coverage (no amounts)
+        out["lineage_id"] = current
+        out["lineage"] = {
+            s["widget_id"]: s["lineage"] for s in secs if s.get("lineage")
+        }
+    return out
 
 
 def download(

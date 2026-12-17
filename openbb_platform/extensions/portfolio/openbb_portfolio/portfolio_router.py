@@ -59,6 +59,7 @@ from fastapi.responses import JSONResponse
 
 from openbb_portfolio import (
     _obb_data as od,
+    canonical,
     holdings,
 )
 from openbb_portfolio._cache import cached
@@ -274,7 +275,8 @@ async def portfolio_widgets():
     """Serve widgets.json — detected and merged by openbb_platform_api."""
     p = _ASSETS_DIR / "widgets.json"
     with open(p, encoding="utf-8") as f:
-        return JSONResponse(content=json.load(f))
+        # #1624: with the canonical flag on, portfolio_* disable AI retrieval
+        return JSONResponse(content=canonical.manifest_controls(json.load(f)))
 
 
 @router.get(
@@ -345,6 +347,24 @@ async def get_snapshot_dates(request: Request):
 # --------------------------------------------------------------------------- #
 
 
+def _canonical_rows(request: Request, snapshot_date: str | None, view) -> list[dict]:
+    """Rows of ``view`` over the canonical generations (#1624; flag on only).
+
+    Owner-authorized connections only (403 otherwise); a request it cannot
+    answer honestly is 422, an unavailable store 503 (names only).
+    """
+    if not authorized(request):
+        _raw_positions_blocked()
+    try:
+        got = canonical.read(snapshot_date)
+        frame = view(got)
+    except canonical.CanonicalRequestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except canonical.CanonicalUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return canonical.label(df_to_records(frame), got.lineage)
+
+
 def _raw_positions_blocked() -> NoReturn:
     """Raise an explicit policy error for raw holdings endpoints."""
     raise HTTPException(
@@ -368,6 +388,12 @@ async def portfolio_positions(
     ),
 ):
     """Lot-level positions for an authorized connection; 403 otherwise."""
+    if canonical.enabled():
+        return _canonical_rows(
+            request,
+            snapshot_date,
+            lambda got: canonical.positions(got, account=account, owner=owner),
+        )
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df(snapshot_date=snapshot_date)
@@ -376,12 +402,17 @@ async def portfolio_positions(
 
 @router.get("/portfolio/summary", openapi_extra={"mcp_config": {"tags": ["portfolio"]}})
 async def portfolio_summary(
+    request: Request,
     snapshot_date: str | None = Query(
         None, description="Filter by snapshot date (YYYY-MM-DD)"
     ),
     symbol: str | None = Query(None, description="Filter by ticker symbol"),
 ):
     """Sanitized symbol-level portfolio summary from portfolio_basket."""
+    if canonical.enabled():
+        return _canonical_rows(
+            request, snapshot_date, lambda got: canonical.summary(got, symbol=symbol)
+        )
     df = get_portfolio_basket_df(snapshot_date=snapshot_date)
     if symbol:
         df = filter_df(df, symbol=symbol)
@@ -400,6 +431,10 @@ async def portfolio_allocation(
     owner: str | None = Query(None, description="Filter by owner"),
 ):
     """Per-account allocation for an authorized connection; 403 otherwise."""
+    if canonical.enabled():
+        return _canonical_rows(
+            request, None, lambda got: canonical.allocation(got, owner=owner)
+        )
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
@@ -415,6 +450,12 @@ async def portfolio_cost_basis(
     account: str | None = Query(None, description="Filter by account name"),
 ):
     """Per-lot cost basis for an authorized connection; 403 otherwise."""
+    if canonical.enabled():
+        return _canonical_rows(
+            request,
+            None,
+            lambda got: canonical.cost_basis(got, symbol=symbol, account=account),
+        )
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
@@ -429,6 +470,10 @@ async def portfolio_tax_summary(
     owner: str | None = Query(None, description="Filter by owner"),
 ):
     """Short/long-term gains for an authorized connection; 403 otherwise."""
+    if canonical.enabled():
+        return _canonical_rows(
+            request, None, lambda got: canonical.tax_summary(got, owner=owner)
+        )
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
@@ -439,11 +484,14 @@ async def portfolio_tax_summary(
     "/portfolio/performance", openapi_extra={"mcp_config": {"tags": ["portfolio"]}}
 )
 async def portfolio_performance(
+    request: Request,
     snapshot_date: str | None = Query(
         None, description="Filter by snapshot date (YYYY-MM-DD)"
     ),
 ):
     """Symbol performance ranking from sanitized basket data."""
+    if canonical.enabled():
+        return _canonical_rows(request, snapshot_date, canonical.performance)
     df = get_portfolio_basket_df(snapshot_date=snapshot_date)
     if df.empty:
         return []
@@ -454,8 +502,20 @@ async def portfolio_performance(
 @router.get(
     "/portfolio/snapshots", openapi_extra={"mcp_config": {"tags": ["portfolio"]}}
 )
-async def portfolio_snapshots():
-    """All available basket snapshots with total portfolio values."""
+async def portfolio_snapshots(request: Request):
+    """All available basket snapshots with total portfolio values.
+
+    With the canonical flag on (#1624): one point per accepted generation day,
+    superseded generations included, each labelled with its generation ids.
+    """
+    if canonical.enabled():
+        if not authorized(request):
+            _raw_positions_blocked()
+        try:
+            points, lineage = canonical.history()
+        except canonical.CanonicalUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return canonical.label(points, lineage)
     df = get_all_basket_snapshots_df()
     if df.empty:
         return []

@@ -80,6 +80,7 @@ from portfolio_utils.pm.rebalance import ConfigError as PMConfigError
 from portfolio_utils.pm.rollup import use_canonical
 from portfolio_utils.pm.widgets import render as pm_render
 from portfolio_utils.portfolio_db.connector_control import ConnectorControl
+from portfolio_utils.portfolio_db.erasure import ErasureService
 
 from . import (
     IMPORTER_VERSION,
@@ -106,6 +107,7 @@ from .connector_panel import (
 )
 from .connector_routes import (
     build_control,
+    build_erasure,
     register as register_connectors,
 )
 from .evidence_widgets import build_router as build_evidence_router
@@ -233,10 +235,13 @@ def create_app(
     control: ConnectorControl | None = None,
     panel: PanelSources | None = None,
     clock: Callable[[], datetime] | None = None,
+    erasure: ErasureService | None = None,
     review: ReviewSources | None = None,
     policies: PolicyStore | None = None,
 ) -> FastAPI:
-    """Build the app (tests pass wizard, control, panel, clock, review, policies)."""
+    """Build the app (tests pass their own wizard, control, panel, clock, eraser,
+    review, policies).
+    """
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -253,7 +258,12 @@ def create_app(
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
-    state: dict[str, Any] = {"wizard": wizard, "control": control, "panel": panel}
+    state: dict[str, Any] = {
+        "wizard": wizard,
+        "control": control,
+        "panel": panel,
+        "erasure": erasure,
+    }
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -487,6 +497,7 @@ def create_app(
         canonical = advisor_source(day)
         broker = None if canonical is None else canonical.broker
         uncovered = None if canonical is None else canonical.uncovered
+        backed = None if canonical is None else canonical.register_backed
         try:
             result = networth.compute(
                 get_wizard().target,
@@ -495,6 +506,7 @@ def create_app(
                 account_scope,
                 broker=broker,
                 uncovered=uncovered,
+                register_backed=backed,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
@@ -515,6 +527,7 @@ def create_app(
         canonical = advisor_source(day)
         broker = None if canonical is None else canonical.broker
         uncovered = None if canonical is None else canonical.uncovered
+        backed = None if canonical is None else canonical.register_backed
         try:
             results = networth.history(
                 get_wizard().target,
@@ -524,6 +537,7 @@ def create_app(
                 account_scope,
                 broker=broker,
                 uncovered=uncovered,
+                register_backed=backed,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
@@ -709,8 +723,15 @@ def create_app(
             state["control"] = build_control()
         return state["control"]
 
+    # Local erasure (FS-039 #1580): built lazily, cached (its confirm-token key
+    # lives in the service), None -> the erasure routes answer 503.
+    def get_erasure() -> ErasureService | None:
+        if state["erasure"] is None:
+            state["erasure"] = build_erasure(get_control())
+        return state["erasure"]
+
     sessions = owner_auth.OwnerSessions()
-    register_connectors(app, get_control, sessions, configured_token)
+    register_connectors(app, get_control, sessions, configured_token, get_erasure)
 
     # Fidelity connection panel (#1566): read-only status and mapping review;
     # mapping decisions need the same owner session + CSRF.

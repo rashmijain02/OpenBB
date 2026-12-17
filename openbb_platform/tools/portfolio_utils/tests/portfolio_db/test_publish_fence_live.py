@@ -31,9 +31,13 @@ from . import (
     test_snapshot_publisher_live as sl,
 )
 from .test_ddl_live_smoke import (
+    _account,
     _connect,
     _exec,
+    _household,
     _offline,
+    _owner,
+    _rejected,
     _user_for,
     applied,
     schemas,
@@ -266,3 +270,137 @@ def test_expired_consent_is_fenced(world: World, pub):
     )
     assert refused(lambda: pub.publish(w, 1)) == "consent_expired"
     assert pub.committed(w) == 0
+
+
+# ---- #1630: source-link fence and the locked secret_ref trigger -------------
+
+
+def _close_links(w: World, kind: str) -> None:
+    _exec(
+        w.admin(),
+        "UPDATE account_source_links SET effective_to = NOW(6),"
+        " link_state = 'superseded', active_marker = NULL"
+        " WHERE owner_id=%s AND account_id=%s AND source_kind=%s",
+        (w.owner, w.account, kind),
+    )
+
+
+def test_candidate_without_a_matching_source_link_is_fenced(world: World, pub):
+    """A ready connector cannot publish into an account linked to another source."""
+    w = world
+    _close_links(w, "snaptrade")
+    w.link(w.account, "csv_legacy")
+    assert refused(lambda: pub.publish(w, 1)) == "source_kind_mismatch"
+    _close_links(w, "csv_legacy")
+    assert refused(lambda: pub.publish(w, 1)) == "source_link_missing"
+    assert pub.committed(w) == 0
+    # an open but excluded SnapTrade link does not count
+    _exec(
+        w.admin(),
+        "INSERT INTO account_source_links (id, owner_id, account_id, source_kind,"
+        " binding_id, source_key, link_state, effective_from, active_marker)"
+        " VALUES (UUID(),%s,%s,'snaptrade',%s,'snaptrade:excluded','excluded',"
+        "NOW(6),1)",
+        (w.owner, w.account, w.binding),
+    )
+    assert refused(lambda: pub.publish(w, 1)) == "source_link_missing"
+    # an included SnapTrade link of another account of the same owner does not count
+    hh = _household(w.admin(), w.s.core_db, w.owner, "h-other")
+    w.link(_account(w.admin(), w.s.core_db, w.owner, hh, "Other ...0009"))
+    assert refused(lambda: pub.publish(w, 1)) == "source_link_missing"
+    assert pub.committed(w) == 0
+    w.link(w.account, "csv_legacy")  # a kept legacy link next to SnapTrade is fine
+    w.link(w.account)
+    assert pub.publish(w, 1).outcome == "published"
+
+
+def _owner_control_conn(control: cc.ConnectorControl):
+    """Open a raw autocommit connection as the pdp_owner_control-only user."""
+    conn = control.repo._connect(None)  # pylint: disable=protected-access
+    conn.autocommit(True)
+    return conn
+
+
+SET_REF = "UPDATE connector_bindings SET secret_ref=%s WHERE id=%s"
+
+
+def test_owner_control_cannot_reset_a_locked_secret_ref(world: World):
+    """Direct SQL as pdp_owner_control cannot undo the disconnect's lock."""
+    w = world
+    control = control_for(w)
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    conn = _owner_control_conn(control)
+    try:
+        msg = _rejected(conn, SET_REF, ("synthetic-key-ref", w.binding), code=1644)
+        assert "synthetic-key-ref" not in msg
+        ref = "SELECT secret_ref FROM connector_bindings WHERE id=%s"
+        assert _exec(w.admin(), ref, (w.binding,)).fetchone()[0] == (
+            f"{cc.LOCKED_SECRET_PREFIX}synthetic-key-ref"
+        )
+        # other columns of a locked row still update (pause/resume, reconnect)
+        _exec(
+            conn,
+            "UPDATE connector_bindings SET state='disabled' WHERE id=%s",
+            (w.binding,),
+        )
+        # a 64-character locked name (the app truncates) refuses its extensions
+        long = "k" * 64
+        _exec(w.admin(), SET_REF, (f"{cc.LOCKED_SECRET_PREFIX}{long}", w.binding))
+        _rejected(conn, SET_REF, (long, w.binding), code=1644)
+        _rejected(conn, SET_REF, (long + "-tail", w.binding), code=1644)
+        # a genuinely new name is accepted
+        _exec(conn, SET_REF, ("synthetic-key-ref-2", w.binding))
+        assert _exec(w.admin(), ref, (w.binding,)).fetchone()[0] == (
+            "synthetic-key-ref-2"
+        )
+        # the app refuses a case-only variant before the trigger would
+        _exec(w.admin(), SET_REF, ("locked:synthetic-key-ref-2", w.binding))
+        _exec(
+            w.admin(),
+            "UPDATE connector_bindings SET state='disconnected' WHERE id=%s",
+            (w.binding,),
+        )
+        control.approve_consent(w.owner, "snaptrade", "v2", ["accounts"])
+        with pytest.raises(cc.ControlError) as exc:
+            control.reconnect(w.owner, "snaptrade", secret_ref="SYNTHETIC-KEY-REF-2")
+        assert str(exc.value) == "a new secret reference is required"
+        _rejected(conn, SET_REF, ("SYNTHETIC-KEY-REF-2", w.binding), code=1644)
+        _exec(conn, SET_REF, ("synthetic-key-ref-3", w.binding))
+        # an unlocked ref is not fenced: its own tail is a valid new name
+        tail = "synthetic-key-ref-3"[len(cc.LOCKED_SECRET_PREFIX) :]
+        _exec(conn, SET_REF, (tail, w.binding))
+    finally:
+        conn.close()
+
+
+INSERT_BINDING = (
+    "INSERT INTO connector_bindings (id, owner_id, provider, secret_ref, state)"
+    " VALUES (UUID(), %s, %s, %s, 'disconnected')"
+)
+
+
+def test_owner_control_cannot_insert_a_binding_with_a_locked_ref(world: World):
+    """#1630: a new row cannot reuse the ref a disconnect locked (same owner)."""
+    w = world
+    control = control_for(w)
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    conn = _owner_control_conn(control)
+    try:
+        for name in ("synthetic-key-ref", "Synthetic-Key-Ref"):
+            msg = _rejected(
+                conn, INSERT_BINDING, (w.owner, "snaptrade", name), code=1644
+            )
+            assert "synthetic" not in msg.lower()
+        long = "k" * 64
+        _exec(
+            w.admin(),
+            INSERT_BINDING,
+            (w.owner, "snaptrade", f"{cc.LOCKED_SECRET_PREFIX}{long}"),
+        )
+        _rejected(conn, INSERT_BINDING, (w.owner, "snaptrade", long + "-x"), code=1644)
+        # a new name, or another owner's locked ref, is fine
+        _exec(conn, INSERT_BINDING, (w.owner, "snaptrade", "synthetic-key-ref-new"))
+        other = _owner(w.admin(), w.s.core_db, f"o2{w.s.tag}")
+        _exec(conn, INSERT_BINDING, (other, "snaptrade", "synthetic-key-ref"))
+    finally:
+        conn.close()

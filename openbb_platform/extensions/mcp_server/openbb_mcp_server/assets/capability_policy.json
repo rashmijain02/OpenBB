@@ -470,6 +470,8 @@
         "/advisor/connectors/{provider}/status",
         "/advisor/connectors/{provider}/accounts",
         "/connectors/{provider}/accounts/{account_ref}/decision",
+        "/connectors/{provider}/erasure/preview",
+        "/connectors/{provider}/erasure/confirm",
         "/advisor/connectors/{provider}/sync-batches",
         "/connectors/{provider}/sync-batches/{batch_id}/decision",
         "/advisor/connectors/{provider}/auto-publish-policies",
@@ -483,7 +485,7 @@
       "disposition": "restricted",
       "access_class": "private_portfolio_read",
       "admitted_profiles": [],
-      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF, and the same-origin owner console (#1612) that drives them is a human-only page. The API sync batch review (#1571) shows SnapTrade-derived batch scope, dates and counts, and its approve, hold or reject decisions need an owner session plus CSRF. The auto-publish policy versions (#1578) name accounts and resources that may publish without review; creating or revoking one needs an owner session plus CSRF. No MCP profile may read or call them, in any scope."
+      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF, and the same-origin owner console (#1612) that drives them is a human-only page. The API sync batch review (#1571) shows SnapTrade-derived batch scope, dates and counts, and its approve, hold or reject decisions need an owner session plus CSRF. The auto-publish policy versions (#1578) name accounts and resources that may publish without review; creating or revoking one needs an owner session plus CSRF. Local erasure (#1580) is owner-only too: no agent, MCP tool or maintenance task can preview or authorize it. No MCP profile may read or call them, in any scope."
     },
     {
       "id": "deny-advisor-household-private",

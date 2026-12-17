@@ -85,6 +85,7 @@ def test_accepted_generations_resolve_once_as_pdp_reader(world: World):
     w.publish(_balances(w, w.account))
     hh = _household(w.admin(), w.s.core_db, w.owner, "h2")
     other = _account(w.admin(), w.s.core_db, w.owner, hh, "Roth ...0003")
+    w.link(other)
     w.publish(cand(w, [pos(a, "1", "7")], account_id=other))  # no approved label
     read = _reader(w).read(DAY)
     assert set(read.broker) == {LABEL} and read.unmapped == 1
