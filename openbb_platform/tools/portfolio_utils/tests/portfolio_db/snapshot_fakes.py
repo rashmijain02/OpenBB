@@ -41,6 +41,9 @@ class State:
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
     consent_age_days: int = 1  # days before the publisher's "now"
+    # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
+    tombstones: list[tuple[str, str]] = field(default_factory=list)
+    binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
 
 
 class Cursor:
@@ -132,6 +135,10 @@ class Cursor:
             ]
         elif sql == sp.SQL_EPOCHS:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == sp.SQL_TOMBSTONES:
+            self._rows = list(s.tombstones)
+        elif sql == sp.SQL_BINDING_IDS:
+            self._rows = [(b,) for b in s.binding_ids]
         elif sql == sp.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
         elif sql == sp.SQL_ACTIVE_CONSENT:

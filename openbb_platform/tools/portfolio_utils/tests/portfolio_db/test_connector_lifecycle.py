@@ -160,7 +160,8 @@ def test_reconnect_after_disconnect_needs_new_secret_ref_and_consent() -> None:
 
 
 def test_reconnect_refused_from_ready_or_paused() -> None:
-    for state in ("ready", "paused", "verifying"):
+    # "verifying" is reconnectable since #1580 (recovery after an epoch change)
+    for state in ("ready", "paused"):
         control, _, _ = world(state)
         with pytest.raises(cc.ControlError) as exc:
             control.reconnect(OWNER, "snaptrade", secret_ref="snaptrade-key-2")

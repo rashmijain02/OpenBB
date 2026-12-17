@@ -37,6 +37,12 @@ Rules
   it: a local disconnect locks the reference (``locked:...``) and a reconnect
   needs a new name, so the old key files are unusable until the owner rotates
   them and sets the new name here.
+* **Erasure fence (FS-039 #1580).** ``PDP_ERASURE_LEDGER`` (absolute path,
+  required when enabled) names the tombstone ledger. A run fetches nothing
+  while a ledger tombstone is missing from the database (a backup was
+  restored: ``restore_fence_closed``), when the binding was erased
+  (``connector_erased``) or when the configured credential name was erased
+  (``credential_erased``), even if a restored binding row says ``ready``.
 * **Single flight.** A process lock file in the state dir, plus the shadow
   sync's per-binding lock and the mirror's locking claim.
 * **No port.** Status is the health file (``<state dir>/health.json``) and
@@ -96,6 +102,7 @@ from ..portfolio_db.connector_control import (
     check_resources,
 )
 from ..portfolio_db.connector_control_mysql import MySqlControlRepository
+from ..portfolio_db.erasure_ledger import LEDGER_ENV, TombstoneLedger, connector_refusal
 from ..snaptrade_cache.repository import (
     TARGET_DATABASE as MIRROR_DATABASE,
     MirrorRepository,
@@ -288,6 +295,7 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
     db_tls: str = "required"
     capacity_bytes: int = DEFAULT_CAPACITY_GB * 1024**3
     credential_ref: str = ""
+    erasure_ledger: str = ""
     status_poll_hours: int = MAX_STATUS_POLL_HOURS
 
     @classmethod
@@ -312,6 +320,9 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
             raise WorkerRefused("config") from None
         credential_ref = env.get("SNAPTRADE_WORKER_CREDENTIAL_REF", "").strip()
         if not _CREDENTIAL_REF.fullmatch(credential_ref):
+            raise WorkerRefused("config")
+        ledger = env.get(LEDGER_ENV, "").strip()
+        if not ledger or not Path(ledger).is_absolute():
             raise WorkerRefused("config")
         host = env.get("PDP_SYNC_DB_HOST", "").strip()
         user = env.get("PDP_SYNC_DB_USER", "").strip()
@@ -339,6 +350,7 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
             )
             * 1024**3,
             credential_ref=credential_ref,
+            erasure_ledger=ledger,
             status_poll_hours=_int(
                 env.get(
                     "SNAPTRADE_WORKER_STATUS_POLL_HOURS", str(MAX_STATUS_POLL_HOURS)
@@ -1107,6 +1119,28 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             return "blocked", "credential_locked"
         if ref != self._config.credential_ref:
             return "blocked", "credential_mismatch"
+        # FS-039: restore fence, then erased binding / credential name
+        try:
+            ledger = (
+                TombstoneLedger(self._config.erasure_ledger)
+                if self._config.erasure_ledger
+                else None
+            )
+            reason = connector_refusal(
+                ledger,
+                self._control.repo,
+                job.owner_id,
+                job.provider,
+                job.binding_id,
+                self._config.credential_ref,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "snaptrade worker: erasure fence unavailable (%s)", type(exc).__name__
+            )
+            return "failed", "control_unavailable"
+        if reason is not None:
+            return "blocked", reason
         return "ok", None
 
     # -- status poll ---------------------------------------------------------------

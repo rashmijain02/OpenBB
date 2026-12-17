@@ -16,6 +16,12 @@ session's, never one named in the request body.
   ``{"secret_ref": "<secret-store name>"}`` (required after a disconnect)
 * ``GET  /connectors/{provider}/lifecycle``    owner-visible text for the four
   distinct outcomes (pause, local disconnect, upstream revoke, vendor erase)
+* ``POST /connectors/{provider}/erasure/preview``  local erasure preview (FS-039
+  #1580): affected accounts (masked), evidence, derived outputs, backups and
+  what is preserved, its ``preview_sha256`` and a 10-minute confirm token
+* ``POST /connectors/{provider}/erasure/confirm``  separate confirmation; body
+  ``{"preview_sha256", "confirm_token", "confirm": "erase"}``. Local only; the
+  binding must be disconnected first. 503 when no eraser is configured
 * ``POST /connectors/{provider}/sync-jobs``    enqueue only: 202 with a job id,
   never a fetch and never financial data; a blocked gate answers 409 with the
   reason class
@@ -23,8 +29,9 @@ session's, never one named in the request body.
 * ``GET  /connectors/{provider}/sync-jobs/{job_id}``  job state only
 
 These routes are not MCP-inventoried (the MCP capability inventory composes the
-portfolio app, not the import wizard); if that changes, they must be added to
-``capability_policy.json`` as deny-for-AI.
+portfolio app, not the import wizard); ``capability_policy.json`` still denies
+``/connectors/`` (and names the erasure routes) for every AI profile, and the
+erasure service refuses any actor but the owner session.
 """
 
 from __future__ import annotations
@@ -47,6 +54,8 @@ from portfolio_utils.portfolio_db.connector_control import (
     InMemoryJobQueue,
     SyncBlocked,
 )
+from portfolio_utils.portfolio_db.erasure import ErasureRefused, ErasureService
+from portfolio_utils.portfolio_db.erasure_ledger import LedgerError, ledger_from_env
 
 from . import owner_auth
 
@@ -69,6 +78,34 @@ def build_control() -> ConnectorControl:
 
         return ConnectorControl(MySqlControlRepository(), InMemoryJobQueue())
     return ConnectorControl(InMemoryControlRepository(), InMemoryJobQueue())
+
+
+def build_erasure(control: ConnectorControl) -> ErasureService | None:
+    """Return the erasure service, or ``None`` (routes answer 503).
+
+    Needs the ``pdp_eraser`` settings (``PDP_ERASER_DB_*``) and a readable,
+    intact tombstone ledger (``PDP_ERASURE_LEDGER``); it is never built from
+    the in-memory control store.
+    """
+    # pylint: disable=import-outside-toplevel
+    from portfolio_utils.portfolio_db.erasure_mysql import (  # noqa: PLC0415
+        erasure_store_from_env,
+    )
+
+    store = erasure_store_from_env()
+    if store is None:
+        return None
+    try:
+        ledger = ledger_from_env()
+        ledger.entries()
+    except LedgerError:
+        return None
+    return ErasureService(control, store, ledger)
+
+
+def _erasure_error(exc: ErasureRefused) -> HTTPException:
+    code = {"forbidden": 403, "invalid": 422}.get(exc.kind, 409)
+    return HTTPException(code, {"message": str(exc), "reason": exc.reason})
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -109,6 +146,7 @@ def register(
     get_control: Callable[[], ConnectorControl],
     sessions: owner_auth.OwnerSessions,
     widget_token: Callable[[], str],
+    get_erasure: Callable[[], ErasureService | None] | None = None,
 ) -> None:
     """Add the owner session and connector control routes."""
 
@@ -239,6 +277,38 @@ def register(
     def lifecycle(provider: str) -> dict[str, Any]:
         _provider(provider)
         return LIFECYCLE_TEXT
+
+    def erasure() -> ErasureService:
+        svc = get_erasure() if get_erasure is not None else None
+        if svc is None:
+            raise HTTPException(503, {"message": "local erasure is not configured"})
+        return svc
+
+    @app.post("/connectors/{provider}/erasure/preview")
+    def erasure_preview(provider: str, request: Request) -> dict[str, Any]:
+        who = owner(request)  # owner session + CSRF; the actor is always "owner"
+        prov = _provider(provider)
+        try:
+            return erasure().preview(who, prov, actor="owner")
+        except ErasureRefused as exc:
+            raise _erasure_error(exc) from exc
+
+    @app.post("/connectors/{provider}/erasure/confirm")
+    async def erasure_confirm(provider: str, request: Request) -> dict[str, Any]:
+        who = owner(request)
+        body = await _body(request)
+        digest, token, word = (
+            body.get("preview_sha256"),
+            body.get("confirm_token"),
+            body.get("confirm"),
+        )
+        if not all(isinstance(v, str) for v in (digest, token, word)):
+            raise HTTPException(422, {"message": "confirm the erasure preview"})
+        prov = _provider(provider)
+        try:
+            return erasure().confirm(who, prov, "owner", digest, token, word)
+        except ErasureRefused as exc:
+            raise _erasure_error(exc) from exc
 
     @app.post("/connectors/{provider}/sync-jobs", status_code=202)
     async def sync_jobs(provider: str, request: Request) -> dict[str, Any]:

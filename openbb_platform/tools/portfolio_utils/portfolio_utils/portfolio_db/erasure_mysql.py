@@ -1,0 +1,539 @@
+"""MySQL :class:`~.erasure.ErasureStore` (FS-039 #1580).
+
+Runs as a user holding only ``pdp_eraser`` (``migrate_erasure`` and
+``migrate_mirror_erasure`` grants; settings ``PDP_ERASER_DB_*``). One
+connection, one InnoDB transaction across ``openbb_portfolio`` and the source
+mirror (same instance; mirror tables are schema-qualified with a validated
+name), so the deletions, the payload crypto-shred, the receipt status and the
+tombstone row commit together or not at all.
+
+Scope, never widened:
+
+* **Mirror evidence** of one binding: every row whose ``binding_id`` (directly,
+  through its batch or through its sync run) is the erased binding. Payloads are
+  crypto-shredded (``ciphertext`` emptied, ``erased_at`` set) when no other
+  binding observed them. ``source_instruments`` (provider reference) is kept.
+* **Canonical derived outputs** of the owner with ``source_kind = 'snaptrade'``:
+  snapshots and their rows, generations built from SnapTrade receipts or
+  snapshots, lineage, AI-privacy rows of erased subjects, SnapTrade activity
+  links, the revisions only they carried, activities with no other source, and
+  transfer links between erased activities. Receipts stay, marked ``erased``.
+  When an erased generation was effective, the newest remaining (CSV, manual)
+  generation of that account and resource becomes effective again, so CSV and
+  Bank of America views keep working (FR-046).
+* An activity shared with another source whose *effective* revision came from
+  SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
+  owner resolves the activity first.
+
+Every statement is parameterised and filters by ``owner_id`` (canonical) or the
+binding (mirror). Logs carry counts and error classes only.
+"""
+
+# S608: table names are module constants or the validated mirror schema
+# (``_IDENT``); every value is a bound parameter.
+# ruff: noqa: S608
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from ..snaptrade_cache.migrate_mirror_erasure import (
+    BINDING_TABLES,
+    CHILD_TABLES,
+    DELETE_ORDER as MIRROR_DELETE_ORDER,
+    ERASURES,
+    OBSERVATIONS,
+)
+from ._migrate import (
+    MIRROR_DATABASE,
+    PORTFOLIO_DATABASE,
+    TargetMismatch,
+    default_connect,
+    resolve_target,
+)
+from .connector_control import Tombstone
+from .erasure import AccountRef, ErasureRefused, ErasureScope
+
+LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure_mysql")
+
+ENV_PREFIX = "PDP_ERASER_DB_"
+SOURCE = "snaptrade"
+CHUNK = 500
+_IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
+SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
+
+
+def _db_ts(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _chunks(ids: Sequence[Any]) -> Iterable[Sequence[Any]]:
+    for i in range(0, len(ids), CHUNK):
+        yield ids[i : i + CHUNK]
+
+
+def _marks(n: int) -> str:
+    return ", ".join(["%s"] * n)
+
+
+@dataclass
+class Plan:
+    """Ids selected for erasure, per table (ids only, never values)."""
+
+    mirror: dict[str, list[Any]] = field(default_factory=dict)
+    payloads: list[Any] = field(default_factory=list)
+    canonical: dict[str, list[Any]] = field(default_factory=dict)
+    chains: set[tuple[str, str]] = field(default_factory=set)
+    accounts: list[str] = field(default_factory=list)
+    receipts_to_mark: int = 0
+    shared_effective: int = 0
+    shared_activities: int = 0
+
+
+def _ids(cur: Any, sql: str, params: Sequence[Any]) -> list[Any]:
+    cur.execute(sql, tuple(params))
+    return [r[0] for r in cur.fetchall()]
+
+
+def _ids_in(cur: Any, sql: str, head: Sequence[Any], ids: Sequence[Any]) -> list[tuple]:
+    """Run ``sql`` (ending in ``IN ({marks})``) over ``ids`` in chunks."""
+    out: list[tuple] = []
+    for part in _chunks(list(ids)):
+        cur.execute(sql.format(marks=_marks(len(part))), (*head, *part))
+        out += list(cur.fetchall())
+    return out
+
+
+class MySqlErasureStore:
+    """:class:`~.erasure.ErasureStore` over ``openbb_portfolio`` + the mirror."""
+
+    def __init__(
+        self,
+        connect: Callable[[str], Any] | None = None,
+        database: str = PORTFOLIO_DATABASE,
+        mirror_database: str = MIRROR_DATABASE,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        self.database = resolve_target(database)
+        if not _IDENT.match(mirror_database):
+            raise ValueError("invalid mirror database name")
+        self.mirror = mirror_database
+        self._connect = connect or (lambda db: default_connect(db, ENV_PREFIX))
+        self.clock = clock
+
+    # -- connection -------------------------------------------------------------
+    def _open(self) -> Any:
+        conn = self._connect(self.database)
+        cur = conn.cursor()
+        cur.execute("SELECT DATABASE()")
+        row = cur.fetchone()
+        if not row or row[0] != self.database:
+            conn.close()
+            raise TargetMismatch("connected database does not match the target")
+        return conn
+
+    def _m(self, table: str) -> str:
+        return f"`{self.mirror}`.{table}"
+
+    # -- planning (read) ----------------------------------------------------------
+    def _plan(self, cur: Any, owner_id: str, binding_id: str) -> Plan:
+        p = Plan()
+        self._plan_mirror(cur, binding_id, p)
+        self._plan_canonical(cur, owner_id, binding_id, p)
+        return p
+
+    def _plan_mirror(self, cur: Any, binding_id: str, p: Plan) -> None:
+        m = self._m
+        for table in BINDING_TABLES:
+            p.mirror[table] = _ids(
+                cur, f"SELECT id FROM {m(table)} WHERE binding_id = %s", (binding_id,)
+            )
+        for table in CHILD_TABLES:
+            p.mirror[table] = _ids(
+                cur,
+                f"SELECT c.id FROM {m(table)} c JOIN {m('source_snapshot_batches')} b "
+                "ON b.id = c.batch_id WHERE b.binding_id = %s",
+                (binding_id,),
+            )
+        cur.execute(
+            f"SELECT o.id, o.payload_id FROM {m(OBSERVATIONS)} o "
+            f"JOIN {m('source_sync_runs')} r ON r.id = o.sync_run_id "
+            "WHERE r.binding_id = %s",
+            (binding_id,),
+        )
+        rows = list(cur.fetchall())
+        p.mirror[OBSERVATIONS] = [r[0] for r in rows]
+        payloads = sorted({r[1] for r in rows})
+        shared = {
+            r[0]
+            for r in _ids_in(
+                cur,
+                f"SELECT DISTINCT o.payload_id FROM {m(OBSERVATIONS)} o "
+                f"JOIN {m('source_sync_runs')} r ON r.id = o.sync_run_id "
+                "WHERE r.binding_id <> %s AND o.payload_id IN ({marks})",
+                (binding_id,),
+                payloads,
+            )
+        }
+        own = [x for x in payloads if x not in shared]
+        p.payloads = [
+            r[0]
+            for r in _ids_in(
+                cur,
+                f"SELECT id FROM {m('source_payloads')} "
+                "WHERE erased_at IS NULL AND id IN ({marks})",
+                (),
+                own,
+            )
+        ]
+
+    def _plan_canonical(  # pylint: disable=too-many-locals
+        self, cur: Any, owner_id: str, binding_id: str, p: Plan
+    ) -> None:
+        o = (owner_id,)
+        c = p.canonical
+        snaps = _ids(
+            cur,
+            "SELECT id FROM account_snapshots WHERE owner_id = %s AND source_kind = %s",
+            (owner_id, SOURCE),
+        )
+        c["account_snapshots"] = snaps
+        for child in SNAPSHOT_CHILDREN:
+            c[child] = _ids(
+                cur,
+                f"SELECT x.id FROM {child} x JOIN account_snapshots s "  # noqa: S608
+                "ON s.id = x.snapshot_id AND s.owner_id = x.owner_id "
+                "WHERE x.owner_id = %s AND s.source_kind = %s",
+                (owner_id, SOURCE),
+            )
+        cur.execute(
+            "SELECT g.id, g.account_id, g.resource FROM canonical_generations g "
+            "JOIN ingest_receipts r ON r.id = g.receipt_id AND r.owner_id = g.owner_id "
+            "WHERE g.owner_id = %s AND r.source_kind = %s "
+            "UNION SELECT g.id, g.account_id, g.resource FROM canonical_generations g "
+            "JOIN account_snapshots s ON s.id = g.snapshot_id "
+            "AND s.owner_id = g.owner_id WHERE g.owner_id = %s AND s.source_kind = %s",
+            (owner_id, SOURCE, owner_id, SOURCE),
+        )
+        gens = list(cur.fetchall())
+        c["canonical_generations"] = sorted({g[0] for g in gens})
+        p.chains = {(g[1], g[2]) for g in gens}
+        c["realized_lots"] = _ids(
+            cur,
+            "SELECT rl.id FROM realized_lots rl JOIN canonical_generations g "
+            "ON g.id = rl.generation_id AND g.owner_id = rl.owner_id "
+            "JOIN ingest_receipts r ON r.id = g.receipt_id AND r.owner_id = g.owner_id "
+            "WHERE rl.owner_id = %s AND r.source_kind = %s",
+            (owner_id, SOURCE),
+        )
+        c["source_lineage"] = _ids(
+            cur,
+            "SELECT id FROM source_lineage WHERE owner_id = %s AND source_kind = %s",
+            (owner_id, SOURCE),
+        )
+        # activities: SnapTrade links, then what only they carried
+        cur.execute(
+            "SELECT id, activity_id, revision_id FROM activity_source_links "
+            "WHERE owner_id = %s AND source_kind = %s",
+            (owner_id, SOURCE),
+        )
+        links = list(cur.fetchall())
+        c["activity_source_links"] = [r[0] for r in links]
+        touched = sorted({r[1] for r in links})
+        kept = _ids_in(
+            cur,
+            "SELECT activity_id, revision_id FROM activity_source_links "
+            "WHERE owner_id = %s AND source_kind <> %s AND activity_id IN ({marks})",
+            (owner_id, SOURCE),
+            touched,
+        )
+        shared = {r[0] for r in kept}
+        kept_revs = {r[1] for r in kept}
+        exclusive = [a for a in touched if a not in shared]
+        revs = {
+            r[0]
+            for r in _ids_in(
+                cur,
+                "SELECT id FROM activity_revisions WHERE owner_id = %s "
+                "AND activity_id IN ({marks})",
+                o,
+                exclusive,
+            )
+        }
+        revs |= {r[2] for r in links if r[1] in shared and r[2] not in kept_revs}
+        c["activity_revisions"] = sorted(r for r in revs if r is not None)
+        c["activities"] = exclusive
+        p.shared_activities = len(shared)
+        effective = _ids_in(
+            cur,
+            "SELECT effective_revision_id FROM activities WHERE owner_id = %s "
+            "AND id IN ({marks})",
+            o,
+            sorted(shared),
+        )
+        p.shared_effective = sum(1 for r in effective if r[0] in revs)
+        tl: set[Any] = set()
+        for part in _chunks(exclusive):
+            mk = _marks(len(part))
+            cur.execute(
+                "SELECT id FROM transfer_links WHERE owner_id = %s AND "  # noqa: S608
+                f"(out_activity_id IN ({mk}) OR in_activity_id IN ({mk}))",
+                (owner_id, *part, *part),
+            )
+            tl |= {r[0] for r in cur.fetchall()}
+        c["transfer_links"] = sorted(tl)
+        erased = {
+            "account_snapshots": set(snaps),
+            "activities": set(exclusive),
+            "activity_revisions": set(c["activity_revisions"]),
+        }
+        cur.execute(
+            "SELECT id, subject_table, subject_ref FROM privacy_classifications "
+            f"WHERE owner_id = %s AND subject_table IN ({_marks(3)})",
+            (owner_id, *PRIVACY_SUBJECTS),
+        )
+        c["privacy_classifications"] = [
+            r[0] for r in cur.fetchall() if r[2] in erased.get(r[1], ())
+        ]
+        cur.execute(
+            "SELECT COUNT(*) FROM ingest_receipts WHERE owner_id = %s "
+            "AND source_kind = %s AND status <> 'erased'",
+            (owner_id, SOURCE),
+        )
+        p.receipts_to_mark = int(cur.fetchone()[0])
+        accounts = set(
+            _ids(
+                cur,
+                "SELECT DISTINCT account_id FROM account_source_links "
+                "WHERE owner_id = %s AND source_kind = %s AND binding_id = %s "
+                "AND account_id IS NOT NULL",
+                (owner_id, SOURCE, binding_id),
+            )
+        )
+        accounts |= set(
+            _ids(
+                cur,
+                "SELECT DISTINCT account_id FROM account_snapshots "
+                "WHERE owner_id = %s AND source_kind = %s",
+                (owner_id, SOURCE),
+            )
+        )
+        p.accounts = sorted(accounts)
+
+    # -- ErasureStore -------------------------------------------------------------
+    def scope(self, owner_id: str, provider: str, binding_id: str) -> ErasureScope:
+        """Return counts only (read, no locks)."""
+        del provider
+        conn = self._open()
+        try:
+            cur = conn.cursor()
+            p = self._plan(cur, owner_id, binding_id)
+            labels = dict(
+                _ids_in(
+                    cur,
+                    "SELECT id, masked_label FROM accounts WHERE owner_id = %s "
+                    "AND id IN ({marks})",
+                    (owner_id,),
+                    p.accounts,
+                )
+            )
+            preserved: dict[str, int] = {}
+            for table, sql in (
+                (
+                    "account_snapshots",
+                    "SELECT COUNT(*) FROM account_snapshots WHERE owner_id = %s "
+                    "AND source_kind <> %s",
+                ),
+                (
+                    "activity_source_links",
+                    "SELECT COUNT(*) FROM activity_source_links WHERE owner_id = %s "
+                    "AND source_kind <> %s",
+                ),
+                (
+                    "ingest_receipts",
+                    "SELECT COUNT(*) FROM ingest_receipts WHERE owner_id = %s "
+                    "AND source_kind <> %s",
+                ),
+            ):
+                cur.execute(sql, (owner_id, SOURCE))
+                preserved[table] = int(cur.fetchone()[0])
+            preserved["shared_activities_kept"] = p.shared_activities
+            conn.commit()
+        finally:
+            conn.close()
+        evidence = {t: len(ids) for t, ids in p.mirror.items() if ids}
+        if p.payloads:
+            evidence["source_payloads"] = len(p.payloads)
+        derived = {t: len(ids) for t, ids in p.canonical.items() if ids}
+        if p.receipts_to_mark:
+            derived["ingest_receipts_marked_erased"] = p.receipts_to_mark
+        if p.shared_effective:
+            derived["blocked_shared_activities"] = p.shared_effective
+        return ErasureScope(
+            accounts=tuple(AccountRef(a, str(labels.get(a) or "")) for a in p.accounts),
+            evidence=evidence,
+            derived=derived,
+            preserved=preserved,
+        )
+
+    def apply(self, tombstone: Tombstone) -> dict[str, int]:
+        """Erase the scope and insert the tombstone, one transaction (idempotent)."""
+        owner, binding = tombstone.owner_id, tombstone.binding_id
+        conn = self._open()
+        try:
+            cur = conn.cursor()
+            cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            conn.begin()
+            counts = self._apply_txn(cur, tombstone, owner, binding)
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            LOG.warning("erasure rolled back: %s", type(exc).__name__)
+            raise
+        finally:
+            conn.close()
+        LOG.info("erasure committed: %d rows", sum(counts.values()))
+        return counts
+
+    def _apply_txn(  # pylint: disable=too-many-locals
+        self, cur: Any, t: Tombstone, owner: str, binding: str
+    ) -> dict[str, int]:
+        m = self._m
+        cur.execute(
+            "SELECT state FROM connector_bindings WHERE id = %s AND owner_id = %s "
+            "FOR SHARE",
+            (binding, owner),
+        )
+        row = cur.fetchone()
+        if row is not None and row[0] != "disconnected":
+            raise ErasureRefused("disconnect_first")
+        p = self._plan(cur, owner, binding)
+        if p.shared_effective:
+            raise ErasureRefused("shared_activity_effective")
+        now = _db_ts(self.clock())
+        # mirror: mark the binding erased first (the delete triggers check it)
+        cur.execute(f"SELECT 1 FROM {m(ERASURES)} WHERE binding_id = %s", (binding,))
+        if cur.fetchone() is None:
+            cur.execute(
+                f"INSERT INTO {m(ERASURES)} (binding_id, tombstone_id, erased_at) "
+                "VALUES (%s, %s, %s)",
+                (binding, t.id, now),
+            )
+        counts: dict[str, int] = {}
+        shredded = 0
+        for part in _chunks(p.payloads):
+            cur.execute(
+                f"UPDATE {m('source_payloads')} SET ciphertext = '', erased_at = %s "
+                f"WHERE erased_at IS NULL AND id IN ({_marks(len(part))})",
+                (now, *part),
+            )
+            shredded += int(cur.rowcount or 0)
+        if shredded:
+            counts["source_payloads"] = shredded
+        for table in MIRROR_DELETE_ORDER:
+            n = self._delete(cur, m(table), None, p.mirror.get(table, []))
+            if n:
+                counts[table] = n
+        for table in (
+            "privacy_classifications",
+            "source_lineage",
+            "transfer_links",
+            "activity_source_links",
+            "activity_revisions",
+            "activities",
+            "realized_lots",
+            *SNAPSHOT_CHILDREN,
+            "canonical_generations",
+            "account_snapshots",
+        ):
+            n = self._delete(cur, table, owner, p.canonical.get(table, []))
+            if n:
+                counts[table] = n
+        self._restore_effective(cur, owner, p.chains)
+        cur.execute(
+            "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
+            "AND source_kind = %s AND status <> 'erased'",
+            (owner, SOURCE),
+        )
+        if cur.rowcount:
+            counts["ingest_receipts_marked_erased"] = int(cur.rowcount)
+        cur.execute(
+            "SELECT id FROM erasure_tombstones WHERE owner_id = %s AND binding_id = %s",
+            (owner, binding),
+        )
+        if cur.fetchone() is None:
+            cur.execute(
+                "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id, "
+                "secret_ref_sha256, preview_sha256, erased_counts, erased_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    t.id,
+                    owner,
+                    t.provider,
+                    binding,
+                    t.secret_ref_sha256,
+                    t.preview_sha256,
+                    json.dumps(dict(sorted(counts.items()))),
+                    _db_ts(t.erased_at),
+                ),
+            )
+        return counts
+
+    @staticmethod
+    def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
+        n = 0
+        for part in _chunks(list(ids)):
+            if owner is None:  # mirror: ids were selected by binding
+                cur.execute(
+                    f"DELETE FROM {table} WHERE id IN ({_marks(len(part))})",  # noqa: S608
+                    tuple(part),
+                )
+            else:
+                cur.execute(
+                    f"DELETE FROM {table} WHERE owner_id = %s "  # noqa: S608
+                    f"AND id IN ({_marks(len(part))})",
+                    (owner, *part),
+                )
+            n += int(cur.rowcount or 0)
+        return n
+
+    @staticmethod
+    def _restore_effective(cur: Any, owner: str, chains: set[tuple[str, str]]) -> None:
+        """Make the newest remaining generation effective where none is left."""
+        for account, resource in sorted(chains):
+            cur.execute(
+                "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
+                "account_id = %s AND resource = %s AND effective_marker = 1",
+                (owner, account, resource),
+            )
+            if cur.fetchone() is not None:
+                continue
+            cur.execute(
+                "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
+                "account_id = %s AND resource = %s ORDER BY generation_no DESC "
+                "LIMIT 1 FOR UPDATE",
+                (owner, account, resource),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                cur.execute(
+                    "UPDATE canonical_generations SET effective_marker = 1, "
+                    "superseded_at = NULL WHERE owner_id = %s AND id = %s",
+                    (owner, row[0]),
+                )
+
+
+def erasure_store_from_env() -> MySqlErasureStore | None:
+    """Return the MySQL store when ``PDP_ERASER_DB_USER`` is set, else ``None`` (503)."""
+    import os  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+
+    if not os.environ.get(f"{ENV_PREFIX}USER"):
+        return None
+    return MySqlErasureStore()

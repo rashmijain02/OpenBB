@@ -34,6 +34,7 @@ from .connector_control import (
     ControlError,
     ControlSnapshot,
     PolicyChange,
+    Tombstone,
 )
 
 _BINDING_SQL = (
@@ -45,6 +46,12 @@ _CONSENT_SQL = (
     "approved_at, revoked_at, gate_ref, mode FROM consent_policies "
     "WHERE owner_id = %s AND provider = %s AND revoked_at IS NULL "
     "ORDER BY approved_at DESC LIMIT 1"
+)
+# FS-039 (#1580): DDL in ``migrate_erasure``; digests and ids only.
+TOMBSTONES_SQL = (
+    "SELECT id, owner_id, provider, binding_id, secret_ref_sha256, "
+    "preview_sha256, erased_at FROM erasure_tombstones "
+    "WHERE owner_id = %s AND provider = %s ORDER BY erased_at, id"
 )
 _EPOCH_SQL = "SELECT COALESCE(MAX(epoch), 0) FROM policy_epochs WHERE owner_id = %s"
 
@@ -145,6 +152,28 @@ class MySqlControlRepository:
             (binding_id, owner_id),
         )
         return str(row[0]) if row else None
+
+    def tombstones(self, owner_id: str, provider: str) -> tuple[Tombstone, ...]:
+        """See :class:`ControlRepository` (FS-039 erasure tombstones)."""
+        conn = self._open()
+        try:
+            cur = conn.cursor()
+            cur.execute(TOMBSTONES_SQL, (owner_id, provider))
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        return tuple(
+            Tombstone(
+                id=r[0],
+                owner_id=r[1],
+                provider=r[2],
+                binding_id=r[3],
+                secret_ref_sha256=r[4],
+                preview_sha256=r[5],
+                erased_at=_py_ts(r[6]) or datetime.min.replace(tzinfo=timezone.utc),
+            )
+            for r in rows
+        )
 
     def consent_version_exists(
         self, owner_id: str, provider: str, policy_version: str

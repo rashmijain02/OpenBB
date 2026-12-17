@@ -13,6 +13,7 @@ recording fake (worker scheduling). The live-MySQL stuck/lock paths are in
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -727,6 +728,7 @@ def test_a_known_gap_on_the_real_sync_never_moves_the_watermark(world, tmp_path)
         resources=ALL,
         state_dir=tmp_path / "st",
         credential_ref=CRED_REF,  # matches the shadow-sync binding (#1579)
+        erasure_ledger=os.environ["PDP_ERASURE_LEDGER"],  # empty ledger (FS-039)
     )
     worker = w.ConnectorWorker(
         cfg,
