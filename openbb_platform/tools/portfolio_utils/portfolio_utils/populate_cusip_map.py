@@ -141,7 +141,10 @@ def get_sp500_symbols(database: str | None = None) -> list[tuple[str, str]]:
     import pymysql
     from openbb_fmp_cached.utils.database import DatabaseConfig
 
-    params = DatabaseConfig().connection_params
+    from portfolio_utils.db_tls import apply_opt_in_tls  # noqa: PLC0415
+
+    # TODO(#1610): owner G2 decision to require TLS by default (PORTFOLIO_DB_TLS).
+    params = apply_opt_in_tls(DatabaseConfig().connection_params)
     if database:
         params["database"] = database
 
