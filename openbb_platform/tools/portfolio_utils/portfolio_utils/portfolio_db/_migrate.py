@@ -59,6 +59,10 @@ class TargetMismatch(RuntimeError):
     """``SELECT DATABASE()`` returned something other than the target."""
 
 
+class MissingPrerequisite(RuntimeError):
+    """A migration this one must run after has not been applied."""
+
+
 class Table(NamedTuple):
     """One table: its name and its ``CREATE TABLE IF NOT EXISTS`` statement."""
 
@@ -75,6 +79,7 @@ class Migration:
     tables: tuple[Table, ...]
     grants: Callable[[], str] | None = None
     database: str = PORTFOLIO_DATABASE
+    requires: tuple[tuple[str, str], ...] = ()  # (name, version) rows that must exist
 
 
 def resolve_target(name: str, allowed: str = PORTFOLIO_DATABASE) -> str:
@@ -108,6 +113,16 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
     if not row or row[0] != target:
         raise TargetMismatch("connected database does not match the target")
     cur.execute(VERSION_TABLE_DDL)
+    for req_name, req_version in migration.requires:
+        cur.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = %s AND version = %s",
+            (req_name, req_version),
+        )
+        if cur.fetchone() is None:
+            raise MissingPrerequisite(
+                f"{req_name} {req_version} is not applied: apply it before "
+                f"{migration.name}"
+            )
     cur.execute(
         "SELECT 1 FROM schema_migrations WHERE name = %s AND version = %s",
         (migration.name, migration.version),
@@ -167,7 +182,7 @@ def run_migration(
     try:
         _apply(migration, target, conn, out)
         return 0
-    except TargetMismatch as exc:
+    except (TargetMismatch, MissingPrerequisite) as exc:
         out(f"aborted: {exc}")
         return 2
     finally:
