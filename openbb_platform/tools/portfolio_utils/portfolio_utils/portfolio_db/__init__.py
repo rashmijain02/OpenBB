@@ -1,1 +1,1 @@
-"""Canonical portfolio database (``openbb_portfolio``) DDL and helpers (#1540)."""
+"""Canonical portfolio database (``openbb_portfolio``) helpers (#1540)."""

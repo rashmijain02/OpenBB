@@ -1,7 +1,8 @@
 """Import boundary: reader/provider code can never import the worker adapter.
 
 ``portfolio_utils.snaptrade`` holds signing keys and talks to the network. The
-DB-only readers (``portfolio_db``, ``snaptrade_cache``) and every OpenBB
+DB-only readers (``portfolio_db``, ``snaptrade_cache``), the pure normalizers
+(``snaptrade_normalize``) and every OpenBB
 provider must stay unable to reach it, so a cache miss can never turn into a
 live brokerage call (NFR-003, PRD sec 14).
 """
@@ -39,6 +40,7 @@ def _reader_roots() -> list[Path]:
     return [
         PKG_ROOT / "portfolio_db",
         PKG_ROOT / "snaptrade_cache",
+        PKG_ROOT / "snaptrade_normalize",
         PLATFORM_ROOT / "providers",
         *(extensions / name for name in READER_EXTENSIONS),
         REPO_ROOT / "deploy" / "docker",
@@ -143,6 +145,8 @@ def test_scan_flags_a_planted_violation_in_a_reader_root(
         ("portfolio_db/read_api.py", "from portfolio_utils import snaptrade\n"),
         ("portfolio_db/read_api.py", "from ..snaptrade.client import C\n"),
         ("portfolio_db/read_api.py", "from .. import snaptrade\n"),
+        ("snaptrade_normalize/accounts.py", "import portfolio_utils.snaptrade\n"),
+        ("snaptrade_normalize/accounts.py", "from ..snaptrade import client\n"),
         (
             "snaptrade_cache/repo.py",
             "import importlib\nimportlib.import_module('portfolio_utils.snaptrade')\n",
