@@ -12,6 +12,7 @@ All data is synthetic.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import shutil
@@ -254,6 +255,190 @@ def test_publishers_detect_a_tampered_ledger(pub, tmp_path, kind, code):
         pub.publish(conn, pub.cand())
     assert info.value.code == code
     assert conn.commits == 0 and conn.log[-1] == "ROLLBACK"
+
+
+def _published(pub):
+    """Commit a SnapTrade candidate once and replay it once (ledger intact)."""
+    ledger = el.TombstoneLedger(Path(os.environ[el.LEDGER_ENV]))
+    conn, c = pub.conn(), pub.cand()
+    assert pub.publish(conn, c).outcome == sp.OUTCOME_PUBLISHED
+    assert pub.publish(conn, c).outcome == sp.OUTCOME_REPLAYED
+    return conn, c, ledger
+
+
+def _refused_replay(pub, conn, c) -> str:
+    commits = conn.commits
+    with pytest.raises(sp.PublishRefused) as info:
+        pub.publish(conn, c)
+    assert conn.commits == commits and conn.log[-1] == "ROLLBACK"
+    return info.value.code
+
+
+def test_replay_after_an_erasure_is_refused(pub):
+    """#1637 review: the fence runs before the replay lookup, so a retry of a
+    batch committed before the erasure is refused, not reported as success.
+    """
+    conn, c, ledger = _published(pub)
+    chain = ledger.append(_tomb("t-1", ts.OWNER, "bind-1"))
+    conn.committed.tombstones = [("t-1", "bind-1")]
+    conn.committed.ledger_anchor = (1, chain[1])
+    assert _refused_replay(pub, conn, c) == "connector_erased"
+
+
+def test_replay_after_a_restore_is_refused(pub):
+    conn, c, ledger = _published(pub)
+    ledger.append(_tomb("t-1", ts.OWNER, "bind-1"))  # DB restored: no tombstone row
+    assert _refused_replay(pub, conn, c) == "restore_fence_closed"
+
+
+@pytest.mark.parametrize(("kind", "code"), TAMPER)
+def test_replay_against_a_tampered_ledger_is_refused(pub, tmp_path, kind, code):
+    conn, c, ledger = _published(pub)
+    ledger.append(_tomb("t-other", OTHER, "b-other"))
+    older = tmp_path / "older.ledger"
+    shutil.copyfile(ledger.path, older)
+    chain = ledger.append(_tomb("t-2", OTHER, "b-other-2"))
+    conn.committed.ledger_anchor = (2, chain[2])
+    assert pub.publish(conn, c).outcome == sp.OUTCOME_REPLAYED  # intact: replay
+    _tamper(ledger.path, kind, older)
+    assert _refused_replay(pub, conn, c) == code
+
+
+def test_replay_with_a_missing_ledger_is_refused(pub):
+    conn, c, ledger = _published(pub)
+    ledger.path.unlink()
+    assert _refused_replay(pub, conn, c) == "ledger_missing"
+
+
+def test_csv_replay_is_not_fenced(tmp_path):
+    conn = _Snap().conn()
+    c = ts.cand(source_kind="csv_import")
+    assert sp.publish_snapshot(conn, c, approval_ref=ts.approve(conn, c)).outcome == (
+        sp.OUTCOME_PUBLISHED
+    )
+    Path(os.environ[el.LEDGER_ENV]).unlink()  # no ledger at all
+    again = sp.publish_snapshot(conn, c, approval_ref=ts.approve(conn, c))
+    assert again.outcome == sp.OUTCOME_REPLAYED
+
+
+def test_duplicate_key_replay_is_fenced_too_snapshot(monkeypatch):
+    """A racing worker commits the same candidate, then the ledger vanishes:
+    the duplicate-key replay path refuses instead of reporting success.
+    """
+    conn, c = _Snap().conn(), ts.cand()
+    did = ts.approve(conn, c)
+    other = SnapshotConn()
+    real = sp._insert_receipt  # pylint: disable=protected-access
+    fired: list[int] = []
+
+    def racing(cur, *args, **kwargs):
+        if not fired:
+            fired.append(1)
+            other.committed = conn.committed
+            sp.publish_snapshot(other, c, approval_ref=did)
+            conn.committed = other.committed
+            conn.work.receipts.update(other.committed.receipts)
+            Path(os.environ[el.LEDGER_ENV]).unlink()
+        return real(cur, *args, **kwargs)
+
+    monkeypatch.setattr(sp, "_insert_receipt", racing)
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=did)
+    assert info.value.code == "ledger_missing"
+
+
+def test_duplicate_key_replay_is_fenced_too_activity():
+    conn, c = _Act().conn(), ta.cand()
+    approvals = ta.approve(conn, c, outcome="accepted")
+    other = ActivityConn()
+    fired: list[int] = []
+
+    def race() -> None:
+        if fired:
+            return
+        fired.append(1)
+        other.committed = conn.committed
+        ap.publish_activities(other, c, approvals=approvals)
+        conn.committed = other.committed
+        conn.work.receipts.update(copy.deepcopy(other.committed.receipts))
+        Path(os.environ[el.LEDGER_ENV]).unlink()
+
+    conn.before[ap.SQL_INSERT_RECEIPT] = race
+    with pytest.raises(sp.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "ledger_missing"
+
+
+# -- anchor backfill (--anchor) ------------------------------------------------------------
+
+
+def _pre_1637_world(tmp_path, monkeypatch):
+    """Build an owner erased before #1637: tombstones in file and DB, no anchor."""
+    _, repo, store, ledger, _ = _erased_world(tmp_path)
+    del repo.anchors[OWNER]
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    return repo, store, ledger
+
+
+def _cli(args, repo, store) -> tuple[int, list[str]]:
+    lines: list[str] = []
+    code = el.main(["--owner", OWNER, *args], repo=repo, store=store, out=lines.append)
+    return code, lines
+
+
+def test_anchor_backfill_is_a_dry_run_by_default(tmp_path, monkeypatch):
+    repo, store, ledger = _pre_1637_world(tmp_path, monkeypatch)
+    assert _cli(["--anchor"], repo, store) == (
+        0,
+        ["dry run: would anchor 2 entries (add --apply)"],
+    )
+    assert OWNER not in repo.anchors
+    assert _cli(["--anchor", "--apply"], repo, store) == (0, ["anchored 2 entries"])
+    chain = ledger.chain()
+    assert repo.anchors[OWNER] == cc.LedgerAnchor(2, chain[2])
+    # the fences now check the file for this owner
+    assert el.connector_refusal(ledger, repo, OWNER, "snaptrade", "b-9") is None
+
+
+def test_anchor_backfill_never_moves_an_existing_anchor(tmp_path, monkeypatch):
+    repo, store, ledger = _pre_1637_world(tmp_path, monkeypatch)
+    assert _cli(["--anchor", "--apply"], repo, store)[0] == 0
+    before = repo.anchors[OWNER]
+    ledger.append(_tomb("t-later", OTHER, "b-later"))  # the file grows
+    assert _cli(["--anchor", "--apply"], repo, store) == (
+        0,
+        ["anchor: present, unchanged"],
+    )
+    assert repo.anchors[OWNER] == before
+    assert store.anchor(OWNER, ledger.chain()) is False  # the store refuses too
+    assert repo.anchors[OWNER] == before
+
+
+def test_anchor_backfill_refuses_a_ledger_missing_a_db_tombstone(tmp_path, monkeypatch):
+    repo, store, ledger = _pre_1637_world(tmp_path, monkeypatch)
+    ledger.path.unlink()
+    forged = el.TombstoneLedger.create(ledger.path)
+    forged.append(_tomb("forged-1", OTHER))
+    for args in (["--anchor"], ["--anchor", "--apply"]):
+        assert _cli(args, repo, store) == (2, ["refused: ledger_incomplete"])
+    assert OWNER not in repo.anchors
+
+
+@pytest.mark.parametrize(("kind", "code"), TAMPER)
+def test_anchor_backfill_refuses_a_tampered_ledger(tmp_path, monkeypatch, kind, code):
+    _, repo, store, ledger, older = _erased_world(tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    _tamper(ledger.path, kind, older)
+    assert _cli(["--anchor", "--apply"], repo, store) == (2, [f"refused: {code}"])
+    assert repo.anchors[OWNER].entry_count == 2
+
+
+def test_apply_needs_an_action(tmp_path, monkeypatch):
+    repo, store, _ = _pre_1637_world(tmp_path, monkeypatch)
+    assert _cli(["--apply"], repo, store) == (
+        2,
+        ["refused: --apply needs --reapply or --anchor"],
+    )
 
 
 # -- migration text ----------------------------------------------------------------------

@@ -485,6 +485,13 @@ class InMemoryErasureStore:
             self.repo.anchors[tombstone.owner_id] = tail
         return {**_count(ev), **_count(der)}
 
+    def anchor(self, owner_id: str, chain: Sequence[str]) -> bool:
+        """First anchor only (``erasure_ledger --anchor``); never moves one."""
+        if owner_id in self.repo.anchors:
+            return False
+        self.repo.anchors[owner_id] = tail_anchor(chain)
+        return True
+
 
 def _count(rows: list[MemRow]) -> dict[str, int]:
     out: dict[str, int] = {}

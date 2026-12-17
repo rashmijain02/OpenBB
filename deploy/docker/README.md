@@ -559,7 +559,21 @@ operator CLI shows and fixes that (dry run unless `--apply`):
 python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # fence status
 python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply  # what would run
 python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply --apply
+python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --anchor   # anchor backfill (dry run)
+python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --anchor --apply
 ```
+
+`--anchor` is a one-time backfill for an owner erased before #1637 (no anchor
+row yet, so no anchor is checked for them). It runs as `pdp_eraser`, verifies
+the chain, refuses `ledger_incomplete` when the database holds a tombstone of
+the owner that the file does not, and writes the anchor for the current tail
+only if the owner has none. An existing anchor is never moved (`anchor:
+present, unchanged`). Run it once per such owner after the #1637 deploy.
+
+Order for #1637: phase-1 grants, `migrate_erasure_hardening --apply`, phase-2
+grants, then deploy. Do not run an erasure between `--apply` and the deploy;
+one that runs fails closed as `incomplete`, and `--reapply --apply` finishes
+it after the deploy.
 
 `--reapply --apply` runs the erasure as `pdp_eraser` (`PDP_ERASER_DB_*`) and
 re-locks the restored binding through the control plane
@@ -570,7 +584,10 @@ database (`erasure_ledger_anchors`), and every fence requires the file to
 extend that anchor, so a truncated tail or a rollback to an older copy
 (`ledger_truncated`) and a replaced file (`ledger_replaced`) fail closed too.
 Not detected: rolling back the database *and* the file to matching older
-states together. Keep the directory owner-only and keep a copy outside the
+states together, and a holder of both the `pdp_eraser` credentials and write
+access to the ledger (the wizard process) forging lines and moving the anchor
+forward; that cannot delete tombstones or roll the database back, so the
+restore fence still holds. Keep the directory owner-only and keep a copy outside the
 database backups; a lost ledger can only be restored from that copy (a fresh
 empty ledger is refused as `ledger_truncated`). Once a binding is erased, that owner cannot connect
 SnapTrade again with any binding (owner decision pending).

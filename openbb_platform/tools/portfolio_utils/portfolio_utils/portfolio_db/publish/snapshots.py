@@ -44,7 +44,13 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
 * **Erasure fence** (FS-039 #1580): for a connector source, the tombstone
   ledger must be fully re-applied to the database (backup-restore fence) and
   the binding must not be erased (``restore_fence_closed`` /
-  ``connector_erased``); an unconfigured or damaged ledger also refuses.
+  ``connector_erased``); an unconfigured or damaged ledger also refuses, and
+  so does one that does not extend the owner's DB anchor (#1637:
+  ``ledger_truncated`` / ``ledger_replaced``). It runs right after the chain
+  lock and **before** the replay lookup (#1637), so a retry of a candidate
+  committed before an erasure, or against a tampered ledger, is refused rather
+  than reported as ``already_published``. The duplicate-key replay path runs
+  it too.
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs`` plus
@@ -645,6 +651,8 @@ def _replay_lookup(conn: Any, cur: Any, c: SnapshotCandidate) -> PublishResult |
     cur.execute(SQL_ISOLATION)
     conn.begin()
     try:
+        # #1637: an erasure fence refusal wins over a replayed success
+        _check_source_erasure(cur, c.owner_id, c.source_kind)
         cur.execute(
             SQL_RECEIPT,
             (c.owner_id, RECEIPT_TARGET[c.resource], c.candidate_sha256),
@@ -663,18 +671,28 @@ def _current_epoch(cur: Any, owner_id: str) -> int:
     return max(epochs)
 
 
+def _check_source_erasure(cur: Any, owner_id: str, source_kind: str) -> None:
+    """Run :func:`_check_erasure_fence` for a connector source (no-op for CSV)."""
+    provider = FENCED_SOURCES.get(source_kind)
+    if provider is not None:
+        _check_erasure_fence(cur, owner_id, provider)
+
+
 def _check_connector_fence(
-    cur: Any, owner_id: str, source_kind: str, now: datetime
+    cur: Any, owner_id: str, source_kind: str, now: datetime, *, erasure: bool = True
 ) -> None:
     """Refuse a connector-sourced candidate unless the connector is live.
 
     Consent must be unrevoked and younger than the control plane's maximum
-    age (:data:`~..connector_control.CONSENT_MAX_AGE`, 365 days).
+    age (:data:`~..connector_control.CONSENT_MAX_AGE`, 365 days). Runs the
+    erasure fence first unless the caller already ran it in this transaction
+    (``erasure=False``; the publishers run it before the replay lookup).
     """
     provider = FENCED_SOURCES.get(source_kind)
     if provider is None:
         return
-    _check_erasure_fence(cur, owner_id, provider)
+    if erasure:
+        _check_erasure_fence(cur, owner_id, provider)
     cur.execute(SQL_CONNECTOR_STATES, (owner_id, provider))
     states = {str(r[0]) for r in cur.fetchall()}
     if not states:
@@ -840,22 +858,25 @@ def _publish_txn(  # pylint: disable=too-many-locals
     cur.execute(SQL_LOCK_CHAIN, (owner, c.account_id, c.resource))
     head = cur.fetchone()
     fault("locked")
-    # 2. replay: already committed (crash after commit, retry, duplicate worker)
+    # 2. erasure fence BEFORE the replay (#1637): a retry after an erasure, a
+    #    restore or a tampered ledger is refused, never reported as replayed
+    _check_source_erasure(cur, owner, c.source_kind)
+    # 3. replay: already committed (crash after commit, retry, duplicate worker)
     cur.execute(SQL_RECEIPT, (owner, target, sha))
     receipt = cur.fetchone()
     if receipt is not None:
         result = _replay_result(cur, c, receipt)
         conn.rollback()
         return result
-    # 3. policy epoch and approval, re-checked under locks inside this transaction
+    # 4. policy epoch and approval, re-checked under locks inside this transaction
     epoch = _current_epoch(cur, owner)
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
-    _check_connector_fence(cur, owner, c.source_kind, now())
+    _check_connector_fence(cur, owner, c.source_kind, now(), erasure=False)
     _check_source_link(cur, owner, c.account_id, c.source_kind)
     _check_approval(cur, c, approval_ref, epoch)
     fault("checked")
-    # 4. newer than the effective generation? (older data never moves it back)
+    # 5. newer than the effective generation? (older data never moves it back)
     as_of, observed = _db_ts(c.valid_as_of), _db_ts(c.observed_at)
     effective = None
     if head is not None and head[2] == 1:
@@ -865,7 +886,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     newer = effective is None or (as_of, observed) > effective
     stamp = _db_ts(now())
     rows = c.rows
-    # 5. evidence: header, rows, receipt
+    # 6. evidence: header, rows, receipt
     snapshot_id = str(uuid.uuid4())
     cur.execute(
         SQL_INSERT_SNAPSHOT,
@@ -916,7 +937,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
         ),
     )
     fault("receipt")
-    # 6. flip the pointer: clear the old marker, then set the new one
+    # 7. flip the pointer: clear the old marker, then set the new one
     superseded = None
     generation_id = None
     generation_no = None
@@ -945,7 +966,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
             ),
         )
         fault("generation")
-    # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
+    # 8. lineage and the default AI-exclusion class (D5, PRD 15.3)
     cur.execute(
         SQL_INSERT_LINEAGE,
         (

@@ -39,9 +39,20 @@ Grants (text only, ``--emit-grants``; privileges.md "Erasure hardening (#1637)")
 
 No ``GRANT OPTION``, no ``*.*``, no schema-wide grant, no ``LOCK TABLES``.
 
-**Order:** apply this migration and its phase-2 grants BEFORE deploying the code
-that reads the anchor. Without the table every fence fails closed (1146/1142)
-and erasure refuses; nothing is erased or published in between.
+**Order:** phase 1 (``--emit-grants=roles``), ``--apply``, phase 2
+(``--emit-grants=tables``), then deploy the code that reads and writes the
+anchor. Code deployed before the migration fails closed at every fence
+(1146/1142) and erasure refuses; nothing is erased or published in between.
+
+* Do not run an erasure between ``--apply`` and the code deploy. The old code
+  does not mark activities, so the v2 ``activities`` guard refuses its deletes:
+  the erasure rolls back and reports ``incomplete`` (the ledger line is
+  written, the fence stays closed). ``erasure_ledger --reapply --apply`` after
+  the deploy finishes it.
+* ``--apply`` without the phase-2 (table) grants makes the guarded deletes
+  fail closed: ``pdp_eraser`` cannot lock the anchor or insert a mark (1142)
+  and the ``activities`` guard's definer cannot read the marks (1142/1143), so
+  every erasure rolls back until phase 2 is applied.
 
     python -m portfolio_utils.portfolio_db.migrate_erasure_hardening       # dry run
     python -m portfolio_utils.portfolio_db.migrate_erasure_hardening --emit-grants=roles

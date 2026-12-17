@@ -61,6 +61,11 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   the binding is paused, disconnected or not ready, or its consent is revoked
   (shared with the snapshot publisher), or when the account has no open
   ``included`` link of that source kind (#1630).
+* **Erasure fence** (FS-039 #1580, #1637; shared with the snapshot publisher):
+  restore fence, erased binding and ledger tail anchor. It runs right after the
+  chain lock and **before** the replay lookup, so a retry of a batch committed
+  before an erasure, or against a tampered ledger, is refused rather than
+  reported as ``already_published``; the duplicate-key replay path runs it too.
 
 Money stays :class:`~decimal.Decimal`; nothing is rounded, quantized or coerced.
 A value with more digits than its column is refused. Zero, null, absent and
@@ -538,6 +543,8 @@ def _replay_lookup(conn: Any, cur: Any, c: ActivityCandidate):
     cur.execute(SQL_ISOLATION)
     conn.begin()
     try:
+        # #1637: an erasure fence refusal wins over a replayed success
+        _snap._check_source_erasure(cur, c.owner_id, c.source_kind)
         cur.execute(SQL_RECEIPT, (c.owner_id, RECEIPT_TARGET, c.candidate_sha256))
         row = cur.fetchone()
         return _replay_result(cur, c.owner_id, row) if row else None
@@ -736,19 +743,22 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     cur.execute(SQL_LOCK_CHAIN, (owner, c.account_id, RESOURCE))
     head = cur.fetchone()
     fault("locked")
-    # 2. replay: already committed (crash after commit, retry, duplicate worker)
+    # 2. erasure fence BEFORE the replay (#1637): a retry after an erasure, a
+    #    restore or a tampered ledger is refused, never reported as replayed
+    _snap._check_source_erasure(cur, owner, c.source_kind)
+    # 3. replay: already committed (crash after commit, retry, duplicate worker)
     cur.execute(SQL_RECEIPT, (owner, RECEIPT_TARGET, sha))
     receipt = cur.fetchone()
     if receipt is not None:
         result = _replay_result(cur, owner, receipt)
         conn.rollback()
         return result
-    # 3. policy epoch, per-row approval and lineage, under locks, before any write
+    # 4. policy epoch, per-row approval and lineage, under locks, before any write
     epoch = _snap._current_epoch(cur, owner)
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
     # FS-038 connector fence: paused / disconnected / revoked never publishes
-    _snap._check_connector_fence(cur, owner, c.source_kind, now())
+    _snap._check_connector_fence(cur, owner, c.source_kind, now(), erasure=False)
     _snap._check_source_link(cur, owner, c.account_id, c.source_kind)
     plans: list[_Plan] = []
     for r in c.rows:
@@ -759,7 +769,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     stamp = _db_ts(now())
     observed = _db_ts(c.observed_at)
     counts = _counts(plans)
-    # 4. receipt, then the checkpoint generation (revisions reference it)
+    # 5. receipt, then the checkpoint generation (revisions reference it)
     receipt_id = str(uuid.uuid4())
     cur.execute(
         SQL_INSERT_RECEIPT,
@@ -807,11 +817,11 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
         ),
     )
     fault("generation")
-    # 5. facts: new activities, appended revisions, links, pointer moves
+    # 6. facts: new activities, appended revisions, links, pointer moves
     written = [p for p in plans if p.action != ROW_UNCHANGED]
     for p in written:
         _write_row(cur, c, p, observed, generation_id, fault)
-    # 6. lineage and the default AI-exclusion class (D5, PRD 15.3)
+    # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
     tag = json.dumps({"source_kind": c.source_kind})
     for p in written:
         cur.execute(
