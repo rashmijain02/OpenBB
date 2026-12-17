@@ -15,6 +15,7 @@ import pytest
 from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.widgets import widgets_manifest
 from portfolio_utils.pm import (
+    performance,
     rollup,
     widgets as pm_widgets,
 )
@@ -94,6 +95,7 @@ def store(monkeypatch):
 
     monkeypatch.setattr(rollup, "_resolve_household", lambda *_a: "")
     monkeypatch.setattr(rollup, "read_positions", read_positions)
+    monkeypatch.setattr(performance, "read_positions", read_positions)
     monkeypatch.setattr(rollup, "_bank_positions", lambda *_a: [])
     return sources
 
@@ -142,3 +144,83 @@ def test_served_manifest_today_keeps_legacy_widgets_retrievable():
     served = widgets_manifest()
     assert served["import_preview"]["disableRetrievalForCopilot"] is True
     assert not served["pm_bk_list"].get("disableRetrievalForCopilot")
+
+
+# -- fail-closed lineage (PR #1590 review) ---------------------------------------
+class _Store:
+    """A fake store for the returns view: one snapshot date, no activity."""
+
+    def __init__(self) -> None:
+        self.sql: list[str] = []
+
+    def query(self, sql, _params=()):
+        self.sql.append(sql)
+        if "snapshot_date" in sql and "DISTINCT" in sql:
+            return [("Brokerage (****0001)", "2026-06-30")]
+        return []
+
+
+def _screened(out, wid="pm_returns"):
+    allowed, excluded = _agent_privacy().screen([{"widget_id": wid, "data": out}])
+    return allowed, excluded
+
+
+@pytest.fixture
+def snapshot_store(monkeypatch, store):
+    """Positions at ``AS_OF`` are public; the dated snapshots are private."""
+
+    def read_positions(_target, as_of):
+        src = "positions" if as_of == AS_OF else "snaptrade"
+        return as_of, [
+            Position("Brokerage (****0001)", "ZQX", CANARY, 1, as_of, src),
+        ]
+
+    monkeypatch.setattr(rollup, "read_positions", read_positions)
+    monkeypatch.setattr(performance, "read_positions", read_positions)
+    monkeypatch.setattr(performance, "prices_from_env", lambda: None)
+    return store
+
+
+def test_performance_records_its_own_store_reads(store, monkeypatch):
+    monkeypatch.setattr(performance, "prices_from_env", lambda: None)
+    with ai_privacy.collect_lineage() as seen:
+        performance.render(_Store(), "returns", {"as_of": AS_OF, "period": "ytd"})
+    assert {"positions", "activity"} <= seen
+
+
+def test_returns_over_private_snapshots_are_excluded(snapshot_store):
+    out = pm_widgets.render(_Store(), "returns", {"as_of": AS_OF, "period": "ytd"})
+    allowed, excluded = _screened(out)
+    assert not allowed and excluded == ["pm_returns"]
+
+
+def test_returns_over_public_sources_reach_the_model(store, monkeypatch):
+    monkeypatch.setattr(performance, "prices_from_env", lambda: None)
+    out = pm_widgets.render(_Store(), "returns", {"as_of": AS_OF, "period": "ytd"})
+    allowed, excluded = _screened(out)
+    assert allowed and not excluded
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_today_pm_views_reach_the_model(store, view):
+    out = pm_widgets.render(None, view, {"as_of": AS_OF, "bucket": "Unassigned"})
+    allowed, excluded = _screened(out, "pm_" + view)
+    assert allowed and not excluded, view
+
+
+def test_empty_household_is_still_known_lineage(store):
+    store.clear()
+    out = pm_widgets.render(None, "rollup", {"as_of": AS_OF})
+    assert _screened(out)[0]
+
+
+@pytest.mark.parametrize("lineage", [[], ["mystery_table"], ["positions", "x"]])
+def test_view_with_unknown_lineage_is_excluded(monkeypatch, lineage):
+    def unrecorded(_target, _view, _params):
+        ai_privacy.observe(lineage)
+        return [{"value": CANARY}]
+
+    monkeypatch.setattr(pm_widgets, "_render", unrecorded)
+    out = pm_widgets.render(None, "rollup", {"as_of": AS_OF})
+    allowed, excluded = _screened(out)
+    assert not allowed and excluded == ["pm_returns"]

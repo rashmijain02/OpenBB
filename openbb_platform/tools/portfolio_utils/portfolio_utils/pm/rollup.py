@@ -516,7 +516,8 @@ def load(target: Any, *, as_of: str, household_id: str = "") -> Inputs:
     inputs.positions = positions + _bank_positions(target, inputs, positions)
     # Source lineage for the AI exclusion (#1559): every view derived from
     # these positions inherits their classification (pm.widgets.render).
-    ai_privacy.observe(p.source for p in inputs.positions)
+    # The table read is recorded too, so an empty household is known lineage.
+    ai_privacy.observe(["positions", *(p.source for p in inputs.positions)])
     return inputs
 
 

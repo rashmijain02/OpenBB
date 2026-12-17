@@ -33,6 +33,10 @@ LINEAGE_KEY = "source_lineage"  # optional: a row's sources, read by the agent
 # Sources whose facts never reach a model: the SnapTrade mirror and the
 # canonical database it publishes into (any fact there may be SnapTrade's).
 PRIVATE_SOURCES = frozenset({"snaptrade", "openbb_snaptrade_cache", "openbb_portfolio"})
+# Sources known to carry no private/no-model facts: the legacy positions,
+# bank and activity tables (manual imports). A view whose lineage names
+# anything else, or nothing at all, is unknown and fails closed (:func:`label`).
+PUBLIC_SOURCES = frozenset({"positions", "bank", "activity"})
 # Widget ids served straight from those sources follow this naming rule.
 PRIVATE_WIDGET_PREFIXES = ("snaptrade_", "pdp_")
 
@@ -77,14 +81,26 @@ def _stamp(payload: Any) -> Any:
     return {CLASSIFICATION_KEY: PRIVATE_NO_MODEL, "value": payload}
 
 
-def label(payload: Any, sources: Iterable[Any]) -> Any:
-    """Stamp ``payload`` (and each row of it) private when a source is private.
+def lineage_known(sources: Iterable[Any]) -> bool:
+    """Return True when ``sources`` is non-empty and all recognised."""
+    names = {str(s or "").strip().lower() for s in sources}
+    return bool(names) and names <= PUBLIC_SOURCES | PRIVATE_SOURCES
 
-    Public payloads are returned unchanged. A private payload that cannot carry
+
+def label(payload: Any, sources: Iterable[Any]) -> Any:
+    """Stamp ``payload`` (and each row of it) private unless provably public.
+
+    A payload is public only when its lineage is known (:func:`lineage_known`)
+    and names no private source; it is then returned unchanged. Anything else,
+    including a view whose reader recorded no lineage (unknown), is stamped
+    private/no-model: lineage fails closed. A stamped payload that cannot carry
     a key (a number, an empty list) is wrapped, so the classification is never
     lost on the way to a consumer.
     """
-    return payload if classify(sources) is None else _stamp(payload)
+    sources = tuple(sources)
+    if classify(sources) is None and lineage_known(sources):
+        return payload
+    return _stamp(payload)
 
 
 def is_private_widget(widget_id: str, lineage: Iterable[Any] = ()) -> bool:
