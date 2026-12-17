@@ -63,23 +63,34 @@ def _rec(remote: str, number: str, **kw) -> mp.DiscoveredAccount:
 class FakeMirror:
     """MirrorReadService-shaped reader (envelopes as the real service builds)."""
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, endless: bool = False) -> None:
         self.fail = fail
+        self.endless = endless
         self.calls: list[str] = []
 
-    def coverage(self, scope, limit=100):
+    def coverage(self, scope, cursor=None, limit=100):
         self.calls.append("coverage")
         if self.fail:
             raise Unavailable()
         ref = account_ref(scope.ref_key, BINDING, REMOTE_ID)
+        if self.endless:
+            return {"data": [], "pagination": {"next_cursor": "more"}}
+        if cursor is None:
+            # first page: newest record only, the rest on the next page
+            return {
+                "data": [
+                    {
+                        "account_ref": ref,
+                        "resource": "positions",
+                        "state": "complete",
+                        "complete_through": "2026-12-16",
+                    }
+                ],
+                "pagination": {"next_cursor": "page-2"},
+            }
         return {
+            "pagination": {"next_cursor": None},
             "data": [
-                {
-                    "account_ref": ref,
-                    "resource": "positions",
-                    "state": "complete",
-                    "complete_through": "2026-12-16",
-                },
                 {
                     "account_ref": ref,
                     "resource": "positions",
@@ -101,7 +112,10 @@ class FakeMirror:
         if self.fail:
             raise Unavailable()
         return {
-            "data": [{"id": "r1", "state": "failed", "error_class": "rate_limited"}],
+            "data": [
+                {"id": "r2", "state": "queued", "error_class": None},
+                {"id": "r1", "state": "failed", "error_class": "rate_limited"},
+            ],
             "meta": {
                 "summary": {
                     "provider": "snaptrade",
@@ -298,6 +312,24 @@ def test_review_lists_accounts_excluded_by_default_and_masked(h: Harness) -> Non
     _assert_no_canaries(res.text)
 
 
+def test_review_with_no_discoveries_is_an_empty_table(h: Harness) -> None:
+    h.sources.mapping = mp.MappingEngine(mp.InMemoryMappingRepository())
+    res = h.client.get(cp.ACCOUNTS_PATH, headers=AUTH)
+    assert res.status_code == 200 and res.json() == []
+
+
+def test_unknown_coverage_is_not_shown_as_none(h: Harness) -> None:
+    h.sources.mirror = FakeMirror(fail=True)
+    rows = h.client.get(cp.ACCOUNTS_PATH, headers=AUTH).json()
+    assert all(r["coverage"].startswith("unknown") for r in rows)
+
+
+def test_coverage_beyond_the_page_cap_is_unknown(h: Harness) -> None:
+    h.sources.mirror = FakeMirror(endless=True)
+    row = h.client.get(cp.STATUS_PATH, headers=AUTH).json()[0]
+    assert row["coverage_complete"] is None and row["coverage_incomplete"] is None
+
+
 def test_review_columns_exist_in_rows(h: Harness) -> None:
     row = h.client.get(cp.ACCOUNTS_PATH, headers=AUTH).json()[0]
     cols = widgets_manifest()["snaptrade_accounts"]["data"]["table"]["columnsDefs"]
@@ -308,6 +340,18 @@ def test_review_without_mapping_store_fails_closed(h: Harness) -> None:
     h.sources.mapping = None
     res = h.client.get(cp.ACCOUNTS_PATH, headers=AUTH)
     assert res.status_code == 503
+
+
+def test_unknown_provider_is_not_found(h: Harness) -> None:
+    for path in (cp.STATUS_PATH, cp.ACCOUNTS_PATH):
+        res = h.client.get(path.replace("snaptrade", "other"), headers=AUTH)
+        assert res.status_code == 404
+
+
+def test_routes_are_registered_as_provider_templates(h: Harness) -> None:
+    paths = {getattr(r, "path", "") for r in h.client.app.routes}
+    assert {cp.STATUS_ROUTE, cp.ACCOUNTS_ROUTE, cp.DECISION_ROUTE} <= paths
+    assert not [p for p in paths if "snaptrade" in p]
 
 
 def test_read_routes_need_the_widget_token(h: Harness) -> None:

@@ -6,9 +6,10 @@ import pytest
 from openbb_mcp_server.service.exposure_policy import ExposurePolicy
 
 PANEL_OPERATIONS = (
+    ("GET", "/advisor/connectors/{provider}/status"),
+    ("GET", "/advisor/connectors/{provider}/accounts"),
+    ("POST", "/connectors/{provider}/accounts/{account_ref}/decision"),
     ("GET", "/advisor/connectors/snaptrade/status"),
-    ("GET", "/advisor/connectors/snaptrade/accounts"),
-    ("POST", "/connectors/snaptrade/accounts/{account_ref}/decision"),
     ("POST", "/connectors/snaptrade/consent"),
     ("POST", "/connectors/snaptrade/sync-jobs"),
     ("POST", "/owner/session"),

@@ -457,9 +457,9 @@
       "id": "deny-snaptrade-connector-panel",
       "priority": 100,
       "paths": [
-        "/advisor/connectors/snaptrade/status",
-        "/advisor/connectors/snaptrade/accounts",
-        "/connectors/snaptrade/accounts/{account_ref}/decision"
+        "/advisor/connectors/{provider}/status",
+        "/advisor/connectors/{provider}/accounts",
+        "/connectors/{provider}/accounts/{account_ref}/decision"
       ],
       "path_prefixes": ["/advisor/connectors/", "/connectors/", "/owner/"],
       "disposition": "restricted",

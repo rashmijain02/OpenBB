@@ -49,7 +49,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 
 from portfolio_utils import ai_privacy
-from portfolio_utils.portfolio_db.connector_control import ConnectorControl
+from portfolio_utils.portfolio_db.connector_control import PROVIDERS, ConnectorControl
 from portfolio_utils.portfolio_db.mapping import (
     ACTIONS,
     DecisionRequest,
@@ -73,6 +73,11 @@ STATUS_PATH = "/advisor/connectors/snaptrade/status"
 ACCOUNTS_PATH = "/advisor/connectors/snaptrade/accounts"
 DECISION_PATH = "/connectors/snaptrade/accounts/{account_ref}/decision"
 PANEL_PATHS = (STATUS_PATH, ACCOUNTS_PATH, DECISION_PATH)
+# Registered route templates: the provider is a path parameter checked against
+# the control plane's PROVIDERS, like the #1558 routes.
+STATUS_ROUTE = "/advisor/connectors/{provider}/status"
+ACCOUNTS_ROUTE = "/advisor/connectors/{provider}/accounts"
+DECISION_ROUTE = "/connectors/{provider}/accounts/{account_ref}/decision"
 # PRD 16: warn after 36 hours without a newer sync, escalate after 72.
 WARN_AFTER = timedelta(hours=36)
 STALE_AFTER = timedelta(hours=72)
@@ -83,6 +88,9 @@ ERROR_CATEGORIES = frozenset(
 FAILED_RUN_STATES = frozenset({"failed", "cancelled"})
 COVERAGE_COMPLETE = frozenset({"complete", "verified_empty"})
 COVERAGE_LIMIT = 500
+COVERAGE_MAX_PAGES = 20  # beyond this, coverage is reported unknown
+SYNC_RUNS_LIMIT = 20
+FINISHED_RUN_STATES = frozenset({"complete", "incomplete", "failed", "cancelled"})
 BODY_LIMIT = 4096
 _REF = re.compile(r"acct_[0-9a-f]{24}")
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
@@ -183,14 +191,30 @@ def _ref(scope: MirrorScope, rec: DiscoveredAccount) -> str | None:
     return mirror_account_ref(scope.ref_key, rec.binding_id, rec.provider_account_id)
 
 
+def _coverage_pages(sources: PanelSources) -> dict[str, Any] | None:
+    """Every coverage record (cursor-followed); ``None`` if it cannot be complete."""
+    data: list[Any] = []
+    cursor: str | None = None
+    for _ in range(COVERAGE_MAX_PAGES):
+        body = sources.mirror.coverage(
+            sources.scope, cursor=cursor, limit=COVERAGE_LIMIT
+        )
+        data.extend((body or {}).get("data") or [])
+        cursor = ((body or {}).get("pagination") or {}).get("next_cursor")
+        if not cursor:
+            return {"data": data}
+    LOG.info("connector panel: coverage exceeds %d pages", COVERAGE_MAX_PAGES)
+    return None
+
+
 def _mirror_read(sources: PanelSources, what: str) -> dict[str, Any] | None:
-    """One mirror metadata read; ``None`` when not configured or unavailable."""
+    """Mirror metadata; ``None`` when not configured, unavailable or partial."""
     if sources.mirror is None or sources.scope is None:
         return None
     try:
         if what == "coverage":
-            return sources.mirror.coverage(sources.scope, limit=COVERAGE_LIMIT)
-        return sources.mirror.sync_status(sources.scope, limit=1)
+            return _coverage_pages(sources)
+        return sources.mirror.sync_status(sources.scope, limit=SYNC_RUNS_LIMIT)
     except ReadApiError as exc:
         LOG.info(
             "connector panel: mirror %s unavailable (%s)", what, type(exc).__name__
@@ -268,9 +292,11 @@ def status_row(
         approved = sum(1 for s in states if s == "included")
         excluded = sum(1 for s in states if s == "excluded")
         counts["pending_review_items"] = len(engine.open_review_items(owner_id))
-    last_error = (
-        runs[0].get("error_class") if runs and isinstance(runs[0], dict) else None
-    )
+    # The newest finished run: a queued or running one has no outcome yet.
+    finished = [
+        r for r in runs if isinstance(r, dict) and r.get("state") in FINISHED_RUN_STATES
+    ]
+    last_error = finished[0].get("error_class") if finished else None
     return {
         "source": SOURCE_LABEL,
         "provider": PROVIDER,
@@ -312,7 +338,8 @@ def review_rows(sources: PanelSources, owner_id: str) -> list[dict[str, Any]]:
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
         raise HTTPException(503, {"message": "account mapping review not configured"})
-    coverage = _latest_coverage(_mirror_read(sources, "coverage"))
+    body = _mirror_read(sources, "coverage")
+    coverage = _latest_coverage(body)
     labels = {a.id: a.masked_label for a in engine.accounts(owner_id)}
     rows: list[dict[str, Any]] = []
     for rec in engine.discoveries(owner_id):
@@ -346,13 +373,19 @@ def review_rows(sources: PanelSources, owner_id: str) -> list[dict[str, Any]]:
                 "suggested_account_id": top.account_id if top else None,
                 "suggested_account": labels.get(top.account_id) if top else None,
                 "evidence": _evidence_text(top.evidence) if top else "",
-                "coverage": _coverage_text(
-                    [row for (r, _), row in coverage.items() if r == ref]
+                "coverage": (
+                    _coverage_text(
+                        [row for (r, _), row in coverage.items() if r == ref]
+                    )
+                    if body is not None
+                    else "unknown: coverage not available"
                 ),
                 "next_action": _next_action(state, open_item),
             }
         )
     LOG.info("connector panel: review rows=%d", len(rows))
+    if not rows:
+        return []  # nothing discovered yet: no private fact to stamp
     return ai_privacy.label(rows, [PROVIDER])
 
 
@@ -510,8 +543,13 @@ def register(
     """Add the panel's read routes and the owner-gated decision route."""
     now = clock or (lambda: datetime.now(timezone.utc))
 
-    @app.get(STATUS_PATH)
-    def panel_status() -> list[dict[str, Any]]:
+    def checked(provider: str) -> None:
+        if provider not in PROVIDERS or provider != PROVIDER:
+            raise HTTPException(404, {"message": "unknown connector"})
+
+    @app.get(STATUS_ROUTE)
+    def panel_status(provider: str) -> list[dict[str, Any]]:
+        checked(provider)
         row = status_row(
             get_sources(),
             owner_auth.configured_owner_id(),
@@ -520,14 +558,18 @@ def register(
         )
         return [row]
 
-    @app.get(ACCOUNTS_PATH)
-    def panel_accounts() -> list[dict[str, Any]]:
+    @app.get(ACCOUNTS_ROUTE)
+    def panel_accounts(provider: str) -> list[dict[str, Any]]:
+        checked(provider)
         return review_rows(get_sources(), owner_auth.configured_owner_id())
 
-    @app.post(DECISION_PATH)
-    async def decide(account_ref: str, request: Request) -> dict[str, Any]:
+    @app.post(DECISION_ROUTE)
+    async def decide(
+        provider: str, account_ref: str, request: Request
+    ) -> dict[str, Any]:
         # Owner session + CSRF first: nothing is read before authority is shown.
         who = owner_auth.require_owner(request, sessions)
+        checked(provider)
         body = await _body(request)
         sources = get_sources()
         rec = _find(sources, who, account_ref)
