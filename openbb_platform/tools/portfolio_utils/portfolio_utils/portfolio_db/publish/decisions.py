@@ -405,7 +405,8 @@ def _check_policy(  # pylint: disable=too-many-arguments,too-many-positional-arg
     if (
         p_mode != mode
         or p_resource != ctx["resource"]
-        or p_account not in (None, ctx["account_id"])
+        # an auto policy binds an explicit account: NULL is no wildcard (#1578)
+        or p_account != ctx["account_id"]
         or _naive(start) > at
         or (end is not None and _naive(end) <= at)
     ):

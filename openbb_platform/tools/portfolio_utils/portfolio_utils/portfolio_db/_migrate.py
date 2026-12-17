@@ -13,6 +13,9 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   :func:`fk_guard` and :func:`trigger` build the two kinds.
 * ``requires``: ``(name, version)`` rows that must be in ``schema_migrations``;
   ``--apply`` aborts (exit 2) before any DDL when one is missing.
+* ``checks``: :class:`Check` ``(code, sql)`` preflights; ``sql`` returns one
+  count. ``--apply`` aborts (exit 2) before any DDL while a count is non-zero,
+  reporting the code and the count only. The dry run prints each check's SQL.
 * :func:`resolve_target` returns the database name or raises :class:`TargetRefused`.
   Only the migration's own database is accepted; the live FMP schemas and the
   source mirror are refused by name.
@@ -77,6 +80,10 @@ class TargetMismatch(RuntimeError):
     """``SELECT DATABASE()`` returned something other than the target."""
 
 
+class PreflightRefused(RuntimeError):
+    """A :class:`Check` found rows the migration must not apply over."""
+
+
 class MissingPrerequisite(RuntimeError):
     """A migration this one must run after has not been applied."""
 
@@ -98,6 +105,13 @@ _TRIGGER_EXISTS = (
     "SELECT 1 FROM information_schema.TRIGGERS WHERE "
     "TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
 )
+
+
+class Check(NamedTuple):
+    """Preflight: ``sql`` returns one row with a count; non-zero refuses ``--apply``."""
+
+    code: str  # short, value-free reason code
+    sql: str
 
 
 def fk_guard(table: str, constraint: str) -> tuple[str, tuple[str, ...]]:
@@ -134,6 +148,7 @@ class Migration:
     database: str = PORTFOLIO_DATABASE
     table_grants: Callable[[], str] | None = None
     requires: tuple[tuple[str, str], ...] = ()  # (name, version) rows that must exist
+    checks: tuple[Check, ...] = ()  # preflights run by --apply before any DDL
 
 
 class MissingSettings(RuntimeError):
@@ -237,6 +252,14 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
     if cur.fetchone() is not None:
         out(f"{migration.name} {migration.version} already applied: nothing to do")
         return
+    for check in migration.checks:
+        cur.execute(check.sql)
+        found = cur.fetchone()
+        count = int(found[0]) if found and found[0] is not None else 0
+        if count:
+            raise PreflightRefused(
+                f"{check.code}: {count} row(s); resolve them, then re-run"
+            )
     for table in migration.tables:
         if table.guard is not None:
             cur.execute(*table.guard)
@@ -289,6 +312,9 @@ def run_migration(
             out(f"DELIMITER //\n{table.ddl}//\nDELIMITER ;")
         else:
             out(table.ddl + ";")
+    for check in migration.checks:
+        out(f"-- preflight {check.code} (--apply refuses while non-zero):")
+        out(check.sql + ";")
     if not args.apply:
         out("dry run: nothing executed (add --apply to create the tables)")
         return 0
@@ -305,7 +331,7 @@ def run_migration(
     try:
         _apply(migration, target, conn, out)
         return 0
-    except (TargetMismatch, MissingPrerequisite) as exc:
+    except (TargetMismatch, MissingPrerequisite, PreflightRefused) as exc:
         out(f"aborted: {exc}")
         return 2
     except _db_error_types() as exc:

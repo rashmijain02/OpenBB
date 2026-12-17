@@ -10,11 +10,15 @@ committed and in-transaction state apart and restores on rollback. The live test
 from __future__ import annotations
 
 import copy
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from portfolio_utils.portfolio_db.publish import decisions as dp
+
+# the account the persister tests' candidates use; an auto policy binds it (#1578)
+DEFAULT_ACCOUNT = str(uuid.UUID(int=2))
 
 
 class DuplicateKey(Exception):
@@ -133,7 +137,7 @@ def policy(
     *,
     mode: str = "auto_within_tolerance",
     resource: str = "activities",
-    account: str | None = None,
+    account: str | None = DEFAULT_ACCOUNT,
     start: datetime = datetime(2026, 1, 1),
     end: datetime | None = None,
 ) -> str:

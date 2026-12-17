@@ -18,6 +18,8 @@ from typing import Any
 
 from portfolio_utils.portfolio_db.publish import snapshots as sp
 
+DEFAULT_POLICY = "auto-policy-open"
+
 
 class DuplicateKey(Exception):
     """Mimics ``pymysql.IntegrityError`` (errno 1062)."""
@@ -41,6 +43,9 @@ class State:
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
     consent_age_days: int = 1  # days before the publisher's "now"
+    # approval_policies.effective_to by id (#1578): None is open; an
+    # ``auto_policy`` decision seeded without a policy names DEFAULT_POLICY
+    policies: dict[str, Any] = field(default_factory=lambda: {DEFAULT_POLICY: None})
     # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
     tombstones: list[tuple[str, str]] = field(default_factory=list)
     ledger_anchor: tuple[int, str] | None = None  # #1637 (count, tail hash)
@@ -160,6 +165,19 @@ class Cursor:
             owner, decision = params
             row = s.decisions.get((owner, decision))
             self._rows = [row] if row else []
+        elif sql == sp.SQL_DECISION_POLICY:
+            owner, decision = params
+            if (owner, decision) in s.decisions:
+                self._rows = [
+                    (
+                        self.conn.decided_by.get(decision, "owner"),
+                        self.conn.decision_policy.get(decision),
+                    )
+                ]
+        elif sql == sp.SQL_POLICY_OPEN:
+            _owner, pid = params
+            if pid in s.policies:
+                self._rows = [(s.policies[pid],)]
         elif sql == sp.SQL_REF_DECISIONS:
             owner, ref = params
             self._rows = sorted(
@@ -235,6 +253,7 @@ class FakeConn:
         self.log: list[str] = []
         self.fence_now = None
         self.decided_by: dict[str, str] = {}
+        self.decision_policy: dict[str, str | None] = {}
         self.autocommitted: list[str] = []
         self.commits = 0
         self.rollbacks = 0
@@ -275,9 +294,12 @@ class FakeConn:
         epoch: int,
         outcome="accepted",
         decided_by="owner",
+        policy: str | None = None,
     ) -> None:
         self.committed.decisions[(owner, decision)] = (outcome, ref, epoch)
         self.decided_by[decision] = decided_by
+        if decided_by == "auto_policy":
+            self.decision_policy[decision] = policy or DEFAULT_POLICY
 
     def effective(self, account: str, resource: str) -> list[dict[str, Any]]:
         return [
