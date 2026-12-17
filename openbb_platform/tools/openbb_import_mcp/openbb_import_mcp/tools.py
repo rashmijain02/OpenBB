@@ -20,9 +20,13 @@ from openbb_import_client.client import (
     ValidationError,
     load_config,
     mask_label,
+    sanitise_connector_status,
 )
 
 ENV_ALLOWED_DIRS = "OPENBB_IMPORT_ALLOWED_DIRS"
+# Opt-in for the connector-status tool (#1562). Off unless exactly "1": the
+# tool returns the D5 operational allowlist only, never financial data.
+ENV_CONNECTOR_STATUS = "OPENBB_IMPORT_MCP_CONNECTOR_STATUS"
 MAX_TEXT = 200
 MAX_ITEMS = 500
 UPLOAD_WAIT_SECONDS = 30.0
@@ -296,6 +300,10 @@ class ImportTools:
         return {
             "templates": sanitise_rows(self._factory().templates(), TEMPLATE_FIELDS)
         }
+
+    def connector_status(self) -> dict[str, Any]:
+        """Broker connector status: D5 operational allowlist only (#1562)."""
+        return sanitise_connector_status(self._factory().connector_status())
 
     def receipts(self) -> dict[str, Any]:
         """Accepted-upload receipts (counts and hash prefixes)."""

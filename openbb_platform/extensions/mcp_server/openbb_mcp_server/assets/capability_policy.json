@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "0791c420ea43038e4ebce20ef1f8460bcfd5531380104609510d2d5e9cbc7a92"
+    "sha256": "1c1ac4ce1faf556f32e1830dd92fc695c955955d06c5db8ddde2fe05fc5fe26b"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -437,6 +437,16 @@
       ]
     },
     {
+      "id": "deny-snaptrade-cached-private-reads",
+      "priority": 100,
+      "scopes": ["portfolio-venv-core-in-process"],
+      "path_prefixes": ["/api/v1/snaptrade_cached/"],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity/SnapTrade financial facts from openbb_portfolio are private_no_model (PRD 15.3, #1562): never inventoried for MCP or returned to agents."
+    },
+    {
       "id": "deny-raw-portfolio-private",
       "priority": 90,
       "scopes": ["live-portfolio-custom"],
@@ -739,8 +749,33 @@
       "reason": "Provider registration has no callable command for this provider/model."
     }
   },
+  "private_providers": {
+    "snaptrade_cached": {
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity/SnapTrade financial facts from openbb_portfolio are private_no_model (PRD 15.3, #1562): never inventoried for MCP or returned to agents."
+    }
+  },
   "traceability": {
     "work_families": {
+      "snaptrade-cached-private-provider": {
+        "owner_issues": [
+          "#1562 snaptrade_cached DB-only OpenBB provider + capability_policy and openbb-import/MCP inventory"
+        ],
+        "rationale": "The DB-only snaptrade_cached provider serves Fidelity/SnapTrade facts from openbb_portfolio. They are private_no_model: the provider and every route under /api/v1/snaptrade_cached/ are restricted for all profiles, no router is registered by default, and openbb-import exposes connector status only.",
+        "source_evidence": [
+          "openbb_platform/providers/snaptrade_cached/openbb_snaptrade_cached",
+          "openbb_platform/providers/snaptrade_cached/tests",
+          "openbb_platform/extensions/mcp_server/tests/service/test_exposure_policy.py"
+        ],
+        "review_triggers": [
+          "snaptrade_cached router registered",
+          "endpoint policy changed",
+          "D5 status allowlist changed"
+        ],
+        "implementation_state": "approved_exclusion"
+      },
       "notebook-story-techtrade": {
         "owner_issues": ["#2316 TechTrade validation-gate and indicator analytics over MCP"],
         "rationale": "Portfolio profiles run the TechTrade notebooks' local calculations server-side through openbb_techtrade.engine.story_analytics: market weather, the local 13F summary, actionable plan review, round-trip P&L, forward-bar replay and indicator-config review; bounded finite inputs, provider failures are errors.",
@@ -1045,6 +1080,8 @@
       }
     },
     "rule_owners": {
+      "deny-snaptrade-cached-private-reads": "snaptrade-cached-private-provider",
+      "provider-private-snaptrade_cached": "snaptrade-cached-private-provider",
       "story-techtrade-analytics": "notebook-story-techtrade",
       "story-attribution-whatif": "notebook-story-attribution",
       "story-single-name-analysis": "notebook-story-single-name",
