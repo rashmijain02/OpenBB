@@ -18,6 +18,8 @@ from typing import Any
 
 from portfolio_utils.portfolio_db.publish import activities as ap
 
+DEFAULT_POLICY = "auto-policy-open"
+
 
 class DuplicateKey(Exception):
     """Mimics ``pymysql.IntegrityError`` (errno 1062)."""
@@ -43,6 +45,9 @@ class State:
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
     consent_age_days: int = 1  # days before the publisher's "now"
+    # approval_policies.effective_to by id (#1578): None is open; an
+    # ``auto_policy`` decision seeded without a policy names DEFAULT_POLICY
+    policies: dict[str, Any] = field(default_factory=lambda: {DEFAULT_POLICY: None})
     # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
     tombstones: list[tuple[str, str]] = field(default_factory=list)
     binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
@@ -144,6 +149,16 @@ class Cursor:
             owner, decision = params
             row = s.decisions.get((owner, decision))
             self._rows = [row[:4]] if row else []
+        elif sql == ap.SQL_DECISION_POLICY:
+            owner, decision = params
+            row = s.decisions.get((owner, decision))
+            if row:
+                by = row[4] if len(row) > 4 else "owner"
+                self._rows = [(by, row[5] if len(row) > 5 else None)]
+        elif sql == ap.SQL_POLICY_OPEN:
+            _owner, pid = params
+            if pid in s.policies:
+                self._rows = [(s.policies[pid],)]
         elif sql == ap.SQL_REF_DECISIONS:
             owner, ref = params
             self._rows = sorted(
@@ -312,6 +327,7 @@ class FakeConn:
         outcome: str,
         discrepancy_class: str = "none",
         decided_by: str | None = None,
+        policy: str | None = None,
     ) -> None:
         """Seed a decision; the outcome is always explicit (no silent accept)."""
         if decided_by is None:  # FS-027 records source cancellations itself
@@ -323,6 +339,7 @@ class FakeConn:
             epoch,
             discrepancy_class,
             decided_by,
+            (policy or DEFAULT_POLICY) if decided_by == "auto_policy" else None,
         )
 
     def counts(self) -> dict[str, int]:

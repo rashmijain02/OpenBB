@@ -166,6 +166,8 @@ SQL_APPROVAL = (
     "FROM reconciliation_decisions WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 SQL_REF_DECISIONS = _snap.SQL_REF_DECISIONS
+SQL_DECISION_POLICY = _snap.SQL_DECISION_POLICY  # #1578 open-policy check
+SQL_POLICY_OPEN = _snap.SQL_POLICY_OPEN
 SQL_REPLAY_GENERATION = _snap.SQL_REPLAY_GENERATION
 SQL_SUPERSEDE = _snap.SQL_SUPERSEDE
 SQL_RECEIPT = (
@@ -753,6 +755,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     for r in c.rows:
         ref = approvals[r.lineage_key]
         _check_approval(cur, c, r, ref, epoch)
+        _snap.check_auto_policy_open(cur, owner, ref)
         plans.append(_plan_row(cur, c, r, ref))
     fault("checked")
     stamp = _db_ts(now())

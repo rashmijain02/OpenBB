@@ -83,9 +83,9 @@ class Env:
         pid = _uid()
         _exec(
             self.w.admin(),
-            "INSERT INTO approval_policies (id, owner_id, resource, mode,"
-            " effective_from, policy_epoch) VALUES (%s,%s,%s,%s,%s,1)",
-            (pid, self.w.owner, resource, mode, date(2026, 1, day)),
+            "INSERT INTO approval_policies (id, owner_id, account_id, resource,"
+            " mode, effective_from, policy_epoch) VALUES (%s,%s,%s,%s,%s,%s,1)",
+            (pid, self.w.owner, self.w.account, resource, mode, date(2026, 1, day)),
         )
         return pid
 

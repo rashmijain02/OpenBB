@@ -441,11 +441,20 @@ def test_importer_owner_reader_grants():
     assert any("legacy_import_runs" in ln for ln in imp)
     assert not any("UPDATE" in ln or "decisions" in ln for ln in imp)
     own = [ln for ln in _grants() if "'pdp_owner_control'" in ln]
-    for t in ("source_precedence", "approval_policies"):
-        assert (
-            f"GRANT SELECT, INSERT, UPDATE ON openbb_portfolio.{t} TO 'pdp_owner_control';"
-            in own
-        )
+    assert (
+        "GRANT SELECT, INSERT, UPDATE ON openbb_portfolio.source_precedence "
+        "TO 'pdp_owner_control';" in own
+    )
+    # approval_policies: no table-level UPDATE, so a re-run can never widen what
+    # migrate_auto_publish narrowed (#1578). Only the end column exists here;
+    # migrate_auto_publish adds ended_reason and grants UPDATE on both.
+    policy_grants = [ln for ln in own if ".approval_policies " in ln]
+    assert policy_grants == [
+        "GRANT SELECT, INSERT ON openbb_portfolio.approval_policies "
+        "TO 'pdp_owner_control';",
+        "GRANT UPDATE (effective_to) ON openbb_portfolio.approval_policies "
+        "TO 'pdp_owner_control';",
+    ]
     # decisions are append-only for the owner role (#1611): no UPDATE, and the
     # INSERT is column-restricted to the mapping repository's columns, never the
     # owner review column or an approval policy (#1571)
