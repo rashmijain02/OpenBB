@@ -303,6 +303,41 @@ def test_payload_update_only_for_erasure():
     assert "NEW.erased_at IS NULL" in bu  # ciphertext may only change when erasing
 
 
+def test_batch_cannot_be_inserted_already_committed():
+    bi = _triggers()["trg_source_snapshot_batches_bi"]
+    assert "BEFORE INSERT ON source_snapshot_batches" in bi
+    assert "NEW.committed_at IS NOT NULL" in bi and "SIGNAL" in bi
+
+
+def test_payload_observation_insert_blocked_for_committed_batch():
+    bi = _triggers()["trg_source_payload_observations_bi"]
+    assert "BEFORE INSERT ON source_payload_observations" in bi
+    assert "b.id = NEW.batch_id" in bi and "b.committed_at IS NOT NULL" in bi
+    assert "SIGNAL" in bi
+
+
+def test_payload_erasure_requires_empty_ciphertext_and_is_final():
+    bu = _triggers()["trg_source_payloads_bu"]
+    assert "NEW.erased_at IS NOT NULL AND LENGTH(NEW.ciphertext) <> 0" in bu
+    assert "OR OLD.erased_at IS NOT NULL THEN" in bu  # any update of a tombstone
+
+
+def test_sync_writer_has_no_schema_wide_or_schema_migrations_grant():
+    grants = mm.grant_statements()
+    writer = [g for g in grants if "'pdp_sync_writer'" in g and g.startswith("GRANT")]
+    assert not any(".* TO 'pdp_sync_writer'" in g for g in writer)
+    assert not any("schema_migrations" in g for g in writer)
+    for t in EXPECTED_TABLES:
+        assert (
+            f"GRANT SELECT, INSERT ON openbb_snaptrade_cache.{t} TO 'pdp_sync_writer';"
+            in grants
+        )
+    assert any(
+        "schema_migrations" in g and "'pdp_migrator'" in g and "INSERT" in g
+        for g in grants
+    )
+
+
 def test_mutable_state_tables_have_no_blanket_freeze():
     trg = _triggers()
     for table in ("source_sync_runs", "source_fetch_coverage"):
@@ -513,8 +548,10 @@ def test_errors_never_echo_credentials(mirror_env, capsys):
 def test_emit_grants_is_text_only_and_least_privilege(capsys):
     assert mm.run(["--emit-grants"], connect=_boom) == 0
     out = capsys.readouterr().out
+    assert "ON openbb_snaptrade_cache.* TO 'pdp_sync_writer'" not in out
     assert (
-        "GRANT SELECT, INSERT ON openbb_snaptrade_cache.* TO 'pdp_sync_writer'" in out
+        "GRANT SELECT, INSERT ON openbb_snaptrade_cache.source_accounts "
+        "TO 'pdp_sync_writer'" in out
     )
     assert (
         "GRANT SELECT ON openbb_snaptrade_cache.source_payloads TO 'pdp_payload_reader'"

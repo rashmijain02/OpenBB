@@ -21,7 +21,7 @@ written into the repo, logs or this document.
 
 | Role | Process | `openbb_snaptrade_cache` | `openbb_portfolio` | Legacy schema |
 |---|---|---|---|---|
-| `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT on all mirror tables; column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
+| `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT per mirror table (never `schema_migrations`, which is migrator-only); column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
 | `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (a trigger checks `CURRENT_USER()`; under D4 manual-first no auto rows are written) | none |
 | `pdp_legacy_importer` | legacy migration (FS-012b) | none | SELECT, INSERT on the tables it seeds (households, memberships, accounts, links, classifications, groupings, instruments, aliases, fact, lineage, receipts) and `legacy_import_runs` | SELECT on the named legacy tables only |
 | `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT, UPDATE on consent, epochs, bindings, lifecycle events, account links/classifications/annotations, portfolios, assignments, groupings, precedence, reconciliation decisions, approval policies; SELECT on facts needed for review | none |
@@ -29,7 +29,7 @@ written into the repo, logs or this document.
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
 | `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
-| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES | same | none (never DDL) |
+| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access) | same | none (never DDL) |
 
 Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
 canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
@@ -43,7 +43,8 @@ CREATE ROLE IF NOT EXISTS 'pdp_sync_writer', 'pdp_publisher', 'pdp_legacy_import
   'pdp_owner_control', 'pdp_reader', 'pdp_mirror_reader', 'pdp_payload_reader', 'pdp_migrator';
 
 -- Sync writer: append-only mirror, column-limited state updates
-GRANT SELECT, INSERT ON openbb_snaptrade_cache.* TO 'pdp_sync_writer';
+-- per mirror table (one GRANT each); NOT a schema-wide grant, so schema_migrations is excluded
+GRANT SELECT, INSERT ON openbb_snaptrade_cache.source_accounts TO 'pdp_sync_writer';  -- ... repeated for every source_* table
 GRANT UPDATE (state, attempts, counters, error_class, started_at, heartbeat_at, finished_at)
   ON openbb_snaptrade_cache.source_sync_runs TO 'pdp_sync_writer';
 GRANT UPDATE (completion_state, page_count, row_count, payload_set_hmac, content_sha256, committed_at)
