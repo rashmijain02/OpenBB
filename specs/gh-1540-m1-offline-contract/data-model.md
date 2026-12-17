@@ -438,7 +438,7 @@ No hidden quote fallback: a missing local price leaves the component unvalued wi
 |---|---|---|
 | `source_precedence` | id, owner_id, account_id, resource, preferred_source_kind, fallback_rule VARCHAR(32), effective_from TS, effective_to TS NULL, policy_epoch | UNIQUE(account_id, resource, effective_from) |
 | `reconciliation_decisions` | id ID, owner_id, candidate_ref VARCHAR(200), compared_source_kind, tolerance JSON, discrepancy_class VARCHAR(40), outcome ENUM('accepted','rejected','deferred'), decided_by ENUM('owner','auto_policy'), approval_policy_id NULL, decided_at, policy_epoch | INDEX(owner_id, candidate_ref) |
-| `approval_policies` | id, owner_id, account_id NULL, resource, mode ENUM('manual','auto_within_tolerance') default `manual` (D4), tolerance JSON, effective_from, effective_to NULL, policy_epoch | UNIQUE(owner_id, account_id, resource, effective_from) |
+| `approval_policies` | id, owner_id, account_id NULL, resource, mode ENUM('manual','auto_within_tolerance','auto_source_cancellation') default `manual` (D4), tolerance JSON, effective_from, effective_to NULL, policy_epoch | UNIQUE(owner_id, account_id, resource, mode, effective_from) (`mode` added by `migrate_policy_uniqueness`, #1618) |
 
 A `BEFORE INSERT`/`BEFORE UPDATE` trigger on `reconciliation_decisions` refuses `decided_by='auto_policy'` unless
 `approval_policy_id` names an `auto_within_tolerance` policy of the same owner.
