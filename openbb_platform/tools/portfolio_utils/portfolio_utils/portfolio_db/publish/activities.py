@@ -1,0 +1,869 @@
+"""Activity publisher with same-source correction lineage (FS-029, #1570).
+
+Takes one batch of reconciled, owner-approved activity revisions for one canonical
+account and one source and publishes it into ``openbb_portfolio`` (``activities``,
+``activity_revisions``, ``activity_source_links``) as one InnoDB transaction
+(PRD 11.2, 13.4, 13.7; FR-029, FR-031, FR-035; data-model 3.6 and 3.11).
+
+* **Lineage** = the same-source identity ``lineage_key`` (the
+  ``activity_source_links.source_key``, e.g. ``snaptrade:<binding>:<acct>:<identity>``).
+  It must start with the candidate's ``source_kind``: a correction can only come
+  from the source that created the activity. Cross-source matching stays with
+  reconciliation (FS-027) and never merges lineages here.
+* **One effective revision per activity**: ``activities.effective_revision_id``
+  names it. A new lineage inserts the activity with its first revision already
+  effective. A correction appends revision ``n+1`` (``supersedes_revision_id`` =
+  the effective one) and moves the pointer with a compare-and-set
+  ``UPDATE ... WHERE effective_revision_id = <old>``. A cancellation is a
+  correction whose revision has ``lifecycle='cancelled'``; the activity's status
+  becomes ``rejected`` (not counted) and nothing is erased. A later active
+  correction reinstates it. Revisions and links are append-only evidence.
+* **Optimistic lineage check**: a correction names the content hash of the
+  revision it corrects (``supersedes_content_sha256``). If that is not the
+  effective revision (an older or racing correction), the batch is refused
+  (``stale_correction``), so the pointer never moves backwards. A row whose
+  content equals the effective revision is a replay of that row and writes
+  nothing (``unchanged``). Header fields (class, dates, instrument) are not
+  updatable by the publisher; a correction that changes them is refused
+  (``header_change_unsupported``) and goes back to review.
+* **Never publishes** held, unapproved, staged-only, flagged or unclassified
+  rows. Every row needs an ``accepted`` ``reconciliation_decisions`` row naming
+  exactly :meth:`ActivityCandidate.revision_ref` (content + lineage + predecessor),
+  so an approval of one revision cannot publish a different correction, and a
+  ``deferred`` (held) or ``rejected`` decision refuses the whole batch. The
+  publisher never writes decisions.
+* **Exactly once**: ``UNIQUE(owner_id, target, candidate_sha256)`` on receipts
+  (target ``activities``). The batch identity covers owner, account, source,
+  adapter and normalizer versions and every row's revision ref, not
+  ``observed_at`` or row order. A retry after a crash either finds nothing
+  (InnoDB rolled back) and publishes, or finds the receipt and returns
+  ``already_published`` without writing. A racing duplicate fails on that key and
+  resolves to a replay; a different batch racing for the first generation row
+  is retried.
+* **One logical commit (FR-035)**: receipt, publication checkpoint
+  (``canonical_generations`` row for resource ``activities``, pointer flipped
+  like a snapshot chain), revisions, links, pointer moves, lineage and the
+  default ``private_no_model`` class commit together or not at all. Publishers of
+  one account serialize on that chain head (``FOR UPDATE``).
+* **Policy epoch and approvals re-checked inside the transaction** with locking
+  reads (``FOR SHARE``), exactly like the snapshot publisher (FS-028).
+* Runs as ``pdp_publisher`` with the grants the migrations already emit:
+  SELECT/INSERT on facts, lineage, receipts and generations; column UPDATE
+  ``(status, effective_revision_id)`` on ``activities`` and
+  ``(effective_marker, superseded_at)`` on generations; SELECT on decisions and
+  ``policy_epochs``.
+
+Money stays :class:`~decimal.Decimal`; nothing is rounded, quantized or coerced.
+A value with more digits than its column is refused. Zero, null, absent and
+unsupported stay distinct through the paired ``*_state`` columns (VSTATE).
+Logs and exceptions carry codes, ids and counts only, never values, lineage keys
+or descriptions.
+"""
+
+# Shares the private validation and session helpers of the sibling snapshot
+# publisher (same package, same role) instead of duplicating them.
+# pylint: disable=protected-access
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+from portfolio_utils.snaptrade_normalize.types import (
+    FX_RATE,
+    MONEY,
+    PRICE,
+    UNITS,
+    Amount,
+    FieldState,
+)
+
+from ..reconciliation.types import canon_amount, sha256_json
+from . import snapshots as _snap
+
+logger = logging.getLogger(__name__)
+
+PUBLISHER_VERSION = "portfolio-db-activity-publisher/1"
+PORTFOLIO_DATABASE = _snap.PORTFOLIO_DATABASE
+RESOURCE = "activities"
+RECEIPT_TARGET = "activities"
+PUBLISHABLE_SOURCES = _snap.PUBLISHABLE_SOURCES  # csv_legacy: importer only
+LIFECYCLE_ACTIVE = "active"
+LIFECYCLE_CANCELLED = "cancelled"
+LIFECYCLES = (LIFECYCLE_ACTIVE, LIFECYCLE_CANCELLED)
+TIME_PRECISIONS = ("date", "minute", "second", "subsecond")
+UNCLASSIFIED = "unclassified"
+
+STATUS_EFFECTIVE = "effective"
+STATUS_REJECTED = "rejected"  # cancelled at source: kept, never counted
+PUBLISHER_STATUSES = (STATUS_EFFECTIVE, STATUS_REJECTED)
+
+OUTCOME_PUBLISHED = "published"
+OUTCOME_REPLAYED = "already_published"
+
+ROW_CREATED = "created"
+ROW_CORRECTED = "corrected"
+ROW_CANCELLED = "cancelled"
+ROW_UNCHANGED = "unchanged"
+ROW_ACTIONS = (ROW_CREATED, ROW_CORRECTED, ROW_CANCELLED, ROW_UNCHANGED)
+
+FAULT_STAGES = (
+    "locked",
+    "checked",
+    "receipt",
+    "superseded",
+    "generation",
+    "activity",
+    "revision",
+    "link",
+    "status",
+    "lineage",
+    "before_commit",
+)
+MAX_ATTEMPTS = _snap.MAX_ATTEMPTS
+ER_DUP_ENTRY = _snap.ER_DUP_ENTRY
+ER_LOCK_DEADLOCK = _snap.ER_LOCK_DEADLOCK
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+PublishError = _snap.PublishError
+PublishRefused = _snap.PublishRefused
+PublishFailed = _snap.PublishFailed
+connect_publisher = _snap.connect_publisher
+check_amount = _snap.check_amount
+
+# ---- SQL (named so tests can assert order and locking) -----------------------
+
+SQL_DATABASE = _snap.SQL_DATABASE
+SQL_SQL_MODE = _snap.SQL_SQL_MODE
+SQL_ISOLATION = _snap.SQL_ISOLATION
+SESSION_SQL = _snap.SESSION_SQL
+SQL_LOCK_CHAIN = _snap.SQL_LOCK_CHAIN
+SQL_EPOCHS = _snap.SQL_EPOCHS
+SQL_APPROVAL = _snap.SQL_APPROVAL
+SQL_REPLAY_GENERATION = _snap.SQL_REPLAY_GENERATION
+SQL_SUPERSEDE = _snap.SQL_SUPERSEDE
+SQL_RECEIPT = (
+    "SELECT id, status, record_counts FROM ingest_receipts WHERE owner_id = %s "
+    "AND target = %s AND candidate_sha256 = %s FOR SHARE"
+)
+SQL_LINEAGE_LINKS = (
+    "SELECT activity_id FROM activity_source_links WHERE owner_id = %s "
+    "AND source_kind = %s AND source_key = %s AND link_state = 'primary' FOR SHARE"
+)
+ACTIVITY_LOCK_COLUMNS = (
+    "id",
+    "account_id",
+    "status",
+    "effective_revision_id",
+    "activity_class",
+    "trade_date",
+    "trade_at",
+    "time_precision",
+    "settle_date",
+    "instrument_id",
+)
+SQL_LOCK_ACTIVITY = (
+    f"SELECT {', '.join(ACTIVITY_LOCK_COLUMNS)} FROM activities "  # noqa: S608
+    "WHERE owner_id = %s AND id = %s FOR UPDATE"
+)
+SQL_REVISIONS = (
+    "SELECT id, revision_no, content_sha256 FROM activity_revisions "
+    "WHERE owner_id = %s AND activity_id = %s ORDER BY revision_no FOR SHARE"
+)
+SQL_SET_EFFECTIVE = (
+    "UPDATE activities SET status = %s, effective_revision_id = %s "
+    "WHERE owner_id = %s AND id = %s AND effective_revision_id = %s"
+)
+
+_insert = _snap._insert
+
+ACTIVITY_COLUMNS = (
+    "id",
+    "owner_id",
+    "account_id",
+    "activity_class",
+    "trade_date",
+    "trade_at",
+    "time_precision",
+    "settle_date",
+    "instrument_id",
+    "status",
+    "effective_revision_id",
+)
+_REVISION_AMOUNTS = (
+    ("units", UNITS),
+    ("price", PRICE),
+    ("amount", MONEY),
+    ("fee", MONEY),
+    ("commission", MONEY),
+    ("accrued_interest", MONEY),
+    ("fx_rate", FX_RATE),
+)
+REVISION_AMOUNTS = tuple(name for name, _ in _REVISION_AMOUNTS)
+REVISION_COLUMNS = (
+    "id",
+    "owner_id",
+    "activity_id",
+    "revision_no",
+    "valid_as_of",
+    "observed_at",
+    "original_type",
+    *(c for name in REVISION_AMOUNTS for c in (name, f"{name}_state")),
+    "currency",
+    "description",
+    "content_sha256",
+    "supersedes_revision_id",
+    "generation_id",
+)
+LINK_COLUMNS = (
+    "owner_id",
+    "activity_id",
+    "revision_id",
+    "source_kind",
+    "source_key",
+    "link_state",
+    "decision_id",
+)
+RECEIPT_COLUMNS = _snap.RECEIPT_COLUMNS
+GENERATION_COLUMNS = _snap.GENERATION_COLUMNS
+LINEAGE_COLUMNS = _snap.LINEAGE_COLUMNS
+PRIVACY_COLUMNS = _snap.PRIVACY_COLUMNS
+SQL_INSERT_ACTIVITY = _insert("activities", ACTIVITY_COLUMNS)
+SQL_INSERT_REVISION = _insert("activity_revisions", REVISION_COLUMNS)
+SQL_INSERT_LINK = _insert("activity_source_links", LINK_COLUMNS)
+SQL_INSERT_RECEIPT = _snap.SQL_INSERT_RECEIPT
+SQL_INSERT_GENERATION = _snap.SQL_INSERT_GENERATION
+SQL_INSERT_LINEAGE = _snap.SQL_INSERT_LINEAGE
+SQL_INSERT_PRIVACY = _snap.SQL_INSERT_PRIVACY
+
+_db_ts = _snap._db_ts
+_ABSENT = Amount(FieldState.ABSENT)
+
+
+# ---- types -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
+    """One approved activity revision (values, key and text hidden from repr).
+
+    ``supersedes_content_sha256`` is ``None`` for the first revision of a lineage
+    and the :attr:`content_sha256` of the corrected revision otherwise.
+    ``staged`` and ``review_flags`` carry the normalizer/reconciliation hold
+    state: any of them refuses the batch.
+    """
+
+    lineage_key: str = field(repr=False)
+    activity_class: str
+    trade_date: date
+    original_type: str = field(repr=False)
+    currency: str
+    valid_as_of: datetime
+    trade_at: datetime | None = None
+    time_precision: str = "date"
+    settle_date: date | None = None
+    instrument_id: str | None = None
+    units: Amount = _ABSENT
+    price: Amount = _ABSENT
+    amount: Amount = _ABSENT
+    fee: Amount = _ABSENT
+    commission: Amount = _ABSENT
+    accrued_interest: Amount = _ABSENT
+    fx_rate: Amount = _ABSENT
+    description: str | None = field(default=None, repr=False)
+    lifecycle: str = LIFECYCLE_ACTIVE
+    supersedes_content_sha256: str | None = field(default=None, repr=False)
+    staged: bool = False
+    review_flags: tuple[str, ...] = ()
+
+    def header(self) -> tuple:
+        """Activity header as stored (``trade_at`` as UTC naive)."""
+        return (
+            self.activity_class,
+            self.trade_date,
+            None if self.trade_at is None else _db_ts(self.trade_at),
+            self.time_precision,
+            self.settle_date,
+            self.instrument_id,
+        )
+
+    @property
+    def content_sha256(self) -> str:
+        """Exact revision content (``activity_revisions.content_sha256``)."""
+        return sha256_json(
+            {
+                "v": PUBLISHER_VERSION,
+                "header": [
+                    (
+                        None
+                        if v is None
+                        else (v.isoformat() if hasattr(v, "isoformat") else v)
+                    )
+                    for v in self.header()
+                ],
+                "valid_as_of": _db_ts(self.valid_as_of).isoformat(),
+                "type": self.original_type,
+                "amounts": [canon_amount(getattr(self, n)) for n in REVISION_AMOUNTS],
+                "ccy": self.currency,
+                "description": self.description,
+                "lifecycle": self.lifecycle,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class ActivityCandidate:
+    """A reconciled batch of activity revisions for one account and source."""
+
+    owner_id: str
+    account_id: str
+    source_kind: str
+    valid_as_of: datetime
+    observed_at: datetime
+    adapter_version: str
+    normalizer_version: str
+    source_ref: str
+    policy_epoch: int
+    rows: tuple[ActivityRevisionRow, ...] = ()
+
+    def revision_ref(self, row: ActivityRevisionRow) -> str:
+        """``reconciliation_decisions.candidate_ref`` the row's approval must name."""
+        sha = sha256_json(
+            {
+                "v": PUBLISHER_VERSION,
+                "owner": self.owner_id,
+                "account": self.account_id,
+                "source": self.source_kind,
+                "lineage": row.lineage_key,
+                "content": row.content_sha256,
+                "supersedes": row.supersedes_content_sha256,
+            }
+        )
+        return f"activity:{sha}"
+
+    @property
+    def candidate_sha256(self) -> str:
+        """Batch identity (row-order and ``observed_at`` independent)."""
+        return sha256_json(
+            {
+                "v": PUBLISHER_VERSION,
+                "owner": self.owner_id,
+                "account": self.account_id,
+                "source": self.source_kind,
+                "as_of": _db_ts(self.valid_as_of).isoformat(),
+                "adapter": self.adapter_version,
+                "normalizer": self.normalizer_version,
+                "rows": sorted(self.revision_ref(r) for r in self.rows),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class ActivityPublishResult:
+    """Ids and counts of one publish call (no values)."""
+
+    outcome: str
+    receipt_id: str
+    receipt_status: str
+    generation_id: str | None
+    generation_no: int | None
+    superseded_generation_id: str | None
+    counts: dict[str, int]
+
+
+# ---- validation (pure, before any SQL) ------------------------------------------
+
+
+def _check_date(value: Any, *, optional: bool = False) -> None:
+    if value is None and optional:
+        return
+    if isinstance(value, datetime) or not isinstance(value, date):
+        raise PublishRefused("invalid_date")
+
+
+def _check_aware(value: Any) -> None:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise PublishRefused("naive_timestamp")
+
+
+def _check_nonempty(value: Any, limit: int) -> None:
+    _snap._check_text(value, limit)
+    if not value:
+        raise PublishRefused("invalid_text")
+
+
+def _check_row(  # noqa: PLR0912  # pylint: disable=too-many-branches
+    c: ActivityCandidate, r: Any
+) -> None:
+    if not isinstance(r, ActivityRevisionRow):
+        raise PublishRefused("invalid_row")
+    if r.staged:
+        raise PublishRefused("staged_record")
+    if r.review_flags:
+        raise PublishRefused("flagged_record")
+    _check_nonempty(r.lineage_key, 200)
+    if not r.lineage_key.startswith(f"{c.source_kind}:"):
+        raise PublishRefused("lineage_source_mismatch")
+    _check_nonempty(r.activity_class, 32)
+    if r.activity_class == UNCLASSIFIED:
+        raise PublishRefused("unclassified_activity")
+    if r.lifecycle not in LIFECYCLES:
+        raise PublishRefused("invalid_enum")
+    if r.supersedes_content_sha256 is not None and not (
+        isinstance(r.supersedes_content_sha256, str)
+        and _HEX64.fullmatch(r.supersedes_content_sha256)
+    ):
+        raise PublishRefused("invalid_hash")
+    if r.lifecycle == LIFECYCLE_CANCELLED and r.supersedes_content_sha256 is None:
+        raise PublishRefused("cancellation_without_predecessor")
+    _check_date(r.trade_date)
+    _check_date(r.settle_date, optional=True)
+    if r.time_precision not in TIME_PRECISIONS:
+        raise PublishRefused("invalid_time_precision")
+    if r.trade_at is not None:
+        _check_aware(r.trade_at)
+    if (r.time_precision == "date") != (r.trade_at is None):
+        raise PublishRefused("invalid_time_precision")  # date-only stays date-only
+    if r.instrument_id is not None:
+        _snap._check_id(r.instrument_id)
+    _check_nonempty(r.original_type, 64)
+    _snap._check_currency(r.currency)
+    _check_aware(r.valid_as_of)
+    for name, spec in _REVISION_AMOUNTS:
+        check_amount(getattr(r, name), spec)
+    _snap._check_text(r.description, 255, optional=True)
+
+
+def validate_candidate(c: ActivityCandidate) -> None:
+    """Refuse (with a code) anything the publisher must not write."""
+    if c.source_kind not in PUBLISHABLE_SOURCES:
+        raise PublishRefused("unsupported_source_kind")
+    _snap._check_id(c.owner_id)
+    _snap._check_id(c.account_id)
+    _check_aware(c.valid_as_of)
+    _check_aware(c.observed_at)
+    _snap._check_text(c.adapter_version, 32)
+    _snap._check_text(c.normalizer_version, 32)
+    _snap._check_text(c.source_ref, 200)
+    epoch = c.policy_epoch
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise PublishRefused("invalid_epoch")
+    if not isinstance(c.rows, tuple) or not c.rows:
+        raise PublishRefused("empty_candidate")
+    for r in c.rows:
+        _check_row(c, r)
+    if len({r.lineage_key for r in c.rows}) != len(c.rows):
+        raise PublishRefused("duplicate_lineage_key")
+
+
+def _check_approvals(c: ActivityCandidate, approvals: Mapping[str, str]) -> None:
+    for r in c.rows:
+        ref = approvals.get(r.lineage_key) if isinstance(approvals, Mapping) else None
+        if not ref:
+            raise PublishRefused("approval_missing")
+        _snap._check_id(ref)
+
+
+# ---- database flow -------------------------------------------------------------
+
+
+@dataclass
+class _Plan:
+    row: ActivityRevisionRow
+    action: str
+    approval_ref: str
+    activity_id: str
+    revision_id: str | None = None
+    revision_no: int = 1
+    previous_revision_id: str | None = None
+
+
+def _counts(plans: list[_Plan]) -> dict[str, int]:
+    out = {"rows": len(plans), **{a: 0 for a in ROW_ACTIONS}}
+    for p in plans:
+        out[p.action] += 1
+    return out
+
+
+def _load_counts(raw: Any) -> dict[str, int]:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode()
+    data = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    return {str(k): int(v) for k, v in data.items()}
+
+
+def _replay_result(cur: Any, owner: str, receipt: tuple) -> ActivityPublishResult:
+    receipt_id, status, raw = receipt[0], receipt[1], receipt[2]
+    cur.execute(SQL_REPLAY_GENERATION, (owner, receipt_id))
+    gen = cur.fetchone()
+    return ActivityPublishResult(
+        outcome=OUTCOME_REPLAYED,
+        receipt_id=receipt_id,
+        receipt_status=status,
+        generation_id=gen[0] if gen else None,
+        generation_no=int(gen[1]) if gen else None,
+        superseded_generation_id=None,
+        counts=_load_counts(raw),
+    )
+
+
+def _replay_lookup(conn: Any, cur: Any, c: ActivityCandidate):
+    cur.execute(SQL_ISOLATION)
+    conn.begin()
+    try:
+        cur.execute(SQL_RECEIPT, (c.owner_id, RECEIPT_TARGET, c.candidate_sha256))
+        row = cur.fetchone()
+        return _replay_result(cur, c.owner_id, row) if row else None
+    finally:
+        _snap._rollback(conn)
+
+
+def _check_approval(
+    cur: Any, c: ActivityCandidate, r: ActivityRevisionRow, ref: str, epoch: int
+) -> None:
+    cur.execute(SQL_APPROVAL, (c.owner_id, ref))
+    found = cur.fetchone()
+    if found is None:
+        raise PublishRefused("approval_missing")
+    outcome, candidate_ref, decision_epoch = found
+    if outcome != "accepted":
+        raise PublishRefused("approval_not_accepted")  # held or rejected
+    if candidate_ref != c.revision_ref(r):
+        raise PublishRefused("approval_mismatch")
+    if int(decision_epoch) != epoch:
+        raise PublishRefused("policy_epoch_changed")
+
+
+def _stored_header(a: tuple) -> tuple:
+    rec = dict(zip(ACTIVITY_LOCK_COLUMNS, a))
+    trade_at = rec["trade_at"]
+    if isinstance(trade_at, datetime):
+        trade_at = _db_ts(trade_at)
+    return (
+        rec["activity_class"],
+        rec["trade_date"],
+        trade_at,
+        rec["time_precision"],
+        rec["settle_date"],
+        rec["instrument_id"],
+    )
+
+
+def _plan_row(
+    cur: Any, c: ActivityCandidate, r: ActivityRevisionRow, ref: str
+) -> _Plan:
+    owner = c.owner_id
+    cur.execute(SQL_LINEAGE_LINKS, (owner, c.source_kind, r.lineage_key))
+    ids = {x[0] for x in cur.fetchall()}
+    if len(ids) > 1:
+        raise PublishFailed("lineage_ambiguous")
+    if not ids:
+        if r.supersedes_content_sha256 is not None:
+            raise PublishRefused("predecessor_not_found")
+        return _Plan(r, ROW_CREATED, ref, str(uuid.uuid4()), str(uuid.uuid4()))
+    activity_id = ids.pop()
+    cur.execute(SQL_LOCK_ACTIVITY, (owner, activity_id))
+    a = cur.fetchone()
+    if a is None:
+        raise PublishFailed("lineage_corrupt")
+    if a[1] != c.account_id:
+        raise PublishRefused("lineage_account_mismatch")
+    if a[2] not in PUBLISHER_STATUSES:
+        raise PublishRefused("lineage_not_publishable")
+    cur.execute(SQL_REVISIONS, (owner, activity_id))
+    revs = cur.fetchall()
+    effective = [x for x in revs if x[0] == a[3]]
+    if len(effective) != 1:
+        raise PublishFailed("lineage_corrupt")
+    eff_id, _eff_no, eff_sha = effective[0]
+    if r.content_sha256 == eff_sha:
+        return _Plan(r, ROW_UNCHANGED, ref, activity_id)
+    if r.supersedes_content_sha256 != eff_sha:
+        raise PublishRefused("stale_correction")
+    if r.header() != _stored_header(a):
+        raise PublishRefused("header_change_unsupported")
+    action = ROW_CANCELLED if r.lifecycle == LIFECYCLE_CANCELLED else ROW_CORRECTED
+    return _Plan(
+        r,
+        action,
+        ref,
+        activity_id,
+        str(uuid.uuid4()),
+        max(int(x[1]) for x in revs) + 1,
+        eff_id,
+    )
+
+
+def _revision_params(
+    c: ActivityCandidate, p: _Plan, observed: datetime, generation_id: str
+) -> tuple:
+    r = p.row
+    amounts: list[Any] = []
+    for name in REVISION_AMOUNTS:
+        amount: Amount = getattr(r, name)
+        amounts += [amount.value, amount.state.value]
+    return (
+        p.revision_id,
+        c.owner_id,
+        p.activity_id,
+        p.revision_no,
+        _db_ts(r.valid_as_of),
+        observed,
+        r.original_type,
+        *amounts,
+        r.currency,
+        r.description,
+        r.content_sha256,
+        p.previous_revision_id,
+        generation_id,
+    )
+
+
+def _noop(_stage: str) -> None:
+    return None
+
+
+def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    cur: Any,
+    c: ActivityCandidate,
+    p: _Plan,
+    observed: datetime,
+    generation_id: str,
+    fault: Callable[[str], None],
+) -> None:
+    owner, r = c.owner_id, p.row
+    if p.action == ROW_CREATED:
+        trade_at = None if r.trade_at is None else _db_ts(r.trade_at)
+        cur.execute(
+            SQL_INSERT_ACTIVITY,
+            (
+                p.activity_id,
+                owner,
+                c.account_id,
+                r.activity_class,
+                r.trade_date,
+                trade_at,
+                r.time_precision,
+                r.settle_date,
+                r.instrument_id,
+                STATUS_EFFECTIVE,
+                p.revision_id,
+            ),
+        )
+        fault("activity")
+    cur.execute(SQL_INSERT_REVISION, _revision_params(c, p, observed, generation_id))
+    fault("revision")
+    cur.execute(
+        SQL_INSERT_LINK,
+        (
+            owner,
+            p.activity_id,
+            p.revision_id,
+            c.source_kind,
+            r.lineage_key,
+            "primary",
+            p.approval_ref,
+        ),
+    )
+    fault("link")
+    if p.action != ROW_CREATED:
+        status = STATUS_REJECTED if p.action == ROW_CANCELLED else STATUS_EFFECTIVE
+        cur.execute(
+            SQL_SET_EFFECTIVE,
+            (status, p.revision_id, owner, p.activity_id, p.previous_revision_id),
+        )
+        if cur.rowcount != 1:
+            raise PublishFailed("effective_revision_moved")
+        fault("status")
+
+
+def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
+    conn: Any,
+    cur: Any,
+    c: ActivityCandidate,
+    approvals: Mapping[str, str],
+    now: Callable[[], datetime],
+    fault: Callable[[str], None],
+) -> ActivityPublishResult:
+    owner = c.owner_id
+    sha = c.candidate_sha256
+    # 1. serialize publishers of this account on its activity checkpoint chain
+    cur.execute(SQL_LOCK_CHAIN, (owner, c.account_id, RESOURCE))
+    head = cur.fetchone()
+    fault("locked")
+    # 2. replay: already committed (crash after commit, retry, duplicate worker)
+    cur.execute(SQL_RECEIPT, (owner, RECEIPT_TARGET, sha))
+    receipt = cur.fetchone()
+    if receipt is not None:
+        result = _replay_result(cur, owner, receipt)
+        conn.rollback()
+        return result
+    # 3. policy epoch, per-row approval and lineage, under locks, before any write
+    epoch = _snap._current_epoch(cur, owner)
+    if epoch != c.policy_epoch:
+        raise PublishRefused("policy_epoch_changed")
+    plans: list[_Plan] = []
+    for r in c.rows:
+        ref = approvals[r.lineage_key]
+        _check_approval(cur, c, r, ref, epoch)
+        plans.append(_plan_row(cur, c, r, ref))
+    fault("checked")
+    stamp = _db_ts(now())
+    observed = _db_ts(c.observed_at)
+    counts = _counts(plans)
+    # 4. receipt, then the checkpoint generation (revisions reference it)
+    receipt_id = str(uuid.uuid4())
+    cur.execute(
+        SQL_INSERT_RECEIPT,
+        (
+            receipt_id,
+            owner,
+            sha,
+            c.source_kind,
+            RECEIPT_TARGET,
+            None,  # approvals are per revision (activity_source_links.decision_id)
+            epoch,
+            json.dumps(counts, sort_keys=True),
+            "committed",
+            stamp,
+        ),
+    )
+    fault("receipt")
+    superseded = None
+    if head is not None and head[2] == 1:
+        cur.execute(SQL_SUPERSEDE, (stamp, owner, head[0]))
+        if cur.rowcount != 1:
+            raise PublishFailed("effective_pointer_moved")
+        superseded = head[0]
+        fault("superseded")
+    generation_id = str(uuid.uuid4())
+    generation_no = int(head[1]) + 1 if head is not None else 1
+    cur.execute(
+        SQL_INSERT_GENERATION,
+        (
+            generation_id,
+            owner,
+            c.account_id,
+            RESOURCE,
+            generation_no,
+            None,
+            receipt_id,
+            _db_ts(c.valid_as_of),
+            stamp,
+            1,
+        ),
+    )
+    fault("generation")
+    # 5. facts: new activities, appended revisions, links, pointer moves
+    written = [p for p in plans if p.action != ROW_UNCHANGED]
+    for p in written:
+        _write_row(cur, c, p, observed, generation_id, fault)
+    # 6. lineage and the default AI-exclusion class (D5, PRD 15.3)
+    tag = json.dumps({"source_kind": c.source_kind})
+    for p in written:
+        cur.execute(
+            SQL_INSERT_LINEAGE,
+            (
+                owner,
+                "activity_revisions",
+                p.revision_id,
+                c.source_kind,
+                c.source_ref,
+                c.normalizer_version,
+                receipt_id,
+            ),
+        )
+        subjects: list[tuple[str, str | None]] = [("activity_revisions", p.revision_id)]
+        if p.action == ROW_CREATED:
+            subjects.insert(0, ("activities", p.activity_id))
+        for table, subject in subjects:
+            cur.execute(
+                SQL_INSERT_PRIVACY,
+                (owner, table, subject, "private_no_model", tag, stamp),
+            )
+    fault("lineage")
+    fault("before_commit")
+    conn.commit()
+    return ActivityPublishResult(
+        outcome=OUTCOME_PUBLISHED,
+        receipt_id=receipt_id,
+        receipt_status="committed",
+        generation_id=generation_id,
+        generation_no=generation_no,
+        superseded_generation_id=superseded,
+        counts=counts,
+    )
+
+
+def publish_activities(  # pylint: disable=too-many-arguments
+    conn: Any,
+    candidate: ActivityCandidate,
+    *,
+    approvals: Mapping[str, str],
+    database: str = PORTFOLIO_DATABASE,
+    now: Callable[[], datetime] = _snap._utcnow,
+    fault: Callable[[str], None] | None = None,
+) -> ActivityPublishResult:
+    """Publish ``candidate`` in one transaction; see the module docstring.
+
+    ``conn`` is a DB-API connection for ``pdp_publisher`` (see
+    :func:`connect_publisher`). ``approvals`` maps each row's ``lineage_key`` to
+    the accepted ``reconciliation_decisions.id`` naming
+    :meth:`ActivityCandidate.revision_ref` for that row. ``fault`` is a test hook
+    called at each of :data:`FAULT_STAGES`. Raises :class:`PublishRefused`
+    (nothing written) or :class:`PublishFailed` (rolled back; retry is safe and
+    exactly-once).
+    """
+    validate_candidate(candidate)
+    _check_approvals(candidate, approvals)
+    hook = fault or _noop
+    cur = conn.cursor()
+    _snap._check_session(cur, database)
+    for attempt in range(MAX_ATTEMPTS):
+        cur.execute(SQL_ISOLATION)
+        conn.begin()
+        try:
+            result = _publish_txn(conn, cur, candidate, approvals, now, hook)
+        except PublishRefused as exc:
+            _snap._rollback(conn)
+            logger.info("activity publish refused: %s", exc.code)
+            raise
+        except BaseException as exc:
+            _snap._rollback(conn)
+            code = _snap._errno(exc)
+            if code == ER_DUP_ENTRY:
+                replay = _replay_lookup(conn, cur, candidate)
+                if replay is not None:
+                    _log(replay)
+                    return replay
+                if attempt < MAX_ATTEMPTS - 1:
+                    logger.info("activity publish duplicate key: retrying")
+                    continue
+                raise PublishFailed("duplicate_without_receipt") from None
+            if code == ER_LOCK_DEADLOCK and attempt < MAX_ATTEMPTS - 1:
+                logger.info("activity publish deadlock: retrying")
+                continue
+            if isinstance(exc, _snap._db_error_types()):
+                raise PublishFailed(
+                    f"database error: {type(exc).__name__} errno={code}"
+                ) from None
+            raise
+        _log(result)
+        return result
+    raise PublishFailed("retries_exhausted")  # pragma: no cover
+
+
+def _log(r: ActivityPublishResult) -> None:
+    logger.info(
+        "activities %s: %s generation_no=%s receipt=%s",
+        r.outcome,
+        " ".join(f"{k}={v}" for k, v in sorted(r.counts.items())),
+        r.generation_no,
+        r.receipt_id,
+    )
