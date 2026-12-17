@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# PDP rollback drill (#1585, SC-014): CSV-only state survives a connector disable.
+# PDP rollback drill (#1585, #1648, SC-014): CSV-only state, balances, BofA flows and
+# legacy compat tables survive a connector disable.
 # Starts a THROWAWAY mysql:8.4 (--rm) on 127.0.0.1:34063, runs the live test
 # tests/portfolio_db/test_rollback_drill_live.py (synthetic data only, no
 # SnapTrade/brokerage call), then stops the container (only if this script
