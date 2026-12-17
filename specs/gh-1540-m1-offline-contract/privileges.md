@@ -167,6 +167,10 @@ it or on any process-global database setting:
   `PDP_MIRROR_DB_*`, `PDP_PORTFOLIO_DB_*`, `PDP_LEGACY_DB_*`), each with a **required** database name. No fallback
   to `DB_NAME`, `MYSQL_DATABASE`, `user_settings.json`, or `openbb_fmp_cached` configuration; a missing value is a
   startup error.
+- Every block also takes `<prefix>TLS` (#1610): `required` (default; TLS mandatory, no plaintext fallback),
+  `verify` (CA bundle in `<prefix>TLS_CA`, certificate and host name checked) or `disabled` (loopback host
+  only). PyMySQL treats a missing or empty `ssl` argument as "preferred" and silently falls back to
+  plaintext, so the shared helper `portfolio_utils/db_tls.py` always passes a non-empty `ssl` dict.
 - The connection factory runs `SELECT DATABASE()` after connect and refuses a mismatch, and refuses
   `openbb_fmp_cache_test` / `openbb_fmp_cache` as a write target outright.
 - Cross-schema SQL (mirror reads by the publisher, legacy reads by the importer) uses fully qualified
