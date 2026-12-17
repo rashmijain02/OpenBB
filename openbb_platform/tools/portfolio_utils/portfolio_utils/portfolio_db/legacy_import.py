@@ -587,13 +587,18 @@ class AccountRefs:
     printed. The raw reference is never stored or logged; only this digest (and
     the masked display label) leave the process. A display-label collision can
     therefore never redirect rows to another account.
+
+    The owner id is part of the HMAC input (domain separated), so the same raw reference
+    under two owners gives unrelated digests. Digests from earlier code (no owner) are
+    not compatible; nothing was ever applied live, so no re-run migration is provided.
     """
 
-    def __init__(self, key: bytes) -> None:
-        """Validate the key material (at least 32 bytes)."""
+    def __init__(self, key: bytes, owner_id: str = "") -> None:
+        """Validate the key material (at least 32 bytes); digests are per owner."""
         if not isinstance(key, bytes) or len(key) < MIN_KEY_BYTES:
             raise ValueError("account key must be at least 32 bytes")
         self._key = key
+        self._owner = owner_id.encode("utf-8")
         self._memo: dict[str, str] = {}
 
     def digest(self, raw: str) -> str:
@@ -601,7 +606,9 @@ class AccountRefs:
         found = self._memo.get(raw)
         if found is None:
             found = hmac.new(
-                self._key, b"legacy_account\x1f" + raw.encode("utf-8"), "sha256"
+                self._key,
+                b"legacy_account\x1f" + self._owner + b"\x1f" + raw.encode("utf-8"),
+                "sha256",
             ).hexdigest()
             self._memo[raw] = found
         return found
@@ -698,6 +705,14 @@ class Writer:
                 {"id": found, "owner_id": self.owner_id, "slug": self.household_slug},
             )
         self.household_id = found
+
+    def reset_after_rollback(self) -> None:
+        """Forget every id cached from a rolled-back transaction, then re-ensure."""
+        self.household_id = ""
+        self.accounts.clear()
+        self.instruments.clear()
+        self._open_links = None
+        self.ensure_household()
 
     def _unique_display(self, base: str, acct: str) -> str:
         """Display label that no other account of the owner uses (never redirects)."""
@@ -1200,7 +1215,8 @@ def run_import(
     household_slug: str = HOUSEHOLD_SLUG_DEFAULT,
 ) -> Report:
     """Dry run when ``writer_conn`` is None, otherwise apply on that connection."""
-    prepared, prints, displays = plan(reader, AccountRefs(account_key))
+    owner_id = _find_owner(writer_conn, owner_label) if writer_conn is not None else ""
+    prepared, prints, displays = plan(reader, AccountRefs(account_key, owner_id))
     report = Report(apply=writer_conn is not None)
     for item in prepared:
         counts = _table_counts(item, prints[item.table])
@@ -1210,7 +1226,7 @@ def run_import(
         report.tables[item.table] = counts
     if writer_conn is None:
         return report
-    writer = Writer(writer_conn, _find_owner(writer_conn, owner_label), household_slug)
+    writer = Writer(writer_conn, owner_id, household_slug)
     institutions = _institutions(prepared)
     writer.cusips = _unique_cusips(prepared)
     try:
@@ -1237,6 +1253,7 @@ def run_import(
                 writer_conn.rollback()
                 writer.record_source_changed(item.table, fingerprint, after)
                 writer_conn.commit()
+                writer.reset_after_rollback()  # cached ids died with the rollback
                 report.source_changed = True
                 report.written[item.table] = {"source_changed_during_import": 1}
                 continue

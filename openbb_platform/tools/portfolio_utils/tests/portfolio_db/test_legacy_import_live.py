@@ -559,27 +559,43 @@ def test_two_owners_with_colliding_masked_labels_both_import(
 class RacingReader(li.LegacyReader):
     """Insert a legacy row between the read-time and the after-import checksum."""
 
+    table = "open_lots"
+
     def __init__(self, conn, schema, cfg=None):
         super().__init__(conn, schema)
         self._reads = 0
         self._cfg = cfg
 
     def rows(self, table):  # noqa: D102
-        if table == "open_lots":
+        if table == self.table:
             self._reads += 1
             if self._reads == 2:
                 other = _connect(self._cfg, self.schema)
-                _exec(
-                    other,
-                    "INSERT INTO open_lots (institution, snapshot_date, account_name,"
-                    " account_type, symbol, date_acquired, quantity, term, fingerprint,"
-                    f" {PROV_COLS}) VALUES ('fidelity','2026-01-05',%s,'taxable','AAA',"
-                    "'2022-02-02','1','LT',%s,%s,%s,%s,%s,%s)",
-                    (LABEL_X, "6" * 64, *PROV),
-                )
+                self.race(other)
                 other.commit()
                 other.close()
         return super().rows(table)
+
+    def race(self, other):
+        """Add a legacy open lot (the default race)."""
+        _exec(
+            other,
+            "INSERT INTO open_lots (institution, snapshot_date, account_name,"
+            " account_type, symbol, date_acquired, quantity, term, fingerprint,"
+            f" {PROV_COLS}) VALUES ('fidelity','2026-01-05',%s,'taxable','AAA',"
+            "'2022-02-02','1','LT',%s,%s,%s,%s,%s,%s)",
+            (LABEL_X, "6" * 64, *PROV),
+        )
+
+
+class RacingPositions(RacingReader):
+    """Change the FIRST table (Portfolio_Positions) while the import runs."""
+
+    table = "Portfolio_Positions"
+
+    def race(self, other):
+        """Add a position row."""
+        add_position(other, LABEL_X, "ZZZ")
 
 
 def test_source_changed_during_import_is_rejected_not_accepted(
@@ -616,3 +632,23 @@ def test_source_changed_during_import_is_rejected_not_accepted(
     # a quiet re-run accepts the table (with the row the race added)
     again = run(applied, legacy_name, lconn, "synthetic")
     assert not again.source_changed and again.written["open_lots"]["inserted"] == 2
+
+
+def test_first_table_changing_does_not_poison_later_tables(
+    applied: Schemas, legacy
+) -> None:
+    """A rollback must drop cached account ids (else fk 1452 on later tables)."""
+    legacy_name, lconn = legacy
+    admin = applied.admin(applied.core_db)
+    make_owner(admin, "synthetic")
+
+    def racing(conn, schema):
+        return RacingPositions(conn, schema, applied.cfg)
+
+    report = run(applied, legacy_name, lconn, "synthetic", reader_cls=racing)
+    assert report.source_changed
+    assert report.written["Portfolio_Positions"] == {"source_changed_during_import": 1}
+    assert report.written["account_activity"]["inserted"] >= 1
+    assert report.written["open_lots"]["inserted"] >= 1
+    assert counts(applied, "activities") >= 1
+    assert counts(applied, "accounts") == 1

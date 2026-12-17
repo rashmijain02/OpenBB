@@ -179,6 +179,18 @@ def test_account_identity_is_a_keyed_digest_not_the_label():
         li.AccountRefs(b"short")
 
 
+def test_digest_is_isolated_per_owner():
+    raw = "Individual - TOD (X12345678)"
+    one = li.AccountRefs(KEY, "owner-1").digest(raw)
+    two = li.AccountRefs(KEY, "owner-2").digest(raw)
+    assert one != two
+    assert one == li.AccountRefs(KEY, "owner-1").digest(raw)
+    # fields are separated: (owner "a", ref "bc") never equals (owner "ab", ref "c")
+    assert li.AccountRefs(KEY, "a").digest("bc") != li.AccountRefs(KEY, "ab").digest(
+        "c"
+    )
+
+
 def test_same_masked_label_stays_two_identities_and_no_row_is_rejected():
     a = pos_row(id=1, account_name="Acct X12345678")
     b = pos_row(id=2, account_name="Other A99995678", symbol="BBB")
