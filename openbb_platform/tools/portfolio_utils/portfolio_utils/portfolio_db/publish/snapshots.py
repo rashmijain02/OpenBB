@@ -1,0 +1,901 @@
+"""Atomic snapshot-generation publisher for positions and balances (FS-028, #1569).
+
+Takes one reconciled, owner-approved snapshot candidate for one canonical account
+and resource and publishes it into ``openbb_portfolio`` as one InnoDB transaction
+(PRD 11.1, 13.7; FR-030, FR-032, FR-035; data-model 3.5 and 3.11):
+
+* **Candidate identity** = owner + account + resource + source kind + provider
+  as-of + adapter version + content hash (:attr:`SnapshotCandidate.candidate_sha256`).
+  The content hash covers completeness, normalizer version and every row in exact
+  decimal text with its VSTATE, in a row-order independent form. ``observed_at`` is
+  not part of it, so the same batch fetched ten times is one candidate.
+* **One transaction**: snapshot header + child rows + ``ingest_receipts`` row +
+  generation pointer + lineage + privacy class commit together or not at all. The
+  previous generation's ``effective_marker`` is cleared and the new one set in the
+  same transaction (``UNIQUE(account_id, resource, effective_marker)``), so a
+  reader at any isolation level sees either the old or the new generation, never
+  both and never neither.
+* **Complete empty** (``complete_empty``, zero rows) publishes like any other
+  generation, so old holdings stop being selected. ``partial`` (and anything not
+  verified complete) is refused before any SQL: it never replaces anything.
+* **Out of order**: a candidate whose ``(valid_as_of, observed_at)`` is not newer
+  than the effective generation's is stored as evidence with an ``archived``
+  receipt and no generation; the pointer never moves backwards.
+* **Exactly once**: ``UNIQUE(owner_id, target, candidate_sha256)`` on receipts.
+  A retry after a crash (before or after commit) either finds nothing (InnoDB
+  rolled back) and publishes, or finds the receipt and returns ``already_published``
+  without writing. A racing duplicate fails on that key and resolves to a replay.
+* **Policy epoch and approval re-checked inside the transaction** with locking
+  reads (``FOR SHARE`` under REPEATABLE READ, so a concurrent pause that inserts a
+  new epoch waits until this commit or rollback). The candidate's epoch and the
+  approving decision's epoch must both equal the current epoch, and the decision
+  must be ``accepted`` and name this exact ``candidate_ref``.
+* Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
+  and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
+  SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs``.
+
+Money stays :class:`~decimal.Decimal`; nothing is rounded, quantized or coerced.
+A value with more digits than its column (data-model 1.2) is refused. Zero, null,
+absent and unsupported stay distinct through the paired ``*_state`` columns.
+Logs and exceptions carry codes, ids and counts only, never values.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from portfolio_utils.snaptrade_normalize.types import (
+    MONEY,
+    PRICE,
+    UNITS,
+    Amount,
+    FieldState,
+    ScaleSpec,
+)
+
+from .._migrate import default_connect
+from ..reconciliation.types import canon_amount, sha256_json
+
+logger = logging.getLogger(__name__)
+
+PUBLISHER_VERSION = "portfolio-db-snapshot-publisher/1"
+PORTFOLIO_DATABASE = "openbb_portfolio"
+REFUSED_DATABASES = frozenset(
+    {"openbb_fmp_cache_test", "openbb_fmp_cache", "openbb_snaptrade_cache"}
+)
+ENV_PREFIX = "PDP_PUBLISHER_DB_"
+
+RESOURCES = ("positions", "balances")
+PUBLISHABLE_SOURCES = ("snaptrade", "csv_import", "manual")  # csv_legacy: importer
+COMPLETE = "complete"
+COMPLETE_EMPTY = "complete_empty"
+RECEIPT_TARGET = {r: f"snapshot:{r}" for r in RESOURCES}
+COUNTED_IN_CASH = ("yes", "no", "unresolved")
+SIGN_CONVENTIONS = ("asset_positive", "liability_positive")
+
+OUTCOME_PUBLISHED = "published"
+OUTCOME_ARCHIVED = "archived_older"
+OUTCOME_REPLAYED = "already_published"
+
+FAULT_STAGES = (
+    "locked",
+    "checked",
+    "snapshot",
+    "children",
+    "receipt",
+    "superseded",
+    "generation",
+    "lineage",
+    "before_commit",
+)
+MAX_ATTEMPTS = 3
+ER_DUP_ENTRY = 1062
+ER_LOCK_DEADLOCK = 1213
+
+# ---- SQL (named so tests can assert order and locking) -----------------------
+
+SQL_DATABASE = "SELECT DATABASE()"
+SQL_SQL_MODE = "SELECT @@SESSION.sql_mode"
+# Gap locks (and so the epoch re-check) need REPEATABLE READ; set per transaction.
+SQL_ISOLATION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+SESSION_SQL = (SQL_DATABASE, SQL_SQL_MODE, SQL_ISOLATION)
+
+SQL_LOCK_CHAIN = (
+    "SELECT id, generation_no, effective_marker, valid_as_of, snapshot_id "
+    "FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
+    "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
+)
+SQL_RECEIPT = (
+    "SELECT id, status FROM ingest_receipts WHERE owner_id = %s AND target = %s "
+    "AND candidate_sha256 = %s FOR SHARE"
+)
+SQL_EPOCHS = "SELECT epoch FROM policy_epochs WHERE owner_id = %s FOR SHARE"
+SQL_APPROVAL = (
+    "SELECT outcome, candidate_ref, policy_epoch FROM reconciliation_decisions "
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
+)
+SQL_SNAPSHOT_OBSERVED = (
+    "SELECT observed_at FROM account_snapshots WHERE owner_id = %s AND id = %s"
+)
+SQL_REPLAY_SNAPSHOT = (
+    "SELECT id, row_count FROM account_snapshots WHERE owner_id = %s "
+    "AND account_id = %s AND resource = %s AND source_kind = %s "
+    "AND candidate_sha256 = %s"
+)
+SQL_REPLAY_GENERATION = (
+    "SELECT id, generation_no FROM canonical_generations "
+    "WHERE owner_id = %s AND receipt_id = %s"
+)
+SQL_SUPERSEDE = (
+    "UPDATE canonical_generations SET effective_marker = NULL, superseded_at = %s "
+    "WHERE owner_id = %s AND id = %s AND effective_marker = 1"
+)
+
+
+def _insert(table: str, columns: tuple[str, ...]) -> str:
+    cols = ", ".join(columns)
+    marks = ", ".join(["%s"] * len(columns))
+    return f"INSERT INTO {table} ({cols}) VALUES ({marks})"  # noqa: S608
+
+
+SNAPSHOT_COLUMNS = (
+    "id",
+    "owner_id",
+    "account_id",
+    "resource",
+    "source_kind",
+    "valid_as_of",
+    "observed_at",
+    "completeness",
+    "row_count",
+    "candidate_sha256",
+    "source_ref",
+    "adapter_version",
+    "normalizer_version",
+)
+_POSITION_AMOUNTS = (
+    ("units", UNITS),
+    ("price", PRICE),
+    ("market_value", MONEY),
+    ("cost_basis_total", MONEY),
+    ("cost_basis_per_unit", PRICE),
+)
+POSITION_COLUMNS = (
+    "owner_id",
+    "snapshot_id",
+    "instrument_id",
+    "position_discriminator",
+    "row_kind",
+    *(c for name, _ in _POSITION_AMOUNTS for c in (name, f"{name}_state")),
+    "currency",
+    "cash_equivalent",
+    "counted_in_cash",
+    "acquired_date",
+    "term",
+    "share_source",
+)
+BALANCE_COLUMNS = (
+    "owner_id",
+    "snapshot_id",
+    "component",
+    "currency",
+    "amount",
+    "amount_state",
+    "sign_convention",
+)
+RECEIPT_COLUMNS = (
+    "id",
+    "owner_id",
+    "candidate_sha256",
+    "source_kind",
+    "target",
+    "approval_ref",
+    "policy_epoch",
+    "record_counts",
+    "status",
+    "committed_at",
+)
+GENERATION_COLUMNS = (
+    "id",
+    "owner_id",
+    "account_id",
+    "resource",
+    "generation_no",
+    "snapshot_id",
+    "receipt_id",
+    "valid_as_of",
+    "published_at",
+    "effective_marker",
+)
+LINEAGE_COLUMNS = (
+    "owner_id",
+    "canonical_table",
+    "canonical_ref",
+    "source_kind",
+    "source_ref",
+    "normalizer_version",
+    "receipt_id",
+)
+PRIVACY_COLUMNS = (
+    "owner_id",
+    "subject_table",
+    "subject_ref",
+    "class",
+    "propagated_from",
+    "assigned_at",
+)
+SQL_INSERT_SNAPSHOT = _insert("account_snapshots", SNAPSHOT_COLUMNS)
+SQL_INSERT_POSITION = _insert("position_snapshots", POSITION_COLUMNS)
+SQL_INSERT_BALANCE = _insert("balances", BALANCE_COLUMNS)
+SQL_INSERT_RECEIPT = _insert("ingest_receipts", RECEIPT_COLUMNS)
+SQL_INSERT_GENERATION = _insert("canonical_generations", GENERATION_COLUMNS)
+SQL_INSERT_LINEAGE = _insert("source_lineage", LINEAGE_COLUMNS)
+SQL_INSERT_PRIVACY = _insert("privacy_classifications", PRIVACY_COLUMNS)
+
+
+# ---- errors and types ----------------------------------------------------------
+
+
+class PublishError(RuntimeError):
+    """Base error. The message is a code (or class name and errno), never a value."""
+
+
+class PublishRefused(PublishError):
+    """The candidate may not be published; nothing was written."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class PublishFailed(PublishError):
+    """The transaction failed and was rolled back; safe to retry."""
+
+
+@dataclass(frozen=True)
+class PositionRow:
+    """One canonical ``position_snapshots`` row (values hidden from repr)."""
+
+    instrument_id: str
+    position_discriminator: str
+    currency: str
+    units: Amount
+    price: Amount
+    market_value: Amount
+    cost_basis_total: Amount
+    cost_basis_per_unit: Amount
+    row_kind: str = "position"
+    cash_equivalent: bool | None = None
+    counted_in_cash: str = "unresolved"
+    acquired_date: date | None = field(default=None, repr=False)
+    term: str | None = None
+    share_source: str | None = None
+
+    def key(self) -> tuple[str, str]:
+        """``UNIQUE(snapshot_id, instrument_id, position_discriminator)``."""
+        return (self.instrument_id, self.position_discriminator)
+
+    def canonical(self) -> list[Any]:
+        """Hashable exact form (decimal text, states, never floats)."""
+        return [
+            self.instrument_id,
+            self.position_discriminator,
+            self.row_kind,
+            self.currency,
+            *(canon_amount(getattr(self, name)) for name, _ in _POSITION_AMOUNTS),
+            self.cash_equivalent,
+            self.counted_in_cash,
+            None if self.acquired_date is None else self.acquired_date.isoformat(),
+            self.term,
+            self.share_source,
+        ]
+
+
+@dataclass(frozen=True)
+class BalanceRow:
+    """One canonical ``balances`` row: one component in one currency."""
+
+    component: str
+    currency: str
+    amount: Amount
+    sign_convention: str = "asset_positive"
+
+    def key(self) -> tuple[str, str]:
+        """``UNIQUE(snapshot_id, component, currency)``."""
+        return (self.component, self.currency)
+
+    def canonical(self) -> list[Any]:
+        """Hashable exact form."""
+        return [
+            self.component,
+            self.currency,
+            canon_amount(self.amount),
+            self.sign_convention,
+        ]
+
+
+def _db_ts(value: datetime) -> datetime:
+    """UTC naive ``DATETIME(6)`` value of an aware datetime."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+@dataclass(frozen=True)
+class SnapshotCandidate:
+    """A reconciled, approved snapshot of one account and resource."""
+
+    owner_id: str
+    account_id: str
+    resource: str
+    source_kind: str
+    valid_as_of: datetime
+    observed_at: datetime
+    completeness: str
+    adapter_version: str
+    normalizer_version: str
+    source_ref: str
+    policy_epoch: int
+    positions: tuple[PositionRow, ...] = ()
+    balances: tuple[BalanceRow, ...] = ()
+
+    @property
+    def rows(self) -> tuple[PositionRow | BalanceRow, ...]:
+        """The rows of this candidate's resource."""
+        return self.positions if self.resource == "positions" else self.balances
+
+    @property
+    def content_sha256(self) -> str:
+        """Hash of completeness, normalizer version and the rows (order-free)."""
+        rows = sorted(json.dumps(r.canonical(), sort_keys=True) for r in self.rows)
+        return sha256_json(
+            {
+                "v": PUBLISHER_VERSION,
+                "completeness": self.completeness,
+                "normalizer": self.normalizer_version,
+                "rows": rows,
+            }
+        )
+
+    @property
+    def candidate_sha256(self) -> str:
+        """Identity: account + resource + as-of + adapter version + content hash."""
+        return sha256_json(
+            {
+                "v": PUBLISHER_VERSION,
+                "owner": self.owner_id,
+                "account": self.account_id,
+                "resource": self.resource,
+                "source": self.source_kind,
+                "as_of": _db_ts(self.valid_as_of).isoformat(),
+                "adapter": self.adapter_version,
+                "content": self.content_sha256,
+            }
+        )
+
+    @property
+    def candidate_ref(self) -> str:
+        """``reconciliation_decisions.candidate_ref`` an approval must name."""
+        return f"snapshot:{self.candidate_sha256}"
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    """Ids and counts of one publish call (no values)."""
+
+    outcome: str
+    receipt_id: str
+    receipt_status: str
+    snapshot_id: str | None
+    generation_id: str | None
+    generation_no: int | None
+    superseded_generation_id: str | None
+    row_count: int
+
+
+# ---- validation (pure, before any SQL) ------------------------------------------
+
+
+def _check_id(value: Any) -> None:
+    if not isinstance(value, str) or len(value) != 36:
+        raise PublishRefused("invalid_id")
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        raise PublishRefused("invalid_id") from None
+
+
+def _check_text(value: Any, limit: int, *, optional: bool = False) -> None:
+    if value is None and optional:
+        return
+    if not isinstance(value, str):
+        raise PublishRefused("invalid_text")
+    if len(value) > limit:
+        raise PublishRefused("too_long")
+
+
+def _check_currency(value: Any) -> None:
+    if not (
+        isinstance(value, str)
+        and len(value) == 3
+        and value.isascii()
+        and value.isalpha()
+        and value.isupper()
+    ):
+        raise PublishRefused("invalid_currency")
+
+
+def check_amount(amount: Any, spec: ScaleSpec) -> None:
+    """Refuse a value that is not an exact, in-range decimal for its column."""
+    if not isinstance(amount, Amount) or not isinstance(amount.state, FieldState):
+        raise PublishRefused("not_an_amount")
+    value = amount.value
+    if amount.state is not FieldState.VALUE:
+        if value is not None:
+            raise PublishRefused("state_mismatch")
+        return
+    if value is None:
+        raise PublishRefused("state_mismatch")
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise PublishRefused("not_exact_decimal")
+    if value == 0:
+        return
+    _sign, digits, exp = value.normalize().as_tuple()
+    exponent = int(exp)  # finite, so never 'n'/'N'/'F'
+    fraction = max(-exponent, 0)
+    integer = max(len(digits) + exponent, 0)
+    if fraction > spec.scale or integer > spec.precision - spec.scale:
+        raise PublishRefused("scale_overflow")
+
+
+def _check_position(row: Any) -> None:
+    if not isinstance(row, PositionRow):
+        raise PublishRefused("resource_rows_mismatch")
+    _check_id(row.instrument_id)
+    _check_text(row.position_discriminator, 64)
+    if row.row_kind != "position":
+        raise PublishRefused("unsupported_row_kind")
+    _check_currency(row.currency)
+    for name, spec in _POSITION_AMOUNTS:
+        check_amount(getattr(row, name), spec)
+    if row.cash_equivalent not in (None, True, False):
+        raise PublishRefused("invalid_flag")
+    if row.counted_in_cash not in COUNTED_IN_CASH:
+        raise PublishRefused("invalid_enum")
+    if row.acquired_date is not None and (
+        isinstance(row.acquired_date, datetime)
+        or not isinstance(row.acquired_date, date)
+    ):
+        raise PublishRefused("invalid_date")
+    _check_text(row.term, 10, optional=True)
+    _check_text(row.share_source, 50, optional=True)
+
+
+def _check_balance(row: Any) -> None:
+    if not isinstance(row, BalanceRow):
+        raise PublishRefused("resource_rows_mismatch")
+    _check_text(row.component, 48)
+    if not row.component:
+        raise PublishRefused("invalid_text")
+    _check_currency(row.currency)
+    check_amount(row.amount, MONEY)
+    if row.sign_convention not in SIGN_CONVENTIONS:
+        raise PublishRefused("invalid_enum")
+
+
+def validate_candidate(c: SnapshotCandidate) -> None:
+    """Refuse (with a code) anything the publisher must not write."""
+    if c.resource not in RESOURCES:
+        raise PublishRefused("unsupported_resource")
+    if c.source_kind not in PUBLISHABLE_SOURCES:
+        raise PublishRefused("unsupported_source_kind")
+    if c.completeness not in (COMPLETE, COMPLETE_EMPTY):
+        raise PublishRefused("incomplete_snapshot")  # FR-032: never replaces
+    _check_id(c.owner_id)
+    _check_id(c.account_id)
+    for ts in (c.valid_as_of, c.observed_at):
+        if not isinstance(ts, datetime) or ts.tzinfo is None:
+            raise PublishRefused("naive_timestamp")
+    _check_text(c.adapter_version, 32)
+    _check_text(c.normalizer_version, 32)
+    _check_text(c.source_ref, 200)
+    if not isinstance(c.policy_epoch, int) or c.policy_epoch < 0:
+        raise PublishRefused("invalid_epoch")
+    other = c.balances if c.resource == "positions" else c.positions
+    if other:
+        raise PublishRefused("resource_rows_mismatch")
+    rows = c.rows
+    if (c.completeness == COMPLETE) != bool(rows):
+        raise PublishRefused("row_count_mismatch")
+    check = _check_position if c.resource == "positions" else _check_balance
+    for row in rows:
+        check(row)
+    if len({r.key() for r in rows}) != len(rows):
+        raise PublishRefused("duplicate_row_key")
+
+
+# ---- database flow -------------------------------------------------------------
+
+
+def _errno(exc: BaseException) -> int | None:
+    code = exc.args[0] if exc.args else None
+    return code if isinstance(code, int) else None
+
+
+def _db_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+    except ImportError:  # pragma: no cover
+        return ()
+    return (pymysql.MySQLError,)
+
+
+def _rollback(conn: Any) -> None:
+    try:
+        conn.rollback()
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        logger.warning("rollback failed after a publish error (connection lost)")
+
+
+def _check_session(cur: Any, database: str) -> None:
+    cur.execute(SQL_DATABASE)
+    row = cur.fetchone()
+    name = row[0] if row else None
+    if name != database or name in REFUSED_DATABASES:
+        raise PublishRefused("refused_database")
+    cur.execute(SQL_SQL_MODE)
+    row = cur.fetchone()
+    mode = str(row[0] if row else "")
+    if "STRICT_TRANS_TABLES" not in mode and "STRICT_ALL_TABLES" not in mode:
+        raise PublishRefused("non_strict_session")
+
+
+def _replay_result(cur: Any, c: SnapshotCandidate, receipt: tuple) -> PublishResult:
+    receipt_id, status = receipt[0], receipt[1]
+    cur.execute(
+        SQL_REPLAY_SNAPSHOT,
+        (c.owner_id, c.account_id, c.resource, c.source_kind, c.candidate_sha256),
+    )
+    snap = cur.fetchone()
+    cur.execute(SQL_REPLAY_GENERATION, (c.owner_id, receipt_id))
+    gen = cur.fetchone()
+    return PublishResult(
+        outcome=OUTCOME_REPLAYED,
+        receipt_id=receipt_id,
+        receipt_status=status,
+        snapshot_id=snap[0] if snap else None,
+        generation_id=gen[0] if gen else None,
+        generation_no=int(gen[1]) if gen else None,
+        superseded_generation_id=None,
+        row_count=int(snap[1]) if snap else 0,
+    )
+
+
+def _replay_lookup(conn: Any, cur: Any, c: SnapshotCandidate) -> PublishResult | None:
+    cur.execute(SQL_ISOLATION)
+    conn.begin()
+    try:
+        cur.execute(
+            SQL_RECEIPT,
+            (c.owner_id, RECEIPT_TARGET[c.resource], c.candidate_sha256),
+        )
+        row = cur.fetchone()
+        return _replay_result(cur, c, row) if row else None
+    finally:
+        _rollback(conn)
+
+
+def _current_epoch(cur: Any, owner_id: str) -> int:
+    cur.execute(SQL_EPOCHS, (owner_id,))
+    epochs = [int(r[0]) for r in cur.fetchall()]
+    if not epochs:
+        raise PublishRefused("no_policy_epoch")
+    return max(epochs)
+
+
+def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> None:
+    cur.execute(SQL_APPROVAL, (c.owner_id, ref))
+    row = cur.fetchone()
+    if row is None:
+        raise PublishRefused("approval_missing")
+    outcome, candidate_ref, decision_epoch = row
+    if outcome != "accepted":
+        raise PublishRefused("approval_not_accepted")
+    if candidate_ref != c.candidate_ref:
+        raise PublishRefused("approval_mismatch")
+    if int(decision_epoch) != epoch:
+        raise PublishRefused("policy_epoch_changed")
+
+
+def _position_params(owner: str, snapshot_id: str, row: PositionRow) -> tuple:
+    amounts: list[Any] = []
+    for name, _ in _POSITION_AMOUNTS:
+        amount: Amount = getattr(row, name)
+        amounts += [amount.value, amount.state.value]
+    flag = None if row.cash_equivalent is None else int(row.cash_equivalent)
+    return (
+        owner,
+        snapshot_id,
+        row.instrument_id,
+        row.position_discriminator,
+        row.row_kind,
+        *amounts,
+        row.currency,
+        flag,
+        row.counted_in_cash,
+        row.acquired_date,
+        row.term,
+        row.share_source,
+    )
+
+
+def _balance_params(owner: str, snapshot_id: str, row: BalanceRow) -> tuple:
+    return (
+        owner,
+        snapshot_id,
+        row.component,
+        row.currency,
+        row.amount.value,
+        row.amount.state.value,
+        row.sign_convention,
+    )
+
+
+def _insert_receipt(cur: Any, params: tuple) -> None:
+    cur.execute(SQL_INSERT_RECEIPT, params)
+
+
+def _noop(_stage: str) -> None:
+    return None
+
+
+def _publish_txn(  # pylint: disable=too-many-locals
+    conn: Any,
+    cur: Any,
+    c: SnapshotCandidate,
+    approval_ref: str,
+    now: Callable[[], datetime],
+    fault: Callable[[str], None],
+) -> PublishResult:
+    owner = c.owner_id
+    sha = c.candidate_sha256
+    target = RECEIPT_TARGET[c.resource]
+    # 1. serialize publishers of this account/resource on the chain head
+    cur.execute(SQL_LOCK_CHAIN, (owner, c.account_id, c.resource))
+    head = cur.fetchone()
+    fault("locked")
+    # 2. replay: already committed (crash after commit, retry, duplicate worker)
+    cur.execute(SQL_RECEIPT, (owner, target, sha))
+    receipt = cur.fetchone()
+    if receipt is not None:
+        result = _replay_result(cur, c, receipt)
+        conn.rollback()
+        return result
+    # 3. policy epoch and approval, re-checked under locks inside this transaction
+    epoch = _current_epoch(cur, owner)
+    if epoch != c.policy_epoch:
+        raise PublishRefused("policy_epoch_changed")
+    _check_approval(cur, c, approval_ref, epoch)
+    fault("checked")
+    # 4. newer than the effective generation? (older data never moves it back)
+    as_of, observed = _db_ts(c.valid_as_of), _db_ts(c.observed_at)
+    effective = None
+    if head is not None and head[2] == 1:
+        cur.execute(SQL_SNAPSHOT_OBSERVED, (owner, head[4]))
+        obs = cur.fetchone()
+        effective = (head[3], obs[0] if obs else head[3])
+    newer = effective is None or (as_of, observed) > effective
+    stamp = _db_ts(now())
+    rows = c.rows
+    # 5. evidence: header, rows, receipt
+    snapshot_id = str(uuid.uuid4())
+    cur.execute(
+        SQL_INSERT_SNAPSHOT,
+        (
+            snapshot_id,
+            owner,
+            c.account_id,
+            c.resource,
+            c.source_kind,
+            as_of,
+            observed,
+            c.completeness,
+            len(rows),
+            sha,
+            c.source_ref,
+            c.adapter_version,
+            c.normalizer_version,
+        ),
+    )
+    fault("snapshot")
+    if c.resource == "positions":
+        cur.executemany(
+            SQL_INSERT_POSITION,
+            [_position_params(owner, snapshot_id, r) for r in c.positions],
+        )
+    else:
+        cur.executemany(
+            SQL_INSERT_BALANCE,
+            [_balance_params(owner, snapshot_id, r) for r in c.balances],
+        )
+    fault("children")
+    receipt_id = str(uuid.uuid4())
+    status = "committed" if newer else "archived"
+    counts = json.dumps({"rows": len(rows), c.resource: len(rows)}, sort_keys=True)
+    _insert_receipt(
+        cur,
+        (
+            receipt_id,
+            owner,
+            sha,
+            c.source_kind,
+            target,
+            approval_ref,
+            epoch,
+            counts,
+            status,
+            stamp,
+        ),
+    )
+    fault("receipt")
+    # 6. flip the pointer: clear the old marker, then set the new one
+    superseded = None
+    generation_id = None
+    generation_no = None
+    if newer:
+        if effective is not None:
+            cur.execute(SQL_SUPERSEDE, (stamp, owner, head[0]))
+            if cur.rowcount != 1:
+                raise PublishFailed("effective_pointer_moved")
+            superseded = head[0]
+            fault("superseded")
+        generation_id = str(uuid.uuid4())
+        generation_no = int(head[1]) + 1 if head is not None else 1
+        cur.execute(
+            SQL_INSERT_GENERATION,
+            (
+                generation_id,
+                owner,
+                c.account_id,
+                c.resource,
+                generation_no,
+                snapshot_id,
+                receipt_id,
+                as_of,
+                stamp,
+                1,
+            ),
+        )
+        fault("generation")
+    # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
+    cur.execute(
+        SQL_INSERT_LINEAGE,
+        (
+            owner,
+            "account_snapshots",
+            snapshot_id,
+            c.source_kind,
+            c.source_ref,
+            c.normalizer_version,
+            receipt_id,
+        ),
+    )
+    cur.execute(
+        SQL_INSERT_PRIVACY,
+        (
+            owner,
+            "account_snapshots",
+            snapshot_id,
+            "private_no_model",
+            json.dumps({"source_kind": c.source_kind}),
+            stamp,
+        ),
+    )
+    fault("lineage")
+    fault("before_commit")
+    conn.commit()
+    return PublishResult(
+        outcome=OUTCOME_PUBLISHED if newer else OUTCOME_ARCHIVED,
+        receipt_id=receipt_id,
+        receipt_status=status,
+        snapshot_id=snapshot_id,
+        generation_id=generation_id,
+        generation_no=generation_no,
+        superseded_generation_id=superseded,
+        row_count=len(rows),
+    )
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def publish_snapshot(
+    conn: Any,
+    candidate: SnapshotCandidate,
+    *,
+    approval_ref: str,
+    database: str = PORTFOLIO_DATABASE,
+    now: Callable[[], datetime] = _utcnow,
+    fault: Callable[[str], None] | None = None,
+) -> PublishResult:
+    """Publish ``candidate`` as one atomic generation; see the module docstring.
+
+    ``conn`` is a DB-API connection for ``pdp_publisher`` (see
+    :func:`connect_publisher`); ``approval_ref`` is the accepted
+    ``reconciliation_decisions.id`` naming :attr:`SnapshotCandidate.candidate_ref`.
+    ``fault`` is a test hook called at each of :data:`FAULT_STAGES`.
+    Raises :class:`PublishRefused` (nothing written) or :class:`PublishFailed`
+    (rolled back; retry is safe and exactly-once).
+    """
+    validate_candidate(candidate)
+    if not approval_ref:
+        raise PublishRefused("approval_missing")
+    hook = fault or _noop
+    cur = conn.cursor()
+    _check_session(cur, database)
+    for attempt in range(MAX_ATTEMPTS):
+        cur.execute(SQL_ISOLATION)
+        conn.begin()
+        try:
+            result = _publish_txn(conn, cur, candidate, approval_ref, now, hook)
+        except PublishRefused as exc:
+            _rollback(conn)
+            logger.info("snapshot publish refused: %s", exc.code)
+            raise
+        except BaseException as exc:
+            _rollback(conn)
+            code = _errno(exc)
+            if code == ER_DUP_ENTRY:
+                replay = _replay_lookup(conn, cur, candidate)
+                if replay is not None:
+                    _log(candidate, replay)
+                    return replay
+                raise PublishFailed("duplicate_without_receipt") from None
+            if code == ER_LOCK_DEADLOCK and attempt < MAX_ATTEMPTS - 1:
+                logger.info("snapshot publish deadlock: retrying")
+                continue
+            if isinstance(exc, _db_error_types()):
+                raise PublishFailed(
+                    f"database error: {type(exc).__name__} errno={code}"
+                ) from None
+            raise
+        _log(candidate, result)
+        return result
+    raise PublishFailed("retries_exhausted")  # pragma: no cover
+
+
+def _log(c: SnapshotCandidate, r: PublishResult) -> None:
+    logger.info(
+        "snapshot %s %s: rows=%d generation_no=%s receipt=%s",
+        c.resource,
+        r.outcome,
+        r.row_count,
+        r.generation_no,
+        r.receipt_id,
+    )
+
+
+def connect_publisher(
+    database: str = PORTFOLIO_DATABASE,
+    connect: Callable[..., Any] = default_connect,
+) -> Any:
+    """Open a ``pdp_publisher`` connection from ``PDP_PUBLISHER_DB_*`` only.
+
+    Refuses the live FMP schemas and the source mirror by name; never reads
+    ``DB_*``/``MYSQL_*`` or ``user_settings``.
+    """
+    if database in REFUSED_DATABASES:
+        raise PublishRefused("refused_database")
+    conn = connect(database, env_prefix=ENV_PREFIX)
+    autocommit = getattr(conn, "autocommit", None)
+    if callable(autocommit):
+        autocommit(False)
+    return conn

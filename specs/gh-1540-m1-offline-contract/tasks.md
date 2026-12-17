@@ -107,7 +107,7 @@ G1 #1545 + FS-009/010/012b/014/015/018/019/021 ─> FS-022 G2 #1563
 
 - [ ] T024 [US7] Migration for data-model 3.10-3.11 (decisions, receipts, generations with `effective_marker`, lineage, privacy classifications, `legacy_import_runs`).
 - [ ] T025 [US7] Legacy importer for `Portfolio_Positions`, `account_activity`, `open_lots`, `realized_lots`, owner config and account register per data-model section 4; SELECT-only on legacy (SQL-text test); idempotent re-run inserts zero rows; checksums unchanged.
-- [ ] T026 [US7] Compat views `legacy_equity_grants`, `legacy_equity_vests`, `legacy_bank_transactions` (definer views) and `compat_portfolio_positions` in `openbb_portfolio`; legacy CSV regression suite unchanged.
+- [ ] T026 [US7] Compat views `legacy_equity_grants`, `legacy_equity_vests`, `legacy_bank_transactions` (definer views) in `openbb_portfolio` (`compat_portfolio_positions` moved to the publisher, #1569); legacy CSV regression suite unchanged.
 
 ## Phase 7: User Story 5 - consent and mapping (P2)
 
@@ -117,7 +117,7 @@ G1 #1545 + FS-009/010/012b/014/015/018/019/021 ─> FS-022 G2 #1563
 ## Phase 8: User Story 4 - DB-only read APIs (P2)
 
 - [ ] T029 [US4] FS-019 #1560: `/api/v1/portfolio` envelope, decimal strings, six `cache_state` values, generation-bound cursors, as_of/observed_before stability, scope without existence leaks, DB outage = retryable unavailable; import-boundary test.
-- [ ] T030 [US4] FS-020 #1561: restricted mirror API (unaccepted label, no payload without `pdp_payload_reader`, no full ids, zero upstream calls).
+- [x] T030 [US4] FS-020 #1561: restricted mirror API (unaccepted label, no payload without `pdp_payload_reader`, no full ids, zero upstream calls). Contract: [contracts/mirror-read-api.md](contracts/mirror-read-api.md).
 - [ ] T031 [US4] FS-021 #1562: `openbb_platform/providers/snaptrade_cached/` DB-only provider; no fmp `base_cached` wrappers; network-denied contract suite; `capability_policy.json` entries, financial routes deny-for-AI; catalog hash refreshed.
 
 ## Phase 9: User Story 8 - G2 (P1)
