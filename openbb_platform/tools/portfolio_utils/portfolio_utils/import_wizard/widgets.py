@@ -32,6 +32,7 @@ from .importers import DOC_TYPES, FACT_TABLES, HISTORY_TABLES, INSTITUTION_LABEL
 from .intake_widgets import INTAKE_WIDGETS
 from .report_routes import REPORT_WIDGETS
 from .service import STEPS
+from .sync_batches import BATCH_WIDGETS
 from .tax_estimate import widgets_manifest_entries as tax_year_entries
 from .tax_lots import widgets_manifest_entries as tax_widget_entries
 
@@ -518,6 +519,10 @@ def widgets_manifest() -> dict[str, Any]:
     # Fidelity connection panel (#1566): status and mapping review.
     out.update(
         {wid: dict(spec, source="import-wizard") for wid, spec in PANEL_WIDGETS.items()}
+    )
+    # API sync batch review (#1571): Documents & Review, apart from uploads.
+    out.update(
+        {wid: dict(spec, source="import-wizard") for wid, spec in BATCH_WIDGETS.items()}
     )
     # Advisor readers over canonical generations (#1573, opt-in): their
     # payloads are private/no-model, so the second control applies to them.

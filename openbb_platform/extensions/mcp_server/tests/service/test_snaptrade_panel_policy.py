@@ -16,6 +16,14 @@ PANEL_OPERATIONS = (
     ("GET", "/owner/console"),
     ("GET", "/owner/console/console.js"),
     ("GET", "/owner/console/console.css"),
+    # API sync batch review (#1571)
+    ("GET", "/advisor/connectors/{provider}/sync-batches"),
+    ("POST", "/connectors/{provider}/sync-batches/{batch_id}/decision"),
+    ("GET", "/advisor/connectors/snaptrade/sync-batches"),
+    (
+        "POST",
+        "/connectors/snaptrade/sync-batches/batch_0123456789abcdef01234567/decision",
+    ),
 )
 SCOPES = (
     "portfolio-venv-core-in-process",
@@ -52,3 +60,17 @@ def test_panel_rule_has_an_accountable_family(policy) -> None:
         owners["deny-snaptrade-connector-panel"]
     ]
     assert any("#1566" in issue for issue in family.owner_issues)
+
+
+def test_sync_batch_routes_are_named_in_the_rule(policy) -> None:
+    """The #1571 routes are listed explicitly, not only through a prefix."""
+    rule = next(
+        r for r in policy.document.rules if r.id == "deny-snaptrade-connector-panel"
+    )
+    assert "/advisor/connectors/{provider}/sync-batches" in rule.paths
+    assert "/connectors/{provider}/sync-batches/{batch_id}/decision" in rule.paths
+    owners = policy.document.traceability.rule_owners
+    family = policy.document.traceability.work_families[
+        owners["deny-snaptrade-connector-panel"]
+    ]
+    assert any("#1571" in issue for issue in family.owner_issues)
