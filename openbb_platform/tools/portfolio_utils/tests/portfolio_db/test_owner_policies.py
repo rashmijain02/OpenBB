@@ -66,13 +66,13 @@ class Cur:
         elif sql == op.SQL_ACCOUNT_LINKED:
             self.out = [(1 if params[1] in db.linked else 0,)]
         elif sql == op.SQL_SUPERSEDE:
-            at, reason, _o, account, resource, mode = params
+            at, reason, _o, account, resource = params
             for p in w["policies"]:
-                if (p["account"], p["resource"], p["mode"]) == (
-                    account,
-                    resource,
-                    mode,
-                ) and p["end"] is None:
+                if (
+                    (p["account"], p["resource"]) == (account, resource)
+                    and p["mode"] in ap.AUTO_MODES
+                    and p["end"] is None
+                ):
                     p.update(end=at, reason=reason)
                     self.rowcount += 1
         elif sql == op.SQL_INSERT_POLICY:
@@ -186,6 +186,40 @@ def test_new_version_supersedes_the_open_row_of_the_same_scope():
     assert out.ended == 1
     old, new = db.policies
     assert old["reason"] == ap.ENDED_SUPERSEDED and new["end"] is None
+
+
+def test_new_version_without_cancellations_ends_the_old_cancellation_row(
+    monkeypatch,
+):
+    # F1: v1 binds activities with source cancellations, v2 without; v2 must end
+    # v1's cancellation row too, or the gate would still pass it to the persister.
+    # the statement itself ends every auto mode of the scope (the fake trusts it)
+    assert "mode = %s" not in op.SQL_SUPERSEDE
+    assert f"mode IN {op._MODES_SQL}" in op.SQL_SUPERSEDE  # pylint: disable=W0212
+    db = DB()
+    create(db, req(resources=("activities",), include_source_cancellations=True))
+    out = create(db, req(resources=("activities",), expected_epoch=4))
+    assert out.ended == 2
+    open_rows = [p for p in db.policies if p["end"] is None]
+    assert [(p["mode"], p["epoch"]) for p in open_rows] == [(ap.TOLERANCE_MODE, 5)]
+    cancel = [p for p in db.policies if p["mode"] == ap.CANCEL_MODE]
+    assert [p["reason"] for p in cancel] == [ap.ENDED_SUPERSEDED]
+    # the gate, fed the rows that are still open, binds no cancellation policy
+    from . import test_auto_publish_policy as gt
+
+    calls: list[dict] = []
+
+    def fake(_conn, _result, _evidence, _cand, **kw):
+        calls.append(kw)
+        return gt.dp.PersistReport(kw["apply"], {}, {}, {})
+
+    monkeypatch.setattr(gt.dp, "persist_activity_decisions", fake)
+    gdb = gt.DB()
+    for p in open_rows:
+        gdb.add(p["id"], mode=p["mode"], account=p["account"])
+    assert gt.gate(gdb).route == ap.ROUTE_AUTO
+    assert calls[0]["approval_policy_id"] == open_rows[0]["id"]
+    assert calls[0]["cancellation_policy_id"] is None
 
 
 @pytest.mark.parametrize(

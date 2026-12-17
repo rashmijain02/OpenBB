@@ -16,7 +16,8 @@ rows). Each row's ``tolerance`` JSON holds the :class:`PolicyBinding`: source
 kind, adapter and normalizer versions (the schema the owner approved), the
 consent policy id (the permission the owner approved) and the pause limits.
 ``migrate_auto_publish`` makes an auto row without an explicit account
-impossible and an ended row final.
+impossible, an ended row final and ``ended_reason`` a fixed vocabulary
+(``paused:*`` only on auto rows).
 
 **Exceptions go back to review.** :func:`evaluate` compares the batch with the
 binding. Each of these **pauses the scope** (all open auto rows for this
@@ -47,7 +48,18 @@ new epoch and refuses a candidate or approval from the old one
 
 **Clean batches** go to the #1606 persister with the bound policy ids; it
 re-checks, in its own transaction, the epoch and that each policy is still
-open, so a pause or revoke that lands in between still wins.
+open and names this exact account, so a pause or revoke that lands in between
+still wins. A pause does not bump the epoch, so the publishers (#1569/#1570)
+also re-read an ``auto_policy`` decision's policy row ``FOR SHARE`` and refuse
+(``approval_policy_ended``) once it has ended: a decision persisted before a
+pause never publishes after it.
+
+**Known gaps.** Snapshot corrections are not detected yet
+(:func:`snapshot_facts` sets ``corrections=0``), so a positions restatement
+does not pause the scope on ``material_correction``; the row limit and engine
+breaches still apply. There is no production caller of the gate yet: only
+tests call :func:`auto_publish_activities` / :func:`auto_publish_snapshot`
+until a scheduler wires them in (and G4, #1581, enables them).
 
 Runs as ``pdp_reconciler`` (``PDP_RECONCILER_DB_*``): SELECT on
 ``approval_policies`` and ``policy_epochs``, column UPDATE
@@ -317,6 +329,7 @@ def snapshot_facts(
         adapter_version=candidate.adapter_version,
         normalizer_version=candidate.normalizer_version,
         rows=len(candidate.rows),
+        # not detected yet: a positions restatement does not pause (module doc)
         corrections=0,
         breaches=_breaches(result, candidate.resource, source_account_id),
     )

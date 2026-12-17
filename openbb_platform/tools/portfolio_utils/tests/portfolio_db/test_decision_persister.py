@@ -387,6 +387,8 @@ def test_no_epoch_refused(state):
         {"mode": dp.CANCEL_MODE},
         {"resource": "positions"},
         {"account": str(uuid.UUID(int=99))},
+        # an auto policy names its account; NULL is not a wildcard (#1578 F3)
+        {"account": None},
         {"start": datetime(2027, 1, 1)},
         {"end": datetime(2026, 12, 1)},
     ],

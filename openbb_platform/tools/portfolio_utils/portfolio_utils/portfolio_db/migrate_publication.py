@@ -405,6 +405,11 @@ RECONCILER_INSERT_COLUMNS = (
 # owner review column; reviewed owner decisions on sync batches are written only
 # by ``pdp_owner_reviewer`` (``migrate_owner_decisions``, #1571).
 OWNER_CONTROL_WRITES = ("source_precedence", "approval_policies")
+# An approval policy is only ever ended, never edited (#1578): column UPDATE, no
+# table UPDATE, so re-running these grants can never widen what
+# migrate_auto_publish narrows. ``ended_reason`` does not exist yet here;
+# migrate_auto_publish adds it and grants UPDATE (effective_to, ended_reason).
+OWNER_CONTROL_COLUMN_UPDATES = {"approval_policies": ("effective_to",)}
 OWNER_CONTROL_DECISION_COLUMNS = (
     "id",
     "owner_id",
@@ -493,9 +498,18 @@ def table_grants_sql() -> str:
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
     for table in OWNER_CONTROL_WRITES:
-        lines.append(
-            f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
-        )
+        if table in OWNER_CONTROL_COLUMN_UPDATES:
+            cols = ", ".join(OWNER_CONTROL_COLUMN_UPDATES[table])
+            lines.append(
+                f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_owner_control';"
+            )
+            lines.append(
+                f"GRANT UPDATE ({cols}) ON {DB}.{table} TO 'pdp_owner_control';"
+            )
+        else:
+            lines.append(
+                f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
+            )
     # decisions are append-only for the owner role (#1611): column INSERT, no UPDATE
     lines.append(
         f"GRANT SELECT ON {DB}.reconciliation_decisions TO 'pdp_owner_control';"

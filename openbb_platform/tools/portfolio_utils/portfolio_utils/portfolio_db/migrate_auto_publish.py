@@ -13,6 +13,15 @@ Makes the policy-version rules of
   open row, setting ``effective_to`` and ``ended_reason`` together. Every other
   column is frozen and an ended row is final, so a revoke or pause can never be
   undone by an UPDATE; re-enabling needs a new owner policy version;
+* ``trg_approval_policies_reason_bu`` fixes the ``ended_reason`` vocabulary:
+  ``revoked_by_owner``, ``superseded`` or ``paused:<class>`` for exactly the
+  gate's pausing classes, and a ``paused:*`` end only on an auto-mode row. The
+  owner role and the gate role both hold the same column UPDATE and a trigger
+  cannot tell them apart, so this is what stops the gate ending a manual row
+  and keeps a pause distinguishable from an owner revoke by its reason;
+* preflight: ``--apply`` refuses (exit 2, count only, nothing ended or
+  altered) while any open auto-mode row has a NULL ``account_id``; the owner
+  resolves those rows first. The dry run prints the check's SQL;
 * grants (phase 2): ``pdp_owner_control`` loses table-level UPDATE on
   ``approval_policies`` and keeps a column UPDATE on
   ``(effective_to, ended_reason)``; ``pdp_reconciler`` (the gate) gets the
@@ -29,7 +38,8 @@ Run ``--emit-grants=tables`` **immediately after** ``--apply``: until then the
 trigger definer cannot read the new column and every policy INSERT or UPDATE
 fails with 1143. No auto-publish is enabled by this migration (G4, #1581).
 
-Owner commands (PDP_PORTFOLIO_DB_* set for the migrator)::
+Owner commands (PDP_PORTFOLIO_DB_* set for the migrator); run the roles phase
+before ``--apply`` (it lets the migrator read the preflight columns)::
 
     python -m portfolio_utils.portfolio_db.migrate_auto_publish           # dry run
     python -m portfolio_utils.portfolio_db.migrate_auto_publish --emit-grants=roles
@@ -44,7 +54,7 @@ from __future__ import annotations
 
 import sys
 
-from ._migrate import Migration, Table, run_migration, signal, trigger
+from ._migrate import Check, Migration, Table, run_migration, signal, trigger
 from .migrate_policy_uniqueness import (
     MIGRATION_NAME as UNIQUENESS_NAME,
     MIGRATION_VERSION as UNIQUENESS_VERSION,
@@ -57,6 +67,24 @@ TABLE = "approval_policies"
 REASON_COLUMN = "ended_reason"
 INSERT_TRIGGER = "trg_approval_policies_auto_bi"
 UPDATE_TRIGGER = "trg_approval_policies_end_bu"
+REASON_TRIGGER = "trg_approval_policies_reason_bu"
+AUTO_MODES = ("auto_within_tolerance", "auto_source_cancellation")
+_AUTO_SQL = "(" + ", ".join(f"'{m}'" for m in AUTO_MODES) + ")"
+# Literal on purpose (the migration imports no runtime code); a unit test pins
+# them to policy.auto_publish (ENDED_REVOKED, ENDED_SUPERSEDED, PAUSING).
+OWNER_REASONS = ("revoked_by_owner", "superseded")
+PAUSE_REASONS = tuple(
+    f"paused:{c}"
+    for c in (
+        "ambiguous_policy",
+        "capability_change",
+        "material_correction",
+        "permission_change",
+        "schema_change",
+        "threshold_breach",
+        "unversioned_policy",
+    )
+)
 END_COLUMNS = ("effective_to", REASON_COLUMN)
 # columns an UPDATE may never change
 FROZEN_COLUMNS = (
@@ -71,6 +99,13 @@ FROZEN_COLUMNS = (
 )
 TRIGGER_READ_COLUMNS = (*FROZEN_COLUMNS, *END_COLUMNS)
 CONSENT_COLUMNS = ("id", "owner_id", "provider", "approved_resources", "revoked_at")
+
+# preflight: an open auto row without an account would be owner-wide (FR-034)
+SQL_OPEN_AUTO_WITHOUT_ACCOUNT = (
+    f"SELECT COUNT(*) FROM {TABLE} WHERE mode IN {_AUTO_SQL} "  # noqa: S608
+    "AND account_id IS NULL AND effective_to IS NULL"
+)
+PREFLIGHT_COLUMNS = ("owner_id", "account_id", "mode", "effective_to")
 
 _COLUMN_EXISTS = (
     "SELECT 1 FROM information_schema.COLUMNS WHERE "
@@ -106,6 +141,23 @@ def _update_body() -> str:
     )
 
 
+def _reason_body() -> str:
+    # fixed DDL text, no external input
+    def quoted(values: tuple[str, ...]) -> str:
+        return ", ".join(f"'{v}'" for v in values)
+
+    return (
+        f"    IF NEW.{REASON_COLUMN} IN ({quoted(PAUSE_REASONS)}) THEN\n"
+        f"        IF OLD.mode NOT IN {_AUTO_SQL} THEN\n"
+        f"            {signal('only an auto approval policy can be paused')}\n"
+        "        END IF;\n"
+        f"    ELSEIF NEW.{REASON_COLUMN} IS NOT NULL AND NEW.{REASON_COLUMN} "
+        f"NOT IN ({quoted(OWNER_REASONS)}) THEN\n"
+        f"        {signal('unknown approval policy ended_reason')}\n"
+        "    END IF;"
+    )
+
+
 def _build() -> tuple[Table, ...]:
     return (
         Table(
@@ -116,6 +168,7 @@ def _build() -> tuple[Table, ...]:
         ),
         trigger(INSERT_TRIGGER, TABLE, "INSERT", _insert_body()),
         trigger(UPDATE_TRIGGER, TABLE, "UPDATE", _update_body()),
+        trigger(REASON_TRIGGER, TABLE, "UPDATE", _reason_body()),
     )
 
 
@@ -123,11 +176,16 @@ TABLES = _build()
 
 
 def roles_sql() -> str:
-    """Phase 1 text: no new role (existing roles get narrower grants)."""
-    return (
-        "-- openbb_portfolio auto-publish policies (#1578): no new role.\n"
-        "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_owner_control', "
-        "'pdp_reconciler';"
+    """Phase 1 text: no new role; the migrator reads the preflight columns."""
+    return "\n".join(
+        [
+            "-- openbb_portfolio auto-publish policies (#1578): no new role.",
+            "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_owner_control', "
+            "'pdp_reconciler';",
+            "-- the --apply preflight counts open auto rows without an account",
+            f"GRANT SELECT ({', '.join(PREFLIGHT_COLUMNS)}) ON {DB}.{TABLE} "
+            "TO 'pdp_migrator';",
+        ]
     )
 
 
@@ -159,6 +217,7 @@ MIGRATION = Migration(
     grants=roles_sql,
     table_grants=table_grants_sql,
     requires=((UNIQUENESS_NAME, UNIQUENESS_VERSION),),
+    checks=(Check("open_auto_policy_without_account", SQL_OPEN_AUTO_WITHOUT_ACCOUNT),),
 )
 
 

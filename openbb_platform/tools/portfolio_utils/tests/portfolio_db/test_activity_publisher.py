@@ -27,7 +27,7 @@ from portfolio_utils.portfolio_db.publish import (
 from portfolio_utils.portfolio_db.reconciliation import reconcile_activities
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
-from .activity_fakes import DuplicateKey, FakeConn
+from .activity_fakes import DEFAULT_POLICY, DuplicateKey, FakeConn
 from .reconcile_helpers import act, table
 
 OWNER = "0000000a-0000-4000-8000-000000000001"
@@ -897,3 +897,47 @@ def test_owner_acceptance_releases_an_automatic_hold(conn):
     )
     approvals = approve(conn, c, outcome="accepted")  # the owner's acceptance
     assert ap.publish_activities(conn, c, approvals=approvals).counts["created"] == 1
+
+
+# ---- #1578 F2: a paused or revoked auto policy stops persisted approvals -------
+
+
+def test_automatic_approval_needs_its_policy_still_open(conn):
+    r1 = row()
+    c = cand([r1])
+    ref = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER,
+        ref,
+        c.revision_ref(r1),
+        1,
+        outcome="accepted",
+        decided_by="auto_policy",
+        policy="p1",
+    )
+    conn.committed.policies["p1"] = datetime(2026, 12, 17, 12)  # paused
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals={r1.lineage_key: ref})
+    assert info.value.code == "approval_policy_ended"
+    assert conn.committed.revisions == [] or len(conn.committed.revisions) == 0
+    conn.committed.policies["p1"] = None  # still open: publishes
+    out = ap.publish_activities(conn, c, approvals={r1.lineage_key: ref})
+    assert out.counts["created"] == 1
+
+
+def test_cancellation_policy_ended_refuses_the_cancellation(conn):
+    r1 = row()
+    publish(conn, cand([r1]))
+    cancel = correction(r1, lifecycle="cancelled")
+    c = cand([cancel], source_ref="b2")
+    approvals = _seed_engine(conn, c, cancel, _engine_cancellation())
+    conn.committed.policies[DEFAULT_POLICY] = datetime(2026, 12, 17, 12)
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "approval_policy_ended"
+    assert len(conn.committed.revisions) == 1
+
+
+def test_policy_check_shares_the_snapshot_publisher_statements():
+    assert ap.SQL_DECISION_POLICY is sp.SQL_DECISION_POLICY
+    assert ap.SQL_POLICY_OPEN is sp.SQL_POLICY_OPEN

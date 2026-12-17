@@ -8,8 +8,9 @@ policy version is and how the gate uses it.
   epoch ``FOR UPDATE`` lock, in one transaction: the caller's
   ``expected_epoch`` must be current; there must be exactly one active consent
   and it must approve every requested resource; every account must have an
-  open, included source link for the source kind; any open auto row of the
-  same (account, resource, mode) is ended (``superseded``); one row per
+  open, included source link for the source kind; every open auto row (any
+  auto mode) of each bound (account, resource) is ended (``superseded``), so a
+  version without source cancellations also ends an older cancellation row; one row per
   (account, resource, mode) is inserted with the binding, and the epoch is
   bumped (``auto_publish_created``). The new epoch is the version number. It
   is refused while :func:`.auto_publish.enabled` is false.
@@ -65,10 +66,12 @@ SQL_ACCOUNT_LINKED = (
     "AND account_id = %s AND source_kind = %s AND link_state = 'included' "
     "AND effective_to IS NULL"
 )
+# Every auto mode of the scope, whatever modes the new version binds: a v2
+# without source cancellations must end v1's cancellation row too.
 SQL_SUPERSEDE = (
-    "UPDATE approval_policies SET effective_to = %s, ended_reason = %s "
-    "WHERE owner_id = %s AND account_id = %s AND resource = %s AND mode = %s "
-    "AND effective_to IS NULL"
+    "UPDATE approval_policies SET effective_to = %s, ended_reason = %s "  # noqa: S608
+    "WHERE owner_id = %s AND account_id = %s AND resource = %s "
+    f"AND mode IN {_MODES_SQL} AND effective_to IS NULL"
 )
 SQL_INSERT_POLICY = (
     "INSERT INTO approval_policies (id, owner_id, account_id, resource, mode, "
@@ -225,12 +228,9 @@ def _create_txn(  # pylint: disable=too-many-locals
             modes = [ap.TOLERANCE_MODE]
             if r == "activities" and req.include_source_cancellations:
                 modes.append(ap.CANCEL_MODE)
+            cur.execute(SQL_SUPERSEDE, (naive, ap.ENDED_SUPERSEDED, req.owner_id, a, r))
+            ended += max(int(cur.rowcount or 0), 0)
             for mode in modes:
-                cur.execute(
-                    SQL_SUPERSEDE,
-                    (naive, ap.ENDED_SUPERSEDED, req.owner_id, a, r, mode),
-                )
-                ended += max(int(cur.rowcount or 0), 0)
                 pid = str(uuid.uuid4())
                 cur.execute(
                     SQL_INSERT_POLICY,

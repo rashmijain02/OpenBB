@@ -107,3 +107,105 @@ def test_dry_run_by_default_never_connects():
     assert ma.run([], connect=boom, out=lines.append) == 0
     text = "\n".join(lines)
     assert "DRY RUN" in text.upper() and ma.UPDATE_TRIGGER in text
+
+
+# ---- F5: ended_reason is a fixed vocabulary; only auto rows pause ----------------
+
+
+def test_ended_reason_vocabulary_is_fixed_and_pause_is_auto_only():
+    ddl = _ddl(ma.REASON_TRIGGER)
+    assert "BEFORE UPDATE ON approval_policies" in ddl
+    # the paused classes the trigger allows are exactly the gate's pausing classes
+    assert set(ma.PAUSE_REASONS) == {ap.PAUSE_PREFIX + e for e in ap.PAUSING}
+    assert set(ma.OWNER_REASONS) == {ap.ENDED_REVOKED, ap.ENDED_SUPERSEDED}
+    for reason in (*ma.PAUSE_REASONS, *ma.OWNER_REASONS):
+        assert f"'{reason}'" in ddl
+    assert "OLD.mode NOT IN ('auto_within_tolerance', 'auto_source_cancellation')" in (
+        ddl
+    )
+    # a pause check comes first, then anything outside the vocabulary is refused
+    assert ddl.index("NEW.ended_reason IN ('paused:") < ddl.index(
+        "NEW.ended_reason NOT IN ("
+    )
+    guard = {t.name: t.guard for t in ma.MIGRATION.tables}[ma.REASON_TRIGGER]
+    assert guard is not None and guard[1] == (ma.REASON_TRIGGER,)
+
+
+# ---- F3: no open auto row without an account may exist when applying ------------
+
+
+class _Cur:
+    def __init__(self, state: dict) -> None:
+        self.state = state
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.state["sql"].append(sql)
+        if sql == "SELECT DATABASE()":
+            self._row = ("openbb_portfolio",)
+        elif sql.startswith("SELECT 1 FROM schema_migrations"):
+            self._row = (1,) if params != (ma.MIGRATION_NAME, "1") else None
+        elif sql == ma.SQL_OPEN_AUTO_WITHOUT_ACCOUNT:
+            self._row = (self.state["unbound"],)
+        else:
+            self._row = None
+
+    def fetchone(self):
+        return self._row
+
+
+class _Conn:
+    def __init__(self, state: dict) -> None:
+        self.state = state
+
+    def cursor(self):
+        return _Cur(self.state)
+
+    def commit(self):
+        self.state["committed"] = True
+
+    def close(self):
+        pass
+
+
+def _apply(unbound: int) -> tuple[dict, str]:
+    state = {"sql": [], "unbound": unbound, "committed": False}
+    lines: list[str] = []
+    state["code"] = ma.run(
+        ["--apply", "--yes"], connect=lambda _d: _Conn(state), out=lines.append
+    )
+    return state, "\n".join(lines)
+
+
+def test_apply_refuses_while_open_auto_rows_lack_an_account():
+    state, text = _apply(3)
+    assert state["code"] == 2 and not state["committed"]
+    assert "open_auto_policy_without_account: 3 row(s)" in text
+    # nothing is ended or altered: the owner fixes the rows, then re-runs
+    ddl = [s for s in state["sql"] if s.startswith(("ALTER", "CREATE TRIGGER"))]
+    assert ddl == []
+    assert not any(s.lstrip().upper().startswith("UPDATE") for s in state["sql"])
+    assert "SELECT COUNT(*)" in ma.SQL_OPEN_AUTO_WITHOUT_ACCOUNT
+
+
+def test_apply_proceeds_when_every_open_auto_row_names_an_account():
+    state, _ = _apply(0)
+    assert state["code"] == 0 and state["committed"]
+    assert any(s.startswith("CREATE TRIGGER") for s in state["sql"])
+
+
+def test_dry_run_shows_the_preflight_check_without_connecting():
+    lines: list[str] = []
+    assert ma.run([], connect=lambda _d: 1 / 0, out=lines.append) == 0
+    text = "\n".join(lines)
+    assert "open_auto_policy_without_account" in text
+    assert ma.SQL_OPEN_AUTO_WITHOUT_ACCOUNT in text
+
+
+def test_migrator_can_read_the_preflight_columns_before_apply():
+    code, text = _run(["--emit-grants=roles"])
+    assert code == 0
+    assert (
+        "GRANT SELECT (owner_id, account_id, mode, effective_to) ON "
+        "openbb_portfolio.approval_policies TO 'pdp_migrator';" in text
+    )
