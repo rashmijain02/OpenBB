@@ -163,6 +163,13 @@ class AdvisorRead:
     )
     unmapped: int = 0  # accounts with no approved register label (not valued)
     unverified: int = 0  # partial / legacy_unverified generations (not valued)
+    # legacy-import generations (csv_legacy, legacy_unverified) per register
+    # label. They stay in ``uncovered["unverified"]`` (fail closed); networth
+    # relieves them where the register values the line (``register_backed``)
+    register_backed: dict[str, int] = field(default_factory=dict)
+    # the valued generations dated on or before the as-of (#1624): the lineage
+    # an export approval records; opaque ids, no amounts
+    generation_ids: tuple[str, ...] = ()
 
     @property
     def cache_state(self) -> str:
@@ -175,7 +182,8 @@ class AdvisorRead:
     @property
     def uncovered(self) -> dict[str, int]:
         """Accepted accounts not handed to the resolver, by reason (counts)."""
-        found = {"unmapped": self.unmapped, "unverified": self.unverified}
+        backed = sum(self.register_backed.values())
+        found = {"unmapped": self.unmapped, "unverified": self.unverified + backed}
         return {k: v for k, v in found.items() if v}
 
     def lineage(self) -> dict[str, Any]:
@@ -187,6 +195,8 @@ class AdvisorRead:
             "coverage": [dict(c) for c in self.provenance.coverage],
             "unmapped_accounts": self.unmapped,
             "unverified_generations": self.unverified,
+            "register_backed_generations": sum(self.register_backed.values()),
+            "generation_ids": list(self.generation_ids),
             ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
         }
 
@@ -266,6 +276,15 @@ class AdvisorCanonical:
             if not label:
                 continue
             stamp = _as_of(valid)
+            if (
+                str(comp) == "legacy_unverified"
+                and str(kind) == pm_canonical.LEGACY_SOURCE
+                and stamp is not None
+            ):
+                out.register_backed[str(label)] = (
+                    out.register_backed.get(str(label), 0) + 1
+                )
+                continue
             if str(comp) in _UNVERIFIED or stamp is None:
                 out.unverified += 1
                 continue
@@ -292,6 +311,13 @@ class AdvisorCanonical:
                 )
             )
         out.broker = self._facts(gens, balances, holdings, precedence)
+        out.generation_ids = tuple(
+            sorted(
+                gid
+                for gid, g in gens.items()
+                if account_value.market_day(g.as_of) <= as_of
+            )
+        )
         LOG.info(
             "advisor canonical: %d account(s), %d unmapped, %d unverified, %s",
             len(out.broker),
@@ -400,6 +426,12 @@ def label_markdown(text: str, read: AdvisorRead) -> str:
         lines.append(f"- {read.unmapped} account(s) without an approved mapping")
     if read.unverified:
         lines.append(f"- {read.unverified} unverified generation(s) not valued")
+    backed = sum(read.register_backed.values())
+    if backed:
+        lines.append(
+            f"- {backed} legacy-import generation(s) not valued here: the CSV "
+            "register values those accounts, or they count as unverified"
+        )
     return "\n".join(lines)
 
 
@@ -423,7 +455,9 @@ def ai_context(read: AdvisorRead) -> dict[str, Any]:
             "covered": len(cov),
             "partial": partial,
             "unmapped": read.unmapped,
-            "unverified_generations": read.unverified,
+            # legacy-import generations are not valued from canonical either
+            "unverified_generations": read.unverified
+            + sum(read.register_backed.values()),
         },
     }
 

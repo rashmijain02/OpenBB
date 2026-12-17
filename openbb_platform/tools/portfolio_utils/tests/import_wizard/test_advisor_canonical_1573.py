@@ -398,6 +398,11 @@ def test_export_preview_and_file_carry_lineage(tmp_path) -> None:
         "source": "snaptrade",
         "as_of": "2026-11-28",
         "cache_state": "hit",
+        # #1624: the generations read and their coverage (no amounts)
+        "generation_ids": "g0, g1",
+        "coverage": "Brokerage ****0001 (balances_completeness=complete, "
+        "balances_generation_no=1, cash=present, completeness=complete, "
+        "generation_no=1)",
         ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
     }
     preview = report_exports.preview_markdown(
