@@ -33,6 +33,7 @@ two are kept equal by a test (this image ships without that package).
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 CLASSIFICATION_KEY = "privacy_classification"
@@ -73,8 +74,11 @@ OPERATIONAL_COUNTS = frozenset(
         "published_batches",
     }
 )
+# ASCII digits only (``\d`` matches any Unicode digit); the value must also
+# parse as a real date/time (:func:`_valid_timestamp`).
 _TIMESTAMP = re.compile(
-    r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?)?"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?"
 )
 _SOURCE_KEYS = (LINEAGE_KEY, "source")
 
@@ -109,14 +113,38 @@ def carries_private(value: Any) -> bool:
     return False
 
 
+def _valid_timestamp(value: Any) -> bool:
+    """Return True for an ASCII ISO-8601 date/date-time naming a real instant."""
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _enum(value: Any, allowed: frozenset[str]) -> bool:
+    """Return True for a str in ``allowed`` (a list or dict is never hashed)."""
+    return isinstance(value, str) and value in allowed
+
+
+def _norm_id(widget_id: Any) -> str:
+    return str(widget_id or "").strip().lower()
+
+
 def is_status_widget(widget_id: Any) -> bool:
     """Return True for widgets reduced to the D5 status allowlist."""
-    return str(widget_id or "") in STATUS_WIDGET_IDS
+    return _norm_id(widget_id) in STATUS_WIDGET_IDS
 
 
 def denied_before_retrieval(widget_id: Any) -> bool:
-    """Return True for widgets whose data the agent must never request."""
-    wid = str(widget_id or "")
+    """Return True for widgets whose data the agent must never request.
+
+    The id is normalised (``strip().lower()``) so a case or whitespace variant
+    of a private id is denied too.
+    """
+    wid = _norm_id(widget_id)
     if is_status_widget(wid):
         return False
     return wid in DENIED_WIDGET_IDS or wid.startswith(PRIVATE_WIDGET_PREFIXES)
@@ -131,16 +159,16 @@ def status_summary(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return {}
     out: dict[str, Any] = {}
-    if payload.get("provider") in STATUS_PROVIDERS:
+    if _enum(payload.get("provider"), STATUS_PROVIDERS):
         out["provider"] = payload["provider"]
     for key in STATUS_FLAGS:
         if isinstance(payload.get(key), bool):
             out[key] = payload[key]
     for key in STATUS_TIMESTAMPS:
         value = payload.get(key)
-        if isinstance(value, str) and _TIMESTAMP.fullmatch(value):
+        if _valid_timestamp(value):
             out[key] = value
-    if payload.get("error_category") in ERROR_CATEGORIES:
+    if _enum(payload.get("error_category"), ERROR_CATEGORIES):
         out["error_category"] = payload["error_category"]
     counts = payload.get("operational_counts")
     if isinstance(counts, dict):

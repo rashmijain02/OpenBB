@@ -40,6 +40,10 @@ HISTORY_CHARS = 2_000
 CITE_OPEN = "[cite:"
 CITE_HOLD_LIMIT = 160  # longest marker we wait for before flushing as text
 CONTEXT_FOOTER = "**Context sent to assistant**"
+# Separates the assembled context from the user's own question in the final
+# message. JSON never contains a raw blank line, so the first occurrence is
+# always ours, never something a widget payload put there.
+QUESTION_PREFIX = "\n\nQuestion: "
 
 SYSTEM_PROMPT = """\
 You are the Advisor Assistant in the right sidebar of an OpenBB Workspace \
@@ -266,7 +270,8 @@ def build_messages(
         + json.dumps(context, indent=1, default=str)
         + "\n```\n\n"
         + "Answer with [cite:<widget_id>] markers and (MOCK) labels as the "
-        + "rules require.\n\nQuestion: "
+        + "rules require."
+        + QUESTION_PREFIX
         + (question or "(no question text)")
     )
     return [
@@ -327,6 +332,24 @@ def _default_opener() -> Opener:
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
+def _model_payload(messages: list[dict[str, str]]) -> list[Any]:
+    """Every part of ``messages`` except the user's own current question.
+
+    The last-line check runs over this: the system prompt, history (already
+    screened) and the assembled context. The question is the user's text, so
+    asking *about* the classification must not refuse the request.
+    """
+    parts: list[Any] = [m for m in messages[:-1]]
+    if messages:
+        last = dict(messages[-1])
+        if last.get("role") == "user":
+            last["content"] = str(last.get("content") or "").partition(QUESTION_PREFIX)[
+                0
+            ]
+        parts.append(last)
+    return parts
+
+
 def stream_chat(
     messages: list[dict[str, str]],
     cfg: Config,
@@ -334,7 +357,7 @@ def stream_chat(
     opener: Opener | None = None,
 ) -> Iterator[str]:
     """Yield content deltas from the proxy; raise ``LLMError`` on failure."""
-    if privacy.carries_private(messages):
+    if privacy.carries_private(_model_payload(messages)):
         # Last line (#1559): classified content is never sent, whatever path
         # assembled it.
         stats.status = "privacy_denied"

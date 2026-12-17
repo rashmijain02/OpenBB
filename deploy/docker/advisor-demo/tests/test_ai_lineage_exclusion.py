@@ -368,3 +368,79 @@ def test_privacy_wire_constants():
     assert privacy.TEXT_MARKER == "<!-- privacy_classification: private_no_model -->"
     assert {"import_preview", "adv_doc_evidence"} <= privacy.DENIED_WIDGET_IDS
     assert agent.NO_RETRIEVAL <= privacy.DENIED_WIDGET_IDS
+
+
+# -- review fixes (PR #1590) -----------------------------------------------------
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "8675-30-91T99:99:99.123456",  # right shape, not a real date/time
+        "2026-02-30",
+        "٢٠٢٦-12-16",  # non-ASCII digits
+        "2026-12-16T10:00:00Z\n",
+    ],
+)
+def test_status_timestamps_must_be_real_ascii_datetimes(stamp):
+    out = privacy.status_summary({"last_successful_retrieval_at": stamp})
+    assert "last_successful_retrieval_at" not in out
+
+
+def test_status_timestamps_keep_real_values():
+    for stamp in ("2026-12-16", "2026-12-16T10:00:00Z", "2026-12-16T10:00:00+05:30"):
+        out = privacy.status_summary({"last_successful_publication_at": stamp})
+        assert out == {"last_successful_publication_at": stamp}
+
+
+@pytest.mark.parametrize("bad", [["snaptrade"], {"snaptrade": 1}, 7])
+def test_status_non_string_enumerations_are_dropped(bad):
+    out = privacy.status_summary({"provider": bad, "error_category": bad})
+    assert out == {}
+
+
+def test_live_answer_survives_unhashable_status_fields(captured):
+    odd = _widget(
+        "snaptrade_status",
+        {**STATUS["data"], "provider": ["x"], "error_category": {"y": 1}},
+    )
+    list(agent.stream_answer(_request([PUBLIC, odd])))
+    _assert_clean(captured)
+    (status,) = [
+        w
+        for w in _sent_context(captured[0])["widgets"]
+        if w["widget_id"] == "snaptrade_status"
+    ]
+    assert "provider" not in status["data"]
+    assert "error_category" not in status["data"]
+
+
+@pytest.mark.parametrize(
+    "wid",
+    ["SnapTrade_positions", " snaptrade_positions", "PDP_accounts", "Import_Preview "],
+)
+def test_private_widget_ids_are_denied_whatever_the_case(wid):
+    assert privacy.denied_before_retrieval(wid)
+
+
+def test_status_widget_id_is_normalised_too():
+    assert privacy.is_status_widget(" SnapTrade_Status")
+    assert not privacy.denied_before_retrieval("SnapTrade_Status")
+
+
+def test_user_question_naming_the_classification_is_still_answered(captured):
+    request = _request([PUBLIC, DIRECT])
+    request["messages"][0]["content"] = "what is private_no_model?"
+    body = "".join(agent.stream_answer(request))
+    assert len(captured) == 1, body  # the request was sent
+    _assert_clean(captured)
+    assert (
+        "what is private_no_model?"
+        in json.loads(captured[0])["messages"][-1]["content"]
+    )
+
+
+def test_last_line_still_refuses_classified_context_before_the_question():
+    cfg = llm.Config("http://model.invalid", "k", "m", 1, 1, 10, 1000, 5)
+    context = {"widgets": [{"data": {"x": 1, **PRIVATE}}]}
+    messages = llm.build_messages(context, "harmless question", [])
+    with pytest.raises(llm.LLMError, match="private"):
+        list(llm.stream_chat(messages, cfg, llm.CallStats(model="m")))
