@@ -33,6 +33,8 @@ from portfolio_utils.portfolio_db import (
     _migrate,
     migrate_compat,
     migrate_connector_guards,
+    migrate_decision_immutability,
+    migrate_owner_decisions,
 )
 from portfolio_utils.portfolio_db.publish import snapshots as sp
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
@@ -92,9 +94,10 @@ class World:
             self.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
             " compared_source_kind, discrepancy_class, outcome, decided_by,"
-            " decided_at, policy_epoch) VALUES"
-            " (%s,%s,%s,'csv_import','none','accepted','owner',NOW(6),%s)",
-            (did, self.owner, c.candidate_ref, epoch),
+            " decided_at, policy_epoch, owner_review_sha256) VALUES"
+            " (%s,%s,%s,'csv_import','none','accepted','owner',NOW(6),%s,%s)",
+            # the owner reviewed this exact candidate (#1626)
+            (did, self.owner, c.candidate_ref, epoch, c.candidate_sha256),
         )
         return did
 
@@ -172,6 +175,47 @@ def _apply_guards(applied: Schemas, admin) -> None:
         _exec(admin, stmt)
 
 
+def _apply_decision_rules(applied: Schemas, admin) -> None:
+    """#1571 owner review column and triggers, then #1626 no-DELETE trigger.
+
+    The publishers read ``owner_review_sha256`` (#1626), so every publisher
+    world carries it; each runs as ``pdp_migrator``, twice (no-op re-run).
+    """
+
+    def scoped(phase: str) -> list[str]:
+        lines: list[str] = []
+        assert (
+            migrate_owner_decisions.run([f"--emit-grants={phase}"], out=lines.append)
+            == 0
+        )
+        return _scoped(
+            "\n".join(lines), applied.tag, "openbb_portfolio", applied.core_db
+        )
+
+    def connect(_db: str):
+        conn = _connect(applied.cfg, applied.core_db, *applied.migrator)
+        conn.autocommit(False)
+        return conn
+
+    for stmt in scoped("roles"):
+        _exec(admin, stmt)
+    for migration in (
+        migrate_owner_decisions.MIGRATION,
+        migrate_decision_immutability.MIGRATION,
+    ):
+        scratch = dataclasses.replace(migration, database=applied.core_db)
+        for _ in range(2):
+            assert (
+                _migrate.run_migration(
+                    scratch, ["--apply", "--yes"], connect=connect, out=lambda _s: None
+                )
+                == 0
+            )
+        if migration is migrate_owner_decisions.MIGRATION:
+            for stmt in scoped("tables"):
+                _exec(admin, stmt)
+
+
 @pytest.fixture
 def world(applied: Schemas) -> Iterator[World]:
     admin = applied.admin(applied.core_db)
@@ -223,6 +267,7 @@ def world(applied: Schemas) -> Iterator[World]:
     for stmt in scoped("tables"):
         _exec(admin, stmt)
     _apply_guards(applied, admin)
+    _apply_decision_rules(applied, admin)
     owner = _owner(admin, applied.core_db, f"o{applied.tag}")
     hh = _household(admin, applied.core_db, owner, "h1")
     account = _account(admin, applied.core_db, owner, hh, "Brokerage ...0001")
@@ -267,6 +312,7 @@ def world(applied: Schemas) -> Iterator[World]:
     finally:
         _exec(admin, f"DROP USER IF EXISTS {definer}")
         _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")
+        _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_owner_reviewer'")
         admin.close()
 
 

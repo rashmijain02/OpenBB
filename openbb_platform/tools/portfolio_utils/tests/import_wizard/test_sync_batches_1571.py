@@ -626,3 +626,58 @@ def test_hold_needs_an_explicit_final_confirmation(h: Harness, confirm) -> None:
 
 def test_widget_names_the_hold_as_final() -> None:
     assert "final for this" in widgets_manifest()[sb.WIDGET_ID]["description"]
+
+
+# ---- _find: newest candidate of a slot, whatever the source order (#1626) -------
+
+
+def _slot(h: Harness, *batches) -> str:
+    h.source.batches[1:] = list(batches)
+    ids = {sb.batch_id(b.candidate) for b in batches}
+    assert len(ids) == 1  # one slot: same owner, account, resource, as-of
+    return ids.pop()
+
+
+def test_find_picks_the_newest_candidate_in_a_slot(h: Harness) -> None:
+    old = activities()
+    new = activities(
+        rows=(*activities().rows, act_row("tx-4")), observed_at=T0.replace(hour=23)
+    )
+    handle = _slot(h, staged(old), staged(new))  # oldest first on purpose
+    headers = h.login()
+    res = h.decide(
+        headers, handle, {"action": "approve", "candidate_sha256": old.candidate_sha256}
+    )
+    assert res.status_code == 409
+    assert res.json()["detail"]["reason"] == "candidate_changed"
+    assert h.conn.rows == []
+    res = h.decide(
+        headers, handle, {"action": "approve", "candidate_sha256": new.candidate_sha256}
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["rows"] == 4
+    assert {r["review"] for r in h.conn.rows} == {new.candidate_sha256}
+
+
+def test_find_refuses_two_newest_candidates_in_a_slot(h: Harness) -> None:
+    a = activities()
+    b = activities(rows=(act_row("tx-1"),))  # same retrieval time, other content
+    handle = _slot(h, staged(a), staged(b))
+    for c in (a, b):
+        res = h.decide(
+            h.login(),
+            handle,
+            {"action": "approve", "candidate_sha256": c.candidate_sha256},
+        )
+        assert res.status_code == 409
+        assert res.json()["detail"]["reason"] == "ambiguous_batch"
+    assert h.conn.rows == []
+
+
+def test_find_accepts_the_same_candidate_listed_twice(h: Harness) -> None:
+    c = activities()
+    handle = _slot(h, staged(c), staged(c))
+    res = h.decide(
+        h.login(), handle, {"action": "approve", "candidate_sha256": c.candidate_sha256}
+    )
+    assert res.status_code == 200, res.text

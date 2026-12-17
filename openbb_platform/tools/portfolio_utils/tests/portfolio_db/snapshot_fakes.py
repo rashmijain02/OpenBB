@@ -165,6 +165,14 @@ class Cursor:
             owner, decision = params
             row = s.decisions.get((owner, decision))
             self._rows = [row] if row else []
+        elif sql == sp.SQL_OWNER_REVIEW:
+            owner, decision = params
+            row = s.decisions.get((owner, decision))
+            if row:
+                by = self.conn.decided_by.get(decision, "owner")
+                # default: the owner reviewed the candidate its ref names (#1626)
+                default = row[1].split(":", 1)[-1] if by == "owner" else None
+                self._rows = [(by, self.conn.review.get(decision, default))]
         elif sql == sp.SQL_DECISION_POLICY:
             owner, decision = params
             if (owner, decision) in s.decisions:
@@ -254,6 +262,7 @@ class FakeConn:
         self.fence_now = None
         self.decided_by: dict[str, str] = {}
         self.decision_policy: dict[str, str | None] = {}
+        self.review: dict[str, str | None] = {}  # owner_review_sha256 overrides
         self.autocommitted: list[str] = []
         self.commits = 0
         self.rollbacks = 0

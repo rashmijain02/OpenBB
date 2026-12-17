@@ -41,8 +41,12 @@ Routes (behind the app's widget-token gate)::
 A hold is final for that exact candidate (an owner hold always wins and a
 later approval is refused), so it is labelled "hold (final for this
 candidate)" and the route asks for ``confirm_final: true`` before writing it.
-:func:`_find` resolves a handle to the first staged batch the source yields for
-it; a source must yield at most one batch per handle (newest first).
+:func:`_find` resolves a handle to the newest staged candidate in its slot
+(latest retrieval time), whatever order the source yields batches in (#1626).
+An older candidate in the same slot is superseded: deciding on it answers 409
+``candidate_changed``. Two different candidates with the same newest retrieval
+time are ambiguous and the route answers 409 ``ambiguous_batch`` without
+writing.
 
 Staged batches come from a :class:`BatchSource`. No production stager exists
 yet, so the default is ``None`` and the list answers 503 (fail closed).
@@ -443,10 +447,24 @@ def _find(sources: ReviewSources, owner_id: str, handle: str) -> StagedBatch:
         raise HTTPException(503, {"message": "API sync batch review not configured"})
     if not BATCH_ID.fullmatch(handle):
         raise HTTPException(404, {"message": "unknown batch"})
-    for b in sources.batches.staged_batches(owner_id):
-        if b.candidate.owner_id == owner_id and batch_id(b.candidate) == handle:
-            return b
-    raise HTTPException(404, {"message": "unknown batch"})
+    slot = [
+        b
+        for b in sources.batches.staged_batches(owner_id)
+        if b.candidate.owner_id == owner_id and batch_id(b.candidate) == handle
+    ]
+    if not slot:
+        raise HTTPException(404, {"message": "unknown batch"})
+    # newest retrieval wins, independent of the source's order (#1626)
+    newest = max(_retrieved(b) for b in slot)
+    latest = {b.candidate.candidate_sha256: b for b in slot if _retrieved(b) == newest}
+    if len(latest) != 1:
+        LOG.info("sync batches: decision refused (ambiguous_batch)")
+        raise _refused("ambiguous_batch")
+    return next(iter(latest.values()))
+
+
+def _retrieved(batch: StagedBatch) -> datetime:
+    return batch.candidate.observed_at.astimezone(timezone.utc)
 
 
 def _refused(code: str) -> HTTPException:

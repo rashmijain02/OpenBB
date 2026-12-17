@@ -121,15 +121,16 @@ class Env:
         finally:
             conn.close()
 
-    def owner_decision(self, ref: str, outcome: str, klass: str) -> str:
+    def owner_decision(self, ref: str, outcome: str, klass: str, review: str) -> str:
+        """Insert an owner row bound to the reviewed batch hash (#1571, #1626)."""
         did = _uid()
         _exec(
             self.w.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
             " compared_source_kind, discrepancy_class, outcome, decided_by,"
-            " decided_at, policy_epoch) VALUES"
-            " (%s,%s,%s,'snaptrade',%s,%s,'owner',NOW(6),1)",
-            (did, self.w.owner, ref, klass, outcome),
+            " decided_at, policy_epoch, owner_review_sha256) VALUES"
+            " (%s,%s,%s,'snaptrade',%s,%s,'owner',NOW(6),1,%s)",
+            (did, self.w.owner, ref, klass, outcome, review),
         )
         return did
 
@@ -293,7 +294,9 @@ def test_owner_decisions_win_live(world: World):
     first = cand(w, [a1, b1], "batch:1")
 
     # an owner rejection recorded before the run is never overridden
-    rej = e.owner_decision(first.revision_ref(b1), "rejected", "owner_rejected")
+    rej = e.owner_decision(
+        first.revision_ref(b1), "rejected", "owner_rejected", first.candidate_sha256
+    )
     rep = e.persist(run1, first, apply=True)
     assert rep.statuses[key("B")] == "owner_rejected" and key("B") not in rep.approvals
     rows = _exec(
@@ -306,7 +309,9 @@ def test_owner_decisions_win_live(world: World):
     # an owner hold recorded AFTER the persist beats the stale approval
     only_a = cand(w, [a1], "batch:a")
     arep = e.persist(run1, only_a, apply=True)
-    e.owner_decision(only_a.revision_ref(a1), "deferred", "owner_review")
+    e.owner_decision(
+        only_a.revision_ref(a1), "deferred", "owner_review", only_a.candidate_sha256
+    )
     with pytest.raises(ap.PublishRefused) as info:
         e.publish(only_a, arep.approvals)
     assert info.value.code == "approval_overridden"
@@ -323,7 +328,9 @@ def test_owner_decisions_win_live(world: World):
     run_d2 = run_d + [ev("D", "-20", kind="dividend", revision=2, status="cancelled")]
     pend = e.persist(run_d2, cancel, apply=True, cancellation_policy_id=None)
     assert pend.statuses[key("D")] == "owner_pending"
-    mine = e.owner_decision(cancel.revision_ref(d2), "accepted", "none")
+    mine = e.owner_decision(
+        cancel.revision_ref(d2), "accepted", "none", cancel.candidate_sha256
+    )
     ok = e.persist(run_d2, cancel, apply=True, cancellation_policy_id=None)
     assert ok.approvals == {key("D"): mine}
     assert e.publish(cancel, ok.approvals).counts["cancelled"] == 1

@@ -139,6 +139,10 @@ before it can be granted on, so phase 1 has the owner create it):
 4. `migrate_owner_decisions` (#1571, after `migrate_publication`): `--emit-grants=roles` (owner), `--apply` as
    `pdp_migrator`, then its `--emit-grants=tables` text **immediately** (owner); in between, every decision INSERT
    fails with 1143 (see `pdp_owner_reviewer` above).
+5. `migrate_decision_immutability` (#1626, after `migrate_owner_decisions`): `--apply` as `pdp_migrator`; no grant
+   text (the `BEFORE DELETE` trigger reads no column). Decisions are then never deleted, by any account; erasure is
+   unaffected (`pdp_eraser` has no DELETE on `reconciliation_decisions`). Deploy the #1626 publishers only after
+   step 4: they read `owner_review_sha256` and, without it, refuse every publish (error 1054, fail closed).
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 
