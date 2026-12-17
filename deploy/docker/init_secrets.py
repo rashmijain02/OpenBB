@@ -18,6 +18,11 @@ Creates, all mode 600 under OPENBB_ENV_DIR:
 * ``secrets/import_wizard_token``: the import wizard's bearer token (#1488),
   generated the same way; mounted only into import-wizard and added by
   seed_workspace.py to the Document Import connection's headers.
+* ``secrets/import_wizard_owner_secret``: the import wizard's owner secret
+  (#1558) for its owner session (connector controls), generated the same way
+  and always distinct from ``import_wizard_token`` (a copy of the widget token
+  is replaced). Mounted only into import-wizard; the owner reads it on the
+  Docker host to log in. Never added to any Workspace connection.
 * ``secrets/pi_widget_backend_token``: ``PI_WIDGET_BACKEND_TOKEN`` from
   ``generated.env`` (#1535), re-synced on every run (empty when it has
   none, so compose can start); mounted only into advisor-demo for its
@@ -81,6 +86,10 @@ DB_USER=fmp_user
 DB_PASSWORD=CHANGE_ME
 DB_NAME=openbb_fmp_cache_test
 
+# Import wizard owner id (#1558): the single owner's UUID in openbb_portfolio.
+# Empty keeps the connector controls closed (owner login answers 503).
+IMPORT_WIZARD_OWNER_ID=
+
 # LiteLLM proxy on the owner's PC (loopback-only there). It is reached through
 # a reverse ssh tunnel + the openbb-llm-relay container; the base URLs are set
 # by compose.yaml (LITELLM_BASE_URL / COPILOT_PROXY_BASE_URL), not here.
@@ -103,6 +112,10 @@ SECRET_FILES = {
 # Generated (not derived from secrets.env), so render_runtime never rewrites it.
 PORTFOLIO_API_TOKEN_FILE = "portfolio_api_token"  # noqa: S105  # nosec B105
 IMPORT_WIZARD_TOKEN_FILE = "import_wizard_token"  # noqa: S105  # nosec B105
+# #1558: owner session secret, distinct from the widget token above.
+IMPORT_WIZARD_OWNER_SECRET_FILE = (
+    "import_wizard_owner_secret"  # noqa: S105  # nosec B105
+)
 # #1535: a copy of generated.env's PI_WIDGET_BACKEND_TOKEN, for advisor-demo.
 PI_WIDGET_TOKEN_FILE = "pi_widget_backend_token"  # noqa: S105  # nosec B105
 # Feedback service (#1490): generated inbox key; the Gitea token is the owner's.
@@ -201,6 +214,33 @@ def ensure_token_file(env_dir: Path, name: str) -> bool:
         return False
     # No trailing newline: the value is read verbatim.
     _replace_private(path, _token(32))
+    return True
+
+
+def ensure_owner_secret(env_dir: Path) -> bool:
+    """Create ``secrets/import_wizard_owner_secret`` (#1558); keep it distinct.
+
+    Like :func:`ensure_token_file`, but a value equal to the widget token (or
+    shorter than the import wizard's 32-character minimum) is replaced, so the
+    owner secret never grants only what the widget token already does.
+    """
+    path = env_dir / "secrets" / IMPORT_WIZARD_OWNER_SECRET_FILE
+    widget_path = env_dir / "secrets" / IMPORT_WIZARD_TOKEN_FILE
+    widget = (
+        widget_path.read_text(encoding="utf-8").strip() if widget_path.is_file() else ""
+    )
+    if path.is_file():
+        current = path.read_text(encoding="utf-8").strip()
+        if len(current) >= 32 and not hmac.compare_digest(
+            current.encode(), widget.encode()
+        ):
+            path.chmod(0o600)
+            return False
+    value = _token(32)
+    while widget and hmac.compare_digest(value.encode(), widget.encode()):
+        value = _token(32)  # pragma: no cover - 256-bit collision
+    # No trailing newline: the value is read verbatim.
+    _replace_private(path, value)
     return True
 
 
@@ -371,6 +411,8 @@ def main() -> int:
         created.append("secrets/portfolio_api_token")
     if ensure_token_file(env_dir, IMPORT_WIZARD_TOKEN_FILE):
         created.append("secrets/import_wizard_token")
+    if ensure_owner_secret(env_dir):
+        created.append(f"secrets/{IMPORT_WIZARD_OWNER_SECRET_FILE}")
     if sync_pi_widget_token(env_dir):
         created.append(f"secrets/{PI_WIDGET_TOKEN_FILE} (synced)")
     if ensure_token_file(env_dir, SITEPING_INBOX_KEY_FILE):
