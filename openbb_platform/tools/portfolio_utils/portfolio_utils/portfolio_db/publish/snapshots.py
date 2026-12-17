@@ -688,7 +688,7 @@ def _check_erasure_fence(cur: Any, owner_id: str, provider: str) -> None:
         raise PublishRefused(exc.code) from None
     cur.execute(SQL_TOMBSTONES, (owner_id, provider))
     rows = cur.fetchall()
-    if fence_refusal(ledger, owner_id, (r[0] for r in rows)):
+    if fence_refusal(ledger, owner_id, (r[1] for r in rows)):
         raise PublishRefused("restore_fence_closed")
     erased = {r[1] for r in rows} | {
         t.binding_id for t in ledger if t.owner_id == owner_id

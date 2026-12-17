@@ -13,6 +13,7 @@ port 3306, scratch schemas dropped afterwards. All data is synthetic.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import uuid
@@ -81,6 +82,7 @@ def _store(w: World) -> MySqlErasureStore:
     store = MySqlErasureStore(connect=connect)
     store.database = w.s.core_db  # scratch schema (the guard still checks it)
     store.mirror = w.s.mirror_db
+    store.user = user  # type: ignore[attr-defined]  # for direct-delete probes
     return store
 
 
@@ -409,3 +411,170 @@ def test_mirror_erasure_applied_as_migrator_lets_only_the_eraser_delete(
         for role in dict.fromkeys(roles):
             _exec(admin, f"DROP ROLE IF EXISTS {role}")
         admin.close()
+
+
+class _FailOnce:
+    """The real MySQL store, failing once before it starts (a crash)."""
+
+    def __init__(self, store: MySqlErasureStore) -> None:
+        self.store, self.failed = store, False
+
+    def scope(self, *args):
+        return self.store.scope(*args)
+
+    def apply(self, tombstone):
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("simulated crash")
+        return self.store.apply(tombstone)
+
+
+def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
+    """#1580 review (HIGH) on MySQL: UNIQUE (owner, binding) would make a second
+    tombstone block the first forever; the retry is refused and the operator
+    CLI re-applies the ledger's tombstone, which opens the fence.
+    """
+    w = world
+    control = control_for(w)
+    w.publish(sl.cand(w, [sl.pos(w.inst[1], "2", "2")]))
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    store = _store(w)
+    flaky = _FailOnce(store)
+    service = er.ErasureService(control, flaky, el.ledger_from_env())
+    out = service.preview(w.owner, "snaptrade", "owner")
+    args = (out["preview_sha256"], out["confirm_token"], "erase")
+    res = service.confirm(w.owner, "snaptrade", "owner", *args)
+    assert res["status"] == "incomplete"
+    assert w.count("erasure_tombstones") == 0 and w.count("account_snapshots") == 1
+    for attempt in (
+        lambda: service.preview(w.owner, "snaptrade", "owner"),
+        lambda: service.confirm(w.owner, "snaptrade", "owner", *args),
+    ):
+        with pytest.raises(er.ErasureRefused) as info:
+            attempt()
+        assert info.value.reason == "erasure_pending"
+    ledger = el.ledger_from_env()
+    assert len(ledger.entries()) == 1
+    now = control.current_epoch(w.owner)
+    c = sl.cand(w, [sl.pos(w.inst[2], "1", "1")], epoch=now)
+    assert refused(lambda: w.publish(c)) == "restore_fence_closed"
+    lines: list[str] = []
+    assert (
+        el.main(
+            ["--owner", w.owner, "--reapply"],
+            repo=control.repo,
+            store=store,
+            out=lines.append,
+        )
+        == 0
+    )
+    assert w.count("erasure_tombstones") == 0  # dry run
+    code = el.main(
+        ["--owner", w.owner, "--reapply", "--apply"],
+        repo=control.repo,
+        store=store,
+        out=lines.append,
+    )
+    assert code == 0, lines
+    tomb = _exec(w.admin(), "SELECT id FROM erasure_tombstones").fetchall()
+    assert tomb == ((ledger.entries()[0].id,),)
+    assert w.count("account_snapshots") == 0
+    now = control.current_epoch(w.owner)
+    c = sl.cand(w, [sl.pos(w.inst[2], "1", "1")], epoch=now)
+    # fence open again: the refusal is now the erased binding, not the restore
+    assert refused(lambda: w.publish(c)) == "connector_erased"
+
+
+def test_eraser_cannot_delete_csv_rows_and_erasure_keeps_csv_legacy(world: World):
+    """#1580 review: delete guards refuse every non-SnapTrade row, even for the
+    eraser, while a SnapTrade erasure next to csv_legacy facts still works.
+    """
+    w = world
+    control = control_for(w)
+    admin = w.admin()
+    # csv_legacy facts as the legacy importer leaves them (the publisher does
+    # not take csv_legacy): a snapshot with a balance row
+    legacy = _uid()
+    _exec(
+        admin,
+        "INSERT INTO account_snapshots (id, owner_id, account_id, resource,"
+        " source_kind, valid_as_of, observed_at, completeness, row_count,"
+        " candidate_sha256, source_ref) VALUES (%s,%s,%s,'balances','csv_legacy',"
+        " NOW(6), NOW(6), 'complete', 1, SHA2(%s, 256), 'legacy:1')",
+        (legacy, w.owner, w.account, legacy),
+    )
+    _exec(
+        admin,
+        "INSERT INTO balances (owner_id, snapshot_id, component, currency, amount,"
+        " amount_state, sign_convention) VALUES (%s,%s,'cash','USD',5,'value',"
+        "'asset_positive')",
+        (w.owner, legacy),
+    )
+    csv = w.publish(
+        sl.cand(
+            w,
+            [sl.pos(w.inst[0], "1", "1")],
+            as_of=sl.T0 + timedelta(days=1),
+            source_kind="csv_import",
+        )
+    )
+    snap = w.publish(
+        sl.cand(w, [sl.pos(w.inst[1], "2", "2")], as_of=sl.T0 + timedelta(days=2))
+    )
+    assert [g[0] for g in w.effective()] == [snap.generation_id]
+    act = al.cand(w, [al.row(w, key="snaptrade:bind1:acct1:k0001")], ref="batch:1")
+    assert al.publish(w, act).outcome == "published"
+    receipts = dict(
+        _exec(admin, "SELECT source_kind, id FROM ingest_receipts").fetchall()
+    )
+    for kind in ("csv_legacy", "csv_import", "snaptrade"):
+        _exec(
+            admin,
+            "INSERT INTO source_lineage (owner_id, canonical_table, canonical_ref,"
+            " source_kind, source_ref, receipt_id) VALUES (%s,'account_snapshots',"
+            "%s,%s,'ref',%s)",
+            (
+                w.owner,
+                legacy,
+                kind,
+                receipts["snaptrade" if kind == "snaptrade" else "csv_import"],
+            ),
+        )
+    store = _store(w)
+    eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
+    for sql, args in (
+        ("DELETE FROM balances WHERE snapshot_id=%s", (legacy,)),
+        ("DELETE FROM account_snapshots WHERE id=%s", (legacy,)),
+        ("DELETE FROM position_snapshots WHERE snapshot_id=%s", (csv.snapshot_id,)),
+        ("DELETE FROM canonical_generations WHERE id=%s", (csv.generation_id,)),
+        ("DELETE FROM account_snapshots WHERE source_kind='csv_import'", ()),
+        ("DELETE FROM source_lineage WHERE source_kind<>'snaptrade'", ()),
+    ):
+        assert "only SnapTrade-derived rows" in _rejected(eraser, sql, args, code=1644)
+    eraser.close()
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    service = er.ErasureService(control, store, el.ledger_from_env())
+    out = service.preview(w.owner, "snaptrade", "owner")
+    res = service.confirm(
+        w.owner,
+        "snaptrade",
+        "owner",
+        out["preview_sha256"],
+        out["confirm_token"],
+        "erase",
+    )
+    assert res["status"] == "erased", res
+    kinds = sorted(
+        r[0]
+        for r in _exec(
+            w.admin(), "SELECT source_kind FROM account_snapshots"
+        ).fetchall()
+    )
+    assert kinds == ["csv_import", "csv_legacy"]
+    assert w.count("position_snapshots") == 1 and w.count("balances") == 1
+    lineage = _exec(w.admin(), "SELECT source_kind FROM source_lineage").fetchall()
+    left = [r[0] for r in lineage]
+    assert "snaptrade" not in left and {"csv_import", "csv_legacy"} <= set(left)
+    # the newest remaining (CSV) generation is effective again
+    assert [g[0] for g in w.effective()] == [csv.generation_id]
+    assert w.count("activities") == 0

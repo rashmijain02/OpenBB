@@ -27,14 +27,46 @@ Each ledger line chains the SHA-256 of the previous line, so an edited,
 reordered or truncated-in-the-middle file is ``ledger_corrupt``; a missing or
 unreadable file is ``ledger_missing``. Both fail closed. Lines hold ids,
 digests and timestamps only, never values or secret names.
+
+Matching is by ``(owner, binding_id)``, never by tombstone id: the database
+keeps one tombstone per binding, so a binding is "erased" once any row for it
+exists. A second confirm for a binding the ledger already names is refused
+(``erasure_pending``) until :func:`reapply` finishes the first one.
+
+**Threat model (what the chain does not detect).** The chain proves the file is
+internally consistent, not that it is complete or current. It does **not**
+detect: a truncated tail (the last N lines removed), a rollback to an older
+copy of the file (a prefix of the true chain), or replacement by a different
+valid ledger (including a fresh empty one). Each of these silently reopens the
+fence for the lost tombstones. Mitigations are operational: an owner-only
+directory outside the database and its backups, read-only for the worker, and
+an independent copy kept elsewhere. The database rows remain the second record.
+
+Secret-reference names are at most 64 characters (``_SECRET_REF_RE``); a
+longer legacy name is cut to 64 when it is locked (``locked:<first 64>``), so
+its tombstone digest covers those 64 characters only and the
+``credential_erased`` check would not match the full name. The binding-id
+check (``connector_erased``) still applies.
+
+Operator CLI (dry run unless ``--apply``)::
+
+    python -m portfolio_utils.portfolio_db.erasure_ledger --create
+    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid>
+    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --reapply [--apply]
 """
+
+# CLI: prints are its output (counts and reason classes only).
+# ruff: noqa: T201
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
 import os
+import re
+import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -188,13 +220,29 @@ def ledger_from_env(env: Mapping[str, str] | None = None) -> TombstoneLedger:
     return TombstoneLedger(raw)
 
 
+def pending(
+    ledger: Iterable[Tombstone], owner_id: str, db_binding_ids: Iterable[str]
+) -> list[Tombstone]:
+    """Ledger tombstones of ``owner_id`` whose binding has no DB tombstone.
+
+    Matched by ``(owner, binding_id)``, never by tombstone id: the DB holds one
+    tombstone per binding (``UNIQUE (owner_id, binding_id)``), so a second
+    ledger line for the same binding is satisfied by whichever row is there.
+    The first line per binding is returned (the one the owner confirmed first).
+    """
+    present = set(db_binding_ids)
+    out: dict[str, Tombstone] = {}
+    for t in ledger:
+        if t.owner_id == owner_id and t.binding_id not in present:
+            out.setdefault(t.binding_id, t)
+    return list(out.values())
+
+
 def fence_refusal(
-    ledger: Iterable[Tombstone], owner_id: str, db_tombstone_ids: Iterable[str]
+    ledger: Iterable[Tombstone], owner_id: str, db_binding_ids: Iterable[str]
 ) -> str | None:
-    """``restore_fence_closed`` while a ledger tombstone is missing from the DB."""
-    present = set(db_tombstone_ids)
-    missing = [t.id for t in ledger if t.owner_id == owner_id and t.id not in present]
-    return "restore_fence_closed" if missing else None
+    """``restore_fence_closed`` while a ledger binding has no DB tombstone."""
+    return "restore_fence_closed" if pending(ledger, owner_id, db_binding_ids) else None
 
 
 def tombstone_refusal(
@@ -236,7 +284,9 @@ def connector_refusal(
         return exc.code
     db = repo.tombstones(owner_id, provider)
     reason = fence_refusal(
-        (t for t in entries if t.provider == provider), owner_id, (t.id for t in db)
+        (t for t in entries if t.provider == provider),
+        owner_id,
+        (t.binding_id for t in db),
     )
     if reason:
         return reason
@@ -276,16 +326,15 @@ def reapply(
     writes the tombstone row in the same transaction as the deletions). The
     fence opens only when every ledger tombstone is in the DB again.
     """
-    present = {t.id for t in repo.tombstones(owner_id, provider)}
-    pending = [
-        t
-        for t in ledger.entries()
-        if t.owner_id == owner_id and t.provider == provider and t.id not in present
-    ]
+    todo = pending(
+        (t for t in ledger.entries() if t.provider == provider),
+        owner_id,
+        (t.binding_id for t in repo.tombstones(owner_id, provider)),
+    )
     if not apply:
-        return ReapplyReport(len(pending), 0, 0)
+        return ReapplyReport(len(todo), 0, 0)
     erased = 0
-    for t in pending:
+    for t in todo:
         binding = repo.binding(owner_id, provider)
         if binding is not None and binding.id == t.binding_id:
             ref = repo.binding_secret_ref(owner_id, binding.id) or binding.id
@@ -315,5 +364,108 @@ def reapply(
             )
         counts = store.apply(t)
         erased += sum(counts.values())
-    LOG.info("erasure ledger: %d tombstones re-applied", len(pending))
-    return ReapplyReport(len(pending), len(pending), erased)
+    LOG.info("erasure ledger: %d tombstones re-applied", len(todo))
+    return ReapplyReport(len(todo), len(todo), erased)
+
+
+# ---- operator CLI -----------------------------------------------------------
+
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
+    argv: list[str] | None = None,
+    *,
+    repo: ControlRepository | None = None,
+    store: ErasureApplier | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Operator CLI: ledger status (default), ``--create``, ``--reapply [--apply]``.
+
+    Dry run unless ``--apply``. Prints counts and reason classes only. The
+    erasure runs as ``pdp_eraser`` (``PDP_ERASER_DB_*``); the tombstone read and
+    the binding lock go through the control plane (``PDP_PORTFOLIO_DB_*``, a
+    ``pdp_owner_control`` user). ``repo`` and ``store`` are injectable for tests.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m portfolio_utils.portfolio_db.erasure_ledger",
+        description="Erasure ledger status, creation and re-apply (dry run by "
+        "default).",
+    )
+    parser.add_argument("--owner", help="owner id (UUID)")
+    parser.add_argument("--provider", default="snaptrade")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--create", action="store_true", help="create the ledger")
+    action.add_argument(
+        "--reapply", action="store_true", help="re-apply tombstones missing in the DB"
+    )
+    parser.add_argument("--apply", action="store_true", help="execute (--reapply)")
+    args = parser.parse_args(argv)
+    try:
+        ledger = ledger_from_env()
+    except LedgerError as exc:
+        out(f"refused: {exc.code}")
+        return 2
+    if args.create:
+        try:
+            TombstoneLedger.create(ledger.path)
+        except FileExistsError:
+            out("refused: ledger_exists")
+            return 2
+        except OSError as exc:
+            out(f"error: {type(exc).__name__}")
+            return 1
+        out("ledger created (0 tombstones)")
+        return 0
+    if args.apply and not args.reapply:
+        out("refused: --apply needs --reapply")
+        return 2
+    if not args.owner or not _UUID.match(args.owner):
+        out("refused: --owner must be a UUID")
+        return 2
+    try:
+        entries = [t for t in ledger.entries() if t.provider == args.provider]
+    except LedgerError as exc:
+        out(f"refused: {exc.code}")
+        return 2
+    try:
+        repo = repo or _control_repo()
+        todo = pending(
+            entries,
+            args.owner,
+            (t.binding_id for t in repo.tombstones(args.owner, args.provider)),
+        )
+        mine = sum(1 for t in entries if t.owner_id == args.owner)
+        out(f"ledger: {mine} tombstones for this owner, {len(todo)} pending")
+        if not args.reapply:
+            out("fence: " + ("closed" if todo else "open"))
+            return 0
+        if not args.apply:
+            out(f"dry run: would re-apply {len(todo)} (add --apply)")
+            return 0
+        report = reapply(
+            ledger, repo, store or _eraser_store(), args.owner, args.provider, True
+        )
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+        out(f"error: {getattr(exc, 'reason', None) or type(exc).__name__}")
+        return 1
+    out(f"re-applied {report.reapplied}, {report.erased_rows} rows erased")
+    return 0
+
+
+def _control_repo() -> ControlRepository:
+    # pylint: disable=import-outside-toplevel
+    from .connector_control_mysql import MySqlControlRepository  # noqa: PLC0415
+
+    return MySqlControlRepository()
+
+
+def _eraser_store() -> ErasureApplier:
+    # pylint: disable=import-outside-toplevel
+    from .erasure_mysql import MySqlErasureStore  # noqa: PLC0415
+
+    return MySqlErasureStore()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

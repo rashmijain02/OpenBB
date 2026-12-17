@@ -53,7 +53,7 @@ from .connector_control import (
     PolicyChange,
     Tombstone,
 )
-from .erasure_ledger import TombstoneLedger, secret_ref_digest
+from .erasure_ledger import LedgerError, TombstoneLedger, secret_ref_digest
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure")
 
@@ -198,6 +198,22 @@ class ErasureService:
             for t in self.control.repo.tombstones(owner_id, provider)
         ):
             raise ErasureRefused("already_erased")
+        # A tombstone in the ledger but not in the DB is an erasure that did not
+        # finish (or a restored DB). Never mint a second tombstone for the same
+        # binding: the DB keeps one per (owner, binding), so the first could
+        # never be re-applied and the fence would stay closed for good. The
+        # operator finishes it with ``python -m ...erasure_ledger --reapply``.
+        try:
+            pending = any(
+                t.owner_id == owner_id
+                and t.provider == provider
+                and t.binding_id == binding.id
+                for t in self.ledger.entries()
+            )
+        except LedgerError as exc:
+            raise ErasureRefused(exc.code) from None
+        if pending:
+            raise ErasureRefused("erasure_pending")
         if binding.state != "disconnected":
             raise ErasureRefused("disconnect_first")
         return binding
@@ -305,6 +321,9 @@ class ErasureService:
         body = self._body(owner_id, provider)
         if not hmac.compare_digest(preview_digest(body), preview_sha256):
             raise ErasureRefused("preview_changed")
+        if body["derived"].get("blocked_shared_activities"):
+            # refused before the ledger and the epoch change: nothing happens
+            raise ErasureRefused("shared_activity_effective")
         binding_id = body["binding_id"]
         now = _utc(self.clock())
         tombstone = Tombstone(
@@ -432,7 +451,11 @@ class InMemoryErasureStore:
         gone = {id(r) for r in (*ev, *der)}
         self.mirror = [r for r in self.mirror if id(r) not in gone]
         self.canonical = [r for r in self.canonical if id(r) not in gone]
-        if not any(t.id == tombstone.id for t in self.repo.erasures):
+        # one tombstone per (owner, binding), as the MySQL UNIQUE key
+        if not any(
+            (t.owner_id, t.binding_id) == (tombstone.owner_id, tombstone.binding_id)
+            for t in self.repo.erasures
+        ):
             self.repo.erasures.append(tombstone)
         return {**_count(ev), **_count(der)}
 

@@ -232,9 +232,28 @@ their grants as text in two phases like the other migrations.
   routes (`deny-snaptrade-connector-panel` in `capability_policy.json`).
 - **Out-of-band ledger.** `PDP_ERASURE_LEDGER` (absolute path, outside the database and its backups, created once)
   holds a hash-chained copy of every tombstone. The worker and both publishers refuse SnapTrade work when the
-  ledger is missing, corrupt or unconfigured, when it names a tombstone the database lacks (restore fence:
-  re-apply first with `erasure_ledger.reapply(..., apply=True)`), or when a tombstone matches the binding or its
-  secret ref.
+  ledger is missing, corrupt or unconfigured, when it names a binding with no database tombstone (restore fence,
+  matched by `(owner, binding_id)`, never by tombstone id), or when a tombstone matches the binding or its secret
+  ref. A confirm for a binding the ledger already names is refused (`erasure_pending`); the operator finishes it
+  with `python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --reapply --apply` (dry run without
+  `--apply`; `--create` makes the ledger once at deploy). Re-apply runs the erasure as `pdp_eraser` and re-locks a
+  restored binding through `pdp_owner_control` (`PDP_PORTFOLIO_DB_*`).
+- **Ledger threat model.** The hash chain detects edits, reordering and lines removed from the middle. It does
+  **not** detect a truncated tail, a rollback to an older copy (a prefix of the chain) or replacement by another
+  valid ledger; each silently reopens the fence for the lost tombstones. Mitigation is operational: owner-only
+  directory outside the database and its backups (`/mnt/data2/openbb-erasure`, read-only for the worker), and an
+  independent copy.
+- **Secret-ref truncation.** Names are at most 64 characters by validation. A longer legacy name is cut to 64 when
+  locked (`locked:<first 64>`), so its tombstone digest covers those 64 characters and `credential_erased` would
+  not match the full name; `connector_erased` (by binding id) still applies.
+- **Delete guards.** `migrate_erasure` adds a `BEFORE DELETE` trigger on every deletable table that refuses any row
+  not provably SnapTrade-sourced (own `source_kind`, its snapshot's, or its generation's receipt or snapshot;
+  activities, transfer links and privacy rows while a non-SnapTrade link remains). The eraser therefore cannot
+  delete `csv_import`, `csv_legacy` or `manual` rows. The triggers run as `pdp_migrator`, which phase 2 grants
+  column SELECT on what they read (`MIGRATOR_GUARD_COLUMNS`).
+- **Owner decision (open).** Once a binding is erased, the publishers refuse that owner's SnapTrade data for every
+  binding of the provider (the erased binding row stays), so the owner cannot connect SnapTrade again without a
+  further change.
 
 FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
 parses it and asserts: no `DELETE` (except the `pdp_eraser` grants of #1580 above), no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except

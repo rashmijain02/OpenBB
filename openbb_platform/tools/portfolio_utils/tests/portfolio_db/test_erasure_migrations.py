@@ -96,6 +96,29 @@ def test_tombstones_refuse_update_and_delete():
     assert sql.count("SIGNAL SQLSTATE") >= 2
 
 
+def test_every_deletable_table_has_a_snaptrade_only_delete_guard():
+    """#1580 review: the grant cannot restrict rows; a trigger on each does."""
+    guards = {t.name: t.ddl for t in me.TRIGGERS if t.name.endswith("_erase_bd")}
+    assert set(guards) == {f"trg_{t}_erase_bd" for t in me.ERASER_DELETE_TABLES}
+    for name, ddl in guards.items():
+        assert "BEFORE DELETE" in ddl and "SIGNAL SQLSTATE" in ddl, name
+        assert "'snaptrade'" in ddl, name
+        assert "IF NOT (" in ddl, name
+
+
+def test_guard_definer_reads_are_granted_to_the_migrator():
+    text = me.table_grants_sql()
+    for table, cols in me.MIGRATOR_GUARD_COLUMNS.items():
+        assert (
+            f"GRANT SELECT ({', '.join(cols)}) ON {me.DB}.{table} TO 'pdp_migrator';"
+            in text
+        )
+    # every OLD.<column> a guard reads is granted on its own table
+    for table, cond in me.DELETE_GUARDS.items():
+        for col in re.findall(r"OLD\.([a-z_]+)", cond):
+            assert col in me.MIGRATOR_GUARD_COLUMNS[table], (table, col)
+
+
 def test_portfolio_dry_run_never_connects(capsys):
     assert me.run([], connect=_boom) == 0
     out = capsys.readouterr().out

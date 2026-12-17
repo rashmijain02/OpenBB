@@ -28,6 +28,13 @@ Grants (text only, ``--emit-grants``; privileges.md "Erasure (#1580)"):
 
 The ``source_lineage`` immutability trigger refuses UPDATE only; DELETE by the
 eraser is allowed. No ``GRANT OPTION``, no ``*.*``, no schema-wide grant.
+
+Delete guards (#1580 review): a ``BEFORE DELETE`` trigger on every table in
+:data:`ERASER_DELETE_TABLES` (:data:`DELETE_GUARDS`) refuses a row unless it is
+provably SnapTrade-sourced: by its own ``source_kind``, its snapshot's, or the
+receipt/snapshot of its generation; activities, transfer links and privacy
+rows are refused while a non-SnapTrade source link remains. So even the eraser
+cannot delete ``csv_import``, ``csv_legacy`` or ``manual`` facts.
 """
 
 # CLI: prints are its output (DDL and names only, never credentials).
@@ -144,8 +151,113 @@ def _build_triggers() -> tuple[Table, ...]:
     )
 
 
+# ---- delete guards: only SnapTrade-derived rows can ever be deleted ---------
+# The DELETE grant cannot restrict rows, so these ``BEFORE DELETE`` triggers
+# refuse any row that is not provably SnapTrade-sourced (defence in depth
+# behind the owner/source filters in ``erasure_mysql``). CSV, legacy CSV and
+# manual rows are refused for every account, the eraser included. They run as
+# the migrator (definer), which phase 2 grants column SELECT on what they read.
+SNAP = "'snaptrade'"
+
+
+def _snap_snapshot(ref: str) -> str:
+    return (
+        "EXISTS (SELECT 1 FROM account_snapshots s "  # noqa: S608
+        f"WHERE s.id = {ref} AND s.source_kind = {SNAP})"
+    )
+
+
+def _snap_generation(ref: str) -> str:
+    """Return SQL: the generation was built from a SnapTrade receipt or snapshot."""
+    return (
+        "EXISTS (SELECT 1 FROM canonical_generations g "  # noqa: S608
+        "LEFT JOIN ingest_receipts r ON r.id = g.receipt_id "
+        "LEFT JOIN account_snapshots s ON s.id = g.snapshot_id "
+        f"WHERE g.id = {ref} AND (r.source_kind = {SNAP} OR s.source_kind = {SNAP}))"
+    )
+
+
+def _other_source_link(activity_ref: str) -> str:
+    """Return SQL: the activity still has a non-SnapTrade source link."""
+    return (
+        "EXISTS (SELECT 1 FROM activity_source_links l "  # noqa: S608
+        f"WHERE l.activity_id = {activity_ref} AND l.source_kind <> {SNAP})"
+    )
+
+
+def _snap_revision(ref: str) -> str:
+    return (
+        "EXISTS (SELECT 1 FROM activity_revisions v "  # noqa: S608
+        f"WHERE v.id = {ref} AND {_snap_generation('v.generation_id')})"
+    )
+
+
+# table -> condition that must hold for a row to be deletable
+DELETE_GUARDS: dict[str, str] = {
+    "account_snapshots": f"OLD.source_kind = {SNAP}",
+    "activity_source_links": f"OLD.source_kind = {SNAP}",
+    "source_lineage": f"OLD.source_kind = {SNAP}",
+    "balances": _snap_snapshot("OLD.snapshot_id"),
+    "position_snapshots": _snap_snapshot("OLD.snapshot_id"),
+    "open_lot_snapshots": _snap_snapshot("OLD.snapshot_id"),
+    "canonical_generations": (
+        "EXISTS (SELECT 1 FROM ingest_receipts r "  # noqa: S608
+        f"WHERE r.id = OLD.receipt_id AND r.source_kind = {SNAP}) OR "
+        + _snap_snapshot("OLD.snapshot_id")
+    ),
+    "realized_lots": _snap_generation("OLD.generation_id"),
+    "activity_revisions": _snap_generation("OLD.generation_id"),
+    "activities": f"NOT {_other_source_link('OLD.id')}",
+    # a transfer link goes with an erased (SnapTrade-only) activity on one side
+    "transfer_links": (
+        f"NOT {_other_source_link('OLD.out_activity_id')} OR "
+        f"(OLD.in_activity_id IS NOT NULL AND "
+        f"NOT {_other_source_link('OLD.in_activity_id')})"
+    ),
+    "privacy_classifications": (
+        f"(OLD.subject_table = 'account_snapshots' AND "
+        f"{_snap_snapshot('OLD.subject_ref')}) OR "
+        f"(OLD.subject_table = 'activity_revisions' AND "
+        f"{_snap_revision('OLD.subject_ref')}) OR "
+        f"(OLD.subject_table = 'activities' AND "
+        f"NOT {_other_source_link('OLD.subject_ref')})"
+    ),
+}
+
+# What the guards read as their definer (pdp_migrator), column by column.
+MIGRATOR_GUARD_COLUMNS: dict[str, tuple[str, ...]] = {
+    "account_snapshots": ("id", "source_kind"),
+    "activity_source_links": ("activity_id", "source_kind"),
+    "source_lineage": ("source_kind",),
+    "balances": ("snapshot_id",),
+    "position_snapshots": ("snapshot_id",),
+    "open_lot_snapshots": ("snapshot_id",),
+    "canonical_generations": ("id", "receipt_id", "snapshot_id"),
+    "ingest_receipts": ("id", "source_kind"),
+    "realized_lots": ("generation_id",),
+    "activity_revisions": ("id", "generation_id"),
+    "activities": ("id",),
+    "transfer_links": ("out_activity_id", "in_activity_id"),
+    "privacy_classifications": ("subject_table", "subject_ref"),
+}
+
+
+def _build_delete_guards() -> tuple[Table, ...]:
+    return tuple(
+        trigger(
+            f"trg_{table}_erase_bd",
+            table,
+            "DELETE",
+            f"    IF NOT ({cond}) THEN\n"
+            f"        {signal(f'{table}: only SnapTrade-derived rows can be erased')}"
+            "\n    END IF;",
+        )
+        for table, cond in DELETE_GUARDS.items()
+    )
+
+
 TABLES = _build_tables()
-TRIGGERS = _build_triggers()
+TRIGGERS = (*_build_triggers(), *_build_delete_guards())
 
 
 def roles_sql() -> str:
@@ -181,6 +293,10 @@ def table_grants_sql() -> str:
         f"GRANT UPDATE (effective_marker, superseded_at) ON "
         f"{DB}.canonical_generations TO '{ROLE}';",
     ]
+    for table, cols in MIGRATOR_GUARD_COLUMNS.items():
+        lines.append(
+            f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO 'pdp_migrator';"
+        )
     for role in READ_ROLES:
         lines.append(
             f"GRANT SELECT ({', '.join(TOMBSTONE_COLUMNS)}) ON {DB}.{TOMBSTONES} "

@@ -275,6 +275,63 @@ def test_store_failure_reports_incomplete_and_keeps_the_fence_closed(tmp_path):
     assert el.connector_refusal(ledger, repo, OWNER, "snaptrade", "new-binding") is None
 
 
+def test_retry_after_incomplete_is_refused_until_reapplied(tmp_path):
+    """#1580 review (HIGH): a retried confirm must not mint a second tombstone.
+
+    The DB keeps one tombstone per (owner, binding): a second confirm would
+    commit t2, and t1 could never be inserted, so an id-matched fence would
+    stay closed for good. Preview and confirm refuse ``erasure_pending``.
+    """
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    store.fail = True
+    first = svc.preview(OWNER, "snaptrade", "owner")
+    assert confirm(svc, first)["status"] == "incomplete"
+    store.fail = False
+    with pytest.raises(er.ErasureRefused) as info:
+        svc.preview(OWNER, "snaptrade", "owner")
+    assert info.value.reason == "erasure_pending"
+    with pytest.raises(er.ErasureRefused) as info:
+        confirm(svc, first)  # a retry with the old (still valid) token
+    assert info.value.reason == "erasure_pending"
+    assert len(ledger.entries()) == 1 and repo.erasures == []
+    report = el.reapply(ledger, repo, store, OWNER, "snaptrade", apply=True)
+    assert report.reapplied == 1
+    assert [t.id for t in repo.erasures] == [ledger.entries()[0].id]
+    assert el.connector_refusal(ledger, repo, OWNER, "snaptrade", "new-binding") is None
+
+
+def test_second_ledger_line_for_a_binding_is_satisfied_by_its_db_row(tmp_path):
+    """Fence and reapply match by (owner, binding), never by tombstone id."""
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    assert confirm(svc, svc.preview(OWNER, "snaptrade", "owner"))["status"] == "erased"
+    t1 = ledger.entries()[0]
+    ledger.append(cc.Tombstone(**{**t1.__dict__, "id": "t-duplicate"}))
+    assert el.connector_refusal(ledger, repo, OWNER, "snaptrade", "new-binding") is None
+    assert el.reapply(ledger, repo, store, OWNER, "snaptrade").pending == 0
+
+
+class _SharedEffectiveStore(er.InMemoryErasureStore):
+    def scope(self, owner_id, provider, binding_id):
+        s = super().scope(owner_id, provider, binding_id)
+        derived = {**s.derived, "blocked_shared_activities": 1}
+        return er.ErasureScope(s.accounts, s.evidence, derived, s.preserved)
+
+
+def test_shared_effective_activity_is_refused_before_ledger_and_epoch(tmp_path):
+    """#1580 review: nothing is recorded when the store would refuse anyway."""
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    svc.store = _SharedEffectiveStore(repo, store.mirror, store.canonical)
+    out = svc.preview(OWNER, "snaptrade", "owner")
+    assert out["preview"]["derived"]["blocked_shared_activities"] == 1
+    epoch = svc.control.current_epoch(OWNER)
+    with pytest.raises(er.ErasureRefused) as info:
+        confirm(svc, out)
+    assert info.value.reason == "shared_activity_effective"
+    assert ledger.entries() == () and repo.erasures == []
+    assert svc.control.current_epoch(OWNER) == epoch
+    assert not [e for e in repo.lifecycle if e.event == "erase_request"]
+
+
 # -- reconnect / resurrection -----------------------------------------------------
 
 
@@ -441,3 +498,56 @@ def test_reconnect_stuck_in_verifying_is_recovered_by_reconnecting_again():
     fresh = control.reconnect(OWNER, "snaptrade")  # recovery: restart verifying
     control.complete_reconnect(OWNER, "snaptrade", BIND, ok, fresh)
     assert repo.binding(OWNER, "snaptrade").state == "ready"
+
+
+# -- operator CLI (#1580 review) --------------------------------------------------
+
+
+def _cli(argv, repo=None, store=None):
+    lines: list[str] = []
+    code = el.main(argv, repo=repo, store=store, out=lines.append)
+    return code, lines
+
+
+def test_cli_creates_the_ledger_once(tmp_path, monkeypatch):
+    path = tmp_path / "new.ledger"
+    monkeypatch.setenv(el.LEDGER_ENV, str(path))
+    assert _cli(["--create"]) == (0, ["ledger created (0 tombstones)"])
+    assert el.TombstoneLedger(path).entries() == ()
+    assert _cli(["--create"]) == (2, ["refused: ledger_exists"])
+    monkeypatch.setenv(el.LEDGER_ENV, "relative.ledger")
+    assert _cli(["--create"])[0] == 2
+
+
+def test_cli_reapply_is_a_dry_run_unless_apply(tmp_path, monkeypatch):
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    store.fail = True
+    confirm(svc, svc.preview(OWNER, "snaptrade", "owner"))
+    store.fail = False
+    code, lines = _cli(["--owner", OWNER], repo, store)
+    assert code == 0 and lines[-1] == "fence: closed"
+    code, lines = _cli(["--owner", OWNER, "--reapply"], repo, store)
+    assert code == 0 and "dry run: would re-apply 1" in lines[-1]
+    assert repo.erasures == [] and len(store.canonical) == 7  # nothing changed
+    assert _cli(["--owner", OWNER, "--apply"], repo, store)[0] == 2
+    code, lines = _cli(["--owner", OWNER, "--reapply", "--apply"], repo, store)
+    assert code == 0 and lines[-1] == "re-applied 1, 6 rows erased"
+    assert _cli(["--owner", OWNER], repo, store)[1][-1] == "fence: open"
+    assert KEY_NAME not in " ".join(lines) and OWNER not in " ".join(lines)
+
+
+def test_cli_refuses_bad_input_and_damaged_ledgers(tmp_path, monkeypatch):
+    _, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    assert _cli(["--owner", "nope"], repo, store) == (
+        2,
+        ["refused: --owner must be a UUID"],
+    )
+    ledger.path.write_text("{not json\n")
+    assert _cli(["--owner", OWNER], repo, store) == (2, ["refused: ledger_corrupt"])
+    monkeypatch.delenv(el.LEDGER_ENV)
+    assert _cli(["--owner", OWNER], repo, store) == (
+        2,
+        ["refused: ledger_unconfigured"],
+    )

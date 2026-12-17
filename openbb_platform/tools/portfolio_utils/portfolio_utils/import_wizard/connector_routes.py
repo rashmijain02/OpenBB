@@ -88,10 +88,17 @@ def build_erasure(control: ConnectorControl) -> ErasureService | None:
     the in-memory control store.
     """
     # pylint: disable=import-outside-toplevel
+    from portfolio_utils.portfolio_db.connector_control_mysql import (  # noqa: PLC0415
+        MySqlControlRepository,
+    )
     from portfolio_utils.portfolio_db.erasure_mysql import (  # noqa: PLC0415
         erasure_store_from_env,
     )
 
+    if not isinstance(control.repo, MySqlControlRepository):
+        # the MySQL store's tombstones live in the DB the control plane reads;
+        # an in-memory control store would never see them (fence open)
+        return None
     store = erasure_store_from_env()
     if store is None:
         return None

@@ -199,10 +199,21 @@ def test_an_erased_binding_never_publishes_even_when_ready(pub, where):
     conn = pub.conn()
     if where == "db":
         conn.committed.tombstones = [("t-1", "bind-1")]
+        assert _refused(pub, conn, pub.cand()) == "connector_erased"
     else:
-        _ledger_with("t-1")  # binding named by the ledger only
-        conn.committed.tombstones = [("t-1", "other")]
-    assert _refused(pub, conn, pub.cand()) == "connector_erased"
+        _ledger_with("t-1")  # binding named by the ledger only: fence closed
+        assert _refused(pub, conn, pub.cand()) == "restore_fence_closed"
+
+
+def test_fence_matches_tombstones_by_binding_not_by_id(pub):
+    """#1580 review: the DB keeps one tombstone per (owner, binding); a second
+    ledger line for the same binding (other id) is satisfied by that row.
+    """
+    _ledger_with("t-1", binding="old-binding")
+    _ledger_with("t-2", binding="old-binding")
+    conn = pub.conn()
+    conn.committed.tombstones = [("t-2", "old-binding")]
+    assert pub.publish(conn, pub.cand()).outcome == "published"
 
 
 @pytest.mark.parametrize(

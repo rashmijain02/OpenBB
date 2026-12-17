@@ -151,3 +151,20 @@ def test_unconfigured_erasure_answers_503(tmp_path, monkeypatch):
     h = _app(tmp_path, monkeypatch, with_erasure=False)
     headers = h.login()
     assert h.client.post(PREVIEW, headers=headers).status_code == 503
+
+
+def test_build_erasure_refuses_the_in_memory_control_store(tmp_path, monkeypatch):
+    """#1580 review: erasure is only built over the MySQL control repository."""
+    from portfolio_utils.import_wizard import connector_routes as cr
+    from portfolio_utils.portfolio_db.connector_control_mysql import (
+        MySqlControlRepository,
+    )
+
+    monkeypatch.setenv("PDP_ERASER_DB_USER", "synthetic-eraser")
+    monkeypatch.setenv("PDP_ERASER_DB_PASSWORD", "x")
+    memory = cc.ConnectorControl(cc.InMemoryControlRepository(), cc.InMemoryJobQueue())
+    assert cr.build_erasure(memory) is None
+    mysql = cc.ConnectorControl(
+        MySqlControlRepository(connect=lambda _db: None), cc.InMemoryJobQueue()
+    )
+    assert isinstance(cr.build_erasure(mysql), er.ErasureService)
