@@ -30,7 +30,14 @@ from __future__ import annotations
 
 import sys
 
-from ._migrate import Migration, Table, run_migration, version_table_grant_sql
+from ._migrate import (
+    Migration,
+    Table,
+    run_migration,
+    signal,
+    trigger,
+    version_table_grant_sql,
+)
 
 MIGRATION_NAME = "portfolio_core"
 MIGRATION_VERSION = "1"
@@ -461,6 +468,25 @@ OWNER_MUTABLE = (
     "portfolio_groupings",
 )
 OWNER_APPEND_ONLY = ("policy_epochs", "connector_lifecycle_events")
+# Column-level UPDATE instead of table UPDATE, limited to what the control plane
+# (connector_control_mysql, #1558) and the mapping repository (#1611) change.
+# policy_epochs.changed_at exists only because MySQL 8 needs UPDATE (or DELETE /
+# LOCK TABLES) for commit_change's SELECT ... FOR UPDATE; trg_policy_epochs_bu
+# refuses every update, so epochs stay append-only.
+OWNER_COLUMN_UPDATES = {
+    "consent_policies": ("revoked_at",),
+    "connector_bindings": ("state",),
+    "account_source_links": ("effective_to", "link_state", "active_marker"),
+    "policy_epochs": ("changed_at",),
+}
+TRIGGERS = (
+    trigger(
+        "trg_policy_epochs_bu",
+        "policy_epochs",
+        "UPDATE",
+        f"    {signal('policy_epochs is append-only: rows are never updated')}",
+    ),
+)
 IMPORTER_TABLES = (
     "households",
     "owner_memberships",
@@ -508,7 +534,15 @@ def _tables_sql() -> str:
     for table in ("instruments", "instrument_source_aliases"):
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_publisher';")
     for table in TABLE_NAMES:
-        if table in OWNER_MUTABLE:
+        if table in OWNER_COLUMN_UPDATES:
+            lines.append(
+                f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_owner_control';"
+            )
+            lines.append(
+                f"GRANT UPDATE ({', '.join(OWNER_COLUMN_UPDATES[table])}) ON "
+                f"{DB}.{table} TO 'pdp_owner_control';"
+            )
+        elif table in OWNER_MUTABLE:
             lines.append(
                 f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
             )
@@ -546,7 +580,7 @@ def grants_sql(phase: str = "all") -> str:
 MIGRATION = Migration(
     name=MIGRATION_NAME,
     version=MIGRATION_VERSION,
-    tables=TABLES,
+    tables=(*TABLES, *TRIGGERS),
     grants=_roles_sql,
     table_grants=_tables_sql,
 )

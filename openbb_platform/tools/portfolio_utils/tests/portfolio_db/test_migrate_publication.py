@@ -441,11 +441,17 @@ def test_importer_owner_reader_grants():
     assert any("legacy_import_runs" in ln for ln in imp)
     assert not any("UPDATE" in ln or "decisions" in ln for ln in imp)
     own = [ln for ln in _grants() if "'pdp_owner_control'" in ln]
-    for t in mp.DECISION_TABLES:
+    for t in ("source_precedence", "approval_policies"):
         assert (
             f"GRANT SELECT, INSERT, UPDATE ON openbb_portfolio.{t} TO 'pdp_owner_control';"
             in own
         )
+    # decisions are append-only for the owner role (#1611): no UPDATE at all
+    decision_grants = [ln for ln in own if ".reconciliation_decisions " in ln]
+    assert decision_grants == [
+        "GRANT SELECT, INSERT ON openbb_portfolio.reconciliation_decisions "
+        "TO 'pdp_owner_control';"
+    ]
     assert (
         "GRANT SELECT ON openbb_portfolio.ingest_receipts TO 'pdp_owner_control';"
         in own

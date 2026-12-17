@@ -455,9 +455,13 @@ def table_grants_sql() -> str:
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
     for table in DECISION_TABLES:
-        lines.append(
-            f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
+        # decisions are append-only for the owner role (no caller updates one)
+        privs = (
+            "SELECT, INSERT"
+            if table == "reconciliation_decisions"
+            else ("SELECT, INSERT, UPDATE")
         )
+        lines.append(f"GRANT {privs} ON {DB}.{table} TO 'pdp_owner_control';")
     for table in NEW_TABLE_NAMES:
         if table not in DECISION_TABLES:
             lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_owner_control';")
