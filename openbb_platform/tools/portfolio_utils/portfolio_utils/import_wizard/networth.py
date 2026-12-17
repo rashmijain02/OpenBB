@@ -62,6 +62,7 @@ UNKNOWN, UNAVAILABLE = advisor_accounts.UNKNOWN, advisor_accounts.UNAVAILABLE
 EXCLUDED = "excluded"
 BLOCKED = "needs_review"  # source facts exist but cannot be valued without a guess
 PRECEDENCE_CONFLICT = "source_precedence_conflict"
+NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"  # as-of before the first snapshot
 
 SCOPES = ("all", "cash", "taxable", "retirement")
 CASH_TYPES = frozenset({"checking", "savings", "credit_card", "cash", "money_market"})
@@ -432,8 +433,16 @@ def _resolved(  # pylint: disable=too-many-arguments,too-many-positional-argumen
     line.data_date = day
     if value.total is None:
         # no snapshot on or before ``at`` yet is unknown, not a review case
-        no_data = value.blockers == (account_value.NO_FACTS,)
+        # accepted facts exist, but none of them (or none of the preferred
+        # source) is dated on or before ``at`` (#1573, US-04 2): say so, never
+        # show today's holdings for a historical date
+        no_data = value.blockers == (account_value.NO_FACTS,) or (
+            value.blockers == (account_value.PREFERRED_SOURCE_MISSING,)
+            and any(f.family == preferred for f in acct.facts)
+        )
         line.status = UNKNOWN if no_data else BLOCKED
+        if no_data:
+            line.blockers = (NO_HISTORICAL_SNAPSHOT,)
         return
     line.value = _money(value.total)
     line.status = _status(day, at, cadence, start)

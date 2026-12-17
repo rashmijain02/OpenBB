@@ -1,0 +1,357 @@
+"""Advisor readers over the effective canonical generations (#1573, FS-032).
+
+Opt-in (``IMPORT_WIZARD_ADVISOR_CANONICAL``, off by default; same
+``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID`` settings as the PM reader).
+Off: every advisor route answers exactly as before, byte for byte.
+
+On, the advisor readers ``adv_ov_kpis``, ``adv_ov_networth``,
+``adv_ov_coverage`` and ``adv_acct_kpis`` (PRD 12.2 Advisor rows, FR-036,
+FR-049, US-04, SC-004):
+
+* read the **accepted generations only**, through the PM reader's generation
+  list and coverage (:meth:`CanonicalPositions.read_with`, one consistent
+  snapshot): never the SnapTrade adapter, never a broker;
+* feed the effective ``balances`` and ``positions`` generations to the #1572
+  resolver as ``broker=`` facts, keyed by the account's approved
+  ``legacy_label`` (the register label). An account without an approved label
+  is **not** valued (counted once, never beside a register line) and is counted
+  as ``unmapped`` in coverage. A ``partial`` or ``legacy_unverified``
+  generation is never valued as if complete;
+* give both resources of one snapshot the snapshot's ``source_ref`` as the
+  retrieval batch, for every source kind: a CSV import that carries balances
+  values through the components path instead of being blocked as
+  ``mixed_as_of``;
+* carry source, as-of, coverage, ``cache_state`` and ``private_no_model`` on
+  every payload (rows, figure, markdown), so exports keep the lineage and the
+  advisor agent excludes the values (PRD 15.3). An as-of before the first
+  accepted snapshot is ``no_historical_snapshot``, never today's holdings;
+* :func:`ai_context` is the only AI-facing projection: status and coverage
+  counts, no labels, no amounts.
+
+Precedence (``source_precedence``) is not granted to ``pdp_reader``, so the
+resolver uses its PRD 11.3 default (one family needs no choice; CSV before
+cutover) unless a caller injects a lookup.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from portfolio_utils import ai_privacy
+from portfolio_utils.pm import canonical as pm_canonical
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
+
+from . import account_value
+from .networth import AccountSources, PrecedenceLookup
+
+LOG = logging.getLogger("portfolio_utils.import_wizard")
+
+ENABLE_ENV = "IMPORT_WIZARD_ADVISOR_CANONICAL"
+SOURCE = pm_canonical.PRIVATE_SOURCE
+NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"
+#: Advisor widgets served from canonical facts when the flag is on.
+WIDGET_IDS = ("adv_ov_kpis", "adv_ov_networth", "adv_ov_coverage", "adv_acct_kpis")
+_UNVERIFIED = frozenset({"partial", "legacy_unverified"})
+
+# S608: fixed text, the owner id is the only %s parameter.
+_FACT_GENERATIONS_SQL = (  # noqa: S608
+    "SELECT g.id, g.account_id, g.resource, s.source_kind, s.completeness, "
+    "s.valid_as_of, s.source_ref, a.legacy_label "
+    "FROM canonical_generations g JOIN account_snapshots s "
+    "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
+    "JOIN accounts a ON a.owner_id = g.owner_id AND a.id = g.account_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 AND g.resource IN ('positions', 'balances') "
+    "AND a.lifecycle <> 'excluded'"
+)
+_FACT_BALANCES_SQL = (  # noqa: S608
+    "SELECT g.id, b.component, b.currency, b.amount, b.amount_state, "
+    "b.sign_convention FROM canonical_generations g JOIN balances b "
+    "ON b.owner_id = g.owner_id AND b.snapshot_id = g.snapshot_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 AND g.resource = 'balances'"
+)
+_FACT_HOLDINGS_SQL = (  # noqa: S608
+    "SELECT g.id, p.instrument_id, p.currency, p.market_value, "
+    "p.market_value_state, p.cash_equivalent, p.counted_in_cash "
+    "FROM canonical_generations g JOIN position_snapshots p "
+    "ON p.owner_id = g.owner_id AND p.snapshot_id = g.snapshot_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 AND g.resource = 'positions'"
+)
+_EXTRA = (_FACT_GENERATIONS_SQL, _FACT_BALANCES_SQL, _FACT_HOLDINGS_SQL)
+
+
+@dataclass
+class AdvisorRead:
+    """Accepted facts per register label plus the read's lineage."""
+
+    broker: dict[str, AccountSources] = field(default_factory=dict)
+    provenance: pm_canonical.Provenance = field(
+        default_factory=lambda: pm_canonical.Provenance("miss")
+    )
+    unmapped: int = 0  # accounts with no approved register label (not valued)
+    unverified: int = 0  # partial / legacy_unverified generations (not valued)
+
+    @property
+    def cache_state(self) -> str:
+        """The read's state; before the first accepted snapshot it says so."""
+        prov = self.provenance
+        if prov.cache_state == "miss" and prov.excluded_after_as_of:
+            return NO_HISTORICAL_SNAPSHOT
+        return prov.cache_state
+
+    def lineage(self) -> dict[str, Any]:
+        """Source, as-of, coverage and cache state (masked labels, no amounts)."""
+        return {
+            "source": self.provenance.source,
+            "as_of": self.provenance.as_of,
+            "cache_state": self.cache_state,
+            "coverage": [dict(c) for c in self.provenance.coverage],
+            "unmapped_accounts": self.unmapped,
+            "unverified_generations": self.unverified,
+            ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
+        }
+
+
+def _amount(raw: Any, state: Any) -> Amount:
+    """Convert canonical ``(value, *_state)`` to an Amount; unknown is never zero."""
+    try:
+        kind = FieldState(str(state))
+    except ValueError:
+        return Amount(FieldState.UNSUPPORTED, None)
+    if kind is not FieldState.VALUE:
+        return Amount(kind, None)
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return Amount(FieldState.UNSUPPORTED, None)
+    if raw is None or not value.is_finite():
+        return Amount(FieldState.UNSUPPORTED, None)
+    return Amount(FieldState.VALUE, value)
+
+
+def _as_of(value: Any) -> date | datetime | None:
+    """Parse a snapshot ``valid_as_of``: a UTC instant, or a bare date kept a date."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _cash_equivalent(raw: Any) -> bool | None:
+    return None if raw is None else bool(int(raw))
+
+
+@dataclass
+class _Gen:
+    account: str
+    resource: str
+    kind: str
+    as_of: date | datetime
+    batch: str
+    label: str
+
+
+class AdvisorCanonical:
+    """Builds ``broker=`` facts and lineage from the effective generations."""
+
+    def __init__(
+        self,
+        source: pm_canonical.CanonicalPositions,
+        precedence: PrecedenceLookup | None = None,
+    ) -> None:
+        """``source``: the PM canonical reader over ``openbb_portfolio``."""
+        self._source = source
+        self._precedence = precedence
+
+    def read(self, as_of: date) -> AdvisorRead:
+        """Return accepted facts and lineage (generations after ``as_of`` dropped)."""
+        got, extra = self._source.read_with(as_of.isoformat(), _EXTRA)
+        out = AdvisorRead(provenance=got.provenance)
+        if got.provenance.cache_state in ("unavailable", "conflict") or not extra:
+            return out
+        gens_rows, balance_rows, holding_rows = extra
+        gens: dict[str, _Gen] = {}
+        for gid, acct, resource, kind, comp, valid, ref, label in gens_rows:
+            if not label:
+                continue
+            stamp = _as_of(valid)
+            if str(comp) in _UNVERIFIED or stamp is None:
+                out.unverified += 1
+                continue
+            gens[str(gid)] = _Gen(
+                str(acct), str(resource), str(kind), stamp, str(ref or ""), str(label)
+            )
+        out.unmapped = len({str(r[1]) for r in gens_rows if not r[7]})
+        balances: dict[str, list[account_value.BalanceFact]] = {}
+        for gid, comp, ccy, raw, state, sign in balance_rows:
+            balances.setdefault(str(gid), []).append(
+                account_value.BalanceFact(
+                    str(comp), str(ccy), _amount(raw, state), str(sign)
+                )
+            )
+        holdings: dict[str, list[account_value.HoldingFact]] = {}
+        for gid, iid, ccy, raw, state, cash_eq, counted in holding_rows:
+            holdings.setdefault(str(gid), []).append(
+                account_value.HoldingFact(
+                    str(iid),
+                    str(ccy),
+                    _amount(raw, state),
+                    _cash_equivalent(cash_eq),
+                    str(counted),
+                )
+            )
+        out.broker = self._facts(gens, balances, holdings)
+        LOG.info(
+            "advisor canonical: %d account(s), %d unmapped, %d unverified, %s",
+            len(out.broker),
+            out.unmapped,
+            out.unverified,
+            out.cache_state,
+        )
+        return out
+
+    def _facts(
+        self,
+        gens: dict[str, _Gen],
+        balances: dict[str, list[account_value.BalanceFact]],
+        holdings: dict[str, list[account_value.HoldingFact]],
+    ) -> dict[str, AccountSources]:
+        """One :class:`SourceFacts` per account and source kind."""
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        labels: dict[str, str] = {}
+        for gid, g in gens.items():
+            labels[g.account] = g.label
+            slot = grouped.setdefault((g.account, g.kind), {"source_kind": g.kind})
+            if g.resource == "balances":
+                slot["balances_as_of"] = g.as_of
+                slot["balances"] = tuple(balances.get(gid, ()))
+                slot["balances_batch"] = g.batch or None
+            else:
+                slot["holdings_as_of"] = g.as_of
+                slot["holdings"] = tuple(holdings.get(gid, ()))
+                slot["holdings_batch"] = g.batch or None
+        facts: dict[str, list[account_value.SourceFacts]] = {}
+        for (acct, _kind), kw in sorted(grouped.items()):
+            facts.setdefault(acct, []).append(account_value.SourceFacts(**kw))
+        return {
+            labels[acct]: AccountSources(acct, tuple(found), self._precedence)
+            for acct, found in facts.items()
+        }
+
+
+def enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the opt-in flag is set."""
+    env = os.environ if env is None else env
+    return (env.get(ENABLE_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def from_env(env: Mapping[str, str] | None = None) -> AdvisorCanonical | None:
+    """Return the opt-in advisor source, or None when the flag is off.
+
+    Enabled but misconfigured raises
+    :class:`~portfolio_utils.pm.canonical.CanonicalConfigError` (names only).
+    """
+    env = os.environ if env is None else env
+    if not enabled(env):
+        return None
+    source = pm_canonical.from_env({**env, pm_canonical.ENABLE_ENV: "1"})
+    assert source is not None  # noqa: S101  # enabled above
+    return AdvisorCanonical(source)
+
+
+# -- payload lineage -------------------------------------------------------------------
+def _row_lineage(read: AdvisorRead) -> dict[str, Any]:
+    return {
+        "source": read.provenance.source,
+        "as_of": read.provenance.as_of,
+        "cache_state": read.cache_state,
+        ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
+    }
+
+
+def label_rows(rows: list[dict[str, Any]], read: AdvisorRead) -> list[dict[str, Any]]:
+    """Stamp each row with source/as-of/cache state; the first carries coverage."""
+    out = [{**row, **_row_lineage(read)} for row in rows]
+    if out:
+        out[0]["provenance"] = read.lineage()
+    return out
+
+
+def label_figure(figure: dict[str, Any], read: AdvisorRead) -> dict[str, Any]:
+    """Return a chart payload with its lineage (private/no-model)."""
+    return {**figure, **_row_lineage(read), "provenance": read.lineage()}
+
+
+def label_markdown(text: str, read: AdvisorRead) -> str:
+    """Return markdown with the classification marker and a lineage footer."""
+    lines = [
+        ai_privacy.TEXT_MARKER,
+        text,
+        "",
+        f"**Connected source:** {read.provenance.source} · "
+        f"**As of:** {read.provenance.as_of or 'unknown'} · "
+        f"**State:** {read.cache_state}",
+    ]
+    for c in read.provenance.coverage:
+        parts = [f"{k}: {v}" for k, v in sorted(c.items()) if k != "account"]
+        lines.append(f"- {c.get('account', '')}: " + ", ".join(parts))
+    if read.unmapped:
+        lines.append(f"- {read.unmapped} account(s) without an approved mapping")
+    if read.unverified:
+        lines.append(f"- {read.unverified} unverified generation(s) not valued")
+    return "\n".join(lines)
+
+
+def ai_context(read: AdvisorRead) -> dict[str, Any]:
+    """Project the read for AI/sidebar: status and coverage counts, never values.
+
+    No labels, no amounts, no symbols, no account numbers (PRD 15.3 item 5).
+    """
+    cov = read.provenance.coverage
+    partial = sum(
+        1
+        for c in cov
+        if c.get("completeness") in _UNVERIFIED
+        or c.get("cash") in ("missing", "unresolved")
+    )
+    return {
+        "canonical_state": read.cache_state,
+        "as_of": read.provenance.as_of,
+        "account_counts": {
+            "covered": len(cov),
+            "partial": partial,
+            "unmapped": read.unmapped,
+            "unverified_generations": read.unverified,
+        },
+    }
+
+
+__all__ = [
+    "ENABLE_ENV",
+    "NO_HISTORICAL_SNAPSHOT",
+    "WIDGET_IDS",
+    "AdvisorCanonical",
+    "AdvisorRead",
+    "ai_context",
+    "enabled",
+    "from_env",
+    "label_figure",
+    "label_markdown",
+    "label_rows",
+]

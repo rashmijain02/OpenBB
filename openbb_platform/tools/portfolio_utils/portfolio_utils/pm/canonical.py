@@ -202,7 +202,7 @@ class CanonicalPositions:
         self._stale_after = stale_after
 
     # -- store -----------------------------------------------------------------
-    def _fetch(self) -> tuple[list, list, list, list]:
+    def _fetch(self, extra: tuple[str, ...] = ()) -> tuple[list, ...]:
         conn = self._target.connect()
         try:
             cur = self._target.cursor(conn)
@@ -215,10 +215,11 @@ class CanonicalPositions:
                 _POSITIONS_SQL,
                 _BALANCES_SQL,
                 _BALANCE_ROWS_SQL,
+                *extra,
             ):
                 cur.execute(sql, (self._owner,))
                 out.append(list(cur.fetchall()))
-            return tuple(out)  # type: ignore[return-value]
+            return tuple(out)
         finally:
             for action in ("rollback", "close"):
                 try:
@@ -228,23 +229,37 @@ class CanonicalPositions:
 
     def read(self, as_of: str) -> CanonicalRead:
         """Effective generations dated <= ``as_of`` (see the module docstring)."""
+        return self.read_with(as_of)[0]
+
+    def read_with(
+        self, as_of: str, extra: tuple[str, ...] = ()
+    ) -> tuple[CanonicalRead, list[list]]:
+        """:meth:`read` plus the rows of ``extra`` owner-scoped SQL, ONE snapshot.
+
+        Each ``extra`` statement takes the owner id as its only ``%s`` and runs
+        in the same read-only consistent-snapshot transaction as the generation
+        list, so its rows describe exactly the generations the provenance covers
+        (#1573: the advisor readers reuse this list and its coverage). The extra
+        rows are ``[]`` unless the read is usable (not unavailable or conflict).
+        """
         try:
-            gens, rows, cash, bal_counts = self._fetch()
+            gens, rows, cash, bal_counts, *more = self._fetch(extra)
         except Exception as exc:  # pylint: disable=broad-except
             LOG.warning("canonical positions unavailable: %s", type(exc).__name__)
-            return CanonicalRead(provenance=Provenance("unavailable"))
+            return CanonicalRead(provenance=Provenance("unavailable")), []
         try:
             accounts = self._accounts(gens)
         except Conflict:
             LOG.warning("canonical read refused: mixed generations")
-            return CanonicalRead(provenance=Provenance("conflict"))
+            return CanonicalRead(provenance=Provenance("conflict")), []
         if not accounts:
-            return CanonicalRead(provenance=Provenance("miss"))
+            return CanonicalRead(provenance=Provenance("miss")), list(more)
         try:
-            return self._build(accounts, rows, cash, dict(bal_counts), as_of)
+            got = self._build(accounts, rows, cash, dict(bal_counts), as_of)
         except Conflict:
             LOG.warning("canonical read refused: generation changed")
-            return CanonicalRead(provenance=Provenance("conflict"))
+            return CanonicalRead(provenance=Provenance("conflict")), []
+        return got, list(more)
 
     @staticmethod
     def _accounts(gens: list[tuple]) -> dict[str, _Account]:
