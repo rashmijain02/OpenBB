@@ -7,7 +7,8 @@ the repository and the DDL fails here. Key guard triggers are emulated.
 
 MySQL-only statements are intercepted: ``SELECT DATABASE()`` returns the
 configured name, ``SET SESSION`` is a no-op and the ``information_schema`` size
-probe returns ``schema_bytes``. ``%s`` placeholders become ``?``.
+probe returns ``schema_bytes``, a trailing ``FOR UPDATE`` is dropped (SQLite
+has no row locks). ``%s`` placeholders become ``?``.
 """
 
 from __future__ import annotations
@@ -116,6 +117,9 @@ class _FakeCursor:
         if "INFORMATION_SCHEMA" in head:
             self._result = [(db.schema_bytes,)]
             return 1
+        if head.endswith(" FOR UPDATE"):
+            # SQLite has no row locks; one writer at a time is its default.
+            sql = sql.rstrip()[: -len(" FOR UPDATE")]
         if "%s" not in sql and params:
             raise AssertionError("parameters given without placeholders")
         self._cur.execute(sql.replace("%s", "?"), tuple(_param(p) for p in params))

@@ -47,7 +47,7 @@ import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
 from urllib.parse import unquote_plus
@@ -81,7 +81,21 @@ _GENERATION_PREFIX = b"\x00openbb_snaptrade_cache/payload-generation|"
 RESOURCE_OPERATIONS: Mapping[str, frozenset[str]] = {
     "positions_all": frozenset({"get_positions"}),
     "balances_v2": frozenset({"get_balances"}),
+    # Page evidence without typed rows (FS-024 shadow sync, record_observation).
+    "accounts": frozenset({"list_accounts"}),
+    "connections": frozenset({"list_connections"}),
+    "transactions": frozenset({"get_transactions", "get_activities"}),
 }
+
+# FS-024: run states a live worker holds, states a worker may close a run into,
+# and the coverage states an observation may record.
+ACTIVE_RUN_STATES = ("fetching", "validating")
+CLOSE_STATES = frozenset({"incomplete", "failed", "cancelled", "paused"})
+OBSERVATION_STATES = frozenset(
+    {"complete", "verified_empty", "incomplete", "unsupported", "unverified", "error"}
+)
+_WATERMARK_STATES = frozenset({"complete", "verified_empty"})
+DEFAULT_STALE_RUN_SECONDS = 900
 
 # ---- errors ------------------------------------------------------------------
 
@@ -125,6 +139,12 @@ class IncompleteSyncRun(MirrorError):
     """A sync run cannot be marked complete: a batch is missing or partial."""
 
     error_class = "incomplete"
+
+
+class SyncRunInFlight(MirrorError):
+    """Another live run already holds this binding (single flight, FS-024)."""
+
+    error_class = "in_flight"
 
 
 class PayloadIntegrityError(MirrorError):
@@ -504,6 +524,17 @@ class BatchResult:
 
 
 @dataclass(frozen=True)
+class ObservationResult:
+    """Outcome of one page observation (ids and counts only)."""
+
+    coverage_state: str
+    page_count: int
+    payloads_new: int
+    payloads_reused: int
+    stripped_fields: int
+
+
+@dataclass(frozen=True)
 class StoredPage:
     """A decrypted page (restricted: payload-reader use only)."""
 
@@ -681,6 +712,38 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
+def _db_text(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def to_utc(value: Any) -> datetime | None:
+    """Return a DB timestamp (``datetime`` or text) as an aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def counters_json(counters: Mapping[str, int]) -> str:
+    """Serialize run counters: short keys and non-negative integer counts only."""
+    out: dict[str, int] = {}
+    for key, value in counters.items():
+        if not (isinstance(key, str) and re.fullmatch(r"[a-z_]{1,40}", key)):
+            raise ValueError("counter names must be short lowercase identifiers")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("counters carry non-negative integer counts only")
+        out[key] = value
+    return json.dumps(out, sort_keys=True, separators=(",", ":"))
+
+
 _STORAGE_SQL = (
     "SELECT COALESCE(SUM(data_length + index_length), 0) "
     "FROM information_schema.TABLES WHERE table_schema = DATABASE()"
@@ -767,6 +830,54 @@ class MirrorRepository:
 
     # -- sync runs ---------------------------------------------------------------
 
+    def _insert_run(  # pylint: disable=too-many-arguments
+        self,
+        cur: Any,
+        *,
+        binding_id: str,
+        consent_policy_id: str,
+        policy_epoch: int,
+        requested_by: str,
+        scope: Mapping[str, Any],
+    ) -> tuple[str, bool]:
+        if requested_by not in ("owner", "schedule"):
+            raise ValueError("requested_by must be owner or schedule")
+        run_id = _new_id()
+        now = _now()
+        scope_json = canonical_json(_strip(scope, [0])).decode("utf-8")
+        paused = self._storage_exceeded(cur)
+        cur.execute(
+            "INSERT INTO source_sync_runs (id, binding_id, consent_policy_id, "
+            "policy_epoch, requested_by, scope, state, attempts, counters, "
+            "error_class, queued_at, started_at, heartbeat_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                run_id,
+                binding_id,
+                consent_policy_id,
+                int(policy_epoch),
+                requested_by,
+                scope_json,
+                "paused" if paused else "fetching",
+                1,
+                "{}",
+                "storage_threshold" if paused else None,
+                now,
+                now,
+                now,
+            ),
+        )
+        return run_id, paused
+
+    @staticmethod
+    def _raise_if_paused(run_id: str, paused: bool) -> None:
+        if paused:
+            logger.warning("mirror sync run %s paused: storage_threshold", run_id)
+            raise StorageThresholdExceeded(
+                "mirror storage reached its safety threshold; sync paused "
+                "(archive or expand capacity, then resume)"
+            )
+
     def start_sync_run(
         self,
         *,
@@ -777,44 +888,155 @@ class MirrorRepository:
         scope: Mapping[str, Any],
     ) -> str:
         """Insert a ``fetching`` run; at the storage threshold insert it paused."""
-        if requested_by not in ("owner", "schedule"):
-            raise ValueError("requested_by must be owner or schedule")
-        run_id = _new_id()
-        now = _now()
-        scope_json = canonical_json(_strip(scope, [0])).decode("utf-8")
         with self._transaction() as cur:
-            paused = self._storage_exceeded(cur)
-            cur.execute(
-                "INSERT INTO source_sync_runs (id, binding_id, consent_policy_id, "
-                "policy_epoch, requested_by, scope, state, attempts, counters, "
-                "error_class, queued_at, started_at, heartbeat_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    run_id,
-                    binding_id,
-                    consent_policy_id,
-                    int(policy_epoch),
-                    requested_by,
-                    scope_json,
-                    "paused" if paused else "fetching",
-                    1,
-                    "{}",
-                    "storage_threshold" if paused else None,
-                    now,
-                    now,
-                    now,
-                ),
+            run_id, paused = self._insert_run(
+                cur,
+                binding_id=binding_id,
+                consent_policy_id=consent_policy_id,
+                policy_epoch=policy_epoch,
+                requested_by=requested_by,
+                scope=scope,
             )
-        if paused:
-            logger.warning("mirror sync run %s paused: storage_threshold", run_id)
-            raise StorageThresholdExceeded(
-                "mirror storage reached its safety threshold; sync paused "
-                "(archive or expand capacity, then resume)"
-            )
+        self._raise_if_paused(run_id, paused)
         return run_id
 
-    def complete_sync_run(self, run_id: str) -> str:
-        """Mark the run complete iff every batch of it is complete; else raise."""
+    def claim_sync_run(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        binding_id: str,
+        consent_policy_id: str,
+        policy_epoch: int,
+        requested_by: str,
+        scope: Mapping[str, Any],
+        stale_after_seconds: int = DEFAULT_STALE_RUN_SECONDS,
+    ) -> str:
+        """Start a run only if no live run holds the binding (single flight).
+
+        The binding's active runs are read with a locking read in the same
+        transaction as the insert. A run whose heartbeat is older than
+        ``stale_after_seconds`` was abandoned by a crashed worker: it is
+        closed as ``failed``/``abandoned`` (its batches were atomic, so
+        nothing partial was committed) and the new run takes over.
+        """
+        if isinstance(stale_after_seconds, bool) or not isinstance(
+            stale_after_seconds, int
+        ):
+            raise ValueError("stale_after_seconds must be an integer")
+        if stale_after_seconds < 60:
+            raise ValueError("stale_after_seconds must be at least 60")
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
+        with self._transaction() as cur:
+            cur.execute(
+                "SELECT id, heartbeat_at FROM source_sync_runs "
+                "WHERE binding_id = %s AND state IN (%s, %s) FOR UPDATE",
+                (binding_id, *ACTIVE_RUN_STATES),
+            )
+            active = cur.fetchall()
+            for _run, beat in active:
+                seen = to_utc(beat)
+                if seen is None or seen > cutoff:
+                    raise SyncRunInFlight(
+                        "another sync run is active for this binding", "in_flight"
+                    )
+            now = _now()
+            for run, _beat in active:
+                cur.execute(
+                    "UPDATE source_sync_runs SET state = %s, error_class = %s, "
+                    "finished_at = %s, heartbeat_at = %s "
+                    "WHERE id = %s AND state IN (%s, %s)",
+                    ("failed", "abandoned", now, now, run, *ACTIVE_RUN_STATES),
+                )
+            run_id, paused = self._insert_run(
+                cur,
+                binding_id=binding_id,
+                consent_policy_id=consent_policy_id,
+                policy_epoch=policy_epoch,
+                requested_by=requested_by,
+                scope=scope,
+            )
+        if active:
+            logger.warning("mirror took over %d abandoned sync run(s)", len(active))
+        self._raise_if_paused(run_id, paused)
+        return run_id
+
+    def heartbeat(self, run_id: str) -> None:
+        """Touch a live run; raise if it is no longer fetching or MySQL is down.
+
+        Called before every fetch: a worker never fetches data it could not
+        persist (PRD 13.7).
+        """
+        with self._transaction() as cur:
+            cur.execute(
+                "UPDATE source_sync_runs SET heartbeat_at = %s "
+                "WHERE id = %s AND state IN (%s, %s)",
+                (_now(), run_id, *ACTIVE_RUN_STATES),
+            )
+            if cur.rowcount != 1:
+                raise MirrorError("sync run is not fetching", "run_state")
+
+    def close_sync_run(
+        self,
+        run_id: str,
+        *,
+        state: str,
+        error_class: str | None,
+        counters: Mapping[str, int],
+    ) -> None:
+        """Close a live run as incomplete/failed/cancelled/paused with counts."""
+        if state not in CLOSE_STATES:
+            raise ValueError(
+                "a run can only be closed as " + ", ".join(sorted(CLOSE_STATES))
+            )
+        if error_class is not None and not re.fullmatch(r"[a-z_]{1,40}", error_class):
+            raise ValueError("error_class must be a short code")
+        counters_text = counters_json(counters)
+        with self._transaction() as cur:
+            cur.execute(
+                "UPDATE source_sync_runs SET state = %s, error_class = %s, "
+                "counters = %s, finished_at = %s, heartbeat_at = %s "
+                "WHERE id = %s AND state IN (%s, %s)",
+                (
+                    state,
+                    error_class,
+                    counters_text,
+                    _now(),
+                    _now(),
+                    run_id,
+                    *ACTIVE_RUN_STATES,
+                ),
+            )
+        logger.info(
+            "mirror sync run %s closed: %s %s", run_id, state, error_class or "-"
+        )
+
+    def latest_complete_batch(
+        self, binding_id: str, remote_account_id: str, resource: str
+    ) -> tuple[str, datetime | None] | None:
+        """Return ``(batch_id, source_as_of)`` of the newest complete batch."""
+        with self._transaction() as cur:
+            cur.execute(
+                "SELECT id, source_as_of FROM source_snapshot_batches "
+                "WHERE binding_id = %s AND remote_account_id = %s AND resource = %s "
+                "AND committed_at IS NOT NULL "
+                "AND completion_state IN ('complete', 'complete_empty') "
+                "ORDER BY retrieved_at DESC, committed_at DESC LIMIT 1",
+                (binding_id, remote_account_id, resource),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return str(row[0]), to_utc(row[1])
+
+    def complete_sync_run(
+        self, run_id: str, counters: Mapping[str, int] | None = None
+    ) -> str:
+        """Mark the run complete iff every batch and coverage record is complete.
+
+        A run with no coverage record, an open/partial batch or any coverage
+        state other than ``complete``/``verified_empty`` (incomplete, error,
+        unverified, ...) is marked ``incomplete`` and this raises.
+        """
+        counters_text = counters_json(counters or {})
         incomplete = False
         with self._transaction() as cur:
             cur.execute(
@@ -823,27 +1045,168 @@ class MirrorRepository:
                 (run_id,),
             )
             batches = cur.fetchall()
-            ok = bool(batches) and all(
-                committed is not None and state in ("complete", "complete_empty")
-                for state, committed in batches
+            cur.execute(
+                "SELECT state FROM source_fetch_coverage WHERE sync_run_id = %s",
+                (run_id,),
+            )
+            coverage = [r[0] for r in cur.fetchall()]
+            ok = (
+                bool(coverage)
+                and all(state in _WATERMARK_STATES for state in coverage)
+                and all(
+                    committed is not None and state in ("complete", "complete_empty")
+                    for state, committed in batches
+                )
             )
             incomplete = not ok
             cur.execute(
                 "UPDATE source_sync_runs SET state = %s, error_class = %s, "
-                "finished_at = %s, heartbeat_at = %s WHERE id = %s",
+                "counters = %s, finished_at = %s, heartbeat_at = %s "
+                "WHERE id = %s AND state IN (%s, %s)",
                 (
                     "complete" if ok else "incomplete",
                     None if ok else "incomplete",
+                    counters_text,
                     _now(),
                     _now(),
                     run_id,
+                    *ACTIVE_RUN_STATES,
                 ),
             )
+            if cur.rowcount != 1:
+                # Taken over (abandoned), closed or unknown: never rewrite it.
+                raise MirrorError("sync run is not fetching", "run_state")
         if incomplete:
             raise IncompleteSyncRun(
                 "sync run has no batches or a batch is not complete"
             )
         return "complete"
+
+    def record_observation(  # pylint: disable=too-many-arguments,too-many-locals
+        self,
+        sync_run_id: str,
+        *,
+        binding_id: str,
+        remote_account_id: str,
+        resource: str,
+        pages: Sequence[Page],
+        state: str,
+        schema_version: str,
+        initial_sync_state: str = "unknown",
+        window_start: str | None = None,
+        window_end: str | None = None,
+        complete_through: str | None = None,
+        batch_id: str | None = None,
+        error_class: str | None = None,
+    ) -> ObservationResult:
+        """Store fetched pages as evidence plus one coverage record, atomically.
+
+        Used for resources without a typed batch writer (discovery,
+        transaction windows), for fetch errors (no pages) and for no-change
+        receipts (``batch_id`` names the prior complete batch the data still
+        matches; no new generation is written). The observations never join
+        a batch's page set. ``complete_through`` (the history watermark) is
+        refused unless the state is ``complete``/``verified_empty``.
+        """
+        if resource not in RESOURCE_OPERATIONS:
+            raise ValueError("unknown mirror resource")
+        if state not in OBSERVATION_STATES:
+            raise ValueError("unsupported coverage state")
+        if complete_through is not None and state not in _WATERMARK_STATES:
+            raise ValueError(
+                "an incomplete observation cannot advance complete-through"
+            )
+        if batch_id is not None and state != "complete":
+            raise ValueError("a no-change receipt must be complete")
+        if error_class is not None and not re.fullmatch(r"[a-z_]{1,40}", error_class):
+            raise ValueError("error_class must be a short code")
+        if len(remote_account_id) > _RID_MAX:
+            raise ValueError("remote account id exceeds schema capacity")
+        try:
+            prepared, stripped = self._prepare(resource, pages)
+        except SanitizationError as exc:
+            raise ValueError(str(exc)) from None
+        marker = _new_id()
+        now = _now()
+        new = reused = 0
+        try:
+            with self._transaction() as cur:
+                if self._storage_exceeded(cur):
+                    raise StorageThresholdExceeded(
+                        "mirror storage reached its safety threshold; sync paused"
+                    )
+                cur.execute(
+                    "SELECT state FROM source_sync_runs WHERE id = %s", (sync_run_id,)
+                )
+                run = cur.fetchone()
+                if run is None or run[0] not in ACTIVE_RUN_STATES:
+                    raise MirrorError("sync run is not fetching", "run_state")
+                if batch_id is not None:
+                    cur.execute(
+                        "SELECT 1 FROM source_snapshot_batches WHERE id = %s "
+                        "AND binding_id = %s AND remote_account_id = %s "
+                        "AND resource = %s AND committed_at IS NOT NULL "
+                        "AND completion_state IN ('complete', 'complete_empty')",
+                        (batch_id, binding_id, remote_account_id, resource),
+                    )
+                    if cur.fetchone() is None:
+                        raise MirrorError(
+                            "no-change receipt needs a complete batch of the "
+                            "same scope",
+                            "no_change_target",
+                        )
+                for page in prepared:
+                    payload_id, created, _address = self._store_payload(
+                        cur, page, schema_version
+                    )
+                    new += created
+                    reused += not created
+                    cur.execute(
+                        "INSERT INTO source_payload_observations (payload_id, "
+                        "sync_run_id, batch_id, page_locator, observed_at) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (
+                            payload_id,
+                            sync_run_id,
+                            None,
+                            f"obs:{marker}:{page.locator_index}",
+                            now,
+                        ),
+                    )
+                cur.execute(
+                    "INSERT INTO source_fetch_coverage (binding_id, "
+                    "remote_account_id, resource, window_start, window_end, "
+                    "batch_id, state, complete_through, page_count, "
+                    "initial_sync_state, sync_run_id, error_class, recorded_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        binding_id,
+                        remote_account_id,
+                        resource,
+                        window_start or mm.SENTINEL_DATE,
+                        window_end or mm.SENTINEL_DATE,
+                        batch_id,
+                        state,
+                        complete_through,
+                        len(prepared),
+                        initial_sync_state,
+                        sync_run_id,
+                        error_class,
+                        now,
+                    ),
+                )
+        except StorageThresholdExceeded:
+            self._pause_run(sync_run_id, "storage_threshold")
+            raise
+        logger.info(
+            "mirror observation %s %s: pages=%d new_payloads=%d stripped=%d",
+            resource,
+            state,
+            len(prepared),
+            new,
+            stripped,
+        )
+        return ObservationResult(state, len(prepared), new, reused, stripped)
 
     # -- batches -----------------------------------------------------------------
 
