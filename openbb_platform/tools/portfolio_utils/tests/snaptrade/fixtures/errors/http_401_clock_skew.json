@@ -1,0 +1,4 @@
+{
+  "default_detail": "SYNTHETIC timestamp outside the allowed window.",
+  "default_code": "SYNTH-CLOCK"
+}

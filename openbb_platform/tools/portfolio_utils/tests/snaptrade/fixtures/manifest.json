@@ -1,0 +1,502 @@
+{
+  "description": "Index of synthetic SnapTrade fixtures; see README.md. Status and headers describe the HTTP response the body would arrive with.",
+  "openapi": "openapi/api.yaml",
+  "schemas": {
+    "AccountList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/components/schemas/Account"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "file": "accounts/accounts_list.json",
+      "method": "GET",
+      "path": "/accounts",
+      "status": 200,
+      "schema": "AccountList",
+      "conformance": "valid",
+      "edges": [
+        "multiple_accounts",
+        "joint_account_duplicate_connection",
+        "colliding_last_four",
+        "unrelated_broker",
+        "initial_sync_incomplete_empty_account",
+        "null_name",
+        "closed_account",
+        "holdings_unavailable"
+      ],
+      "at": [
+        "AT-04",
+        "AT-05",
+        "AT-08"
+      ]
+    },
+    {
+      "file": "accounts/accounts_empty_list.json",
+      "method": "GET",
+      "path": "/accounts",
+      "status": 200,
+      "schema": "AccountList",
+      "conformance": "valid",
+      "edges": [
+        "no_accounts_authorized"
+      ],
+      "at": [
+        "AT-01"
+      ]
+    },
+    {
+      "file": "positions/positions_all.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "zero_units",
+        "null_fields",
+        "missing_fields",
+        "unsupported_instrument",
+        "same_ticker_different_instrument",
+        "multi_currency_cash",
+        "core_sweep_fund",
+        "short_position",
+        "option_multiplier",
+        "bond_price_null",
+        "high_precision_fractional_units",
+        "aggregate_basis_and_lots"
+      ],
+      "at": [
+        "AT-09",
+        "AT-10",
+        "AT-11",
+        "AT-13"
+      ]
+    },
+    {
+      "file": "positions/positions_empty_complete.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "empty_account_complete"
+      ],
+      "at": [
+        "AT-15"
+      ]
+    },
+    {
+      "file": "positions/positions_disabled_connection_200.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "disabled_connection_stale_200"
+      ],
+      "at": [
+        "AT-07"
+      ]
+    },
+    {
+      "file": "positions/positions_missing_freshness.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "invalid",
+      "edges": [
+        "missing_source_timestamp"
+      ],
+      "at": [
+        "AT-07"
+      ]
+    },
+    {
+      "file": "tax_lots/positions_with_tax_lots.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "tax_lots_present",
+        "tax_lots_empty_list",
+        "tax_lots_omitted_for_position",
+        "lot_sum_differs_from_aggregate"
+      ],
+      "at": [
+        "AT-05",
+        "AT-13"
+      ]
+    },
+    {
+      "file": "tax_lots/positions_tax_lots_disabled.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "tax_lots_feature_disabled"
+      ],
+      "at": [
+        "AT-05",
+        "AT-13"
+      ]
+    },
+    {
+      "file": "balances_v2/balances_v2.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 200,
+      "schema": "AccountBalancesV2Response",
+      "conformance": "valid",
+      "edges": [
+        "multi_currency_cash",
+        "negative_margin_cash",
+        "buying_power_not_cash",
+        "margin_loan"
+      ],
+      "at": [
+        "AT-11"
+      ]
+    },
+    {
+      "file": "balances_v2/balances_v2_nulls_and_zero.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 200,
+      "schema": "AccountBalancesV2Response",
+      "conformance": "valid",
+      "edges": [
+        "zero_vs_null",
+        "buying_power_null",
+        "margin_null"
+      ],
+      "at": [
+        "AT-09"
+      ]
+    },
+    {
+      "file": "balances_v2/balances_v2_cash_only_multicurrency.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 200,
+      "schema": "AccountBalancesV2Response",
+      "conformance": "valid",
+      "edges": [
+        "multi_currency_cash",
+        "unknown_currency",
+        "margin_loans_null"
+      ],
+      "at": [
+        "AT-09",
+        "AT-11"
+      ]
+    },
+    {
+      "file": "balances_v2/balances_v2_disabled_connection_200.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 200,
+      "schema": "AccountBalancesV2Response",
+      "conformance": "valid",
+      "edges": [
+        "disabled_connection_stale_200"
+      ],
+      "at": [
+        "AT-07"
+      ]
+    },
+    {
+      "file": "transactions/transactions_page_1.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "pagination_multi_page",
+        "fee_in_amount_and_fee_field",
+        "dst_boundary_date_only",
+        "buy_sell_dividend"
+      ],
+      "at": [
+        "AT-06",
+        "AT-12"
+      ],
+      "page": 1
+    },
+    {
+      "file": "transactions/transactions_page_2.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "pagination_multi_page",
+        "dividend_reinvestment",
+        "transfer_pair",
+        "fee"
+      ],
+      "at": [
+        "AT-06",
+        "AT-12"
+      ],
+      "page": 2
+    },
+    {
+      "file": "transactions/transactions_page_3.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "pagination_multi_page",
+        "split",
+        "option_event",
+        "multi_currency_fx"
+      ],
+      "at": [
+        "AT-06",
+        "AT-12"
+      ],
+      "page": 3
+    },
+    {
+      "file": "transactions/transactions_page_2_shifted.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "new_activity_between_pages",
+        "overlapping_page_offsets"
+      ],
+      "at": [
+        "AT-06"
+      ]
+    },
+    {
+      "file": "transactions/transactions_late_activity.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "late_activity"
+      ],
+      "at": [
+        "AT-08"
+      ]
+    },
+    {
+      "file": "transactions/transactions_corrections.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "provider_correction_same_id",
+        "reversal"
+      ],
+      "at": [
+        "AT-12",
+        "AT-15"
+      ]
+    },
+    {
+      "file": "transactions/transactions_identical_events_null_id.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "genuine_identical_events",
+        "null_transaction_id"
+      ],
+      "at": [
+        "AT-14"
+      ]
+    },
+    {
+      "file": "transactions/transactions_empty_initial_sync.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "empty_array_initial_sync"
+      ],
+      "at": [
+        "AT-08",
+        "AT-15"
+      ]
+    },
+    {
+      "file": "transactions/transactions_disabled_connection_200.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "disabled_connection_stale_200"
+      ],
+      "at": [
+        "AT-07"
+      ]
+    },
+    {
+      "file": "transactions/transactions_malformed_page.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "invalid",
+      "edges": [
+        "malformed_page_bare_list"
+      ],
+      "at": [
+        "AT-06"
+      ]
+    },
+    {
+      "file": "orders/orders_all.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/orders/all",
+      "status": 200,
+      "schema": "AllAccountOrdersResponse",
+      "conformance": "valid",
+      "edges": [
+        "partial_fill",
+        "executed_only_listing",
+        "unknown_order_type",
+        "option_order"
+      ],
+      "at": [
+        "AT-05",
+        "AT-15"
+      ]
+    },
+    {
+      "file": "orders/orders_empty.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/orders/all",
+      "status": 200,
+      "schema": "AllAccountOrdersResponse",
+      "conformance": "valid",
+      "edges": [
+        "empty_orders_not_proof_of_no_open_orders"
+      ],
+      "at": [
+        "AT-05"
+      ]
+    },
+    {
+      "file": "errors/http_429.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 429,
+      "schema": "429TooManyRequestsResponse",
+      "conformance": "valid",
+      "edges": [
+        "rate_limited"
+      ],
+      "at": [
+        "AT-18",
+        "AT-24"
+      ],
+      "headers": {
+        "Retry-After": "30",
+        "X-RateLimit-Limit": "250",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "30"
+      }
+    },
+    {
+      "file": "errors/http_401.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 401,
+      "schema": "401FailedRequestResponse",
+      "conformance": "valid",
+      "edges": [
+        "auth_failure"
+      ],
+      "at": [
+        "AT-18"
+      ]
+    },
+    {
+      "file": "errors/http_401_clock_skew.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 401,
+      "schema": "401FailedRequestResponse",
+      "conformance": "valid",
+      "edges": [
+        "clock_signing_error"
+      ],
+      "at": [
+        "AT-18"
+      ]
+    },
+    {
+      "file": "errors/http_403_feature_not_enabled.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/balances/v2",
+      "status": 403,
+      "schema": "403FeatureNotEnabledResponse",
+      "conformance": "valid",
+      "edges": [
+        "feature_not_enabled"
+      ],
+      "at": [
+        "AT-05",
+        "AT-18"
+      ]
+    },
+    {
+      "file": "errors/http_500.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/orders/all",
+      "status": 500,
+      "schema": "500UnexpectedExceptionResponse",
+      "conformance": "valid",
+      "edges": [
+        "server_error"
+      ],
+      "at": [
+        "AT-18"
+      ]
+    },
+    {
+      "file": "errors/http_503.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 503,
+      "schema": "503BrokerageRequestResponse",
+      "conformance": "valid",
+      "edges": [
+        "brokerage_unavailable"
+      ],
+      "at": [
+        "AT-18"
+      ]
+    }
+  ]
+}
