@@ -809,3 +809,91 @@ def test_owner_accepted_cancellation_still_publishes(conn):
     c = cand([cancel], source_ref="b2")
     approvals = approve(conn, c, outcome="accepted")
     assert ap.publish_activities(conn, c, approvals=approvals).counts["cancelled"] == 1
+
+
+# ---- a later hold or rejection of the same ref wins (#1606) -----------------------
+
+
+@pytest.mark.parametrize(
+    ("outcome", "klass", "by"),
+    [
+        ("rejected", "owner_rejected", "owner"),
+        ("deferred", "owner_review", "owner"),
+        ("deferred", "approval_required", "auto_policy"),
+    ],
+)
+def test_hold_or_rejection_recorded_after_the_approval_wins(conn, outcome, klass, by):
+    r1 = row()
+    c = cand([r1])
+    engine_ok = str(uuid.uuid4())  # an automatic (persisted engine) acceptance
+    conn.seed_decision(
+        OWNER,
+        engine_ok,
+        c.revision_ref(r1),
+        1,
+        outcome="accepted",
+        decided_by="auto_policy",
+    )
+    approvals = {r1.lineage_key: engine_ok}
+    conn.seed_decision(
+        OWNER,
+        str(uuid.uuid4()),
+        c.revision_ref(r1),
+        1,
+        outcome=outcome,
+        discrepancy_class=klass,
+        decided_by=by,
+    )
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "approval_overridden"
+    assert conn.committed.revisions == [] or len(conn.committed.revisions) == 0
+
+
+def test_owner_rejection_wins_over_the_engine_cancellation_record(conn):
+    r1 = row()
+    publish(conn, cand([r1]))
+    cancel = correction(r1, lifecycle="cancelled")
+    c = cand([cancel], source_ref="b2")
+    approvals = _seed_engine(conn, c, cancel, _engine_cancellation())
+    conn.seed_decision(
+        OWNER,
+        str(uuid.uuid4()),
+        c.revision_ref(cancel),
+        1,
+        outcome="rejected",
+        discrepancy_class="cancelled_at_source",
+        decided_by="owner",
+    )
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "approval_overridden"
+    assert len(conn.committed.revisions) == 1
+
+
+def test_owner_acceptance_of_a_cancelled_revision_still_publishes_with_the_record(
+    conn,
+):
+    r1 = row()
+    publish(conn, cand([r1]))
+    cancel = correction(r1, lifecycle="cancelled")
+    c = cand([cancel], source_ref="b2")
+    _seed_engine(conn, c, cancel, _engine_cancellation())
+    approvals = approve(conn, c, outcome="accepted")
+    assert ap.publish_activities(conn, c, approvals=approvals).counts["cancelled"] == 1
+
+
+def test_owner_acceptance_releases_an_automatic_hold(conn):
+    r1 = row()
+    c = cand([r1])
+    conn.seed_decision(
+        OWNER,
+        str(uuid.uuid4()),
+        c.revision_ref(r1),
+        1,
+        outcome="deferred",
+        discrepancy_class="approval_required",
+        decided_by="auto_policy",
+    )
+    approvals = approve(conn, c, outcome="accepted")  # the owner's acceptance
+    assert ap.publish_activities(conn, c, approvals=approvals).counts["created"] == 1

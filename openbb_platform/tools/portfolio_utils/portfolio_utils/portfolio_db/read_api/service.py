@@ -30,6 +30,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ... import ai_privacy
+from ..freshness import WARN_AFTER
 from . import codec
 from .errors import (
     GenerationChanged,
@@ -41,8 +42,8 @@ from .errors import (
 
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
-# PRD 16: warn after 36 hours without a newer provider sync.
-DEFAULT_STALE_AFTER = timedelta(hours=36)
+# PRD 16: warn after 36 hours without a newer provider sync (shared constant).
+DEFAULT_STALE_AFTER = WARN_AFTER
 PRIVATE_SOURCE = "openbb_portfolio"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
