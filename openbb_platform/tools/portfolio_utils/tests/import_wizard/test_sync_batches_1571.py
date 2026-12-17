@@ -414,14 +414,22 @@ def test_policy_change_invalidates_an_approval(h: Harness) -> None:
 
 
 @pytest.mark.parametrize(
-    ("action", "state"), [("hold", "held by owner"), ("reject", "rejected by owner")]
+    ("action", "state"),
+    [
+        ("hold", "held by owner (final for this candidate)"),
+        ("reject", "rejected by owner"),
+    ],
 )
 def test_hold_and_reject(h: Harness, action, state) -> None:
     row = _ids(h)["positions"]
     res = h.decide(
         h.login(),
         row["batch_id"],
-        {"action": action, "candidate_sha256": row["candidate_sha256"]},
+        {
+            "action": action,
+            "candidate_sha256": row["candidate_sha256"],
+            "confirm_final": True,
+        },
     )
     assert res.status_code == 200, res.text
     assert h.row("positions")["review_state"] == state
@@ -561,7 +569,11 @@ def test_logs_carry_no_values_or_identifiers(h: Harness, caplog) -> None:
         h.decide(
             h.login(),
             rows[0]["batch_id"],
-            {"action": "hold", "candidate_sha256": rows[0]["candidate_sha256"]},
+            {
+                "action": "hold",
+                "candidate_sha256": rows[0]["candidate_sha256"],
+                "confirm_final": True,
+            },
         )
     _assert_no_canaries(caplog.text)
     assert ACCOUNT not in caplog.text
@@ -595,3 +607,22 @@ def test_narrowed_or_restamped_batch_is_not_shown_approved(h: Harness) -> None:
         "approval invalidated: candidate changed "
         "(rows approved under another candidate)"
     )
+
+
+@pytest.mark.parametrize("confirm", [None, False, "true", 1])
+def test_hold_needs_an_explicit_final_confirmation(h: Harness, confirm) -> None:
+    row = _ids(h)["positions"]
+    body = {"action": "hold", "candidate_sha256": row["candidate_sha256"]}
+    if confirm is not None:
+        body["confirm_final"] = confirm
+    res = h.decide(h.login(), row["batch_id"], body)
+    assert res.status_code == 409
+    assert res.json()["detail"]["reason"] == "confirm_required"
+    assert "final for this candidate" in res.json()["message"]
+    assert h.conn.rows == []
+    assert h.row("positions")["review_state"] == "awaiting owner review"
+    assert "hold (final for this candidate)" in h.row("positions")["next_action"]
+
+
+def test_widget_names_the_hold_as_final() -> None:
+    assert "final for this" in widgets_manifest()[sb.WIDGET_ID]["description"]

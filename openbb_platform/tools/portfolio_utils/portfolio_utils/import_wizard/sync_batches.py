@@ -38,6 +38,12 @@ Routes (behind the app's widget-token gate)::
     GET  /advisor/connectors/snaptrade/sync-batches
     POST /connectors/snaptrade/sync-batches/{batch_id}/decision
 
+A hold is final for that exact candidate (an owner hold always wins and a
+later approval is refused), so it is labelled "hold (final for this
+candidate)" and the route asks for ``confirm_final: true`` before writing it.
+:func:`_find` resolves a handle to the first staged batch the source yields for
+it; a source must yield at most one batch per handle (newest first).
+
 Staged batches come from a :class:`BatchSource`. No production stager exists
 yet, so the default is ``None`` and the list answers 503 (fail closed).
 Logs carry counts, actions and error classes only.
@@ -89,6 +95,8 @@ BATCH_PATHS = (LIST_PATH, DECISION_PATH)
 BATCH_ID = re.compile(r"batch_[0-9a-f]{24}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 BODY_LIMIT = 4096
+FINAL = "final for this candidate"
+HOLD_LABEL = f"hold ({FINAL})"
 UNMATCHED_CLASSES = frozenset({CLASS_SOURCE_ONLY, CLASS_FALLBACK_ONLY, CLASS_AMBIGUOUS})
 PUBLISHABLE_COMPLETENESS = frozenset({_snap.COMPLETE, _snap.COMPLETE_EMPTY})
 
@@ -229,7 +237,7 @@ def review_state(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     if any(d.outcome == "rejected" for d in owner):
         return "rejected by owner"
     if any(d.outcome == "deferred" for d in owner):
-        return "held by owner"
+        return f"held by owner ({FINAL})"
     current = sum(
         1
         for ref in refs
@@ -278,7 +286,7 @@ def review_state(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
 
 def _next_action(state: str) -> str:
     if state == "awaiting owner review" or state.startswith("held by reconciliation"):
-        return "approve, hold or reject this exact candidate"
+        return f"approve, {HOLD_LABEL} or reject this exact candidate"
     if state.startswith("approval invalidated"):
         return "review the changed candidate and approve it again"
     if state == "approved":
@@ -374,7 +382,8 @@ BATCH_WIDGETS: dict[str, dict[str, Any]] = {
         "review, shown apart from uploaded files: scope, data date, counts, "
         "duplicates, corrections, unmatched and quarantined records and "
         "discrepancy classes, all masked. Approval binds the exact candidate "
-        "hash; any change invalidates it. Approve, hold or reject through the "
+        "hash; any change invalidates it. Approve, hold (final for this "
+        "candidate; asks for confirmation) or reject through the "
         "owner-session decision route.",
         "category": "Documents & Review",
         "subCategory": "API sync batches",
@@ -469,9 +478,21 @@ def register(
         action = body.get("action")
         reviewed = body.get("candidate_sha256")
         if not isinstance(action, str) or action not in od.ACTIONS:
-            raise HTTPException(422, {"message": "choose approve, hold or reject"})
+            raise HTTPException(
+                422, {"message": f"choose approve, {HOLD_LABEL} or reject"}
+            )
         if not isinstance(reviewed, str) or not _SHA.fullmatch(reviewed):
             raise HTTPException(422, {"message": "candidate_sha256 is required"})
+        if action == "hold" and body.get("confirm_final") is not True:
+            # confirm step: a hold cannot be released for this candidate
+            raise HTTPException(
+                409,
+                {
+                    "message": "a hold is final for this candidate; resend with "
+                    "confirm_final=true to confirm",
+                    "reason": "confirm_required",
+                },
+            )
         sources = get_sources()
         batch = _find(sources, who, batch_id)
         c = batch.candidate

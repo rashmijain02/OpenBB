@@ -64,6 +64,7 @@ ACTIONS: Mapping[str, str] = {
     "hold": "deferred",
     "reject": "rejected",
 }
+HOLD_LABEL = "hold (final for this candidate)"
 SOURCE_KINDS = frozenset({"snaptrade", "csv_import", "manual"})
 ID_NAMESPACE = uuid.UUID("1571a0e2-0d3c-5b7e-9a1f-157115711571")
 MAX_ATTEMPTS = 3
@@ -262,6 +263,7 @@ def _txn(
         existing = _rows(cur, SQL_REF_ROWS_LOCKED, req.owner_id, t.ref)
         owner = [d for d in existing if d.decided_by == DECIDED_OWNER]
         if outcome == "accepted" and any(d.outcome != "accepted" for d in owner):
+            # a hold is final for this candidate (HOLD_LABEL), like a rejection
             raise OwnerDecisionRefused("owner_hold_or_rejection")
         rid = owner_row_id(req.owner_id, t.ref, req.reviewed_sha256, outcome, epoch)
         ids[t.ref] = rid

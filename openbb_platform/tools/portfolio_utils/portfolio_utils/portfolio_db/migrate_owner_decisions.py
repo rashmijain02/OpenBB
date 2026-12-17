@@ -15,8 +15,9 @@ item 2), and decisions immutable:
   **without** ``owner_review_sha256``. It therefore cannot write an owner row:
   naming the column is a privilege error (1143), omitting it trips the trigger.
   ``pdp_owner_control`` loses INSERT and UPDATE on the table (keeps SELECT).
-  The new narrow role ``pdp_owner_reviewer`` (SELECT, INSERT on the table,
-  SELECT on ``policy_epochs``, no UPDATE or DELETE) is the only owner-decision
+  The new narrow role ``pdp_owner_reviewer`` (SELECT and a column-restricted
+  INSERT on the table without ``approval_policy_id``/``tolerance``, SELECT on
+  ``policy_epochs``, no UPDATE or DELETE) is the only owner-decision
   writer: :mod:`portfolio_utils.portfolio_db.publish.owner_decisions`, behind
   the import wizard's owner session and CSRF token.
 
@@ -27,6 +28,10 @@ trigger is what makes the column mandatory.
 DRY RUN by default. Runs AFTER ``portfolio_publication`` (``requires``). The
 column add and both triggers are ``information_schema``-guarded, so a re-run
 after a partial failure is safe. ``REVOKE IF EXISTS`` needs MySQL 8.0.30+.
+
+Run ``--emit-grants=tables`` and apply its text **immediately after**
+``--apply``: until then the owner trigger's definer cannot read the new column
+and every decision INSERT (the #1606 persister's too) fails with 1143.
 
 Owner commands (PDP_PORTFOLIO_DB_* set for the migrator)::
 
@@ -58,6 +63,21 @@ TABLE = "reconciliation_decisions"
 REVIEW_COLUMN = "owner_review_sha256"
 REVIEW_COLUMN_NAME = f"{TABLE}.{REVIEW_COLUMN}"
 OWNER_TRIGGER = "trg_reconciliation_decisions_owner_bi"
+# Exactly the columns ``publish/owner_decisions.py`` inserts. No
+# ``approval_policy_id`` or ``tolerance``: the reviewer cannot forge a
+# non-deferred ``auto_policy`` acceptance (the auto trigger needs a policy).
+OWNER_REVIEW_INSERT_COLUMNS = (
+    "id",
+    "owner_id",
+    "candidate_ref",
+    "compared_source_kind",
+    "discrepancy_class",
+    "outcome",
+    "decided_by",
+    "decided_at",
+    "policy_epoch",
+    REVIEW_COLUMN,
+)
 IMMUTABLE_TRIGGER = "trg_reconciliation_decisions_immutable_bu"
 
 _COLUMN_EXISTS = (
@@ -123,7 +143,9 @@ def table_grants_sql() -> str:
             "-- owner decisions are written by the owner-review path only",
             f"REVOKE IF EXISTS INSERT, UPDATE ON {DB}.{TABLE} "
             "FROM 'pdp_owner_control';",
-            f"GRANT SELECT, INSERT ON {DB}.{TABLE} TO 'pdp_owner_reviewer';",
+            f"GRANT SELECT ON {DB}.{TABLE} TO 'pdp_owner_reviewer';",
+            f"GRANT INSERT ({', '.join(OWNER_REVIEW_INSERT_COLUMNS)}) ON "
+            f"{DB}.{TABLE} TO 'pdp_owner_reviewer';",
             f"GRANT SELECT ON {DB}.policy_epochs TO 'pdp_owner_reviewer';",
         ]
     )

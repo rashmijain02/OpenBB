@@ -100,15 +100,24 @@ def test_reviewer_role_is_narrow():
     rev = [
         ln for ln in mo.table_grants_sql().splitlines() if "pdp_owner_reviewer" in ln
     ]
+    cols = ", ".join(od.INSERT_COLUMNS)
     assert sorted(rev) == sorted(
         [
-            "GRANT SELECT, INSERT ON openbb_portfolio.reconciliation_decisions "
+            "GRANT SELECT ON openbb_portfolio.reconciliation_decisions "
+            "TO 'pdp_owner_reviewer';",
+            f"GRANT INSERT ({cols}) ON openbb_portfolio.reconciliation_decisions "
             "TO 'pdp_owner_reviewer';",
             "GRANT SELECT ON openbb_portfolio.policy_epochs TO 'pdp_owner_reviewer';",
         ]
     )
     for ln in rev:
         assert "UPDATE" not in ln and "DELETE" not in ln and "*.*" not in ln
+
+
+def test_reviewer_insert_columns_match_the_writer_and_exclude_policy():
+    assert mo.OWNER_REVIEW_INSERT_COLUMNS == od.INSERT_COLUMNS
+    assert "approval_policy_id" not in mo.OWNER_REVIEW_INSERT_COLUMNS
+    assert "tolerance" not in mo.OWNER_REVIEW_INSERT_COLUMNS
 
 
 def test_trigger_definer_can_read_the_new_column():
