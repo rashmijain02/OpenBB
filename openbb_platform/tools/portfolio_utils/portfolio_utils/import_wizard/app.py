@@ -97,6 +97,10 @@ from .export_routes import register as register_exports
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
 from .masking import mask_label
+from .owner_console import (
+    CONSOLE_PATHS,
+    register as register_owner_console,
+)
 from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
@@ -116,7 +120,9 @@ LOG = logging.getLogger("portfolio_utils.import_wizard")
 
 TOKEN_ENV = "IMPORT_WIZARD_TOKEN"  # noqa: S105  # nosec B105 - env var name
 TOKEN_FILE_ENV = "IMPORT_WIZARD_TOKEN_FILE"  # noqa: S105  # nosec B105
-OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"})
+# The owner console shell (#1612) is constant bytes with no data: a browser
+# navigation cannot send a bearer, and every data route it calls stays gated.
+OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"}) | CONSOLE_PATHS
 
 
 def configured_token() -> str:
@@ -646,6 +652,7 @@ def create_app(
         return state["panel"]
 
     register_panel(app, get_panel, sessions, configured_token, clock)
+    register_owner_console(app)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

@@ -13,6 +13,9 @@ PANEL_OPERATIONS = (
     ("POST", "/connectors/snaptrade/consent"),
     ("POST", "/connectors/snaptrade/sync-jobs"),
     ("POST", "/owner/session"),
+    ("GET", "/owner/console"),
+    ("GET", "/owner/console/console.js"),
+    ("GET", "/owner/console/console.css"),
 )
 SCOPES = (
     "portfolio-venv-core-in-process",
