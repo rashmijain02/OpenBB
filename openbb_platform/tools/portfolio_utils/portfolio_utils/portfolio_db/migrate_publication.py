@@ -406,7 +406,8 @@ def roles_sql() -> str:
         "-- openbb_portfolio publication grants (FS-012b). Text only; owner applies "
         "after G2.\n"
         "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_publisher', "
-        "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader';"
+        "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader', "
+        "'pdp_reconciler';"
     )
 
 
@@ -438,6 +439,12 @@ def table_grants_sql() -> str:
     for table in DECISION_TABLES:
         lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_publisher';")
     lines.append(f"GRANT INSERT ON {DB}.reconciliation_decisions TO 'pdp_publisher';")
+    # FS-027 decision persister (#1606): append-only decisions, no UPDATE/DELETE,
+    # so a persisted owner, held or rejected row is never rewritten.
+    lines.append(
+        f"GRANT SELECT, INSERT ON {DB}.reconciliation_decisions TO 'pdp_reconciler';"
+    )
+    lines.append(f"GRANT SELECT ON {DB}.approval_policies TO 'pdp_reconciler';")
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
     for table in DECISION_TABLES:
