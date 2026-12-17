@@ -109,7 +109,7 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
         raise TargetMismatch("connected database does not match the target")
     cur.execute(VERSION_TABLE_DDL)
     cur.execute(
-        f"SELECT 1 FROM {VERSION_TABLE} WHERE name = %s AND version = %s",
+        "SELECT 1 FROM schema_migrations WHERE name = %s AND version = %s",
         (migration.name, migration.version),
     )
     if cur.fetchone() is not None:
@@ -119,7 +119,7 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
         cur.execute(table.ddl)
         out(f"{table.name} ensured")
     cur.execute(
-        f"INSERT INTO {VERSION_TABLE} (name, version) VALUES (%s, %s)",
+        "INSERT INTO schema_migrations (name, version) VALUES (%s, %s)",
         (migration.name, migration.version),
     )
     conn.commit()

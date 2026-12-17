@@ -1,5 +1,7 @@
 """Shared migration helper: target resolution, dry-run, apply, version table."""
 
+# ruff: noqa: D101, D102, D103
+
 from __future__ import annotations
 
 import pytest
