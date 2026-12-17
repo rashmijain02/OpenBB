@@ -15,19 +15,24 @@ therefore plain ``CHAR(36)`` with no FK, and FS-012b may add the constraints.
 ``activities.effective_revision_id`` has no FK either (circular with revisions).
 Valuation tables (data-model 3.9) are not part of this issue.
 
-Owner commands (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD set for a migrator account)::
+Owner commands (PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD set for the migrator
+account; ``DB_*`` is never read)::
 
-    python -m portfolio_utils.portfolio_db.migrate_core    --apply   # first
-    python -m portfolio_utils.portfolio_db.migrate_facts              # dry run
-    python -m portfolio_utils.portfolio_db.migrate_facts --emit-grants
+    python -m portfolio_utils.portfolio_db.migrate_core    --apply      # first
+    python -m portfolio_utils.portfolio_db.migrate_facts                 # dry run
+    python -m portfolio_utils.portfolio_db.migrate_facts --emit-grants=roles
     python -m portfolio_utils.portfolio_db.migrate_facts --apply
+    python -m portfolio_utils.portfolio_db.migrate_facts --emit-grants=tables
 
 Design rules: exact DECIMAL scales (money 24,8; units 30,12; price 24,10; fx 24,12);
-every nullable decimal has a paired ``<col>_state`` so zero, null, absent and
-unsupported stay distinct (a CHECK ties value presence to the state); evidence
-tables carry ``valid_as_of`` and ``observed_at`` for as-known-at reads; the snapshot
-header exists on its own, so an empty snapshot is a ``complete_empty`` header with
-no child rows; no unique key holds a float or a quantity.
+every nullable decimal has a paired ``<col>_state`` (data-model 1.1 VSTATE) and a
+CHECK ``(state = 'value') = (col IS NOT NULL)``, so a zero has exactly one form
+(``value`` with 0); evidence tables carry ``valid_as_of`` and ``observed_at`` for
+as-known-at reads; the snapshot header exists on its own (``complete`` needs rows,
+``complete_empty`` has none, and a trigger refuses children under a
+``complete_empty`` header); every FK is owner-scoped ``(owner_id, <parent>_id)``;
+committed evidence refuses UPDATE by trigger; no unique key holds a float or a
+quantity.
 """
 
 # CLI: prints are its output (DDL and names only, never credentials).
@@ -37,7 +42,7 @@ from __future__ import annotations
 
 import sys
 
-from ._migrate import Migration, Table, run_migration
+from ._migrate import Migration, Table, run_migration, signal, trigger
 from .migrate_core import (
     CCY,
     ID,
@@ -47,6 +52,8 @@ from .migrate_core import (
     SOURCE_KINDS,
     TAIL,
     TS,
+    fk as _fk,
+    owner_id_key,
 )
 
 MIGRATION_NAME = "portfolio_facts"
@@ -59,7 +66,7 @@ MONEY = "DECIMAL(24,8)"
 UNITS = "DECIMAL(30,12)"
 PRICE = "DECIMAL(24,10)"
 RATE = "DECIMAL(24,12)"
-STATE = "ENUM('value','zero','null','absent','unsupported')"
+STATE = "ENUM('value','null','absent','unsupported')"  # data-model 1.1 VSTATE
 TERM = "ENUM('ST','LT','')"
 CREATED = "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"
 
@@ -85,10 +92,11 @@ def _table(
     """Render one table: ``owner_id`` + owner FK are added for every fact table."""
     checks = [
         f"CONSTRAINT ck_{name}_{c}_state CHECK "
-        f"(({c}_state IN ('value','zero')) = ({c} IS NOT NULL) "
-        f"AND ({c}_state <> 'zero' OR {c} = 0))"
+        f"(({c}_state = 'value') = ({c} IS NOT NULL))"
         for c in states
     ]
+    if pk == UUID_PK:
+        keys = [owner_id_key(name), *keys]
     owner = f"CONSTRAINT fk_{name}_owner FOREIGN KEY (owner_id) REFERENCES owners (id)"
     body = ",\n    ".join(
         [
@@ -102,10 +110,6 @@ def _table(
         ]
     )
     return Table(name, f"CREATE TABLE IF NOT EXISTS {name} (\n    {body}\n) {TAIL}")
-
-
-def _fk(table: str, col: str, parent: str) -> str:
-    return f"CONSTRAINT fk_{table}_{col} FOREIGN KEY ({col}) REFERENCES {parent} (id)"
 
 
 def _build_tables() -> tuple[Table, ...]:
@@ -138,6 +142,9 @@ def _build_tables() -> tuple[Table, ...]:
                 _fk("account_snapshots", "account_id", "accounts"),
                 "CONSTRAINT ck_account_snapshots_empty CHECK "
                 "(completeness <> 'complete_empty' OR row_count = 0)",
+                "CONSTRAINT ck_account_snapshots_complete CHECK "
+                "(completeness <> 'complete' OR row_count > 0)",
+                "CONSTRAINT ck_account_snapshots_row_count CHECK (row_count >= 0)",
             ],
         )
     )
@@ -372,12 +379,17 @@ def _build_tables() -> tuple[Table, ...]:
             [
                 f"out_activity_id {ID} NOT NULL",
                 f"in_activity_id {ID} NULL",
+                # NULL-safe twin of in_activity_id: unmatched links dedupe too
+                f"in_key {ID} GENERATED ALWAYS AS (COALESCE(in_activity_id, '')) "
+                "STORED NOT NULL",
                 "state ENUM('matched','unmatched','rejected') NOT NULL",
                 "evidence JSON NOT NULL",  # ids only, never amounts or descriptions
                 f"decision_id {ID} NULL",  # FS-012b reconciliation_decisions
             ],
             [
-                "UNIQUE KEY uq_transfer_links (out_activity_id, in_activity_id)",
+                "UNIQUE KEY uq_transfer_links (out_activity_id, in_key)",
+                "CONSTRAINT ck_transfer_links_not_self CHECK "
+                "(out_activity_id <> in_activity_id)",
                 _fk("transfer_links", "out_activity_id", "activities"),
                 _fk("transfer_links", "in_activity_id", "activities"),
             ],
@@ -475,6 +487,55 @@ def _build_tables() -> tuple[Table, ...]:
 TABLES = _build_tables()
 TABLE_NAMES = tuple(t.name for t in TABLES)
 
+# Children of a snapshot header: refused under a ``complete_empty`` header.
+SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
+# Committed evidence (data-model 1.3): no role holds UPDATE on these; the trigger
+# is defence in depth. Its body reads no column, so the definer needs no SELECT.
+# ``activities`` (status moves), ``realized_lots`` and ``transfer_links`` (status
+# and state lifecycles not yet specified) are deliberately not listed.
+IMMUTABLE_TABLES = (
+    "account_snapshots",
+    "balances",
+    "position_snapshots",
+    "open_lot_snapshots",
+    "activity_revisions",
+    "activity_source_links",
+    "order_observations",
+    "execution_observations",
+    "lot_source_links",
+)
+
+
+def immutable_trigger(table: str) -> Table:
+    """``BEFORE UPDATE`` trigger that refuses every update of ``table``."""
+    return trigger(
+        f"trg_{table}_bu",
+        table,
+        "UPDATE",
+        f"    {signal(table + ' is committed evidence: rows are never updated')}",
+    )
+
+
+def _build_triggers() -> tuple[Table, ...]:
+    t = [
+        trigger(
+            f"trg_{child}_empty_header",
+            child,
+            "INSERT",
+            "    IF EXISTS (SELECT 1 FROM account_snapshots s "  # noqa: S608
+            "WHERE s.id = NEW.snapshot_id AND s.completeness = 'complete_empty') "
+            "THEN\n"
+            f"        {signal('complete_empty snapshot header takes no rows')}\n"
+            "    END IF;",
+        )
+        for child in SNAPSHOT_CHILDREN
+    ]
+    t += [immutable_trigger(table) for table in IMMUTABLE_TABLES]
+    return tuple(t)
+
+
+TRIGGERS = _build_triggers()
+
 DB = "openbb_portfolio"
 
 # The legacy importer seeds only what legacy carries (positions, activity, lots).
@@ -490,18 +551,34 @@ IMPORTER_TABLES = (
 )
 
 
-def grants_sql() -> str:
-    """Return role GRANT text for the fact tables (text only; never executed here).
+def roles_sql() -> str:
+    """Phase 1 text (before ``--apply``): roles only; core grants the migrator."""
+    return "\n".join(
+        [
+            "-- openbb_portfolio fact grants (FS-012a). Text only; owner applies "
+            "after G2.",
+            "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_publisher', "
+            "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader';",
+        ]
+    )
+
+
+def table_grants_sql() -> str:
+    """Phase 2 text (after ``--apply``): per-table grants.
 
     No DELETE, no GRANT OPTION, no ``*.*``. The sync writer, FMP cache, AI service
     and widgets receive nothing on facts. The publisher appends facts and may move
-    only ``activities.status`` / ``effective_revision_id``.
+    only ``activities.status`` / ``effective_revision_id``. ``pdp_migrator`` is the
+    trigger definer and gets SELECT on exactly the (non-financial) columns the
+    empty-header triggers read.
     """
     lines = [
-        "-- openbb_portfolio fact grants (FS-012a). Text only; owner applies after G2.",
-        "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_publisher', "
-        "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader';",
+        "-- openbb_portfolio fact per-table grants (FS-012a). Run AFTER --apply.",
+        f"GRANT SELECT (id, completeness) ON {DB}.account_snapshots "
+        "TO 'pdp_migrator';",
     ]
+    for child in SNAPSHOT_CHILDREN:
+        lines.append(f"GRANT SELECT (snapshot_id) ON {DB}.{child} TO 'pdp_migrator';")
     for table in TABLE_NAMES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_publisher';")
     lines.append(
@@ -517,11 +594,17 @@ def grants_sql() -> str:
     return "\n".join(lines)
 
 
+def grants_sql() -> str:
+    """Both phases (roles, then per-table grants)."""
+    return roles_sql() + "\n" + table_grants_sql()
+
+
 MIGRATION = Migration(
     name=MIGRATION_NAME,
     version=MIGRATION_VERSION,
-    tables=TABLES,
-    grants=grants_sql,
+    tables=(*TABLES, *TRIGGERS),
+    grants=roles_sql,
+    table_grants=table_grants_sql,
     requires=((CORE_NAME, CORE_VERSION),),
 )
 

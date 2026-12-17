@@ -13,15 +13,24 @@ with exit code 2 before any DDL when that version row is missing). It also adds 
 foreign keys FS-012a deferred: ``generation_id`` of ``realized_lots``,
 ``activity_revisions`` and ``order_observations`` to ``canonical_generations``, and
 ``decision_id`` of ``activity_source_links`` and ``transfer_links`` to
-``reconciliation_decisions``. Each is ``ALTER TABLE ... ADD CONSTRAINT``, guarded by
-an ``information_schema`` check, so a re-run after a partial failure is safe.
+``reconciliation_decisions``. Each is ``ALTER TABLE ... ADD CONSTRAINT`` with a
+``Table.guard`` (``information_schema`` check), so a re-run after a partial failure
+is safe; the triggers are guarded the same way. All FKs are owner-scoped
+``(owner_id, <parent>_id) -> (owner_id, id)``.
 ``activities.effective_revision_id`` stays FK-less (circular with revisions).
 
-Owner commands (DB_* set for a migrator account; core and facts applied first)::
+Triggers: ``reconciliation_decisions`` refuses an ``auto_policy`` row unless it
+names an ``auto_within_tolerance`` approval policy of the same owner; lineage and
+legacy-import evidence refuse UPDATE. A trigger cannot tell which account inserts
+(``CURRENT_USER()`` in a trigger is its definer), so "only the publisher writes
+``auto_policy`` rows" stays a grant-level rule (deferred, see privileges.md).
+
+Owner commands (PDP_PORTFOLIO_DB_* set for the migrator; core and facts first)::
 
     python -m portfolio_utils.portfolio_db.migrate_publication              # dry run
-    python -m portfolio_utils.portfolio_db.migrate_publication --emit-grants
+    python -m portfolio_utils.portfolio_db.migrate_publication --emit-grants=roles
     python -m portfolio_utils.portfolio_db.migrate_publication --apply
+    python -m portfolio_utils.portfolio_db.migrate_publication --emit-grants=tables
 
 Design rules: owner_id on every table; nullable ``UNIQUE`` columns (``instrument_id``,
 ``account_id``) are folded into a generated ``*_scope`` column, because MySQL treats
@@ -35,12 +44,9 @@ unvalued with a reason (state ``absent``), never a hidden quote fallback.
 
 from __future__ import annotations
 
-import re
 import sys
-from typing import Any
 
-from . import _migrate
-from ._migrate import Migration, Table, run_migration
+from ._migrate import Migration, Table, fk_guard, run_migration, signal, trigger
 from .migrate_core import CCY, ID, SKEY, SOURCE_KINDS, TS
 from .migrate_facts import (
     HASH,
@@ -53,6 +59,7 @@ from .migrate_facts import (
     _decs,
     _fk,
     _table,
+    immutable_trigger,
 )
 
 MIGRATION_NAME = "portfolio_publication"
@@ -326,15 +333,43 @@ def _fk_alters() -> tuple[Table, ...]:
     return tuple(
         Table(
             f"fk_{table}_{col}",
-            f"ALTER TABLE {table} ADD CONSTRAINT fk_{table}_{col} "
-            f"FOREIGN KEY ({col}) REFERENCES {parent} (id)",
+            f"ALTER TABLE {table} ADD {_fk(table, col, parent)}",
+            fk_guard(table, f"fk_{table}_{col}"),
         )
         for table, col, parent in DEFERRED_FKS
     )
 
 
+def _auto_policy_body() -> str:
+    # fixed DDL text, no external input
+    return (
+        "    IF NEW.decided_by = 'auto_policy' AND NOT EXISTS (\n"  # noqa: S608
+        "        SELECT 1 FROM approval_policies p WHERE p.owner_id = NEW.owner_id\n"
+        "        AND p.id = NEW.approval_policy_id "
+        "AND p.mode = 'auto_within_tolerance') THEN\n"
+        f"        {signal('auto_policy decision needs an auto approval policy')}\n"
+        "    END IF;"
+    )
+
+
+def _build_triggers() -> tuple[Table, ...]:
+    t = [
+        trigger(
+            f"trg_reconciliation_decisions_auto_b{event[0].lower()}",
+            "reconciliation_decisions",
+            event,
+            _auto_policy_body(),
+        )
+        for event in ("INSERT", "UPDATE")
+    ]
+    t += [immutable_trigger(table) for table in IMMUTABLE_TABLES]
+    return tuple(t)
+
+
+IMMUTABLE_TABLES = ("source_lineage", "legacy_import_runs")
 NEW_TABLES = _build_tables()
 NEW_TABLE_NAMES = tuple(t.name for t in NEW_TABLES)
+TRIGGERS = _build_triggers()
 TABLES = (*NEW_TABLES, *_fk_alters())
 
 # Table groups for grants (privileges.md section 2).
@@ -380,11 +415,19 @@ def table_grants_sql() -> str:
     No DELETE, no GRANT OPTION, no ``*.*``. The publisher appends receipts,
     generations, lineage and valuation rows and may move only the two columns that
     retire a generation; it reads (never writes) owner decisions, except the
-    ``auto_policy`` decision insert (guarded by a trigger in a later step; manual
-    first, so none are written under D4). The sync writer, FMP cache and AI service
-    get nothing.
+    ``auto_policy`` decision insert (a trigger requires an auto approval policy of
+    the same owner; manual first, so none are written under D4). The sync writer,
+    FMP cache and AI service get nothing.
     """
-    lines = []
+    lines = [
+        "-- openbb_portfolio publication per-table grants (FS-012b). Run AFTER "
+        "--apply.",
+        # the auto-policy trigger's definer reads exactly these columns
+        f"GRANT SELECT (id, owner_id, mode) ON {DB}.approval_policies "
+        "TO 'pdp_migrator';",
+        f"GRANT SELECT (owner_id, decided_by, approval_policy_id) ON "
+        f"{DB}.reconciliation_decisions TO 'pdp_migrator';",
+    ]
     for table in PUBLISHER_WRITES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_publisher';")
     lines.append(
@@ -409,66 +452,23 @@ def table_grants_sql() -> str:
 
 
 def grants_sql() -> str:
-    """Roles plus per-table grants (single-phase style of this branch's helper)."""
+    """Both phases (roles, then per-table grants)."""
     return "\n".join([roles_sql(), table_grants_sql()])
-
-
-_ADD_FK = re.compile(
-    r"^\s*ALTER TABLE (\w+) ADD CONSTRAINT (\w+) FOREIGN KEY", re.IGNORECASE
-)
-_FK_EXISTS = (
-    "SELECT 1 FROM information_schema.TABLE_CONSTRAINTS WHERE "
-    "CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = %s "
-    "AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
-)
-
-
-class _GuardedCursor:
-    """Skips ``ADD CONSTRAINT`` for a foreign key already present (idempotency)."""
-
-    def __init__(self, cursor: Any):
-        self._cursor = cursor
-
-    def execute(self, sql: str, params: Any = None):
-        match = _ADD_FK.match(sql)
-        if match:
-            self._cursor.execute(_FK_EXISTS, match.groups())
-            if self._cursor.fetchone() is not None:
-                return None
-        if params is None:
-            return self._cursor.execute(sql)
-        return self._cursor.execute(sql, params)
-
-    def __getattr__(self, name: str):
-        return getattr(self._cursor, name)
-
-
-class _GuardedConnection:
-    def __init__(self, conn: Any):
-        self._conn = conn
-
-    def cursor(self, *args, **kwargs):
-        return _GuardedCursor(self._conn.cursor(*args, **kwargs))
-
-    def __getattr__(self, name: str):
-        return getattr(self._conn, name)
 
 
 MIGRATION = Migration(
     name=MIGRATION_NAME,
     version=MIGRATION_VERSION,
-    tables=TABLES,
-    grants=grants_sql,
+    tables=(*TABLES, *TRIGGERS),
+    grants=roles_sql,
+    table_grants=table_grants_sql,
     requires=((FACTS_NAME, FACTS_VERSION),),
 )
 
 
 def run(argv: list[str] | None = None, **kwargs) -> int:
     """CLI entry point; ``connect`` and ``out`` are injectable for tests."""
-    connect = kwargs.pop("connect", None) or _migrate.default_connect
-    return run_migration(
-        MIGRATION, argv, connect=lambda db: _GuardedConnection(connect(db)), **kwargs
-    )
+    return run_migration(MIGRATION, argv, **kwargs)
 
 
 if __name__ == "__main__":

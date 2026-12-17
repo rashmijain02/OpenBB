@@ -177,9 +177,25 @@ def test_uuid_vs_rowid_split_follows_design():
 )
 def test_foreign_keys_to_core_and_facts(name, col, fk_table):
     assert (
-        f"CONSTRAINT fk_{name}_{col} FOREIGN KEY ({col}) REFERENCES {fk_table} (id)"
-        in DDL[name]
+        f"CONSTRAINT fk_{name}_{col} FOREIGN KEY (owner_id, {col}) "
+        f"REFERENCES {fk_table} (owner_id, id)" in DDL[name]
     )
+
+
+def test_every_fk_is_owner_scoped_and_parents_have_owner_id_key():
+    """A row of owner B can never point at owner A's parent (composite FKs)."""
+    every = {t.name: t.ddl for t in (*mc.TABLES, *mf.TABLES)}
+    for name, ddl in DDL.items():
+        for col, parent in re.findall(
+            r"FOREIGN KEY \(([\w, ]+)\) REFERENCES (\w+)", ddl
+        ):
+            if parent == "owners":
+                assert col == "owner_id", (name, col)
+                continue
+            assert col.startswith("owner_id, "), (name, col)
+            assert (
+                f"UNIQUE KEY uq_{parent}_owner_id (owner_id, id)" in every[parent]
+            ), parent
 
 
 def test_core_parents_exist_in_core_migration():
@@ -190,7 +206,7 @@ def test_core_parents_exist_in_core_migration():
 def test_fk_types_match_parent_id_types():
     id_type = mc.ID
     for name, ddl in DDL.items():
-        for col in re.findall(r"FOREIGN KEY \((\w+)\) REFERENCES (\w+)", ddl):
+        for col in re.findall(r"FOREIGN KEY \(owner_id, (\w+)\) REFERENCES (\w+)", ddl):
             parent = col[1]
             if parent in mc.TABLE_NAMES:
                 assert _columns(ddl)[col[0]].startswith(id_type), (name, col)
@@ -207,8 +223,7 @@ def test_unique_keys_match_design():
         "(activity_id, revision_no)",
         "activity_source_links": "UNIQUE KEY uq_activity_source_links "
         "(source_key, revision_id)",
-        "transfer_links": "UNIQUE KEY uq_transfer_links "
-        "(out_activity_id, in_activity_id)",
+        "transfer_links": "UNIQUE KEY uq_transfer_links " "(out_activity_id, in_key)",
         "order_observations": "UNIQUE KEY uq_order_observations "
         "(account_id, remote_order_key, observed_revision)",
         "execution_observations": "UNIQUE KEY uq_execution_observations "
@@ -329,7 +344,7 @@ def test_currency_is_char3_ascii_never_defaulted():
 
 
 # --- paired states ------------------------------------------------------------
-STATE_ENUM = "ENUM('value','zero','null','absent','unsupported')"
+STATE_ENUM = "ENUM('value','null','absent','unsupported')"  # data-model 1.1 VSTATE
 
 
 def test_every_nullable_decimal_has_a_paired_state_and_check():
@@ -346,10 +361,9 @@ def test_every_nullable_decimal_has_a_paired_state_and_check():
 
 def test_state_check_ties_value_presence_to_state():
     ddl = DDL["balances"]
-    assert (
-        "CHECK ((amount_state IN ('value','zero')) = (amount IS NOT NULL) "
-        "AND (amount_state <> 'zero' OR amount = 0))" in ddl
-    )
+    # single zero representation: zero is state 'value' with 0 (as in the mirror)
+    assert "CHECK ((amount_state = 'value') = (amount IS NOT NULL))" in ddl
+    assert "'zero'" not in "".join(DDL.values())
 
 
 def test_required_decimals_have_no_state():
@@ -398,6 +412,36 @@ def test_snapshot_header_supports_complete_empty_and_count():
         "(completeness <> 'complete_empty' OR row_count = 0)" in ddl
     )
     # children reference the header, so an empty parent can exist alone
+    assert "CHECK (row_count >= 0)" in ddl
+    assert "CHECK (completeness <> 'complete' OR row_count > 0)" in ddl
+
+
+def test_children_of_complete_empty_header_rejected_by_trigger():
+    trig = {t.name: t for t in mf.TRIGGERS}
+    for child in ("balances", "position_snapshots", "open_lot_snapshots"):
+        t = trig[f"trg_{child}_empty_header"]
+        assert t.ddl.startswith(
+            f"CREATE TRIGGER trg_{child}_empty_header BEFORE INSERT ON {child}"
+        )
+        assert "completeness = 'complete_empty'" in t.ddl
+        assert "SIGNAL SQLSTATE '45000'" in t.ddl
+        assert t.guard is not None and "information_schema.TRIGGERS" in t.guard[0]
+
+
+def test_committed_evidence_refuses_updates_without_reading_columns():
+    trig = {t.name: t for t in mf.TRIGGERS}
+    for table in mf.IMMUTABLE_TABLES:
+        ddl = trig[f"trg_{table}_bu"].ddl
+        assert f"BEFORE UPDATE ON {table}" in ddl
+        # the definer (pdp_migrator) never needs SELECT on financial columns
+        assert "OLD." not in ddl and "NEW." not in ddl
+    assert "activities" not in mf.IMMUTABLE_TABLES  # status moves (column grant)
+    assert "realized_lots" not in mf.IMMUTABLE_TABLES
+
+
+def test_migration_runs_tables_then_triggers():
+    names = [t.name for t in mf.MIGRATION.tables]
+    assert names == [*mf.TABLE_NAMES, *(t.name for t in mf.TRIGGERS)]
     for child in ("balances", "position_snapshots", "open_lot_snapshots"):
         assert "snapshot_id" in _columns(DDL[child])
 
@@ -436,6 +480,16 @@ def test_transfer_state_and_evidence():
     assert "NOT NULL" not in cols["in_activity_id"]
 
 
+def test_transfer_links_dedupe_unmatched_and_refuse_self_links():
+    ddl = DDL["transfer_links"]
+    cols = _columns(ddl)
+    assert "GENERATED ALWAYS AS (COALESCE(in_activity_id, '')) STORED NOT NULL" in (
+        cols["in_key"]
+    )
+    assert "UNIQUE KEY uq_transfer_links (out_activity_id, in_key)" in ddl
+    assert "CHECK (out_activity_id <> in_activity_id)" in ddl
+
+
 def test_deferred_fks_to_publication_tables_not_created():
     # generation_id/decision_id point at FS-012b tables: no FK here.
     for ddl in DDL.values():
@@ -461,7 +515,8 @@ def test_apply_aborts_clearly_when_core_missing():
     rc = mf.run(["--apply", "--yes"], connect=lambda _d: conn, out=lines.append)
     assert rc == 2
     assert any("portfolio_core" in ln and "not applied" in ln for ln in lines)
-    assert not [s for s in conn.log if s.startswith("CREATE TABLE IF NOT EXISTS a")]
+    ddl = [s for s in conn.log if re.match(r"\s*(CREATE|ALTER)\b", s, re.I)]
+    assert all("schema_migrations" in s for s in ddl), ddl
     assert not [s for s in conn.log if s.upper().startswith("INSERT")]
     assert FACTS not in conn.applied
     assert conn.closed
@@ -613,3 +668,29 @@ def test_module_never_imports_fmp_cached():
                 assert not [a for a in node.names if "fmp_cached" in a.name]
             if isinstance(node, ast.ImportFrom):
                 assert "fmp_cached" not in (node.module or "")
+
+
+def test_grant_phases_split_roles_before_and_tables_after_apply(capsys):
+    assert mf.MIGRATION.grants is mf.roles_sql
+    assert mf.MIGRATION.table_grants is mf.table_grants_sql
+    roles, tables = mf.roles_sql(), mf.table_grants_sql()
+    assert "CREATE ROLE" in roles and "GRANT" not in roles
+    assert "CREATE ROLE" not in tables and "GRANT SELECT" in tables
+    assert mf.run(["--emit-grants=tables"], connect=lambda _d: 1 / 0) == 0
+    out = capsys.readouterr().out
+    assert "CREATE ROLE" not in out and "pdp_reader" in out
+
+
+def test_migrator_gets_only_the_columns_its_triggers_read():
+    """Triggers run as their definer (pdp_migrator), which must SELECT what they read."""
+    mig = [ln for ln in _grant_lines() if "TO 'pdp_migrator'" in ln]
+    assert sorted(mig) == sorted(
+        [
+            "GRANT SELECT (id, completeness) ON openbb_portfolio.account_snapshots "
+            "TO 'pdp_migrator';",
+            *(
+                f"GRANT SELECT (snapshot_id) ON openbb_portfolio.{t} TO 'pdp_migrator';"
+                for t in ("balances", "position_snapshots", "open_lot_snapshots")
+            ),
+        ]
+    )

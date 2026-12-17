@@ -1,8 +1,13 @@
-"""Opt-in live DDL smoke test for the mirror and canonical migrations (#1550/#1551).
+"""Opt-in live DDL smoke test: mirror and canonical migrations (#1550, #1551-#1553).
 
 The unit tests only assert SQL text. This test applies the real migrations to a
-THROWAWAY MySQL 8 server and exercises triggers, constraints and grants. It is
-skipped unless a DSN is supplied:
+THROWAWAY MySQL 8 server and exercises triggers, constraints and grants. The
+canonical migrations (core, facts, publication) run the owner's sequence: phase-1
+grant text (``--emit-grants=roles``) as admin, ``--apply`` twice AS a user holding
+only ``pdp_migrator``, then phase-2 text (``--emit-grants=tables``). It sets the
+global ``log_bin_trust_function_creators=1`` on the throwaway server, because a
+non-SUPER definer cannot create triggers while binary logging is on (owner
+prerequisite, privileges.md). It is skipped unless a DSN is supplied:
 
     docker run -d --rm --name pdp-ddl-smoke -p 127.0.0.1:33999:3306 \
         -e MYSQL_ROOT_PASSWORD=<random> mysql:8.4
@@ -28,17 +33,23 @@ dead ``DB_*``) but lets only ``127.0.0.1:<smoke port>`` through.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import socket
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import unquote, urlparse
 
 import pymysql.connections
 import pytest
-from portfolio_utils.portfolio_db import _migrate, migrate_core
+from portfolio_utils.portfolio_db import (
+    _migrate,
+    migrate_core,
+    migrate_facts,
+    migrate_publication,
+)
 from portfolio_utils.snaptrade_cache import migrate_source_mirror as mirror
 
 pytestmark = pytest.mark.integration  # registered in the repo pytest.ini
@@ -205,6 +216,9 @@ class Schemas:
     cfg: Smoke
     mirror_db: str
     core_db: str
+    tag: str = ""
+    migrator: tuple[str, str] = ("", "")
+    users: list[str] = field(default_factory=list)
 
     def admin(self, database: str | None = None):
         """Return a new admin connection."""
@@ -218,7 +232,7 @@ def schemas(smoke: Smoke) -> Iterator[Schemas]:
     Function scoped on purpose: the socket allowance in ``_offline`` is too.
     """
     tag = uuid.uuid4().hex[:10]
-    sch = Schemas(smoke, f"pdp_smoke_m_{tag}", f"pdp_smoke_c_{tag}")
+    sch = Schemas(smoke, f"pdp_smoke_m_{tag}", f"pdp_smoke_c_{tag}", tag[:6])
     admin = _connect(smoke)
     try:
         for db in (sch.mirror_db, sch.core_db):
@@ -252,41 +266,105 @@ def _run_mirror(schemas: Schemas) -> int:
         assert target == original
 
 
-def _run_core(schemas: Schemas) -> int:
-    """Run the core migration against the scratch schema."""
-    original_db = _migrate.PORTFOLIO_DATABASE
-    migration = _migrate.Migration(
-        name=migrate_core.MIGRATION.name,
-        version=migrate_core.MIGRATION.version,
-        tables=migrate_core.MIGRATION.tables,
-        grants=migrate_core.MIGRATION.grants,
-        database=schemas.core_db,
+PORTFOLIO = (
+    migrate_core.MIGRATION,
+    migrate_facts.MIGRATION,
+    migrate_publication.MIGRATION,
+)
+
+
+def _scoped(text: str, tag: str, old_db: str, new_db: str) -> list[str]:
+    """Rename schema and roles so the GRANT text runs on the scratch server."""
+    text = text.replace(old_db, new_db).replace("'pdp_", f"'{tag}_pdp_")
+    body = " ".join(
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("--")
     )
+    return [st.strip() + ";" for st in body.split(";") if st.strip()]
+
+
+def _phase(schemas: Schemas, phase: str) -> list[str]:
+    """Phase ``roles`` or ``tables`` grant text of core, facts and publication."""
+    out: list[str] = []
+    for migration in PORTFOLIO:
+        lines: list[str] = []
+        assert (
+            _migrate.run_migration(
+                migration, [f"--emit-grants={phase}"], out=lines.append
+            )
+            == 0
+        )
+        out += _scoped("\n".join(lines), schemas.tag, migrate_core.DB, schemas.core_db)
+    return out
+
+
+def _user_for(conn, cfg: Smoke, tag: str, role: str) -> tuple[str, str]:
+    name = f"{tag}_u_{role}"[:30]
+    password = uuid.uuid4().hex
+    _exec(conn, f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'")
+    _exec(conn, f"GRANT '{tag}_pdp_{role}' TO '{name}'@'%'")
+    _exec(conn, f"SET DEFAULT ROLE ALL TO '{name}'@'%'")
+    return name, password
+
+
+def _run_portfolio(schemas: Schemas, migration: _migrate.Migration) -> int:
+    """Run one canonical migration CLI as the pdp_migrator user (scratch schema)."""
+    scratch = dataclasses.replace(migration, database=schemas.core_db)
+    user, password = schemas.migrator
 
     def connect(_database: str):
-        conn = _connect(schemas.cfg, schemas.core_db)
+        conn = _connect(schemas.cfg, schemas.core_db, user=user, password=password)
         conn.autocommit(False)
         return conn
 
     lines: list[str] = []
     code = _migrate.run_migration(
-        migration, ["--apply", "--yes"], connect=connect, out=lines.append
+        scratch, ["--apply", "--yes"], connect=connect, out=lines.append
     )
-    assert original_db == _migrate.PORTFOLIO_DATABASE
+    assert _migrate.PORTFOLIO_DATABASE == "openbb_portfolio"
     return code
+
+
+def _apply_all(schemas: Schemas) -> None:
+    assert _run_mirror(schemas) == 0
+    for migration in PORTFOLIO:
+        assert _run_portfolio(schemas, migration) == 0
 
 
 # ---- migrations --------------------------------------------------------------
 
 
 @pytest.fixture
-def applied(schemas: Schemas, monkeypatch: pytest.MonkeyPatch) -> Schemas:
-    """Apply both migrations twice (idempotence) and return the schemas."""
+def applied(schemas: Schemas, monkeypatch: pytest.MonkeyPatch) -> Iterator[Schemas]:
+    """Phase-1 grants, apply everything twice as pdp_migrator, phase-2 grants."""
     _apply_env(monkeypatch, schemas.cfg, schemas.mirror_db, schemas.core_db)
-    for _ in range(2):
-        assert _run_mirror(schemas) == 0
-        assert _run_core(schemas) == 0
-    return schemas
+    admin = schemas.admin()
+    roles: list[str] = []
+    try:
+        _exec(admin, "SET GLOBAL log_bin_trust_function_creators = 1")
+        phase1 = _phase(schemas, "roles")
+        roles = [
+            r.strip()
+            for st in phase1
+            if st.startswith("CREATE ROLE")
+            for r in st.split("EXISTS", 1)[1].rstrip(";").split(",")
+        ]
+        for stmt in phase1:
+            _exec(admin, stmt)
+        schemas.migrator = _user_for(admin, schemas.cfg, schemas.tag, "migrator")
+        schemas.users.append(schemas.migrator[0])
+        for _ in range(2):  # the second run is a no-op
+            _apply_all(schemas)
+        for stmt in _phase(schemas, "tables"):
+            _exec(admin, stmt)
+        yield schemas
+    finally:
+        for user in schemas.users:
+            _exec(admin, f"DROP USER IF EXISTS '{user}'@'%'")
+        for role in dict.fromkeys(roles):
+            _exec(admin, f"DROP ROLE IF EXISTS {role}")
+        admin.close()
 
 
 def _count(conn, sql: str, args=None) -> int:
@@ -312,12 +390,51 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=%s",
         (applied.core_db,),
     )
-    assert core == len(migrate_core.TABLE_NAMES) + 1
-    # DDL itself is re-runnable: forget the version row and apply again.
+    assert core == (
+        len(migrate_core.TABLE_NAMES)
+        + len(migrate_facts.TABLE_NAMES)
+        + len(migrate_publication.NEW_TABLE_NAMES)
+        + 1
+    )
+    core_triggers = _count(
+        conn,
+        "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=%s",
+        (applied.core_db,),
+    )
+    assert core_triggers == len(migrate_facts.TRIGGERS) + len(
+        migrate_publication.TRIGGERS
+    )
+    # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
+    rows = _exec(
+        conn,
+        "SELECT constraint_name, referenced_table_name,"
+        " GROUP_CONCAT(column_name ORDER BY ordinal_position),"
+        " GROUP_CONCAT(referenced_column_name ORDER BY ordinal_position)"
+        " FROM information_schema.key_column_usage WHERE table_schema=%s"
+        " AND referenced_table_name IS NOT NULL"
+        " GROUP BY table_name, constraint_name, referenced_table_name",
+        (applied.core_db,),
+    ).fetchall()
+    assert len(rows) > 40
+    for name, parent, cols, refs in rows:
+        if parent == "owners":
+            assert (cols, refs) == ("owner_id", "id"), name
+        else:
+            assert cols.startswith("owner_id,") and refs == "owner_id,id", name
+    # DDL itself is re-runnable: forget the version rows and apply again. The
+    # guarded FKs and triggers are skipped, not duplicated.
     _exec(conn, f"DELETE FROM `{applied.mirror_db}`.schema_migrations")
     _exec(conn, f"DELETE FROM `{applied.core_db}`.schema_migrations")
-    assert _run_mirror(applied) == 0
-    assert _run_core(applied) == 0
+    _apply_all(applied)
+    assert (
+        _count(
+            conn,
+            "SELECT COUNT(*) FROM information_schema.triggers"
+            " WHERE trigger_schema=%s",
+            (applied.core_db,),
+        )
+        == core_triggers
+    )
     conn.close()
 
 
@@ -574,10 +691,6 @@ def test_core_defaults_unique_marker_and_owner_scoping(applied: Schemas) -> None
     )
 
 
-@pytest.mark.xfail(
-    reason="FKs reference parent id only, so cross-owner links are not rejected",
-    strict=False,
-)
 def test_core_cross_owner_link_is_rejected(applied: Schemas) -> None:
     conn = applied.admin()
     db = applied.core_db
@@ -592,6 +705,183 @@ def test_core_cross_owner_link_is_rejected(applied: Schemas) -> None:
         " source_kind, source_key, effective_from) VALUES (%s,%s,%s,'manual',"
         "'x-key',NOW(6))",
         (_uid(), own_b, acct_a),
+        code=1452,
+    )
+    # Owner B account in owner A's household is rejected too.
+    _rejected(
+        conn,
+        f"INSERT INTO `{db}`.accounts (id, owner_id, household_id, account_kind,"
+        " institution, masked_label, base_currency) VALUES"
+        " (%s,%s,%s,'investment','inst','x-b','USD')",
+        (_uid(), own_b, hh_a),
+        code=1452,
+    )
+    # facts: owner B snapshot of owner A's account.
+    _rejected(conn, *_snapshot_sql(db, own_b, acct_a, "partial", 0), code=1452)
+    # publication: owner B decision naming owner A's approval policy.
+    pol_a = _policy(conn, db, own_a, "auto_within_tolerance")
+    _rejected(conn, *_decision_sql(db, own_b, "owner", pol_a), code=1452)
+    conn.close()
+
+
+# ---- facts and publication ---------------------------------------------------
+
+
+def _snapshot_sql(db, owner, account, completeness, rows):
+    sid = _uid()
+    return (
+        f"INSERT INTO `{db}`.account_snapshots (id, owner_id, account_id, resource,"
+        " source_kind, valid_as_of, observed_at, completeness, row_count,"
+        " candidate_sha256, source_ref) VALUES (%s,%s,%s,'balances','snaptrade',"
+        " NOW(6), NOW(6), %s, %s, SHA2(%s, 256), 'batch')",
+        (sid, owner, account, completeness, rows, sid),
+    )
+
+
+def _snapshot(conn, db, owner, account, completeness, rows) -> str:
+    sql, args = _snapshot_sql(db, owner, account, completeness, rows)
+    _exec(conn, sql, args)
+    return args[0]
+
+
+def _balance_sql(db, owner, snap, amount, state, component="cash"):
+    return (
+        f"INSERT INTO `{db}`.balances (owner_id, snapshot_id, component, currency,"
+        " amount, amount_state, sign_convention) VALUES"
+        " (%s,%s,%s,'USD',%s,%s,'asset_positive')",
+        (owner, snap, component, amount, state),
+    )
+
+
+def _policy(conn, db, owner, mode) -> str:
+    pid = _uid()
+    _exec(
+        conn,
+        f"INSERT INTO `{db}`.approval_policies (id, owner_id, resource, mode,"
+        " effective_from, policy_epoch) VALUES (%s,%s,'positions',%s,NOW(6),1)",
+        (pid, owner, mode),
+    )
+    return pid
+
+
+def _decision_sql(db, owner, decided_by, policy):
+    return (
+        f"INSERT INTO `{db}`.reconciliation_decisions (id, owner_id, candidate_ref,"
+        " compared_source_kind, discrepancy_class, outcome, decided_by,"
+        " approval_policy_id, decided_at, policy_epoch) VALUES"
+        " (%s,%s,'cand','snaptrade','none','accepted',%s,%s,NOW(6),1)",
+        (_uid(), owner, decided_by, policy),
+    )
+
+
+def _activity(conn, db, owner, account) -> str:
+    aid = _uid()
+    _exec(
+        conn,
+        f"INSERT INTO `{db}`.activities (id, owner_id, account_id, activity_class,"
+        " trade_date) VALUES (%s,%s,%s,'transfer',CURDATE())",
+        (aid, owner, account),
+    )
+    return aid
+
+
+def _transfer_sql(db, owner, out_id, in_id):
+    return (
+        f"INSERT INTO `{db}`.transfer_links (id, owner_id, out_activity_id,"
+        " in_activity_id, state, evidence) VALUES (%s,%s,%s,%s,%s,'[]')",
+        (_uid(), owner, out_id, in_id, "unmatched" if in_id is None else "matched"),
+    )
+
+
+def _base(conn, db: str, tag: str) -> tuple[str, str]:
+    own = _owner(conn, db, f"{tag}-owner")
+    return own, _account(conn, db, own, _household(conn, db, own, tag), f"{tag}-1")
+
+
+def test_single_zero_representation(applied: Schemas) -> None:
+    conn = applied.admin()
+    db = applied.core_db
+    own, acct = _base(conn, db, "zero")
+    snap = _snapshot(conn, db, own, acct, "complete", 3)
+    _exec(conn, *_balance_sql(db, own, snap, 0, "value", "a"))  # the one zero
+    _exec(conn, *_balance_sql(db, own, snap, None, "absent", "b"))
+    _rejected(conn, *_balance_sql(db, own, snap, 0, "zero", "c"), code=1265)
+    _rejected(conn, *_balance_sql(db, own, snap, None, "value", "d"), code=3819)
+    _rejected(conn, *_balance_sql(db, own, snap, 0, "null", "e"), code=3819)
+    conn.close()
+
+
+def test_snapshot_header_rules_and_empty_header_trigger(applied: Schemas) -> None:
+    cfg, conn, db = applied.cfg, applied.admin(), applied.core_db
+    own, acct = _base(conn, db, "hdr")
+    _rejected(conn, *_snapshot_sql(db, own, acct, "complete", 0), code=3819)
+    _rejected(conn, *_snapshot_sql(db, own, acct, "partial", -1), code=3819)
+    _rejected(conn, *_snapshot_sql(db, own, acct, "complete_empty", 2), code=3819)
+    empty = _snapshot(conn, db, own, acct, "complete_empty", 0)
+    full = _snapshot(conn, db, own, acct, "complete", 1)
+    # As the publisher: the trigger runs as its definer (pdp_migrator), so this
+    # also proves the phase-2 column grants the definer needs.
+    name, pw = _user_for(conn, cfg, applied.tag, "publisher")
+    applied.users.append(name)
+    pub = _connect(cfg, db, user=name, password=pw)
+    _exec(pub, *_balance_sql(db, own, full, 5, "value"))
+    msg = _rejected(pub, *_balance_sql(db, own, empty, 5, "value"), code=1644)
+    assert "complete_empty" in msg
+    # Committed evidence: no UPDATE grant, and the trigger refuses even an admin.
+    _rejected(pub, f"UPDATE `{db}`.balances SET component='x'", code=1142)
+    _rejected(conn, f"UPDATE `{db}`.balances SET component='x'", code=1644)
+    _rejected(conn, f"UPDATE `{db}`.account_snapshots SET source_ref='x'", code=1644)
+    pub.close()
+    conn.close()
+
+
+def test_transfer_links_dedupe_unmatched_and_refuse_self(applied: Schemas) -> None:
+    conn = applied.admin()
+    db = applied.core_db
+    own, acct = _base(conn, db, "xfer")
+    out_id, in_id = _activity(conn, db, own, acct), _activity(conn, db, own, acct)
+    _exec(conn, *_transfer_sql(db, own, out_id, None))
+    _rejected(conn, *_transfer_sql(db, own, out_id, None), code=1062)
+    _exec(conn, *_transfer_sql(db, own, out_id, in_id))
+    _rejected(conn, *_transfer_sql(db, own, out_id, in_id), code=1062)
+    _rejected(conn, *_transfer_sql(db, own, out_id, out_id), code=3819)
+    conn.close()
+
+
+def test_unmapped_link_needs_no_account_but_included_does(applied: Schemas) -> None:
+    conn = applied.admin()
+    db = applied.core_db
+    own, acct = _base(conn, db, "map")
+    sql = (
+        f"INSERT INTO `{db}`.account_source_links (id, owner_id, account_id,"
+        " source_kind, source_key, effective_from, link_state) VALUES"
+        " (%s,%s,%s,'snaptrade',%s,NOW(6),%s)"
+    )
+    _exec(conn, sql, (_uid(), own, None, "snaptrade:b:u1", "excluded"))
+    _exec(conn, sql, (_uid(), own, None, "snaptrade:b:u2", "candidate"))
+    _rejected(conn, sql, (_uid(), own, None, "snaptrade:b:u3", "included"), code=3819)
+    _exec(conn, sql, (_uid(), own, acct, "snaptrade:b:u4", "included"))
+    conn.close()
+
+
+def test_auto_policy_decision_needs_auto_policy_of_same_owner(
+    applied: Schemas,
+) -> None:
+    conn = applied.admin()
+    db = applied.core_db
+    own, _acct = _base(conn, db, "auto")
+    manual = _policy(conn, db, own, "manual")
+    auto = _policy(conn, db, own, "auto_within_tolerance")
+    _exec(conn, *_decision_sql(db, own, "owner", None))
+    _rejected(conn, *_decision_sql(db, own, "auto_policy", None), code=1644)
+    _rejected(conn, *_decision_sql(db, own, "auto_policy", manual), code=1644)
+    _exec(conn, *_decision_sql(db, own, "auto_policy", auto))
+    _rejected(
+        conn,
+        f"UPDATE `{db}`.reconciliation_decisions SET approval_policy_id=%s"
+        " WHERE decided_by='auto_policy'",
+        (manual,),
+        code=1644,
     )
     conn.close()
 
@@ -599,38 +889,19 @@ def test_core_cross_owner_link_is_rejected(applied: Schemas) -> None:
 # ---- grants ------------------------------------------------------------------
 
 
-def _scoped(text: str, tag: str, old_db: str, new_db: str) -> list[str]:
-    """Rename schema and roles so the GRANT text runs on the scratch server."""
-    text = text.replace(old_db, new_db).replace("'pdp_", f"'{tag}_pdp_")
-    return [
-        ln.strip()
-        for ln in text.splitlines()
-        if ln.strip() and not ln.strip().startswith("--")
-    ]
-
-
-def _user_for(conn, cfg: Smoke, tag: str, role: str) -> tuple[str, str]:
-    name = f"{tag}_u_{role}"[:30]
-    password = uuid.uuid4().hex
-    _exec(conn, f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'")
-    _exec(conn, f"GRANT '{tag}_pdp_{role}' TO '{name}'@'%'")
-    _exec(conn, f"SET DEFAULT ROLE ALL TO '{name}'@'%'")
-    return name, password
-
-
 def test_grant_text_is_valid_and_secret_columns_denied(applied: Schemas) -> None:
     import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
     cfg = applied.cfg
     admin = applied.admin()
-    tag = uuid.uuid4().hex[:6]
+    tag = applied.tag  # canonical roles exist already (phases run in the fixture)
     statements = _scoped(
         "\n".join(mirror.grant_statements()),
         tag,
         mirror.TARGET_DATABASE,
         applied.mirror_db,
-    ) + _scoped(migrate_core.grants_sql(), tag, migrate_core.DB, applied.core_db)
-    users: list[str] = []
+    )
+    users = applied.users
     try:
         for stmt in statements:
             _exec(admin, stmt)  # every emitted statement must be valid SQL

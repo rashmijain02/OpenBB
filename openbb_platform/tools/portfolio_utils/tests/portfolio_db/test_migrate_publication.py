@@ -65,6 +65,8 @@ class Cur:
         elif s.startswith("ALTER TABLE"):
             mt = re.match(r"ALTER TABLE (\w+) ADD CONSTRAINT (\w+)", sql)
             self.conn.fks.add(mt.groups())
+        elif s.startswith("CREATE TRIGGER"):
+            self.conn.fks.add((sql.split()[2],))
 
     def fetchone(self):
         return self._row
@@ -159,16 +161,19 @@ def test_key_types(name, rowid):
 )
 def test_foreign_keys(name, col, parent):
     assert (
-        f"CONSTRAINT fk_{name}_{col} FOREIGN KEY ({col}) REFERENCES {parent} (id)"
-        in DDL[name]
+        f"CONSTRAINT fk_{name}_{col} FOREIGN KEY (owner_id, {col}) "
+        f"REFERENCES {parent} (owner_id, id)" in DDL[name]
     )
+    parents = {**FACT_DDL, **DDL, **{t.name: t.ddl for t in mc.TABLES}}
+    assert f"UNIQUE KEY uq_{parent}_owner_id (owner_id, id)" in parents[parent]
 
 
 def test_fk_column_types_match_parent_id():
     parents = {**FACT_DDL, **DDL, **{t.name: t.ddl for t in mc.TABLES}}
     for t in mp.NEW_TABLES:
         for col, parent in re.findall(
-            r"FOREIGN KEY \((\w+)\) REFERENCES (\w+) \(id\)", t.ddl
+            r"FOREIGN KEY \(owner_id, (\w+)\) REFERENCES (\w+) \(owner_id, id\)",
+            t.ddl,
         ):
             child = _columns(t.ddl)[col].replace(" NOT NULL", "").replace(" NULL", "")
             par = (
@@ -279,8 +284,11 @@ def test_every_deferred_fact_column_gets_an_fk_after_its_parent():
         alter = next(t for t in mp.TABLES if t.name == f"fk_{table}_{col}")
         assert alter.ddl == (
             f"ALTER TABLE {table} ADD CONSTRAINT fk_{table}_{col} "
-            f"FOREIGN KEY ({col}) REFERENCES {parent} (id)"
+            f"FOREIGN KEY (owner_id, {col}) REFERENCES {parent} (owner_id, id)"
         )
+        assert alter.guard is not None
+        assert "information_schema.TABLE_CONSTRAINTS" in alter.guard[0]
+        assert alter.guard[1] == (table, f"fk_{table}_{col}")
         assert names.index(alter.name) > names.index(parent)
 
 
@@ -307,7 +315,7 @@ def test_apply_adds_missing_fks_and_skips_existing_ones():
 def test_fk_check_is_scoped_to_database_table_and_constraint():
     conn = Conn(applied={tuple(FACTS)})
     _run(conn)
-    checks = [(s, p) for s, p in conn.log if "information_schema" in s.lower()]
+    checks = [(s, p) for s, p in conn.log if "TABLE_CONSTRAINTS" in s]
     assert len(checks) == 5
     assert all("CONSTRAINT_SCHEMA = DATABASE()" in s for s, _ in checks)
     assert checks[0][1] == ("realized_lots", "fk_realized_lots_generation_id")
@@ -449,6 +457,67 @@ def test_grants_only_name_this_migrations_tables():
 def test_phase_helpers_split_roles_and_tables():
     assert "GRANT" not in mp.roles_sql()
     assert "CREATE ROLE" not in mp.table_grants_sql()
+    # the shared helper owns the phase split (no per-module connection wrapper)
+    assert mp.MIGRATION.grants is mp.roles_sql
+    assert mp.MIGRATION.table_grants is mp.table_grants_sql
+    assert not hasattr(mp, "_GuardedConnection")
+    assert not hasattr(mp, "_GuardedCursor")
+
+
+def test_emit_grants_tables_phase_only(capsys):
+    assert mp.run(["--emit-grants=tables"], connect=lambda _d: 1 / 0) == 0
+    out = capsys.readouterr().out
+    assert "CREATE ROLE" not in out and "'pdp_publisher'" in out
+
+
+TRIGGERS = {t.name: t for t in mp.TRIGGERS}
+
+
+def test_auto_policy_decisions_need_an_auto_policy_of_the_same_owner():
+    for event in ("INSERT", "UPDATE"):
+        ddl = TRIGGERS[f"trg_reconciliation_decisions_auto_b{event[0].lower()}"].ddl
+        assert f"BEFORE {event} ON reconciliation_decisions" in ddl
+        assert "NEW.decided_by = 'auto_policy'" in ddl
+        assert "p.owner_id = NEW.owner_id" in ddl
+        assert "p.id = NEW.approval_policy_id" in ddl
+        assert "p.mode = 'auto_within_tolerance'" in ddl
+        assert "SIGNAL SQLSTATE '45000'" in ddl
+
+
+def test_publication_evidence_refuses_updates():
+    for table in ("source_lineage", "legacy_import_runs"):
+        ddl = TRIGGERS[f"trg_{table}_bu"].ddl
+        assert f"BEFORE UPDATE ON {table}" in ddl
+        assert "OLD." not in ddl and "NEW." not in ddl
+
+
+def test_triggers_are_guarded_and_run_after_tables_and_fks():
+    names = [t.name for t in mp.MIGRATION.tables]
+    first_trigger = names.index(mp.TRIGGERS[0].name)
+    assert first_trigger == len(mp.NEW_TABLES) + len(mp.DEFERRED_FKS)
+    for t in mp.TRIGGERS:
+        assert t.guard is not None and t.guard[1] == (t.name,)
+
+
+def test_migrator_selects_only_columns_the_auto_policy_trigger_reads():
+    mig = [ln for ln in _grants() if "'pdp_migrator'" in ln]
+    assert sorted(mig) == sorted(
+        [
+            "GRANT SELECT (id, owner_id, mode) ON openbb_portfolio.approval_policies "
+            "TO 'pdp_migrator';",
+            "GRANT SELECT (owner_id, decided_by, approval_policy_id) ON "
+            "openbb_portfolio.reconciliation_decisions TO 'pdp_migrator';",
+        ]
+    )
+
+
+def test_second_run_after_partial_failure_skips_existing_triggers():
+    conn = Conn(applied={tuple(FACTS)})
+    assert _run(conn) == 0
+    conn.applied = {tuple(FACTS)}
+    conn.log.clear()
+    assert _run(conn) == 0
+    assert not [s for s in conn.sql() if s.startswith("CREATE TRIGGER")]
 
 
 def test_module_never_imports_fmp_cached():

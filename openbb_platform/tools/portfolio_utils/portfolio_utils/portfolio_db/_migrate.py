@@ -3,9 +3,16 @@
 Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
 (FS-012a/b). API (kept small on purpose):
 
-* :class:`Table` ``(name, ddl)`` and :class:`Migration` ``(name, version, tables,
-  grants=None, database="openbb_portfolio")``. ``tables`` are created in order, so
-  list parents before children. DDL must be ``CREATE TABLE IF NOT EXISTS``.
+* :class:`Table` ``(name, ddl, guard=None)`` and :class:`Migration` ``(name,
+  version, tables, grants=None, database="openbb_portfolio", table_grants=None,
+  requires=())``. ``tables`` run in order, so list parents before children. A
+  statement without a ``guard`` must be idempotent (``CREATE TABLE IF NOT
+  EXISTS``). A non-idempotent statement (``ALTER TABLE ... ADD CONSTRAINT``,
+  ``CREATE TRIGGER``) carries ``guard = (sql, params)``, an ``information_schema``
+  query that returns a row when the object already exists; it is then skipped.
+  :func:`fk_guard` and :func:`trigger` build the two kinds.
+* ``requires``: ``(name, version)`` rows that must be in ``schema_migrations``;
+  ``--apply`` aborts (exit 2) before any DDL when one is missing.
 * :func:`resolve_target` returns the database name or raises :class:`TargetRefused`.
   Only the migration's own database is accepted; the live FMP schemas and the
   source mirror are refused by name.
@@ -71,10 +78,45 @@ class MissingPrerequisite(RuntimeError):
 
 
 class Table(NamedTuple):
-    """One table: its name and its ``CREATE TABLE IF NOT EXISTS`` statement."""
+    """One DDL statement: its name, SQL and optional ``information_schema`` guard."""
 
     name: str
     ddl: str
+    guard: tuple[str, tuple[str, ...]] | None = None
+
+
+_FK_EXISTS = (
+    "SELECT 1 FROM information_schema.TABLE_CONSTRAINTS WHERE "
+    "CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = %s "
+    "AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+)
+_TRIGGER_EXISTS = (
+    "SELECT 1 FROM information_schema.TRIGGERS WHERE "
+    "TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
+)
+
+
+def fk_guard(table: str, constraint: str) -> tuple[str, tuple[str, ...]]:
+    """Guard for ``ALTER TABLE <table> ADD CONSTRAINT <constraint> FOREIGN KEY``."""
+    return (_FK_EXISTS, (table, constraint))
+
+
+def trigger(name: str, table: str, event: str, body: str) -> Table:
+    """Build a guarded ``BEFORE <event>`` row trigger (``body`` is the BEGIN..END content).
+
+    Triggers run as their definer (the migrator account), which therefore needs
+    SELECT on every column the body reads, including ``OLD.``/``NEW.`` columns.
+    """
+    ddl = (
+        f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW\n"
+        f"BEGIN\n{body}\nEND"
+    )
+    return Table(name, ddl, (_TRIGGER_EXISTS, (name,)))
+
+
+def signal(message: str) -> str:
+    """``SIGNAL`` statement with a fixed, value-free message."""
+    return f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}';"
 
 
 @dataclass(frozen=True)
@@ -186,6 +228,11 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
         out(f"{migration.name} {migration.version} already applied: nothing to do")
         return
     for table in migration.tables:
+        if table.guard is not None:
+            cur.execute(*table.guard)
+            if cur.fetchone() is not None:
+                out(f"{table.name} already present")
+                continue
         cur.execute(table.ddl)
         out(f"{table.name} ensured")
     cur.execute(
@@ -228,7 +275,10 @@ def run_migration(
         return _emit_grants(migration, args.emit_grants, out)
     out(f"target database: {target}")
     for table in migration.tables:
-        out(table.ddl + ";")
+        if table.ddl.startswith("CREATE TRIGGER"):
+            out(f"DELIMITER //\n{table.ddl}//\nDELIMITER ;")
+        else:
+            out(table.ddl + ";")
     if not args.apply:
         out("dry run: nothing executed (add --apply to create the tables)")
         return 0

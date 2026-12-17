@@ -298,3 +298,58 @@ def test_shared_host_and_port_env_never_leak_into_component_settings(monkeypatch
     monkeypatch.setenv("DB_PORT", "9999")
     m.default_connect("openbb_portfolio")
     assert (seen["host"], seen["port"]) == ("127.0.0.1", 3306)
+
+
+class GuardCursor(FakeCursor):
+    def execute(self, sql, params=None):
+        if sql.startswith("SELECT 1 FROM information_schema"):
+            self.conn.log.append(sql)
+            self.conn.guard_params.append(params)
+            self._row = (1,) if params in self.conn.present else None
+            return
+        super().execute(sql, params)
+
+
+class GuardConn(FakeConn):
+    def __init__(self, present=()):
+        super().__init__()
+        self.present = set(present)
+        self.guard_params: list = []
+
+    def cursor(self):
+        return GuardCursor(self)
+
+
+def test_table_guard_skips_statements_already_present():
+    fk = m.Table(
+        "fk_t2_x",
+        "ALTER TABLE t2 ADD CONSTRAINT fk_t2_x FOREIGN KEY (x) REFERENCES t1 (id)",
+        m.fk_guard("t2", "fk_t2_x"),
+    )
+    trg = m.trigger("trg_t2_bu", "t2", "UPDATE", "    SIGNAL SQLSTATE '45000';")
+    mig = m.Migration(name="g", version="1", tables=(*MIG.tables, fk, trg))
+    conn = GuardConn(present={("t2", "fk_t2_x")})
+    out: list[str] = []
+    rc = m.run_migration(
+        mig, ["--apply", "--yes"], connect=lambda _d: conn, out=out.append
+    )
+    assert rc == 0
+    assert not [s for s in conn.log if s.startswith("ALTER TABLE")]
+    assert [s for s in conn.log if s.startswith("CREATE TRIGGER trg_t2_bu")]
+    assert conn.guard_params == [("t2", "fk_t2_x"), ("trg_t2_bu",)]
+    assert any("fk_t2_x already present" in ln for ln in out)
+    assert MIG.tables[0].guard is None  # plain CREATE TABLE IF NOT EXISTS: no guard
+
+
+def test_trigger_statement_shape_and_dry_run_delimiters():
+    trg = m.trigger("trg_t1_bu", "t1", "UPDATE", "    SIGNAL SQLSTATE '45000';")
+    assert trg.ddl == (
+        "CREATE TRIGGER trg_t1_bu BEFORE UPDATE ON t1 FOR EACH ROW\n"
+        "BEGIN\n    SIGNAL SQLSTATE '45000';\nEND"
+    )
+    assert "information_schema.TRIGGERS" in trg.guard[0]
+    assert "TRIGGER_SCHEMA = DATABASE()" in trg.guard[0]
+    mig = m.Migration(name="g", version="1", tables=(*MIG.tables, trg))
+    out: list[str] = []
+    m.run_migration(mig, [], connect=_no_connect, out=out.append)
+    assert f"DELIMITER //\n{trg.ddl}//\nDELIMITER ;" in out

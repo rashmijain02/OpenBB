@@ -45,8 +45,19 @@ TAIL = "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 CREATED = "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"
 
 
+def owner_id_key(table: str) -> str:
+    """Return ``UNIQUE (owner_id, id)``, the target of every owner-scoped FK."""
+    return f"UNIQUE KEY uq_{table}_owner_id (owner_id, id)"
+
+
 def _table(name: str, columns: list[str], keys: list[str]) -> Table:
-    """Render one ``CREATE TABLE IF NOT EXISTS`` (``owner_id`` is checked in tests)."""
+    """Render one ``CREATE TABLE IF NOT EXISTS`` (``owner_id`` is checked in tests).
+
+    Every table with a UUID ``id`` (except ``owners``, whose ``owner_id = id``)
+    gets :func:`owner_id_key`, so children reference ``(owner_id, id)``.
+    """
+    if columns[0].startswith(f"id {ID}") and name != "owners":
+        keys = [owner_id_key(name), *keys]
     body = ",\n    ".join([*columns, CREATED, *keys])
     ddl = f"CREATE TABLE IF NOT EXISTS {name} (\n    {body}\n) {TAIL}"
     return Table(name, ddl)
@@ -58,8 +69,19 @@ def _owner_fk(table: str) -> str:
     )
 
 
-def _fk(table: str, col: str, parent: str) -> str:
-    return f"CONSTRAINT fk_{table}_{col} FOREIGN KEY ({col}) REFERENCES {parent} (id)"
+def fk(table: str, col: str, parent: str) -> str:
+    """Owner-scoped composite FK: a child row can only reference its own owner's parent.
+
+    MySQL skips the check when ``col`` is NULL (MATCH SIMPLE), so optional links
+    stay optional.
+    """
+    return (
+        f"CONSTRAINT fk_{table}_{col} FOREIGN KEY (owner_id, {col}) "
+        f"REFERENCES {parent} (owner_id, id)"
+    )
+
+
+_fk = fk
 
 
 def _build_tables() -> tuple[Table, ...]:
@@ -236,7 +258,7 @@ def _build_tables() -> tuple[Table, ...]:
             [
                 f"id {ID} NOT NULL PRIMARY KEY",
                 f"owner_id {ID} NOT NULL",
-                f"account_id {ID} NOT NULL",
+                f"account_id {ID} NULL",  # NULL: discovered, not yet mapped (FS-016)
                 f"source_kind {SOURCE_KINDS} NOT NULL",
                 f"binding_id {ID} NULL",
                 f"remote_account_id {RID} NULL",
@@ -249,6 +271,8 @@ def _build_tables() -> tuple[Table, ...]:
                 f"effective_to {TS} NULL",
                 "active_marker TINYINT NULL",  # 1 or NULL; NULLs never collide
                 "CHECK (active_marker = 1)",
+                "CONSTRAINT ck_account_source_links_included CHECK "
+                "(link_state <> 'included' OR account_id IS NOT NULL)",
             ],
             [
                 "UNIQUE KEY uq_account_source_links_active (source_key, active_marker)",
