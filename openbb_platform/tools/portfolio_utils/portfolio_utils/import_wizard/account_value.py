@@ -35,6 +35,10 @@ PRD sec 10 "Cash and account value" (FR-021, FR-036, AT-11, SC-005):
   valuation date; the rate used is returned for display. Pass a series per
   currency to value several dates (history). Arithmetic is exact
   :class:`~decimal.Decimal`.
+* **Dates are the owner's market day.** A retrieval timestamp belongs to its
+  calendar date in :data:`MARKET_TZ` (America/New_York), not UTC: a retrieval
+  at 21:00 ET on Nov 30 is a Nov 30 fact, so the Nov 30 month-end sees it
+  (#1573). A naive timestamp is UTC; a bare date is already a market day.
 
 Pure: no I/O, no logging, no network. Reader-side code; it uses the pure
 ``snaptrade_normalize`` types and never the worker adapter.
@@ -46,6 +50,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal, localcontext
+from zoneinfo import ZoneInfo
 
 from portfolio_utils.snaptrade_normalize.types import (
     CURRENCY_NOT_REPORTED,
@@ -54,6 +59,8 @@ from portfolio_utils.snaptrade_normalize.types import (
 )
 
 REPORTING_CURRENCY = "USD"
+#: The owner's market timezone: a timestamp's calendar day is taken here (#1573).
+MARKET_TZ = ZoneInfo("America/New_York")
 UNKNOWN_CURRENCIES = frozenset({CURRENCY_NOT_REPORTED})
 FAMILY_CSV, FAMILY_SNAPTRADE, FAMILY_MANUAL = "csv", "snaptrade", "manual"
 SOURCE_FAMILY = {
@@ -232,8 +239,19 @@ def _stamp(value: AsOf) -> datetime:
     return datetime.combine(value, time.min)
 
 
-def _day(value: AsOf) -> date:
-    return _stamp(value).date() if isinstance(value, datetime) else value
+def market_day(value: AsOf) -> date:
+    """Return the market day of ``value`` (its date in :data:`MARKET_TZ`).
+
+    A naive timestamp is UTC; a bare date is already a market day. Shared with
+    the PM canonical reader so both bound an as-of the same way (#1573).
+    """
+    if not isinstance(value, datetime):
+        return value
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return aware.astimezone(MARKET_TZ).date()
+
+
+_day = market_day
 
 
 def _as_of_view(facts: SourceFacts, at: date) -> SourceFacts | None:
@@ -271,6 +289,11 @@ def _latest_per_kind(
         elif view.latest == cur.latest and view != cur:
             tied.add(kind)  # same as-of, different content: order must not decide
     return [best[k] for k in sorted(best)], tied
+
+
+def families_at(facts: Iterable[SourceFacts], at: date) -> set[str]:
+    """Return the source families with a resource dated on or before ``at``."""
+    return {f.family for f in facts if _as_of_view(f, at) is not None}
 
 
 def _choose(
@@ -349,10 +372,20 @@ def _holdings(
 
 
 def _one_retrieval(f: SourceFacts) -> bool:
-    """Return True when balances and holdings provably come from one retrieval."""
-    if f.balances_batch and f.balances_batch == f.holdings_batch:
-        return True
+    """Return True when balances and holdings provably come from one retrieval.
+
+    The same batch id is trusted only on the same market day: a reference
+    reused across dates (a recycled import name) is not one retrieval (#1573).
+    """
     b, h = f.balances_as_of, f.holdings_as_of
+    if (
+        f.balances_batch
+        and f.balances_batch == f.holdings_batch
+        and b is not None
+        and h is not None
+        and _day(b) == _day(h)
+    ):
+        return True
     return (
         isinstance(b, datetime) and isinstance(h, datetime) and _stamp(b) == _stamp(h)
     )
