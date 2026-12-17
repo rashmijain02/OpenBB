@@ -34,6 +34,7 @@ from .test_ddl_live_smoke import (
     _connect,
     _exec,
     _offline,
+    _rejected,
     _user_for,
     applied,
     schemas,
@@ -266,3 +267,76 @@ def test_expired_consent_is_fenced(world: World, pub):
     )
     assert refused(lambda: pub.publish(w, 1)) == "consent_expired"
     assert pub.committed(w) == 0
+
+
+# ---- #1630: source-link fence and the locked secret_ref trigger -------------
+
+
+def _close_links(w: World, kind: str) -> None:
+    _exec(
+        w.admin(),
+        "UPDATE account_source_links SET effective_to = NOW(6),"
+        " link_state = 'superseded', active_marker = NULL"
+        " WHERE owner_id=%s AND account_id=%s AND source_kind=%s",
+        (w.owner, w.account, kind),
+    )
+
+
+def test_candidate_without_a_matching_source_link_is_fenced(world: World, pub):
+    """A ready connector cannot publish into an account linked to another source."""
+    w = world
+    _close_links(w, "snaptrade")
+    w.link(w.account, "csv_legacy")
+    assert refused(lambda: pub.publish(w, 1)) == "source_kind_mismatch"
+    _close_links(w, "csv_legacy")
+    assert refused(lambda: pub.publish(w, 1)) == "source_link_missing"
+    assert pub.committed(w) == 0
+    w.link(w.account, "csv_legacy")  # a kept legacy link next to SnapTrade is fine
+    w.link(w.account)
+    assert pub.publish(w, 1).outcome == "published"
+
+
+def _owner_control_conn(control: cc.ConnectorControl):
+    """Open a raw autocommit connection as the pdp_owner_control-only user."""
+    conn = control.repo._connect(None)  # pylint: disable=protected-access
+    conn.autocommit(True)
+    return conn
+
+
+SET_REF = "UPDATE connector_bindings SET secret_ref=%s WHERE id=%s"
+
+
+def test_owner_control_cannot_reset_a_locked_secret_ref(world: World):
+    """Direct SQL as pdp_owner_control cannot undo the disconnect's lock."""
+    w = world
+    control = control_for(w)
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    conn = _owner_control_conn(control)
+    try:
+        msg = _rejected(conn, SET_REF, ("synthetic-key-ref", w.binding), code=1644)
+        assert "synthetic-key-ref" not in msg
+        ref = "SELECT secret_ref FROM connector_bindings WHERE id=%s"
+        assert _exec(w.admin(), ref, (w.binding,)).fetchone()[0] == (
+            f"{cc.LOCKED_SECRET_PREFIX}synthetic-key-ref"
+        )
+        # other columns of a locked row still update (pause/resume, reconnect)
+        _exec(
+            conn,
+            "UPDATE connector_bindings SET state='disabled' WHERE id=%s",
+            (w.binding,),
+        )
+        # a 64-character locked name (the app truncates) refuses its extensions
+        long = "k" * 64
+        _exec(w.admin(), SET_REF, (f"{cc.LOCKED_SECRET_PREFIX}{long}", w.binding))
+        _rejected(conn, SET_REF, (long, w.binding), code=1644)
+        _rejected(conn, SET_REF, (long + "-tail", w.binding), code=1644)
+        # a genuinely new name is accepted
+        _exec(conn, SET_REF, ("synthetic-key-ref-2", w.binding))
+        assert _exec(w.admin(), ref, (w.binding,)).fetchone()[0] == (
+            "synthetic-key-ref-2"
+        )
+        # an unlocked ref is not fenced: its own tail is a valid new name
+        tail = "synthetic-key-ref-2"[len(cc.LOCKED_SECRET_PREFIX) :]
+        _exec(conn, SET_REF, (tail, w.binding))
+    finally:
+        conn.close()

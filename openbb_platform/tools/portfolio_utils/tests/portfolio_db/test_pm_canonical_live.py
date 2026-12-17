@@ -49,7 +49,9 @@ def _source(w: World) -> canonical.CanonicalPositions:
 
 def _second_account(w: World) -> str:
     hh = _household(w.admin(), w.s.core_db, w.owner, "h2")
-    return _account(w.admin(), w.s.core_db, w.owner, hh, "Roth ...0003")
+    account = _account(w.admin(), w.s.core_db, w.owner, hh, "Roth ...0003")
+    w.link(account)
+    return account
 
 
 def _cash(w: World, account: str, amount: str, **kw) -> sp.SnapshotCandidate:
