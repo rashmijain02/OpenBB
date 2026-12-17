@@ -610,3 +610,29 @@ def test_acquired_date_and_text_columns_pass_through(conn):
         "LT",
         "ESPP",
     )
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "deferred"])
+def test_hold_or_rejection_recorded_after_the_approval_wins(conn, outcome):
+    """#1606: any hold or rejection naming the same ref beats an older approval."""
+    c = cand([pos()])
+    ref = str(uuid.uuid4())  # an automatic (persisted engine) acceptance
+    conn.seed_decision(OWNER, ref, c.candidate_ref, 1, decided_by="auto_policy")
+    approve(conn, c, outcome=outcome)
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=ref)
+    assert info.value.code == "approval_overridden"
+    assert conn.committed.generations == {}
+
+
+def test_owner_acceptance_releases_an_automatic_hold(conn):
+    c = cand([pos()])
+    conn.seed_decision(
+        OWNER, str(uuid.uuid4()), c.candidate_ref, 1, "deferred", "auto_policy"
+    )
+    held = str(uuid.uuid4())
+    conn.seed_decision(OWNER, held, c.candidate_ref, 1, "deferred", "owner")
+    with pytest.raises(sp.PublishRefused):  # an owner hold is never released
+        publish(conn, c)
+    del conn.committed.decisions[(OWNER, held)]
+    assert publish(conn, c).outcome == "published"
