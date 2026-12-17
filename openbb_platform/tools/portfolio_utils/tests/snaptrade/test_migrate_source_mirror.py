@@ -248,12 +248,12 @@ def test_payloads_content_addressed_blob():
 
 def test_batch_freeze_triggers():
     trg = _triggers()
-    bu = trg["trg_source_snapshot_batches_bu"]
-    assert "BEFORE UPDATE ON source_snapshot_batches" in bu
-    assert "OLD.committed_at IS NOT NULL" in bu
-    assert "SIGNAL SQLSTATE '45000'" in bu
-    assert "NEW.content_sha256 IS NULL" in bu  # commit requires the rebuild hash
-    assert "complete_empty" in bu
+    upd = trg["trg_source_snapshot_batches_bu"]
+    assert "BEFORE UPDATE ON source_snapshot_batches" in upd
+    assert "OLD.committed_at IS NOT NULL" in upd
+    assert "SIGNAL SQLSTATE '45000'" in upd
+    assert "NEW.content_sha256 IS NULL" in upd  # commit requires the rebuild hash
+    assert "complete_empty" in upd
     bd = trg["trg_source_snapshot_batches_bd"]
     assert "BEFORE DELETE" in bd and "SIGNAL" in bd
 
@@ -261,8 +261,8 @@ def test_batch_freeze_triggers():
 @pytest.mark.parametrize("table", sorted(TYPED_CHILDREN))
 def test_typed_children_blocked_once_batch_committed(table):
     trg = _triggers()
-    for suffix, event in (("bi", "INSERT"), ("bu", "UPDATE"), ("bd", "DELETE")):
-        sql = trg[f"trg_{table}_{suffix}"]
+    for event in ("INSERT", "UPDATE", "DELETE"):
+        sql = trg[f"trg_{table}_b{event[0].lower()}"]
         assert f"BEFORE {event} ON {table}" in sql
         assert "source_snapshot_batches" in sql
         assert "committed_at IS NOT NULL" in sql
@@ -272,18 +272,18 @@ def test_typed_children_blocked_once_batch_committed(table):
 @pytest.mark.parametrize("table", sorted(OBSERVED))
 def test_observed_revision_tables_only_move_last_observed(table):
     trg = _triggers()
-    bu = trg[f"trg_{table}_bu"]
-    assert "NOT (" in bu and "<=>" in bu and "SIGNAL" in bu
-    assert "last_observed_at" not in bu
+    upd = trg[f"trg_{table}_bu"]
+    assert "NOT (" in upd and "<=>" in upd and "SIGNAL" in upd
+    assert "last_observed_at" not in upd
     # immutable evidence columns are compared; the moving column is not
-    assert "OLD.content_sha256 <=> NEW.content_sha256" in bu
-    assert "OLD.observed_revision <=> NEW.observed_revision" in bu
+    assert "OLD.content_sha256 <=> NEW.content_sha256" in upd
+    assert "OLD.observed_revision <=> NEW.observed_revision" in upd
     assert "BEFORE DELETE ON" in trg[f"trg_{table}_bd"]
 
 
 def test_accounts_may_also_set_removed_at():
-    bu = _triggers()["trg_source_accounts_bu"]
-    assert "OLD.removed_at" not in bu
+    upd = _triggers()["trg_source_accounts_bu"]
+    assert "OLD.removed_at" not in upd
 
 
 @pytest.mark.parametrize(
@@ -296,11 +296,11 @@ def test_other_evidence_tables_guarded(table):
 
 
 def test_payload_update_only_for_erasure():
-    bu = _triggers()["trg_source_payloads_bu"]
-    assert "OLD.content_hmac <=> NEW.content_hmac" in bu
-    assert "OLD.ciphertext" in bu and "erased_at" in bu
-    assert "OLD.media_type <=> NEW.media_type" in bu
-    assert "NEW.erased_at IS NULL" in bu  # ciphertext may only change when erasing
+    upd = _triggers()["trg_source_payloads_bu"]
+    assert "OLD.content_hmac <=> NEW.content_hmac" in upd
+    assert "OLD.ciphertext" in upd and "erased_at" in upd
+    assert "OLD.media_type <=> NEW.media_type" in upd
+    assert "NEW.erased_at IS NULL" in upd  # ciphertext may only change when erasing
 
 
 def test_batch_cannot_be_inserted_already_committed():
@@ -317,9 +317,9 @@ def test_payload_observation_insert_blocked_for_committed_batch():
 
 
 def test_payload_erasure_requires_empty_ciphertext_and_is_final():
-    bu = _triggers()["trg_source_payloads_bu"]
-    assert "NEW.erased_at IS NOT NULL AND LENGTH(NEW.ciphertext) <> 0" in bu
-    assert "OR OLD.erased_at IS NOT NULL THEN" in bu  # any update of a tombstone
+    upd = _triggers()["trg_source_payloads_bu"]
+    assert "NEW.erased_at IS NOT NULL AND LENGTH(NEW.ciphertext) <> 0" in upd
+    assert "OR OLD.erased_at IS NOT NULL THEN" in upd  # any update of a tombstone
 
 
 def test_sync_writer_has_no_schema_wide_or_schema_migrations_grant():
@@ -592,3 +592,65 @@ def test_module_never_imports_fmp_cached():
             for m in mods:
                 assert "fmp_cached" not in m, (path, m)
                 assert "db_target" not in m, (path, m)
+
+
+# ---- migrator grants for the trigger definer -------------------------------
+
+# Columns whose values are money, quantities or raw evidence: never granted to
+# the migrator.
+_SENSITIVE = re.compile(
+    r"amount|price|units|quantity|fee|fx_rate|cost|balance|ciphertext|"
+    r"content_hmac|request_params|description|symbol|cusip|isin|figi|label"
+)
+
+
+def _insert_path_refs() -> dict[str, set[str]]:
+    """Columns read by triggers that fire on the INSERT / commit path."""
+    tables = {t.name: t for t in mm.TABLES}
+    refs: dict[str, set[str]] = {}
+    for st in mm.statements():
+        if st.kind != "trigger":
+            continue
+        guard = tables[st.table].guard
+        if guard in ("observed", "payload") and st.table != (
+            "source_payload_observations"
+        ):
+            continue  # UPDATE-only evidence compare (documented, see privileges.md)
+        own = set(re.findall(r"(?:OLD|NEW)\.(\w+)", st.sql))
+        if own:
+            refs.setdefault(st.table, set()).update(own)
+        batch = set(re.findall(r"\bb\.(\w+)", st.sql))
+        if batch:
+            refs.setdefault("source_snapshot_batches", set()).update(batch)
+    return refs
+
+
+def test_migrator_selects_exactly_the_insert_path_trigger_columns():
+    """The trigger definer gets SELECT on what the insert path reads, no more."""
+    granted = {t: set(c) for t, c in mm.MIGRATOR_TRIGGER_COLUMNS.items()}
+    assert granted == _insert_path_refs()
+    for cols in granted.values():
+        for col in cols:
+            assert not _SENSITIVE.search(col), col
+
+
+def test_emit_grants_phases(capsys):
+    """Phase 1 runs before --apply, phase 2 (per-table) after it."""
+    assert mm.run(["--emit-grants=roles"], connect=_boom) == 0
+    roles = capsys.readouterr().out
+    assert "CREATE ROLE IF NOT EXISTS" in roles
+    assert "CREATE TABLE IF NOT EXISTS openbb_snaptrade_cache.schema_migrations" in (
+        roles
+    )
+    assert "TO 'pdp_sync_writer'" not in roles  # per-table grants need the tables
+    assert mm.run(["--emit-grants=tables"], connect=_boom) == 0
+    tables = capsys.readouterr().out
+    assert "CREATE ROLE" not in tables and "schema_migrations" not in tables
+    assert (
+        "GRANT SELECT (batch_id) ON openbb_snaptrade_cache.source_position_snapshots"
+        " TO 'pdp_migrator';" in tables
+    )
+    assert mm.run(["--emit-grants"], connect=_boom) == 0
+    both = capsys.readouterr().out
+    assert both.index("-- phase 1/2") < both.index("CREATE ROLE")
+    assert both.index("-- phase 2/2") < both.index("TO 'pdp_sync_writer'")
