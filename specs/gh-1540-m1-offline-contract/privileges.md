@@ -32,6 +32,7 @@ written into the repo, logs or this document.
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
 | `pdp_view_definer` | **locked** account, definer of compat views | none | schema-wide SELECT on `openbb_portfolio`, needed only by compat views that read canonical tables (the publisher's `compat_portfolio_positions` / `compat_portfolio_basket`, #1569); **not** granted by the FS-012b migration. **Owner decision at G2** (see note below) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` (column-level) |
 | `pdp_view_creator` | role used by the view migration only | none | CREATE VIEW, SET_ANY_DEFINER (global), CREATE/SELECT/INSERT on `schema_migrations` | SELECT on the same legacy columns as the definer |
+| `pdp_eraser` | owner-confirmed local erasure (FS-039, #1580), import-wizard process only, `PDP_ERASER_DB_*` | the **only** `DELETE` in the mirror, table by table on the binding-scoped tables, their batch children and `source_payload_observations`, with column SELECT on keys only (`id`, `binding_id` / `batch_id` / `payload_id`, `sync_run_id`); SELECT, INSERT on `source_erasures`; `source_payloads` column SELECT `(id, erased_at)` and UPDATE `(ciphertext, erased_at)` (crypto-shred, never DELETE, never reads ciphertext) | the **only** `DELETE` in the schema, table by table on SnapTrade-derived outputs (`ERASER_DELETE_TABLES` in `migrate_erasure`) with column SELECT on keys and filter columns only; column SELECT on `connector_bindings (id, owner_id, provider, state)`, `accounts (id, owner_id, masked_label)`, `account_source_links` and `ingest_receipts` keys; UPDATE `(status)` on `ingest_receipts`, `(effective_marker, superseded_at)` on `canonical_generations`; SELECT, INSERT on `erasure_tombstones` | none |
 | `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access); (phase 2) column SELECT that its triggers read as their definer: `source_snapshot_batches (id, committed_at, completion_state, content_sha256, row_count)`; `batch_id` on `source_balance_snapshots`, `source_position_snapshots`, `source_tax_lot_snapshots`; `source_payload_observations (id, payload_id, batch_id, sync_run_id, page_locator, observed_at, created_at)` | same, plus (phase 2) column SELECT that its triggers read as their definer: `account_snapshots (id, completeness)`; `snapshot_id` on `balances`, `position_snapshots`, `open_lot_snapshots`; `approval_policies (id, owner_id, mode)`; `reconciliation_decisions (owner_id, decided_by, approval_policy_id, owner_review_sha256)`; `connector_bindings (owner_id, provider, secret_ref)` (#1630 lock triggers; `secret_ref` is a secret-store name, never a value) | none (never DDL) |
 
 `pdp_publisher` also needs SELECT, INSERT on `instruments` and `instrument_source_aliases` (not in the original
@@ -205,8 +206,61 @@ Still table-level `UPDATE` (no caller yet, left for the owner workflows they wer
   `PDP_PORTFOLIO_DB_USER` and `PDP_PORTFOLIO_DB_PASSWORD` are set (optional `PDP_MAPPING_HOUSEHOLD_ID`, a UUID, for
   `include_new`), and `None` otherwise, so the review stays fail-closed (503).
 
+### Erasure (#1580)
+
+Local erasure (PRD 15.5 item 4, FS-039) is the one place rows are deleted. `migrate_erasure` (openbb_portfolio) and
+`migrate_mirror_erasure` (source mirror) are dry-run by default (`--apply` opt-in, owner, after a backup) and emit
+their grants as text in two phases like the other migrations.
+
+- **Dedicated role.** Every `DELETE` grant goes to `pdp_eraser` alone, table by table, never `GRANT OPTION`, `*.*`
+  or a schema-wide grant. Its column SELECTs cover only the keys and filter columns its `WHERE` clauses read (no
+  amounts, units, labels beyond `masked_label`, ciphertext or secret refs). Unit test:
+  `tests/portfolio_db/test_erasure_migrations.py`; live test (restricted users, throwaway MySQL):
+  `tests/portfolio_db/test_erasure_live.py`.
+- **Never deletable:** `accounts`, `account_source_links`, `ingest_receipts` (kept, status `erased`, counts only),
+  `connector_bindings`, `connector_lifecycle_events`, `erasure_tombstones`, `source_payloads` (crypto-shredded in
+  place: `ciphertext` emptied, `erased_at` set), `source_instruments`, and all CSV, manual and Bank of America rows
+  (scope is `source_kind = 'snaptrade'` for canonical rows and the binding for mirror rows).
+- **Mirror delete triggers.** The append-only `BEFORE DELETE` triggers are replaced (`DROP TRIGGER` + `CREATE
+  TRIGGER`, same names) by versions that still refuse unless the row's binding has a `source_erasures` row. Batches
+  keep the committed-batch rule for everyone else. New `BEFORE INSERT` guards refuse rows for an erased binding.
+  Between the drop and the create the table has no delete trigger; no role but `pdp_eraser` holds `DELETE`.
+- **Definer grants (owner G2 item).** The new mirror triggers run as `pdp_migrator`, so phase 2 grants it column
+  SELECT on `source_erasures (binding_id)` and the binding/batch/run keys, plus full SELECT on `source_payloads`
+  (the existing payload-erasure `BEFORE UPDATE` trigger compares every column). The migrator is a locked account
+  and ciphertext is encrypted; narrow at G2 if preferred.
+- **Fence reads.** `pdp_publisher`, `pdp_sync_writer` and `pdp_owner_control` get column SELECT on
+  `erasure_tombstones` (ids, owner, provider, binding, digests, time), never `erased_counts`.
+- **Process and credentials.** `PDP_ERASER_DB_*` is set only in the import-wizard process, ideally only during an
+  erasure window; without it the erasure routes answer 503. No agent, MCP profile or maintenance task can call the
+  routes (`deny-snaptrade-connector-panel` in `capability_policy.json`).
+- **Out-of-band ledger.** `PDP_ERASURE_LEDGER` (absolute path, outside the database and its backups, created once)
+  holds a hash-chained copy of every tombstone. The worker and both publishers refuse SnapTrade work when the
+  ledger is missing, corrupt or unconfigured, when it names a binding with no database tombstone (restore fence,
+  matched by `(owner, binding_id)`, never by tombstone id), or when a tombstone matches the binding or its secret
+  ref. A confirm for a binding the ledger already names is refused (`erasure_pending`); the operator finishes it
+  with `python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --reapply --apply` (dry run without
+  `--apply`; `--create` makes the ledger once at deploy). Re-apply runs the erasure as `pdp_eraser` and re-locks a
+  restored binding through `pdp_owner_control` (`PDP_PORTFOLIO_DB_*`).
+- **Ledger threat model.** The hash chain detects edits, reordering and lines removed from the middle. It does
+  **not** detect a truncated tail, a rollback to an older copy (a prefix of the chain) or replacement by another
+  valid ledger; each silently reopens the fence for the lost tombstones. Mitigation is operational: owner-only
+  directory outside the database and its backups (`/mnt/data2/openbb-erasure`, read-only for the worker), and an
+  independent copy.
+- **Secret-ref truncation.** Names are at most 64 characters by validation. A longer legacy name is cut to 64 when
+  locked (`locked:<first 64>`), so its tombstone digest covers those 64 characters and `credential_erased` would
+  not match the full name; `connector_erased` (by binding id) still applies.
+- **Delete guards.** `migrate_erasure` adds a `BEFORE DELETE` trigger on every deletable table that refuses any row
+  not provably SnapTrade-sourced (own `source_kind`, its snapshot's, or its generation's receipt or snapshot;
+  activities, transfer links and privacy rows while a non-SnapTrade link remains). The eraser therefore cannot
+  delete `csv_import`, `csv_legacy` or `manual` rows. The triggers run as `pdp_migrator`, which phase 2 grants
+  column SELECT on what they read (`MIGRATOR_GUARD_COLUMNS`).
+- **Owner decision (open).** Once a binding is erased, the publishers refuse that owner's SnapTrade data for every
+  binding of the provider (the erased binding row stays), so the owner cannot connect SnapTrade again without a
+  further change.
+
 FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
-parses it and asserts: no `DELETE`, no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
+parses it and asserts: no `DELETE` (except the `pdp_eraser` grants of #1580 above), no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
 the SELECT lines above, and no grant at all to the FMP/AI/widget principals.
 
 ## 4. Pre-apply audit (owner runs at G2/G3)

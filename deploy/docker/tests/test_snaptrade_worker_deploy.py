@@ -134,6 +134,25 @@ def test_worker_exposes_no_port_and_is_hardened(worker):
     ]
 
 
+def test_erasure_ledger_is_configured_read_only_for_the_worker(compose, worker):
+    """#1580: the worker needs the ledger (fail closed) and cannot write it."""
+    path = worker["environment"]["PDP_ERASURE_LEDGER"]
+    assert path.startswith("/erasure/")
+    assert worker["volumes"] == [
+        "${OPENBB_ERASURE_DIR:-/mnt/data2/openbb-erasure}:/erasure:ro"
+    ]
+    wizard = compose["services"]["import-wizard"]
+    assert wizard["environment"]["PDP_ERASURE_LEDGER"] == path
+    assert "${OPENBB_ERASURE_DIR:-/mnt/data2/openbb-erasure}:/erasure" in (
+        wizard["volumes"]
+    )
+    for name, svc in compose["services"].items():
+        if name not in {"snaptrade-worker", "import-wizard"}:
+            assert not any("erasure" in str(v) for v in svc.get("volumes", [])), name
+    backup = (DOCKER_DIR / "backup.sh").read_text(encoding="utf-8")
+    assert "openbb-erasure" not in backup  # never restored with the database
+
+
 def test_worker_gets_only_its_own_secrets_as_files(compose, worker):
     assert set(worker["secrets"]) == WORKER_SECRETS
     for name in WORKER_SECRETS:

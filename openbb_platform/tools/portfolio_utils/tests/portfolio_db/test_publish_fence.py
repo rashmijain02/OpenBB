@@ -11,7 +11,14 @@ the live proof is ``test_publish_fence_live.py``.
 
 from __future__ import annotations
 
+import os
+from datetime import datetime, timezone
+
 import pytest
+from portfolio_utils.portfolio_db import (
+    connector_control as cc,
+    erasure_ledger as el,
+)
 from portfolio_utils.portfolio_db.publish import (
     activities as ap,
     snapshots as sp,
@@ -158,6 +165,90 @@ def test_consent_inside_its_window_publishes(pub):
     conn = pub.conn()
     conn.committed.consent_age_days = 364
     assert pub.publish(conn, pub.cand()).outcome == "published"
+
+
+# --- FS-039 #1580: erasure tombstones and the backup-restore fence ---------------
+
+
+def _ledger_with(tombstone_id: str, binding: str = "bind-1") -> str:
+    ledger = el.ledger_from_env()
+    ledger.append(
+        cc.Tombstone(
+            id=tombstone_id,
+            owner_id=ts.OWNER,
+            provider="snaptrade",
+            binding_id=binding,
+            secret_ref_sha256=el.secret_ref_digest("synthetic-key"),
+            preview_sha256="b" * 64,
+            erased_at=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        )
+    )
+    return os.environ[el.LEDGER_ENV]
+
+
+def test_restored_db_without_the_ledger_tombstone_is_fenced(pub):
+    """PRD 21: after a restore the DB lacks the tombstone; nothing publishes."""
+    _ledger_with("t-1", binding="old-binding")
+    conn = pub.conn()  # restored DB: binding ready, consent active, no tombstone
+    assert _refused(pub, conn, pub.cand()) == "restore_fence_closed"
+    conn.committed.tombstones = [("t-1", "old-binding")]  # tombstones re-applied
+    assert pub.publish(conn, pub.cand()).outcome == "published"
+
+
+@pytest.mark.parametrize("where", ["db", "ledger"])
+def test_an_erased_binding_never_publishes_even_when_ready(pub, where):
+    """A restored 'ready' binding that was erased cannot resurrect."""
+    conn = pub.conn()
+    if where == "db":
+        conn.committed.tombstones = [("t-1", "bind-1")]
+        assert _refused(pub, conn, pub.cand()) == "connector_erased"
+    else:
+        _ledger_with("t-1")  # binding named by the ledger only: fence closed
+        assert _refused(pub, conn, pub.cand()) == "restore_fence_closed"
+
+
+def test_fence_matches_tombstones_by_binding_not_by_id(pub):
+    """#1580 review: the DB keeps one tombstone per (owner, binding); a second
+    ledger line for the same binding (other id) is satisfied by that row.
+    """
+    _ledger_with("t-1", binding="old-binding")
+    _ledger_with("t-2", binding="old-binding")
+    conn = pub.conn()
+    conn.committed.tombstones = [("t-2", "old-binding")]
+    assert pub.publish(conn, pub.cand()).outcome == "published"
+
+
+@pytest.mark.parametrize(
+    ("setup", "code"),
+    [
+        ("unset", "ledger_unconfigured"),
+        ("missing", "ledger_missing"),
+        ("corrupt", "ledger_corrupt"),
+    ],
+)
+def test_ledger_problems_fail_closed(pub, monkeypatch, tmp_path, setup, code):
+    if setup == "unset":
+        monkeypatch.delenv(el.LEDGER_ENV)
+    elif setup == "missing":
+        monkeypatch.setenv(el.LEDGER_ENV, str(tmp_path / "absent.ledger"))
+    else:
+        path = _ledger_with("t-1")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("{broken\n")
+    conn = pub.conn()
+    assert _refused(pub, conn, pub.cand()) == code
+
+
+@pytest.mark.parametrize("source", ["csv_import", "manual"])
+def test_closed_restore_fence_never_blocks_csv_or_manual(pub, monkeypatch, source):
+    """FR-046 / AT-25: CSV and BofA publication works with the fence closed."""
+    _ledger_with("t-1")
+    conn = pub.conn()
+    assert pub.publish(conn, pub.cand(source_kind=source)).outcome == "published"
+    monkeypatch.delenv(el.LEDGER_ENV)
+    conn2 = pub.conn()
+    assert pub.publish(conn2, pub.cand(source_kind=source)).outcome == "published"
+    assert sp.SQL_TOMBSTONES not in conn2.log
 
 
 # ---- #1630: candidate source kind vs the account's active source link ------

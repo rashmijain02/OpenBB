@@ -43,6 +43,9 @@ class State:
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
     consent_age_days: int = 1  # days before the publisher's "now"
+    # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
+    tombstones: list[tuple[str, str]] = field(default_factory=list)
+    binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
     # #1630: source kinds of the account's open included account_source_links
     link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
     link_params: list[tuple] = field(default_factory=list)
@@ -122,6 +125,10 @@ class Cursor:
             ]
         elif sql == ap.SQL_EPOCHS:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == ap.SQL_TOMBSTONES:
+            self._rows = list(s.tombstones)
+        elif sql == ap.SQL_BINDING_IDS:
+            self._rows = [(b,) for b in s.binding_ids]
         elif sql == ap.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
         elif sql == ap.SQL_SOURCE_LINK_KINDS:

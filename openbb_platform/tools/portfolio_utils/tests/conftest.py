@@ -16,6 +16,21 @@ def _isolated_fmp_sync_state_root(monkeypatch, tmp_path):
     monkeypatch.setenv("FMP_SYNC_STATE_ROOT", str(tmp_path / "fmp-sync-state"))
 
 
+@pytest.fixture(autouse=True)
+def _erasure_ledger(monkeypatch, tmp_path):
+    """Provide an empty FS-039 tombstone ledger per test (the publishers fail closed
+    without one). Tests of the unconfigured/damaged cases override it.
+    """
+    from portfolio_utils.portfolio_db.erasure_ledger import (  # noqa: PLC0415
+        LEDGER_ENV,
+        TombstoneLedger,
+    )
+
+    path = tmp_path / "pdp-erasure.ledger"
+    TombstoneLedger.create(path)
+    monkeypatch.setenv(LEDGER_ENV, str(path))
+
+
 def _load_db_guard():
     """Load the dependency-free DB guard by path (works with any sys.path)."""
     path = (

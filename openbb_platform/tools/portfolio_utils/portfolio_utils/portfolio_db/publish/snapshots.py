@@ -41,6 +41,10 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
   The account must also have an open ``included`` ``account_source_links`` row
   of the candidate's source kind, read ``FOR SHARE`` in the same transaction
   (``source_link_missing`` / ``source_kind_mismatch``, #1630).
+* **Erasure fence** (FS-039 #1580): for a connector source, the tombstone
+  ledger must be fully re-applied to the database (backup-restore fence) and
+  the binding must not be erased (``restore_fence_closed`` /
+  ``connector_erased``); an unconfigured or damaged ledger also refuses.
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs`` plus
@@ -76,6 +80,7 @@ from portfolio_utils.snaptrade_normalize.types import (
 
 from .._migrate import default_connect
 from ..connector_control import CONSENT_MAX_AGE
+from ..erasure_ledger import LedgerError, fence_refusal, ledger_from_env
 from ..reconciliation.types import canon_amount, sha256_json
 
 logger = logging.getLogger(__name__)
@@ -139,6 +144,15 @@ SQL_CONNECTOR_STATES = (
 SQL_ACTIVE_CONSENT = (
     "SELECT approved_at FROM consent_policies WHERE owner_id = %s "
     "AND provider = %s AND revoked_at IS NULL FOR SHARE"
+)
+# FS-039 (#1580) erasure fence: tombstones of the owner, and its binding ids.
+SQL_TOMBSTONES = (
+    "SELECT id, binding_id FROM erasure_tombstones WHERE owner_id = %s "
+    "AND provider = %s FOR SHARE"
+)
+SQL_BINDING_IDS = (
+    "SELECT id FROM connector_bindings WHERE owner_id = %s AND provider = %s "
+    "FOR SHARE"
 )
 # source_kind -> connector provider whose lifecycle fences publication
 FENCED_SOURCES = {"snaptrade": "snaptrade"}
@@ -650,6 +664,7 @@ def _check_connector_fence(
     provider = FENCED_SOURCES.get(source_kind)
     if provider is None:
         return
+    _check_erasure_fence(cur, owner_id, provider)
     cur.execute(SQL_CONNECTOR_STATES, (owner_id, provider))
     states = {str(r[0]) for r in cur.fetchall()}
     if not states:
@@ -685,6 +700,32 @@ def _check_source_link(
         raise PublishRefused("source_link_missing")
     if source_kind not in kinds:
         raise PublishRefused("source_kind_mismatch")
+
+
+def _check_erasure_fence(cur: Any, owner_id: str, provider: str) -> None:
+    """FS-039 restore fence and resurrection guard (PRD 21, AT-20).
+
+    The tombstone ledger (``PDP_ERASURE_LEDGER``, outside the database and its
+    backups) must be fully present in ``erasure_tombstones``: after a backup
+    restore it is not, and nothing publishes until the tombstones are
+    re-applied (``restore_fence_closed``). A binding that was erased never
+    publishes again (``connector_erased``), even if a restore made it ``ready``.
+    An unconfigured, missing or damaged ledger refuses too (fail closed).
+    """
+    try:
+        ledger = [t for t in ledger_from_env().entries() if t.provider == provider]
+    except LedgerError as exc:
+        raise PublishRefused(exc.code) from None
+    cur.execute(SQL_TOMBSTONES, (owner_id, provider))
+    rows = cur.fetchall()
+    if fence_refusal(ledger, owner_id, (r[1] for r in rows)):
+        raise PublishRefused("restore_fence_closed")
+    erased = {r[1] for r in rows} | {
+        t.binding_id for t in ledger if t.owner_id == owner_id
+    }
+    cur.execute(SQL_BINDING_IDS, (owner_id, provider))
+    if any(r[0] in erased for r in cur.fetchall()):
+        raise PublishRefused("connector_erased")
 
 
 def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> None:

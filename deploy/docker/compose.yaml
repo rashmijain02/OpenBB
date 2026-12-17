@@ -401,8 +401,14 @@ services:
       # IMPORT_WIZARD_CONTROL_STORE stays at its in-memory default: the MySQL
       # store needs the openbb_portfolio database, which does not exist until
       # the owner-approved migration (FS-011) is applied.
+      # FS-039 erasure tombstone ledger (#1580): the confirm route appends to
+      # it. Erasure stays off (503) until PDP_ERASER_DB_* are set and the
+      # control store is MySQL. Same host directory as the worker (read-only
+      # there), outside the database and the evidence backups.
+      PDP_ERASURE_LEDGER: /erasure/erasure.ledger
     volumes:
       - ${OPENBB_EVIDENCE_DIR:-/mnt/data2/openbb-evidence}:/evidence
+      - ${OPENBB_ERASURE_DIR:-/mnt/data2/openbb-erasure}:/erasure
     networks: *openbb-networks
     logging: *logging
     container_name: openbb-import-wizard
@@ -703,6 +709,10 @@ services:
     environment:
       SNAPTRADE_WORKER_SECRETS_DIR: /run/secrets
       SNAPTRADE_WORKER_STATE_DIR: /run/snaptrade-worker
+      # FS-039 erasure tombstone ledger (#1580): required; read-only here. The
+      # worker refuses every run while it is missing, damaged or ahead of the
+      # database (restore fence). See README "Local erasure".
+      PDP_ERASURE_LEDGER: /erasure/erasure.ledger
       # Blank any proxy the Docker client would inject; the worker refuses a
       # non-empty proxy or CA override and never uses a proxy anyway.
       HTTP_PROXY: ""
@@ -711,6 +721,8 @@ services:
       http_proxy: ""
       https_proxy: ""
       all_proxy: ""
+    volumes:
+      - ${OPENBB_ERASURE_DIR:-/mnt/data2/openbb-erasure}:/erasure:ro
     secrets:
       - snaptrade_client_id
       - snaptrade_consumer_key

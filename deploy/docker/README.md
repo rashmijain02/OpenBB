@@ -493,7 +493,20 @@ Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
    `secrets/snaptrade_sync_db_ca`, and `REQUIRE SSL` on the account.
 4. Optional: restrict the host's egress for `openbb-connector-net` to the
    SnapTrade API and the MySQL host with `DOCKER-USER` firewall rules.
-5. Check offline first, then enable:
+5. Create the erasure tombstone ledger once (#1580). The worker refuses every
+   run without it (`ledger_unconfigured` / `ledger_missing`). It lives in
+   `/mnt/data2/openbb-erasure` (override with `OPENBB_ERASURE_DIR`), outside
+   the database and outside `backup.sh`, and must be readable by uid 1000:
+
+   ```bash
+   sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure
+   ~/openbb-env/current/deploy/docker/compose.sh run --rm --user 1000:1000 \
+       import-wizard python -m portfolio_utils.portfolio_db.erasure_ledger --create
+   ```
+
+   Keep a copy of the file somewhere other than the database backups (see
+   "Local erasure" below for why).
+6. Check offline first, then enable:
 
    ```bash
    ~/openbb-env/current/deploy/docker/remote.sh up      # renders the secret files
@@ -512,6 +525,32 @@ binding's `secret_ref`, so the worker refuses the old key files
 `POST /connectors/snaptrade/reconnect` with `{"secret_ref": "snaptrade-key-2"}`.
 The same name as before is refused. The binding stays `verifying` until the
 continuity check passes; a mismatch goes to owner review.
+
+### Local erasure (#1580)
+
+Erasure is owner-only (session + CSRF, preview then confirm) and stays off
+(503) until the owner applies `migrate_erasure` and `migrate_mirror_erasure`,
+switches the wizard to the MySQL control store, and sets `PDP_ERASER_DB_*`
+(a user holding only `pdp_eraser`) for the erasure window. The ledger
+(`PDP_ERASURE_LEDGER`, above) is written before the database; the worker and
+the publishers refuse SnapTrade work while it names a tombstone the database
+lacks (after a backup restore, or an erasure that did not finish). The
+operator CLI shows and fixes that (dry run unless `--apply`):
+
+```bash
+python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # fence status
+python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply  # what would run
+python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply --apply
+```
+
+`--reapply --apply` runs the erasure as `pdp_eraser` (`PDP_ERASER_DB_*`) and
+re-locks the restored binding through the control plane
+(`PDP_PORTFOLIO_DB_*`, a `pdp_owner_control` user). Threat model: the hash
+chain detects edits, reordering and lines removed from the middle; it does
+**not** detect a truncated tail, a rollback to an older copy, or a wholesale
+replacement of the file. Keep the directory owner-only and keep a copy outside
+the database backups. Once a binding is erased, that owner cannot connect
+SnapTrade again with any binding (owner decision pending).
 
 To stop: pause the binding (kill switch), then
 `compose.sh --profile snaptrade stop snaptrade-worker`, and set

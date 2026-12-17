@@ -52,7 +52,15 @@ Lifecycle (FS-038 #1579, PRD 15.5 items 1-3, FR-042..FR-044):
   :meth:`ConnectorControl.complete_reconnect` (compare-and-set on the state
   *and* the reconnect's epoch) with a continuous
   :class:`~.connector_continuity.ContinuityResult` returns it to ``ready``;
-  any mismatch goes to ``mapping_required`` for owner review.
+  any mismatch goes to ``mapping_required`` for owner review. A binding stuck
+  in ``verifying`` (a consent change bumped the epoch, so completion conflicts)
+  is recovered by calling :meth:`ConnectorControl.reconnect` again: it starts a
+  fresh verification under a new epoch.
+
+Erasure (FS-039 #1580): :class:`Tombstone` rows record a confirmed local
+erasure. :meth:`ConnectorControl.reconnect` refuses a tombstoned binding, so a
+restored or re-entered binding never resumes; the worker and publishers refuse
+it too (``erasure_ledger``).
 
 Logs carry reason classes and counts, never owner ids, secrets or values.
 This module has no network, adapter or database-driver imports.
@@ -101,8 +109,10 @@ _SECRET_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LOCKED_SECRET_PREFIX = "locked:"  # noqa: S105  # nosec B105 (a name prefix)
 DISCONNECT_CONFIRMATION = "disconnect"
 PAUSABLE_STATES = frozenset({"ready", "consent_required"})
+# ``verifying`` is the #1579 review recovery path: reconnecting again restarts a
+# verification whose completion conflicted (the epoch moved underneath it).
 RECONNECTABLE_STATES = frozenset(
-    {"disconnected", "reconnect_required", "disabled", "mapping_required"}
+    {"disconnected", "reconnect_required", "disabled", "mapping_required", "verifying"}
 )
 # Owner-visible text (FR-044, AT-23): four distinct outcomes, only the first
 # two are performed by OpenBB; the others happen in Fidelity / SnapTrade.
@@ -200,6 +210,24 @@ class LifecycleEvent:
 
 
 @dataclass(frozen=True)
+class Tombstone:
+    """One ``erasure_tombstones`` row (FS-039): ids and digests only, no values.
+
+    ``secret_ref_sha256`` is the SHA-256 of the binding's secret-store *name*
+    (without the ``locked:`` prefix), so a restored binding or worker that names
+    the same credential is recognised without storing the name.
+    """
+
+    id: str
+    owner_id: str
+    provider: str
+    binding_id: str
+    secret_ref_sha256: str
+    preview_sha256: str
+    erased_at: datetime
+
+
+@dataclass(frozen=True)
 class PolicyChange:
     """One atomic control change; committing it always bumps the epoch."""
 
@@ -294,6 +322,9 @@ class ControlRepository(Protocol):
 
     def binding_secret_ref(self, owner_id: str, binding_id: str) -> str | None:
         """Return the binding's secret-store name (never a secret value)."""
+
+    def tombstones(self, owner_id: str, provider: str) -> tuple[Tombstone, ...]:
+        """Return the owner's erasure tombstones for ``provider`` (FS-039)."""
 
 
 class JobQueue(Protocol):
@@ -553,6 +584,11 @@ class ConnectorControl:
     ) -> int:
         """Move a reconnectable binding to ``verifying`` (continuity pending)."""
         binding = self._owned_binding(owner_id, provider)
+        if any(
+            t.binding_id == binding.id for t in self.repo.tombstones(owner_id, provider)
+        ):
+            # FS-039: an erased binding never comes back (restored or not).
+            raise ControlError("connector was erased", kind="conflict")
         if binding.state not in RECONNECTABLE_STATES:
             raise ControlError(f"connector is {binding.state}", kind="conflict")
         if secret_ref is not None and (
@@ -721,6 +757,7 @@ class InMemoryControlRepository:
     lifecycle: list[LifecycleEvent] = field(default_factory=list)
     secret_refs: dict[str, str] = field(default_factory=dict)
     disconnected_at: dict[str, datetime] = field(default_factory=dict)
+    erasures: list[Tombstone] = field(default_factory=list)
     # Re-entrant: gate_snapshot holds it across the public read methods.
     _lock: Any = field(default_factory=threading.RLock, repr=False)
 
@@ -745,6 +782,15 @@ class InMemoryControlRepository:
                 for b in self.bindings.values()
             )
             return self.secret_refs.get(binding_id) if owned else None
+
+    def tombstones(self, owner_id: str, provider: str) -> tuple[Tombstone, ...]:
+        """See :class:`ControlRepository`."""
+        with self._lock:
+            return tuple(
+                t
+                for t in self.erasures
+                if t.owner_id == owner_id and t.provider == provider
+            )
 
     def record_consent(self, record: ConsentRecord) -> None:
         """Seed a consent row directly (tests)."""

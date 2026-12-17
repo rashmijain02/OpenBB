@@ -1,4 +1,4 @@
-"""Fidelity connection panel routes are deny-for-AI in every scope (#1566)."""
+"""Fidelity connection panel and erasure routes are deny-for-AI (#1566, #1580)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ PANEL_OPERATIONS = (
     ("GET", "/advisor/connectors/snaptrade/status"),
     ("POST", "/connectors/snaptrade/consent"),
     ("POST", "/connectors/snaptrade/sync-jobs"),
+    ("POST", "/connectors/{provider}/erasure/preview"),
+    ("POST", "/connectors/{provider}/erasure/confirm"),
+    ("POST", "/connectors/snaptrade/erasure/preview"),
+    ("POST", "/connectors/snaptrade/erasure/confirm"),
     ("POST", "/owner/session"),
     ("GET", "/owner/console"),
     ("GET", "/owner/console/console.js"),
