@@ -20,8 +20,12 @@ instrument identity":
 * A new remote id after a reconnect produces a ``continuity`` review item,
   never a new canonical account; confirming it keeps the predecessor's
   account (another target is refused) and supersedes the old link.
-* Each decision runs inside one repository unit of work
-  (:meth:`MappingRepository.transaction`): it applies fully or not at all.
+* Each decision and each discovery pass runs inside one repository unit of
+  work (:meth:`MappingRepository.transaction`) that first takes the owner's
+  mapping lock (:meth:`MappingRepository.lock_owner`, a locking read in the
+  MySQL repository, #1611). Validation reads and writes happen under that
+  lock, so concurrent decisions on one account (or on joint twins) apply one
+  after the other, fully or not at all.
 
 Remote ids are aliases (``snaptrade:<binding>:<remote>``), not identity. Labels
 are masked through ``import_wizard.masking`` (all digits counted). The raw
@@ -37,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -314,6 +319,13 @@ class MappingRepository(Protocol):
     def transaction(self) -> AbstractContextManager[None]:
         """Open a unit of work: writes inside commit together or not at all."""
 
+    def lock_owner(self, owner_id: str) -> None:
+        """Serialize this owner's mapping writes until the unit of work ends.
+
+        Called first inside :meth:`transaction`; later reads in the same unit
+        see every decision committed before the lock was granted.
+        """
+
     def add_account(self, account: CanonicalAccount) -> None:
         """Insert a canonical account."""
 
@@ -372,10 +384,15 @@ class InMemoryMappingRepository:
         self._links: list[SourceLink] = []
         self._items: list[ReviewItem] = []
         self._decisions: list[MappingDecision] = []
+        self._lock = threading.RLock()
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Snapshot state; restore it if the block raises."""
+        """Hold the repository lock; snapshot state and restore it on error."""
+        with self._lock:
+            yield from self._unit_of_work()
+
+    def _unit_of_work(self) -> Iterator[None]:
         state = (
             list(self._accounts),
             dict(self._disc),
@@ -396,6 +413,9 @@ class InMemoryMappingRepository:
                 self._decisions,
             ) = state
             raise
+
+    def lock_owner(self, owner_id: str) -> None:
+        """No-op: :meth:`transaction` already holds the repository lock."""
 
     def add_account(self, account: CanonicalAccount) -> None:
         """Insert a canonical account (id must be new)."""
@@ -691,8 +711,23 @@ class MappingEngine:
         """Accept/reject discovered accounts and open review items for new ones.
 
         Nothing is included or merged here: every new account stays excluded.
+        The pass is one unit of work under the owner's mapping lock.
         """
         recs = list(records)
+        with self._repo.transaction():
+            self._repo.lock_owner(owner_id)
+            result = self._discover_locked(owner_id, recs, now)
+        logger.info(
+            "account discovery: accepted=%d rejected=%d new_items=%d",
+            len(result.accepted),
+            len(result.rejected),
+            len(result.new_review_items),
+        )
+        return result
+
+    def _discover_locked(
+        self, owner_id: str, recs: list[DiscoveredAccount], now: datetime
+    ) -> DiscoveryResult:
         accepted: list[DiscoveredAccount] = []
         rejected: list[Rejection] = []
         for rec in recs:
@@ -735,12 +770,6 @@ class MappingEngine:
             )
             self._repo.add_review_item(item)
             items.append(item)
-        logger.info(
-            "account discovery: accepted=%d rejected=%d new_items=%d",
-            len(accepted),
-            len(rejected),
-            len(items),
-        )
         return DiscoveryResult(tuple(accepted), tuple(rejected), tuple(items))
 
     # ---- owner-side registration and decisions ---------------------------
@@ -769,11 +798,22 @@ class MappingEngine:
         raise MappingError("target_account_not_found")
 
     def decide(self, req: DecisionRequest, *, now: datetime) -> MappingDecision:
-        """Apply one explicit owner decision. The only path to inclusion."""
+        """Apply one explicit owner decision. The only path to inclusion.
+
+        Validation and writes run in one unit of work under the owner's mapping
+        lock, so a concurrent decision is validated against this one's result.
+        """
         if req.decided_by != "owner":
             raise MappingError("owner_decision_required")
         if req.action not in ACTIONS:
             raise MappingError("unknown_action")
+        with self._repo.transaction():
+            self._repo.lock_owner(req.owner_id)
+            decision = self._decide_locked(req, now)
+        logger.info("account mapping decision recorded: action=%s", req.action)
+        return decision
+
+    def _decide_locked(self, req: DecisionRequest, now: datetime) -> MappingDecision:
         owner = req.owner_id
         rec = self._discovery(owner, req.source_key)
         if rec is None:
@@ -813,12 +853,10 @@ class MappingEngine:
             review_item_id=item.id if item else None,
             evidence=evidence,
         )
-        with self._repo.transaction():
-            if new_account is not None:
-                self._repo.add_account(new_account)
-            self._repo.append_decision(decision)
-            self._apply(owner, rec, decision, item, now)
-        logger.info("account mapping decision recorded: action=%s", req.action)
+        if new_account is not None:
+            self._repo.add_account(new_account)
+        self._repo.append_decision(decision)
+        self._apply(owner, rec, decision, item, now)
         return decision
 
     def _check_continuity(
