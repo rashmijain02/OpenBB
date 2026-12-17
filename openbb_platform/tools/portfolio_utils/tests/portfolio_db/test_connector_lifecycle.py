@@ -405,6 +405,18 @@ def test_reconnect_refuses_the_locked_secret_ref_and_accepts_a_new_one() -> None
     assert repo.secret_ref(BIND) == "snaptrade-key-2"
 
 
+@pytest.mark.parametrize("variant", ["SNAPTRADE-KEY-1", "Snaptrade-Key-1"])
+def test_reconnect_refuses_a_case_only_variant_of_the_locked_ref(variant) -> None:
+    """#1630: the DB trigger compares case-insensitively; the app does too."""
+    control, repo, _ = world()
+    control.disconnect(OWNER, "snaptrade", confirm="disconnect")
+    control.approve_consent(OWNER, "snaptrade", "v2", ["accounts", "positions"])
+    with pytest.raises(cc.ControlError) as exc:
+        control.reconnect(OWNER, "snaptrade", secret_ref=variant)
+    assert str(exc.value) == "a new secret reference is required"
+    assert repo.binding(OWNER, "snaptrade").state == "disconnected"
+
+
 def test_stale_continuity_result_cannot_complete_a_newer_reconnect() -> None:
     control, repo, _ = world("reconnect_required")
     first = control.reconnect(OWNER, "snaptrade")

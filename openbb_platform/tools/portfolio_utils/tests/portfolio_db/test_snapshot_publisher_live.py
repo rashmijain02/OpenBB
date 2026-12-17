@@ -29,7 +29,11 @@ from decimal import Decimal
 
 import pymysql
 import pytest
-from portfolio_utils.portfolio_db import _migrate, migrate_compat
+from portfolio_utils.portfolio_db import (
+    _migrate,
+    migrate_compat,
+    migrate_connector_guards,
+)
 from portfolio_utils.portfolio_db.publish import snapshots as sp
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
@@ -102,6 +106,25 @@ class World:
         finally:
             conn.close()
 
+    def link(self, account: str, kind: str = "snaptrade") -> str:
+        """Open an included source link (#1630 fence) for one of the owner's accounts."""
+        lid = _uid()
+        _exec(
+            self.admin(),
+            "INSERT INTO account_source_links (id, owner_id, account_id,"
+            " source_kind, binding_id, source_key, link_state, effective_from,"
+            " active_marker) VALUES (%s,%s,%s,%s,%s,%s,'included',NOW(6),1)",
+            (
+                lid,
+                self.owner,
+                account,
+                kind,
+                self.binding if kind == "snaptrade" else None,
+                f"{kind}:{lid}",
+            ),
+        )
+        return lid
+
     def count(self, table: str) -> int:
         return int(_exec(self.admin(), f"SELECT COUNT(*) FROM {table}").fetchone()[0])
 
@@ -112,6 +135,41 @@ class World:
             " WHERE account_id=%s AND resource=%s AND effective_marker=1",
             (self.account, resource),
         ).fetchall()
+
+
+def _apply_guards(applied: Schemas, admin) -> None:
+    """#1630 connector guards: phase 1, --apply twice as pdp_migrator, phase 2."""
+
+    def scoped(phase: str) -> list[str]:
+        lines: list[str] = []
+        assert (
+            migrate_connector_guards.run([f"--emit-grants={phase}"], out=lines.append)
+            == 0
+        )
+        return _scoped(
+            "\n".join(lines), applied.tag, "openbb_portfolio", applied.core_db
+        )
+
+    for stmt in scoped("roles"):
+        _exec(admin, stmt)
+    scratch = dataclasses.replace(
+        migrate_connector_guards.MIGRATION, database=applied.core_db
+    )
+
+    def connect(_db: str):
+        conn = _connect(applied.cfg, applied.core_db, *applied.migrator)
+        conn.autocommit(False)
+        return conn
+
+    for _ in range(2):  # the second run is a no-op (guard, version row)
+        assert (
+            _migrate.run_migration(
+                scratch, ["--apply", "--yes"], connect=connect, out=lambda _s: None
+            )
+            == 0
+        )
+    for stmt in scoped("tables"):
+        _exec(admin, stmt)
 
 
 @pytest.fixture
@@ -164,6 +222,7 @@ def world(applied: Schemas) -> Iterator[World]:
     assert definers == ((f"{tag}_pdp_view_definer@localhost", "DEFINER"),)
     for stmt in scoped("tables"):
         _exec(admin, stmt)
+    _apply_guards(applied, admin)
     owner = _owner(admin, applied.core_db, f"o{applied.tag}")
     hh = _household(admin, applied.core_db, owner, "h1")
     account = _account(admin, applied.core_db, owner, hh, "Brokerage ...0001")
@@ -201,8 +260,10 @@ def world(applied: Schemas) -> Iterator[World]:
     pub = _user_for(admin, applied.cfg, applied.tag, "publisher")
     reader = _user_for(admin, applied.cfg, applied.tag, "reader")
     applied.users += [pub[0], reader[0]]
+    w = World(applied, owner, account, inst, pub, reader, binding)
+    w.link(account)  # #1630: the account is linked to its SnapTrade source
     try:
-        yield World(applied, owner, account, inst, pub, reader, binding)
+        yield w
     finally:
         _exec(admin, f"DROP USER IF EXISTS {definer}")
         _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")
