@@ -258,3 +258,10 @@ def test_connect_owner_reviewer_uses_its_own_env_prefix():
     }
     with pytest.raises(od.OwnerDecisionRefused):
         od.connect_owner_reviewer("openbb_fmp_cache_test", connect=connect)
+
+
+def test_deadlock_between_racing_identical_decisions_is_retried(conn):
+    conn.deadlock_once = True
+    rep = od.record_owner_decision(conn, req(), apply=True)
+    assert rep.counts == {"inserted": 2, "existing": 0}
+    assert conn.commits == 1

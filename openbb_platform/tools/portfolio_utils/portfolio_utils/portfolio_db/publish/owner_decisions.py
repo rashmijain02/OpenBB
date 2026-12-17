@@ -68,6 +68,10 @@ SOURCE_KINDS = frozenset({"snaptrade", "csv_import", "manual"})
 ID_NAMESPACE = uuid.UUID("1571a0e2-0d3c-5b7e-9a1f-157115711571")
 MAX_ATTEMPTS = 3
 ER_DUP_ENTRY = 1062
+ER_LOCK_DEADLOCK = 1213
+# a racing identical decision: duplicate key, or a deadlock between two
+# FOR SHARE readers that both insert; a retry resolves either to "existing"
+RETRYABLE = frozenset({ER_DUP_ENTRY, ER_LOCK_DEADLOCK})
 _SHA = re.compile(r"[0-9a-f]{64}")
 _REF = re.compile(r"(snapshot|activity):[0-9a-f]{64}")
 
@@ -282,7 +286,7 @@ def _txn(
         try:
             cur.execute(SQL_INSERT, params)
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            if _code(exc) == ER_DUP_ENTRY:
+            if _code(exc) in RETRYABLE:
                 raise _Race() from exc
             raise
         counts["inserted"] += 1

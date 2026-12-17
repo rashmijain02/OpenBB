@@ -47,6 +47,9 @@ class FakeCursor:
                 c.race_once.discard(row["id"])
                 c.rows.append(self._stored(row))
                 raise FakeDbError(1062, "duplicate")
+            if c.deadlock_once:
+                c.deadlock_once = False
+                raise FakeDbError(1213, "deadlock")
             if any(r["id"] == row["id"] for r in c.visible()):
                 raise FakeDbError(1062, "duplicate")
             if (row["decided_by"] == "owner") != (row[od.REVIEW_COLUMN] is not None):
@@ -93,6 +96,7 @@ class FakeOwnerConn:
         self.closed = False
         self.fail_on: str | None = None
         self.race_once: set[str] = set()
+        self.deadlock_once = False
 
     def visible(self) -> list[dict[str, Any]]:
         return self.rows + self.pending

@@ -241,7 +241,23 @@ def review_state(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
         )
     )
     if refs and current == len(refs):
-        return "approved"
+        # bound to THIS candidate: every ref approved under its exact hash
+        exact = all(
+            any(
+                d.decided_by == od.DECIDED_OWNER
+                and d.outcome == "accepted"
+                and d.policy_epoch == state.epoch
+                and d.reviewed_sha256 == c.candidate_sha256
+                for d in rows[ref]
+            )
+            for ref in refs
+        )
+        if exact:
+            return "approved"
+        return (
+            "approval invalidated: candidate changed "
+            "(rows approved under another candidate)"
+        )
     if any(d.outcome == "accepted" and d.policy_epoch != state.epoch for d in owner):
         return "approval invalidated: policy changed since approval"
     if current:

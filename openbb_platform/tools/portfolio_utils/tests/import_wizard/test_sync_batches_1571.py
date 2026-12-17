@@ -577,3 +577,21 @@ def test_staged_batch_view_does_not_mutate_the_candidate() -> None:
     before = c.candidate_sha256
     sb.batch_row(staged(c), None, now=NOW)
     assert replace(c).candidate_sha256 == before
+
+
+def test_narrowed_or_restamped_batch_is_not_shown_approved(h: Harness) -> None:
+    """Same row refs under another candidate hash: the approval is not reused."""
+    row = _ids(h)["activities"]
+    h.decide(
+        h.login(),
+        row["batch_id"],
+        {"action": "approve", "candidate_sha256": row["candidate_sha256"]},
+    )
+    # same revisions, new adapter version: new candidate hash, same refs
+    h.source.batches[1] = staged(activities(adapter_version="snaptrade-adapter/2"))
+    after = h.row("activities")
+    assert after["candidate_sha256"] != row["candidate_sha256"]
+    assert after["review_state"] == (
+        "approval invalidated: candidate changed "
+        "(rows approved under another candidate)"
+    )
