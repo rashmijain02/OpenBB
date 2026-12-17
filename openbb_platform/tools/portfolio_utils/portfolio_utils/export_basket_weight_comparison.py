@@ -30,7 +30,12 @@ from openbb_fmp_cached.utils.database import DatabaseConfig  # noqa: E402
 
 def get_connection(database: str | None = None):
     """Get a pymysql connection with project DB config."""
-    params = DatabaseConfig().connection_params
+    from portfolio_utils.db_tls import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        apply_opt_in_tls,
+    )
+
+    # TODO(#1610): owner G2 decision to require TLS by default (PORTFOLIO_DB_TLS).
+    params = apply_opt_in_tls(DatabaseConfig().connection_params)
     db_name = database or params.pop("database")
     return pymysql.connect(
         **params,

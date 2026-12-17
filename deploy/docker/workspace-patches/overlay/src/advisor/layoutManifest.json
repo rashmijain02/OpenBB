@@ -155,6 +155,8 @@
     "portfolio_summary": "portfolio-api",
     "portfolio_tax_summary": "portfolio-api",
     "regime_history_fmp_cached_obb": "openbb",
+    "snaptrade_accounts": "import",
+    "snaptrade_status": "import",
     "stock_decision": "portfolio-api",
     "stock_fundamentals": "portfolio-api",
     "stock_relative": "portfolio-api",
@@ -182,7 +184,7 @@
   },
   "previousPrefixes": {},
   "fingerprints": {
-    "Personal Financial Advisor": "0e765cef",
+    "Personal Financial Advisor": "46819ba1",
     "Trading Intelligence": "c26f6047",
     "Portfolio Manager": "20853990"
   }

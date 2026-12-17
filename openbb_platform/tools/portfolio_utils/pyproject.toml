@@ -33,3 +33,6 @@ portfolio_utils = "portfolio_utils.jobs:get_job_definitions"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: opt-in live test (throwaway MySQL or real service; skipped by default)",
+]

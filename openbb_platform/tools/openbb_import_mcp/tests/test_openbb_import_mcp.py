@@ -521,3 +521,57 @@ def test_sanitise_long_text_is_truncated():
     out = mcp_tools.sanitise_summary({"reason": "x" * 5000, "messages": ["y" * 999]})
     assert len(out["reason"]) <= mcp_tools.MAX_TEXT
     assert len(out["messages"][0]) <= mcp_tools.MAX_TEXT
+
+
+# ---- connector status: off by default, D5 allowlist when enabled (#1562) ------
+
+
+class _StatusClient:
+    """Fake client returning status plus fields that must never reach a model."""
+
+    def connector_status(self, provider: str = "snaptrade") -> dict[str, Any]:
+        assert provider == "snaptrade"
+        return {
+            "provider": "snaptrade",
+            "read_only_mode": True,
+            "configured": True,
+            "connection_state": "active",
+            "blocked": False,
+            "blocked_reason": None,
+            "policy_epoch": 2,
+            "queued_jobs": 0,
+            "last_successful_retrieval_at": "2026-12-17T07:30:00Z",
+            "last_publication_at": None,
+            "balance": "987654.321",
+            "positions": [{"symbol": "CNRYX"}],
+        }
+
+
+def _tool_names(server) -> set[str]:
+    return {t.name for t in asyncio.run(server.list_tools())}
+
+
+def test_connector_status_tool_is_off_by_default():
+    from openbb_import_mcp.server import build_server
+
+    impl = mcp_tools.ImportTools(client_factory=_StatusClient, env={})
+    assert "import_connector_status" not in _tool_names(build_server(impl, env={}))
+    for value in ("0", "true", "yes", ""):
+        env = {mcp_tools.ENV_CONNECTOR_STATUS: value}
+        assert "import_connector_status" not in _tool_names(build_server(impl, env=env))
+
+
+def test_connector_status_tool_opt_in_returns_allowlist_only():
+    from openbb_import_mcp.server import build_server
+
+    env = {mcp_tools.ENV_CONNECTOR_STATUS: "1"}
+    impl = mcp_tools.ImportTools(client_factory=_StatusClient, env=env)
+    server = build_server(impl, env=env)
+    assert "import_connector_status" in _tool_names(server)
+    result = asyncio.run(server.call_tool("import_connector_status", {}))
+    text = json.dumps(result, default=str)
+    assert "snaptrade" in text and "2026-12-17T07:30:00Z" in text
+    assert "987654" not in text and "CNRYX" not in text
+    out = impl.connector_status()
+    assert "balance" not in out and "positions" not in out
+    assert out["queued_jobs"] == 0 and out["blocked"] is False

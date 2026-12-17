@@ -167,6 +167,10 @@ class PolicyDocument(BaseModel):
     profiles: dict[ProfileName, tuple[AccessClass, ...]]
     rules: tuple[OperationRule, ...]
     providers: dict[Literal["routed", "unrouted"], ProviderRule]
+    # Providers whose every model is denied whatever its routing state, e.g.
+    # private/no-model brokerage data (snaptrade_cached, #1562). Checked before
+    # the generic routed/unrouted rules, so routing can never admit them.
+    private_providers: dict[str, ProviderRule] = Field(default_factory=dict)
     traceability: TraceabilityPolicy
     specialists: dict[Literal["agents", "daytrade"], SpecialistRule]
 
@@ -182,6 +186,13 @@ class PolicyDocument(BaseModel):
             *self.specialists.values(),
         ]
         if any(
+            rule.disposition != "restricted" or rule.admitted_profiles
+            for rule in self.private_providers.values()
+        ):
+            raise ValueError(
+                "private providers must be restricted and cannot admit profiles"
+            )
+        if any(
             entry.disposition in {"restricted", "unimplemented"}
             and entry.admitted_profiles
             for entry in entries
@@ -193,6 +204,7 @@ class PolicyDocument(BaseModel):
             *(rule.id for rule in self.rules),
             "provider-routed",
             "provider-unrouted",
+            *(f"provider-private-{name}" for name in self.private_providers),
             "specialist-agents",
             "specialist-daytrade",
         }
@@ -284,6 +296,16 @@ class ExposurePolicy:
 
     def classify_provider_model(self, row: ProviderModelMetadata) -> ExposureDecision:
         """Classify a provider/model registration by actual routing state."""
+        private = self.document.private_providers.get(row.provider)
+        if private is not None:
+            return ExposureDecision(
+                capability_id=f"provider:{row.provider}:{row.model}",
+                rule_id=f"provider-private-{row.provider}",
+                disposition=private.disposition,
+                access_class=private.access_class,
+                admitted_profiles=private.admitted_profiles,
+                reason=private.reason,
+            )
         routed = bool(row.commands) and row.provider_registered
         rule_name: Literal["routed", "unrouted"] = "routed" if routed else "unrouted"
         rule = self.document.providers[rule_name]
