@@ -551,8 +551,11 @@ def test_grants_reconciler_insert_only_on_decisions():
     lines = [ln for ln in mp.table_grants_sql().splitlines() if "pdp_reconciler" in ln]
     assert sorted(lines) == sorted(
         [
-            "GRANT SELECT, INSERT ON openbb_portfolio.reconciliation_decisions "
+            "GRANT SELECT ON openbb_portfolio.reconciliation_decisions "
             "TO 'pdp_reconciler';",
+            # column-restricted (#1571): never the owner review column
+            "GRANT INSERT (" + ", ".join(dp.INSERT_COLUMNS) + ") ON "
+            "openbb_portfolio.reconciliation_decisions TO 'pdp_reconciler';",
             "GRANT SELECT ON openbb_portfolio.approval_policies TO 'pdp_reconciler';",
         ]
     )
@@ -574,6 +577,5 @@ def test_grants_reconciler_insert_only_on_decisions():
         for ln in every.splitlines()
         if "INSERT" in ln and "reconciliation_decisions" in ln
     ]
-    assert all(
-        "'pdp_reconciler'" in ln or "'pdp_owner_control'" in ln for ln in writers
-    )
+    # (owner rows: pdp_owner_reviewer, migrate_owner_decisions, #1571)
+    assert all("'pdp_reconciler'" in ln for ln in writers)

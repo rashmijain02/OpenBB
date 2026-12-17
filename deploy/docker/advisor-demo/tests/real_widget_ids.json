@@ -547,6 +547,7 @@
   "pm_tx_kpis",
   "pm_tx_tlh",
   "snaptrade_accounts",
-  "snaptrade_status"
+  "snaptrade_status",
+  "snaptrade_sync_batches"
  ]
 }
