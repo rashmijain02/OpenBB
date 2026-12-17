@@ -9,15 +9,25 @@ Two follow-ups from the #1579 (pause, disconnect, reconnect) review:
   directly as ``pdp_owner_control`` (which holds column UPDATE on
   ``secret_ref``) could bypass the app. The disconnect locks ``old[:64]``, so a
   locked suffix of exactly 64 characters also refuses any new name starting
-  with it. The comparison uses the column collation. The message is fixed and
+  with it. The comparison uses the column collation (case-insensitive;
+  ``ConnectorControl.reconnect`` casefolds to match). The message is fixed and
   carries no value.
+* ``trg_connector_bindings_bi``: a BEFORE INSERT trigger that refuses a new
+  row whose ``secret_ref`` is a ref a disconnect locked for the same owner and
+  provider (an existing ``locked:<ref>`` row), so a fresh binding cannot
+  reuse it either.
 * Grants for the publishers' source-link fence (``publish/snapshots.py``
   ``_check_source_link``): column SELECT on ``account_source_links`` for
   ``pdp_publisher``, read ``FOR SHARE`` inside the publish transaction.
 
 Phase 2 also grants ``pdp_migrator`` (the trigger definer) column SELECT on
-``connector_bindings (secret_ref)``, the only column the trigger reads. It is a
-secret-store *name*, never a value. No DELETE, no GRANT OPTION, no ``*.*``.
+``connector_bindings (owner_id, provider, secret_ref)``, the columns the
+triggers read. ``secret_ref`` is a secret-store *name*, never a value. No
+DELETE, no GRANT OPTION, no ``*.*``.
+
+**Order:** apply this migration and its phase-2 grants BEFORE deploying the
+publisher code that reads ``account_source_links``; without the grant every
+connector publish fails closed (1143).
 
 DRY RUN by default; ``--apply`` opt-in. Runs AFTER ``portfolio_core``::
 
@@ -28,7 +38,8 @@ DRY RUN by default; ``--apply`` opt-in. Runs AFTER ``portfolio_core``::
 """
 
 # CLI: prints are its output (DDL and names only, never credentials).
-# ruff: noqa: T201
+# S608: the trigger DDL is fixed text built from module constants only.
+# ruff: noqa: T201, S608
 
 from __future__ import annotations
 
@@ -63,8 +74,18 @@ _LOCK_RULE = (
     f"        {signal('a locked secret_ref cannot be reset to the ref it locked')}\n"
     "    END IF;"
 )
+# a locked tombstone holds at most LOCKED_NAME_MAX chars of the old name
+_INSERT_RULE = (
+    "    IF EXISTS (SELECT 1 FROM connector_bindings WHERE owner_id = NEW.owner_id "
+    "AND provider = NEW.provider AND secret_ref = "
+    f"CONCAT('{LOCKED_SECRET_PREFIX}', LEFT(NEW.secret_ref, {LOCKED_NAME_MAX}))) "
+    "THEN\n"
+    f"        {signal('a new binding cannot use a locked secret_ref')}\n"
+    "    END IF;"
+)
 TRIGGERS = (
     trigger("trg_connector_bindings_bu", "connector_bindings", "UPDATE", _LOCK_RULE),
+    trigger("trg_connector_bindings_bi", "connector_bindings", "INSERT", _INSERT_RULE),
 )
 
 
@@ -83,8 +104,9 @@ def table_grants_sql() -> str:
         [
             "-- openbb_portfolio connector guards per-table grants (#1630). Run "
             "AFTER --apply.",
-            "-- trigger definer reads exactly this column",
-            f"GRANT SELECT (secret_ref) ON {DB}.connector_bindings TO 'pdp_migrator';",
+            "-- trigger definer reads exactly these columns",
+            f"GRANT SELECT (owner_id, provider, secret_ref) ON "
+            f"{DB}.connector_bindings TO 'pdp_migrator';",
             "-- publisher source-link fence, read FOR SHARE in the publish txn",
             f"GRANT SELECT ({', '.join(PUBLISHER_LINK_COLUMNS)}) ON "
             f"{DB}.account_source_links TO 'pdp_publisher';",

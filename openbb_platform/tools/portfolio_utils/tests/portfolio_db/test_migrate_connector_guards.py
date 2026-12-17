@@ -26,8 +26,34 @@ def test_runs_after_core_and_targets_the_portfolio_schema():
     assert (m.name, m.version) == ("portfolio_connector_guards", "1")
 
 
+def _trg(name: str):
+    return {t.name: t for t in mcg.MIGRATION.tables}[name]
+
+
+def test_two_guarded_triggers_on_connector_bindings():
+    assert [t.name for t in mcg.MIGRATION.tables] == [
+        "trg_connector_bindings_bu",
+        "trg_connector_bindings_bi",
+    ]
+    ins = _trg("trg_connector_bindings_bi")
+    assert ins.ddl.startswith(
+        "CREATE TRIGGER trg_connector_bindings_bi BEFORE INSERT ON "
+        "connector_bindings FOR EACH ROW"
+    )
+    assert ins.guard[1] == ("trg_connector_bindings_bi",)
+
+
+def test_insert_trigger_refuses_a_locked_ref_of_the_same_owner_and_provider():
+    ddl = _trg("trg_connector_bindings_bi").ddl
+    assert "owner_id = NEW.owner_id" in ddl
+    assert "provider = NEW.provider" in ddl
+    prefix = cc.LOCKED_SECRET_PREFIX
+    assert f"secret_ref = CONCAT('{prefix}', LEFT(NEW.secret_ref, 64))" in ddl
+    assert "SIGNAL SQLSTATE '45000'" in ddl
+
+
 def test_one_guarded_before_update_trigger_on_connector_bindings():
-    (trg,) = mcg.MIGRATION.tables
+    trg = _trg("trg_connector_bindings_bu")
     assert trg.name == "trg_connector_bindings_bu"
     assert trg.ddl.startswith(
         "CREATE TRIGGER trg_connector_bindings_bu BEFORE UPDATE ON "
@@ -39,7 +65,7 @@ def test_one_guarded_before_update_trigger_on_connector_bindings():
 
 
 def test_trigger_refuses_resetting_a_locked_ref_to_the_ref_it_locked():
-    (trg,) = mcg.MIGRATION.tables
+    trg = _trg("trg_connector_bindings_bu")
     prefix = cc.LOCKED_SECRET_PREFIX
     assert f"LEFT(OLD.secret_ref, {len(prefix)}) = '{prefix}'" in trg.ddl
     assert f"SUBSTRING(OLD.secret_ref, {len(prefix) + 1})" in trg.ddl
@@ -61,8 +87,8 @@ def test_phase2_grants_are_column_level_and_least_privilege():
     text = _grants("tables")
     grants = [ln for ln in text.splitlines() if ln.startswith("GRANT")]
     assert grants == [
-        "GRANT SELECT (secret_ref) ON openbb_portfolio.connector_bindings "
-        "TO 'pdp_migrator';",
+        "GRANT SELECT (owner_id, provider, secret_ref) ON "
+        "openbb_portfolio.connector_bindings TO 'pdp_migrator';",
         "GRANT SELECT (owner_id, account_id, source_kind, link_state, "
         "active_marker) ON openbb_portfolio.account_source_links "
         "TO 'pdp_publisher';",
@@ -95,3 +121,7 @@ def test_dry_run_is_default_and_never_connects():
 def test_refuses_other_databases():
     lines: list[str] = []
     assert mcg.run(["--database", "openbb_fmp_cache_test"], out=lines.append) == 2
+
+
+def test_docstring_says_apply_before_deploying_the_code():
+    assert "BEFORE deploying" in mcg.__doc__
