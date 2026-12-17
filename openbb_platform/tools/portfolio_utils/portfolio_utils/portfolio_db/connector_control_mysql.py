@@ -28,7 +28,13 @@ from ._migrate import (
     default_connect,
     resolve_target,
 )
-from .connector_control import Binding, ConsentRecord, ControlSnapshot, PolicyChange
+from .connector_control import (
+    Binding,
+    ConsentRecord,
+    ControlError,
+    ControlSnapshot,
+    PolicyChange,
+)
 
 _BINDING_SQL = (
     "SELECT id, owner_id, provider, state FROM connector_bindings "
@@ -186,11 +192,38 @@ class MySqlControlRepository:
                     ),
                 )
             if change.binding_id and change.binding_state:
-                cur.execute(
-                    "UPDATE connector_bindings SET state = %s "
-                    "WHERE id = %s AND owner_id = %s",
-                    (change.binding_state, change.binding_id, change.owner_id),
-                )
+                if change.binding_expected_state is not None:
+                    # Compare-and-set under the epoch lock taken above.
+                    cur.execute(
+                        "UPDATE connector_bindings SET state = %s "
+                        "WHERE id = %s AND owner_id = %s AND state = %s",
+                        (
+                            change.binding_state,
+                            change.binding_id,
+                            change.owner_id,
+                            change.binding_expected_state,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise ControlError("connector state changed", kind="conflict")
+                else:
+                    cur.execute(
+                        "UPDATE connector_bindings SET state = %s "
+                        "WHERE id = %s AND owner_id = %s",
+                        (change.binding_state, change.binding_id, change.owner_id),
+                    )
+                if change.binding_secret_ref is not None:
+                    cur.execute(
+                        "UPDATE connector_bindings SET secret_ref = %s "
+                        "WHERE id = %s AND owner_id = %s",
+                        (change.binding_secret_ref, change.binding_id, change.owner_id),
+                    )
+                if change.binding_disconnected:
+                    cur.execute(
+                        "UPDATE connector_bindings SET disconnected_at = %s "
+                        "WHERE id = %s AND owner_id = %s",
+                        (at, change.binding_id, change.owner_id),
+                    )
             if change.lifecycle is not None:
                 e = change.lifecycle
                 cur.execute(

@@ -230,11 +230,18 @@ def table_grants_sql() -> str:
 
     No DELETE, no GRANT OPTION, no ``*.*``; nothing for the sync writer, FMP cache
     or AI service. ``policy_epochs`` SELECT lets ``pdp_publisher`` re-check the
-    epoch inside its commit transaction (FS-028 acceptance).
+    epoch inside its commit transaction (FS-028 acceptance); the column SELECTs
+    on ``connector_bindings`` / ``consent_policies`` back the FS-038 connector
+    fence (never ``secret_ref``).
     """
     lines = [
         "-- openbb_portfolio compat/publisher grants (FS-028). Run AFTER --apply.",
         f"GRANT SELECT ON {DB}.policy_epochs TO 'pdp_publisher';",
+        "-- FS-038 connector fence: binding state and consent, read FOR SHARE.",
+        f"GRANT SELECT (id, owner_id, provider, state) ON {DB}.connector_bindings "
+        "TO 'pdp_publisher';",
+        f"GRANT SELECT (id, owner_id, provider, revoked_at) ON "
+        f"{DB}.consent_policies TO 'pdp_publisher';",
     ]
     for view in VIEW_NAMES:
         for role in ("pdp_reader", "pdp_owner_control"):

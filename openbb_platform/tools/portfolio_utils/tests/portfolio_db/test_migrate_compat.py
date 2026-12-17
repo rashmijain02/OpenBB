@@ -162,6 +162,16 @@ def test_basket_reads_the_positions_view_and_keeps_unknowns_unknown():
 def test_grants_reader_on_views_and_publisher_on_policy_epochs():
     text = mc.table_grants_sql()
     assert "GRANT SELECT ON openbb_portfolio.policy_epochs TO 'pdp_publisher';" in text
+    # FS-038 connector fence: column grants only, never secret_ref
+    assert (
+        "GRANT SELECT (id, owner_id, provider, state) ON "
+        "openbb_portfolio.connector_bindings TO 'pdp_publisher';"
+    ) in text
+    assert (
+        "GRANT SELECT (id, owner_id, provider, revoked_at) ON "
+        "openbb_portfolio.consent_policies TO 'pdp_publisher';"
+    ) in text
+    assert "secret_ref" not in text
     for view in ("compat_portfolio_positions", "compat_portfolio_basket"):
         assert f"GRANT SELECT ON openbb_portfolio.{view} TO 'pdp_reader';" in text
     full = mc.grants_sql()

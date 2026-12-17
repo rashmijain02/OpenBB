@@ -1,6 +1,6 @@
 """MySQL control repository (#1558): fake-cursor tests only, never a server."""
 
-# ruff: noqa: D101, D102, D103
+# ruff: noqa: D101, D102, D103, S106
 
 from __future__ import annotations
 
@@ -21,6 +21,10 @@ class FakeCursor:
         self.conn = conn
         self._row = None
 
+    @property
+    def rowcount(self) -> int:
+        return self.conn.rowcount
+
     def execute(self, sql: str, params: tuple = ()) -> None:
         self.conn.log.append((sql, tuple(params)))
         if self.conn.fail_on and self.conn.fail_on in sql:
@@ -39,6 +43,7 @@ class FakeConn:
         self.database = database
         self.rows = list(rows or [])
         self.fail_on = fail_on
+        self.rowcount = 1
         self.log: list[tuple[str, tuple]] = []
         self.committed = self.rolled_back = self.closed = False
 
@@ -200,3 +205,61 @@ def test_request_sync_stamps_the_snapshot_epoch() -> None:
     ctl = cc.ConnectorControl(repo_with(FakeConn(rows=rows)), cc.InMemoryJobQueue())
     ctl.clock = lambda: AT
     assert ctl.request_sync(OWNER, "snaptrade", ("positions",)).policy_epoch == 6
+
+
+def test_disconnect_change_locks_secret_ref_and_stamps_disconnected_at() -> None:
+    """FS-038 #1579: one transaction, parameterised, never the secret value."""
+    conn = FakeConn(rows=[(7,)])
+    change = cc.PolicyChange(
+        owner_id=OWNER,
+        provider="snaptrade",
+        reason_class="disconnected",
+        at=AT,
+        revoke_active_consent=True,
+        binding_id="b1",
+        binding_state="disconnected",
+        binding_secret_ref="locked:b1",
+        binding_disconnected=True,
+        lifecycle=cc.LifecycleEvent(
+            OWNER, "b1", "disconnect", "owner", AT, "local_disconnect"
+        ),
+    )
+    assert repo_with(conn).commit_change(change) == 8
+    assert conn.committed and not conn.rolled_back
+    log = dict(conn.log[1:])
+    sqls = [s for s, _ in conn.log]
+    ref = next(s for s in sqls if "SET secret_ref" in s)
+    assert log[ref] == ("locked:b1", "b1", OWNER)
+    stamp = next(s for s in sqls if "SET disconnected_at" in s)
+    assert log[stamp] == (AT.replace(tzinfo=None), "b1", OWNER)
+    assert sqls.index(ref) < sqls.index(sqls[-1])  # before the epoch insert
+    assert sqls[-1].startswith("INSERT INTO policy_epochs")
+
+
+def test_plain_state_change_does_not_touch_secret_ref() -> None:
+    conn = FakeConn(rows=[(1,)])
+    change = cc.PolicyChange(
+        OWNER, "snaptrade", "paused", AT, binding_id="b1", binding_state="paused"
+    )
+    repo_with(conn).commit_change(change)
+    sqls = [s for s, _ in conn.log]
+    assert not any("secret_ref" in s or "disconnected_at" in s for s in sqls)
+
+
+def test_expected_state_is_a_compare_and_set_in_the_transaction() -> None:
+    conn = FakeConn(rows=[(3,)])
+    conn.rowcount = 0  # the binding moved (paused) before this commit
+    change = cc.PolicyChange(
+        OWNER,
+        "snaptrade",
+        "continuity_ok",
+        AT,
+        binding_id="b1",
+        binding_state="ready",
+        binding_expected_state="verifying",
+    )
+    with pytest.raises(cc.ControlError):
+        repo_with(conn).commit_change(change)
+    assert conn.rolled_back and not conn.committed
+    upd = next(s for s, p in conn.log if s.startswith("UPDATE connector_bindings"))
+    assert "AND state = %s" in upd

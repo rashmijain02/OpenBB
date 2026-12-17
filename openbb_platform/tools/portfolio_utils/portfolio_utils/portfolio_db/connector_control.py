@@ -10,7 +10,8 @@ Rules this module enforces:
 * No binding, no consent, revoked or expired consent, a row owned by another
   owner, or a paused/disconnected binding: nothing can be enqueued, and the
   blocked reason is readable through :meth:`ConnectorControl.status` (AT-01).
-* Every control change (consent approve/revoke, pause, resume) is one
+* Every control change (consent approve/revoke, pause, resume, disconnect,
+  reconnect, reconnect completion) is one
   :class:`PolicyChange`, committed atomically by the repository, and always
   increments the owner's policy epoch.
 * :meth:`ConnectorControl.request_sync` only records a :class:`JobRequest` on a
@@ -23,6 +24,26 @@ Rules this module enforces:
 * Only read-only resources can be approved; orders, lots and anything
   billable (D6/D8) are refused here, before any adapter exists.
 * :meth:`ConnectorControl.status` returns the D5 operational allowlist only.
+
+Lifecycle (FS-038 #1579, PRD 15.5 items 1-3, FR-042..FR-044):
+
+* **Pause** stops enqueue (gate) and publication (the publishers' connector
+  fence), keeps the binding, its secret reference, the consent and every fact,
+  and is undone by :meth:`ConnectorControl.resume`.
+* **Local disconnect** needs the explicit confirmation word ``disconnect``. In
+  one change it revokes the local consent, sets the binding ``disconnected``
+  (stamping ``disconnected_at``), replaces the secret reference with a locked
+  tombstone (:data:`LOCKED_SECRET_PREFIX`) and bumps the epoch, so every queued
+  or in-flight batch is stale. Nothing is deleted: history stays and is
+  labelled disconnected. It never calls SnapTrade: it does not revoke the
+  Fidelity authorization and does not erase the SnapTrade workspace
+  (:data:`LIFECYCLE_TEXT` says so to the owner).
+* **Reconnect** moves a disconnected / reconnect-required / disabled /
+  mapping-required binding to ``verifying`` (a disconnected one needs a new
+  secret reference and an active consent). Only
+  :meth:`ConnectorControl.complete_reconnect` with a continuous
+  :class:`~.connector_continuity.ContinuityResult` returns it to ``ready``;
+  any mismatch goes to ``mapping_required`` for owner review.
 
 Logs carry reason classes and counts, never owner ids, secrets or values.
 This module has no network, adapter or database-driver imports.
@@ -65,6 +86,54 @@ STATUS_FIELDS = frozenset(
 )
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _GATE_RE = re.compile(r"^[A-Za-z0-9._-]{1,16}$")
+# A secret-store *name* (never a value); ``:`` is excluded so no owner-supplied
+# name can look like the locked tombstone.
+_SECRET_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+LOCKED_SECRET_PREFIX = "locked:"  # noqa: S105  # nosec B105 (a name prefix)
+DISCONNECT_CONFIRMATION = "disconnect"
+RECONNECTABLE_STATES = frozenset(
+    {"disconnected", "reconnect_required", "disabled", "mapping_required"}
+)
+# Owner-visible text (FR-044, AT-23): four distinct outcomes, only the first
+# two are performed by OpenBB; the others happen in Fidelity / SnapTrade.
+LIFECYCLE_TEXT: dict[str, dict[str, Any]] = {
+    "pause": {
+        "title": "Pause local sync",
+        "performed_here": True,
+        "effect": (
+            "OpenBB stops new SnapTrade calls and stops publishing. Existing "
+            "facts, the connection and its consent are kept. Resume at any time."
+        ),
+    },
+    "local_disconnect": {
+        "title": "Disconnect OpenBB (local)",
+        "performed_here": True,
+        "effect": (
+            "OpenBB revokes its own local consent, locks the local key "
+            "reference and stops all jobs; batches already fetched can no "
+            "longer publish. History is kept and labelled disconnected. This "
+            "does not revoke Fidelity access and does not delete any data held "
+            "by SnapTrade."
+        ),
+    },
+    "upstream_revoke": {
+        "title": "Revoke the Fidelity authorization (upstream)",
+        "performed_here": False,
+        "effect": (
+            "Done by the owner in the official SnapTrade or Fidelity controls. "
+            "OpenBB cannot do this and never claims it was done."
+        ),
+    },
+    "vendor_erase": {
+        "title": "Erase SnapTrade workspace data (vendor)",
+        "performed_here": False,
+        "effect": (
+            "Done by the owner through the SnapTrade Personal workspace "
+            "deletion process; other apps sharing those connections can lose "
+            "access. OpenBB never requests it."
+        ),
+    },
+}
 
 
 class ControlError(ValueError):
@@ -133,6 +202,13 @@ class PolicyChange:
     binding_id: str | None = None
     binding_state: str | None = None
     lifecycle: LifecycleEvent | None = None
+    # Replace the binding's secret-store name (a locked tombstone on disconnect).
+    binding_secret_ref: str | None = None
+    # True stamps ``disconnected_at`` with ``at``; None leaves it unchanged.
+    binding_disconnected: bool | None = None
+    # Compare-and-set: the change applies only if the binding is still in this
+    # state at commit time; otherwise the repository raises a conflict.
+    binding_expected_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -428,6 +504,99 @@ class ConnectorControl:
         state = "ready" if consent is not None else "consent_required"
         return self._lifecycle(binding, "resume", state, "resumed")
 
+    def disconnect(self, owner_id: str, provider: str, confirm: str | None) -> int:
+        """Local disconnect: revoke local use, lock the secret ref, bump epoch.
+
+        Local only: no SnapTrade or broker call exists on this path.
+        """
+        if confirm != DISCONNECT_CONFIRMATION:
+            raise ControlError("disconnect needs its explicit confirmation")
+        binding = self._owned_binding(owner_id, provider)
+        if binding.state == "disconnected":
+            raise ControlError("connector is disconnected", kind="conflict")
+        now = _utc(self.clock())
+        return self._commit(
+            PolicyChange(
+                owner_id=owner_id,
+                provider=provider,
+                reason_class="disconnected",
+                at=now,
+                revoke_active_consent=True,
+                binding_id=binding.id,
+                binding_state="disconnected",
+                binding_secret_ref=f"{LOCKED_SECRET_PREFIX}{binding.id}",
+                binding_disconnected=True,
+                lifecycle=LifecycleEvent(
+                    owner_id, binding.id, "disconnect", "owner", now, "local_disconnect"
+                ),
+            )
+        )
+
+    def reconnect(
+        self, owner_id: str, provider: str, secret_ref: str | None = None
+    ) -> int:
+        """Move a reconnectable binding to ``verifying`` (continuity pending)."""
+        binding = self._owned_binding(owner_id, provider)
+        if binding.state not in RECONNECTABLE_STATES:
+            raise ControlError(f"connector is {binding.state}", kind="conflict")
+        if secret_ref is not None and (
+            not isinstance(secret_ref, str) or not _SECRET_REF_RE.match(secret_ref)
+        ):
+            raise ControlError("invalid secret reference")
+        if binding.state == "disconnected" and secret_ref is None:
+            raise ControlError("a new secret reference is required")
+        if self.repo.active_consent(owner_id, provider) is None:
+            raise ControlError("consent_required", kind="conflict")
+        now = _utc(self.clock())
+        return self._commit(
+            PolicyChange(
+                owner_id=owner_id,
+                provider=provider,
+                reason_class="reconnect_verifying",
+                at=now,
+                binding_id=binding.id,
+                binding_state="verifying",
+                binding_secret_ref=secret_ref,
+                lifecycle=LifecycleEvent(
+                    owner_id, binding.id, "reconnect", "owner", now, "verifying"
+                ),
+            )
+        )
+
+    def complete_reconnect(
+        self, owner_id: str, provider: str, binding_id: str, result: Any
+    ) -> int:
+        """Finish a reconnect: ``ready`` only when continuity holds.
+
+        ``result`` is a :class:`~.connector_continuity.ContinuityResult`. Any
+        mismatch goes to ``mapping_required`` (owner review); nothing merges.
+        """
+        binding = self._owned_binding(owner_id, provider)
+        if binding.id != binding_id or binding.state != "verifying":
+            raise ControlError("connector is not verifying", kind="conflict")
+        ok = bool(getattr(result, "continuous", False))
+        state = "ready" if ok else "mapping_required"
+        outcome = "continuity_ok" if ok else "continuity_review"
+        now = _utc(self.clock())
+        return self._commit(
+            PolicyChange(
+                owner_id=owner_id,
+                provider=provider,
+                reason_class=outcome,
+                at=now,
+                binding_id=binding.id,
+                binding_state=state,
+                binding_expected_state="verifying",
+                lifecycle=LifecycleEvent(
+                    owner_id, binding.id, "reconnect", "system", now, outcome
+                ),
+            )
+        )
+
+    def current_epoch(self, owner_id: str) -> int:
+        """Return the owner's current policy epoch."""
+        return read_policy_epoch(self.repo, owner_id)
+
     # -- status (D5 allowlist) ----------------------------------------------
     def status(self, owner_id: str, provider: str) -> dict[str, Any]:
         """Return operational status only (PRD 15.3 item 5 allowlist)."""
@@ -499,13 +668,23 @@ class InMemoryControlRepository:
     consents: list[ConsentRecord] = field(default_factory=list)
     epochs: list[tuple[str, int, str, datetime]] = field(default_factory=list)
     lifecycle: list[LifecycleEvent] = field(default_factory=list)
+    secret_refs: dict[str, str] = field(default_factory=dict)
+    disconnected_at: dict[str, datetime] = field(default_factory=dict)
     # Re-entrant: gate_snapshot holds it across the public read methods.
     _lock: Any = field(default_factory=threading.RLock, repr=False)
 
-    def add_binding(self, binding: Binding) -> None:
+    def add_binding(
+        self, binding: Binding, secret_ref: str = "default"  # noqa: S107  # nosec
+    ) -> None:
         """Seed a binding (bindings are created by the connector setup)."""
         with self._lock:
             self.bindings[(binding.owner_id, binding.provider)] = binding
+            self.secret_refs[binding.id] = secret_ref
+
+    def secret_ref(self, binding_id: str) -> str | None:
+        """Return the binding's secret-store name (tests)."""
+        with self._lock:
+            return self.secret_refs.get(binding_id)
 
     def record_consent(self, record: ConsentRecord) -> None:
         """Seed a consent row directly (tests)."""
@@ -559,6 +738,14 @@ class InMemoryControlRepository:
     def commit_change(self, change: PolicyChange) -> int:
         """See :class:`ControlRepository`."""
         with self._lock:
+            if change.binding_expected_state is not None:
+                bound = self.bindings.get((change.owner_id, change.provider))
+                if (
+                    bound is None
+                    or bound.id != change.binding_id
+                    or bound.state != change.binding_expected_state
+                ):
+                    raise ControlError("connector state changed", kind="conflict")
             if change.revoke_active_consent:
                 self.consents = [
                     (
@@ -577,6 +764,10 @@ class InMemoryControlRepository:
                 current = self.bindings.get(key)
                 if current is not None and current.id == change.binding_id:
                     self.bindings[key] = replace(current, state=change.binding_state)
+                    if change.binding_secret_ref is not None:
+                        self.secret_refs[current.id] = change.binding_secret_ref
+                    if change.binding_disconnected:
+                        self.disconnected_at[current.id] = change.at
             if change.lifecycle is not None:
                 self.lifecycle.append(change.lifecycle)
             epoch = 1 + max(

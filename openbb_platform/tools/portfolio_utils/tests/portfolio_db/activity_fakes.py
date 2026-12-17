@@ -38,6 +38,9 @@ class State:
     links: list[dict[str, Any]] = field(default_factory=list)
     lineage: list[dict[str, Any]] = field(default_factory=list)
     privacy: list[dict[str, Any]] = field(default_factory=list)
+    # FS-038 connector fence: the owner's SnapTrade binding states and consent.
+    connector_states: list[str] = field(default_factory=lambda: ["ready"])
+    consent_active: bool = True
 
 
 class Cursor:
@@ -114,6 +117,10 @@ class Cursor:
             ]
         elif sql == ap.SQL_EPOCHS:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == ap.SQL_CONNECTOR_STATES:
+            self._rows = [(st,) for st in s.connector_states]
+        elif sql == ap.SQL_ACTIVE_CONSENT:
+            self._rows = [("consent-1",)] if s.consent_active else []
         elif sql == ap.SQL_APPROVAL:
             owner, decision = params
             row = s.decisions.get((owner, decision))
