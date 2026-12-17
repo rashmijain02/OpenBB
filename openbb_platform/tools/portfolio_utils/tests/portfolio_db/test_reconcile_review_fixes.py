@@ -15,9 +15,9 @@ from portfolio_utils.portfolio_db.reconciliation import (
     snaptrade_activity_evidence,
     snaptrade_position_snapshot,
 )
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.activities import normalize_activity_pages
-from portfolio_utils.snaptrade.normalize.positions import (
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.activities import normalize_activity_pages
+from portfolio_utils.snaptrade_normalize.positions import (
     NormalizedPosition,
     PositionsSnapshot,
 )

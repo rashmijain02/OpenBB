@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from portfolio_utils.snaptrade.normalize.types import Amount, FieldState
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from .types import ReconciliationError
 
