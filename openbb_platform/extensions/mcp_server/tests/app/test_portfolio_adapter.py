@@ -53,12 +53,11 @@ BLOCKED_PRIVATE_PATHS = {
     "/portfolio/allocation",
     "/portfolio/cost_basis",
     "/portfolio/tax_summary",
-    # #1624: private_no_model canonical facts when the canonical flag is on
+}
+DIRECT_PRIVATE_PATHS = {
     "/portfolio/summary",
     "/portfolio/performance",
     "/portfolio/snapshots",
-}
-DIRECT_PRIVATE_PATHS = {
     "/espp/purchases",
 }
 DIRECT_PROVIDER_PATHS = APPROVED_PATHS - BLOCKED_PRIVATE_PATHS - DIRECT_PRIVATE_PATHS
@@ -310,7 +309,7 @@ def test_mcp_server_gates_composition_by_profile(monkeypatch, profile, expected_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["portfolio-read", "portfolio-ops"])
 async def test_portfolio_profiles_admit_exactly_approved_direct_operations(profile):
-    """Both Portfolio profiles expose 12 direct tools while blocked reads stay hidden."""
+    """Both Portfolio profiles expose 15 direct tools while blocked reads stay hidden."""
     settings = MCPSettings(
         api_prefix="/api/v1",
         capability_profile=profile,
@@ -383,17 +382,3 @@ def test_all_19_portfolio_operation_dispositions_are_explicit():
     for path in BLOCKED_PRIVATE_PATHS:
         assert not policy.is_operation_admitted("GET", path, "portfolio-read")
         assert not policy.is_operation_admitted("GET", path, "portfolio-ops")
-
-
-def test_every_canonical_portfolio_widget_route_is_denied_for_ai():
-    """#1624: each portfolio_* widget that can serve canonical facts is restricted."""
-    from openbb_portfolio import canonical  # pylint: disable=import-outside-toplevel
-
-    policy = ExposurePolicy.load()
-    paths = {"/portfolio/" + w.removeprefix("portfolio_") for w in canonical.WIDGET_IDS}
-    assert len(paths) == 7 and paths <= APPROVED_PATHS
-    for path in paths:
-        decision = policy.classify_path("GET", path)
-        assert decision.disposition == "restricted", path
-        for profile in ("platform-standard", "portfolio-read", "portfolio-ops"):
-            assert not policy.is_operation_admitted("GET", path, profile), path

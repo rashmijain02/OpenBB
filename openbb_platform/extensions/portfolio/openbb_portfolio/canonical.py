@@ -25,13 +25,16 @@ read-only consistent-snapshot transaction as the restricted ``pdp_reader``
   account, the latest generation dated on or before that day, and it is
   labelled with those generation ids. A point before an account's first
   generation, or that uses a ``partial`` / ``legacy_unverified`` generation, is
-  ``partial``.
+  ``partial``; so is every point while an account the read covers (balances
+  only) has no positions generation at all.
 * **Lineage and privacy.** Every row carries ``source``, ``as_of``,
   ``cache_state`` and ``privacy_classification: private_no_model``; the first
   row carries ``provenance`` (coverage per masked account, generation ids, no
   amounts). An empty read answers one status row, never a silent ``[]``. The
-  widgets set ``disableRetrievalForCopilot`` and ``capability_policy.json``
-  denies the routes to every MCP profile.
+  widgets set ``disableRetrievalForCopilot``; every route answers 403 without
+  the owner token, and the Portfolio MCP composition withholds these routes
+  while the flag is on (a static capability policy cannot follow a runtime
+  flag, so the flag-off MCP inventory is unchanged).
 * **Fail closed.** Enabled but misconfigured, or a store that is unavailable
   or changed mid-read (``conflict``), is :class:`CanonicalUnavailable` (503,
   names only), never a fallback to the legacy tables.
@@ -82,7 +85,8 @@ _LOTS_SQL = (  # noqa: S608
 )
 _HISTORY_SQL = (  # noqa: S608
     "SELECT g.id, g.account_id, g.generation_no, s.valid_as_of, s.completeness, "
-    "p.instrument_id, p.market_value, p.market_value_state, p.cost_basis_total, "
+    "COALESCE(a.legacy_label, a.masked_label), p.instrument_id, p.market_value, "
+    "p.market_value_state, p.cost_basis_total, "
     "p.cost_basis_total_state, p.currency "
     "FROM canonical_generations g JOIN account_snapshots s "
     "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
@@ -396,6 +400,7 @@ class _Gen:
     no: Any
     day: str
     completeness: str
+    label: str = ""  # masked, as in the read's coverage
     rows: list[tuple] = field(default_factory=list)
 
 
@@ -406,13 +411,25 @@ def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
     if prov.cache_state in ("unavailable", "conflict"):
         raise CanonicalUnavailable(f"canonical history {prov.cache_state}")
     gens: dict[str, _Gen] = {}
-    for gid, acct, no, valid, comp, iid, *values in extra[0] if extra else []:
+    mask = _pm().mask_label
+    for gid, acct, no, valid, comp, name, iid, *values in extra[0] if extra else []:
         gen = gens.setdefault(
-            str(gid), _Gen(str(gid), str(acct), no, _day(valid), str(comp))
+            str(gid),
+            _Gen(
+                str(gid), str(acct), no, _day(valid), str(comp), mask(name or "") or ""
+            ),
         )
         if iid is not None:
             gen.rows.append((str(iid), *values))
     accounts = sorted({g.account for g in gens.values()})
+    # an account the read covers (e.g. balances only) with no positions
+    # generation is missing from every point: never a complete total
+    published = {g.label for g in gens.values()}
+    unpublished = {
+        str(c.get("account"))
+        for c in prov.coverage
+        if "generation_no" not in c and str(c.get("account")) not in published
+    }
     points = []
     for day in sorted({g.day for g in gens.values()}):
         used = []
@@ -420,7 +437,7 @@ def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
             dated = [g for g in gens.values() if g.account == acct and g.day <= day]
             if dated:
                 used.append(max(dated, key=lambda g: (g.day, int(g.no or 0))))
-        points.append(_point(day, used, len(accounts)))
+        points.append(_point(day, used, len(accounts) + len(unpublished)))
     lineage = {
         "source": prov.source,
         "as_of": points[-1]["snapshot_date"] if points else None,

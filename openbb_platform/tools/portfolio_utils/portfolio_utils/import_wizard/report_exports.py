@@ -190,20 +190,45 @@ def sections(
         found = _lineage(rows)
         if found:
             sec["lineage"] = found
+        masked = [
+            {str(mask_value(str(f))): mask_value(r.get(f)) for f in fields}
+            for r in rows
+        ]
         sec.update(
             status=INCLUDED if rows else MISSING,
             fields=[str(mask_value(str(f))) for f in fields],
-            rows=[
-                {str(mask_value(str(f))): mask_value(r.get(f)) for f in fields}
-                for r in rows[:limit]
-            ],
+            rows=masked[:limit],
             row_count=len(rows),
+            # every masked row, whatever ``limit`` is: the preview and the
+            # approval read different row counts but must agree (#1624)
+            rows_sha256=_digest(masked),
         )
     return out
 
 
 _LINEAGE_KEYS = ("source", "as_of", "cache_state")
 LINEAGE_ID_LEN = 16
+_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+
+
+def _digest(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _generation_text(gid: Any) -> str:
+    """Return a generation id as shown: opaque, never masked as an account.
+
+    A canonical id is a UUID: shown whole (it carries no account digits). Any
+    other id that masking would change is shown as a stable hash prefix, so
+    two ids never collapse into one ``Account (****NNNN)``.
+    """
+    text = str(gid)
+    if _UUID.match(text) or mask_value(text) == text:
+        return text
+    return "gen-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _provenance(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -240,7 +265,7 @@ def _lineage(rows: list[dict[str, Any]]) -> dict[str, str]:
             out[key] = ", ".join(values)
     found = _provenance(rows)
     ids = sorted(
-        {str(mask_value(g)) for p in found for g in p.get("generation_ids") or ()}
+        {_generation_text(g) for p in found for g in p.get("generation_ids") or ()}
     )
     if ids:
         out["generation_ids"] = ", ".join(ids)
@@ -259,12 +284,25 @@ def _lineage(rows: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def lineage_id(secs: list[dict[str, Any]]) -> str:
-    """Hash of every section's lineage (#1624); ``""`` when none has one."""
-    found = [(s["widget_id"], s["lineage"]) for s in secs if s.get("lineage")]
-    if not found:
+    """Hash of what an approval approves (#1624); ``""`` when no section has lineage.
+
+    Covers, per section: its lineage (generation ids, as-of, coverage), its
+    status, row count and a hash of every masked row. So a value that changed,
+    or a section that became unavailable, changes the id.
+    """
+    if not any(s.get("lineage") for s in secs):
         return ""
-    text = json.dumps(found, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:LINEAGE_ID_LEN]
+    found = [
+        (
+            s.get("widget_id"),
+            s.get("lineage") or {},
+            s.get("status"),
+            s.get("row_count"),
+            s.get("rows_sha256", ""),
+        )
+        for s in secs
+    ]
+    return _digest(found)[:LINEAGE_ID_LEN]
 
 
 def _lineage_text(sec: dict[str, Any]) -> str:
@@ -574,11 +612,14 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
 ) -> dict[str, Any]:
     """Approve ``export_id`` once (role and time) and write its file once.
 
-    The sections are read BEFORE the one-time claim. When any carries canonical
-    lineage, ``approved_lineage`` must equal its :func:`lineage_id` (shown in
-    the preview): otherwise the data changed after the preview, or was never
-    previewed, and the export stays pending (409). The file is rendered from
-    exactly the sections that were checked (#1624).
+    The sections are read BEFORE the one-time claim, and ``approved_lineage``
+    must equal their :func:`lineage_id` (shown in the preview; ``""`` when no
+    section carries canonical lineage). Any difference is 409 and the export
+    stays pending: a value, a generation or a section's status changed after
+    the preview, the preview was never seen, or an id is supplied for an
+    export that has no lineage (or the canonical sections are now
+    unavailable). The file is rendered from exactly the sections that were
+    checked (#1624).
     """
     if role not in ROLES:
         raise ExportError(422, "role must be owner or advisor")
@@ -593,7 +634,7 @@ def approve_export(  # pylint: disable=too-many-arguments,too-many-positional-ar
         raise ExportError(404, "the report run of this export no longer exists")
     secs = sections(run, catalog, fetch)
     current = lineage_id(secs)
-    if current and approved_lineage.strip() != current:
+    if approved_lineage.strip() != current:
         LOG.info("reports: export %s lineage not approved", export_id)
         raise ExportError(
             409,

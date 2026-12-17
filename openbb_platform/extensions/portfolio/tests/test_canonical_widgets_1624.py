@@ -105,6 +105,7 @@ class Gen:
     no: int = 1
     effective: bool = True
     cash: bool = True  # an effective balances generation beside the positions
+    positions: bool = True  # False: a balances-only account (no positions gen)
 
 
 def build(tmp_path: Path, gens: list[Gen]):
@@ -117,10 +118,10 @@ def build(tmp_path: Path, gens: list[Gen]):
         conn.execute(
             "INSERT INTO canonical_generations VALUES (?,?,?,?,?,?,?,?)",
             (
-                gid,
+                gid if g.positions else f"unused{n}",
                 OWNER,
                 g.account,
-                "positions",
+                "positions" if g.positions else "unused",
                 g.no,
                 snap,
                 1 if g.effective else None,
@@ -266,22 +267,40 @@ def by(rows, key):
 
 
 # -- flag off: unchanged ---------------------------------------------------------------
+class _LegacyHit(Exception):
+    """Raised by a stub legacy reader: proves the legacy path answered."""
+
+
+@pytest.mark.parametrize("path", ROUTES)
 def test_flag_off_reads_the_legacy_tables_and_the_manifest_is_unchanged(
-    monkeypatch,
+    monkeypatch, path
 ) -> None:
-    monkeypatch.setattr(canonical, "read", _legacy_read)  # never called
+    def never(*_a, **_k):
+        raise AssertionError("canonical read with the flag off")
+
+    monkeypatch.setattr(canonical, "read", never)
+    monkeypatch.setattr(canonical, "history", never)
     seen = []
-    monkeypatch.setattr(
-        portfolio_router,
+
+    def legacy(name):
+        def read(*_a, **_k):
+            seen.append(name)
+            raise _LegacyHit(name)
+
+        return read
+
+    for name in (
+        "get_positions_df",
         "get_portfolio_basket_df",
-        lambda snapshot_date=None: seen.append(snapshot_date)
-        or __import__("pandas").DataFrame(),
-    )
+        "get_all_basket_snapshots_df",
+    ):
+        monkeypatch.setattr(portfolio_router, name, legacy(name))
     app = FastAPI()
     app.include_router(portfolio_router.router)
     client = TestClient(app)
-    assert client.get("/portfolio/summary").json() == []
-    assert seen == [None]
+    with pytest.raises(_LegacyHit):
+        client.get(path, headers=AUTH)
+    assert len(seen) == 1
     manifest = client.get("/portfolio/widgets.json").json()
     assert not any(
         manifest[w].get("disableRetrievalForCopilot") for w in canonical.WIDGET_IDS
@@ -477,6 +496,28 @@ def test_history_reads_superseded_generations_and_labels_each_point(on) -> None:
     assert points["2026-11-28"]["generation_ids"] == "g1, g2"
     assert points["2026-11-28"]["cache_state"] == "hit"
     assert rows[0]["provenance"]["generation_ids"] == ["g0", "g1", "g2"]
+
+
+def test_history_account_covered_without_a_positions_generation_is_partial(
+    on,
+) -> None:
+    """An account the read covers (balances only) is missing from every point."""
+    gens = [
+        Gen("a1", BROKER, [Lot("AAA", "300.00")]),
+        Gen("a2", IRA, [], positions=False),
+    ]
+    rows = on(gens).get("/portfolio/snapshots", headers=AUTH).json()
+    assert len(rows) == 1
+    assert rows[0]["total_current_value"] == 300.0
+    assert rows[0]["accounts"] == 1
+    assert rows[0]["cache_state"] == "partial"
+    assert rows[0]["provenance"]["cache_state"] == "partial"
+
+
+def test_history_covered_accounts_all_published_is_hit(on) -> None:
+    """Each covered account has a positions generation: not partial."""
+    rows = on(base()).get("/portfolio/snapshots", headers=AUTH).json()
+    assert [r["cache_state"] for r in rows] == ["hit"]
 
 
 def test_history_point_with_an_unknown_value_has_no_total(on) -> None:

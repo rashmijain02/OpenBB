@@ -251,3 +251,136 @@ def test_second_approval_says_already_decided(client, wiz, tmp_path) -> None:
     with pytest.raises(rx.ExportError, match="already decided") as err:
         _approve(wiz, export_id, fetch, run["view"], "")
     assert err.value.status == 409
+
+
+# -- review F2: generation ids are opaque ids, never masked as accounts ---------------
+def _uuid_ending(tail: str) -> str:
+    import uuid  # pylint: disable=import-outside-toplevel
+
+    return str(uuid.uuid4())[: -len(tail)] + tail
+
+
+def _canonical_rows(*generation_ids: str) -> list[dict]:
+    return [
+        {
+            "label": "Net worth",
+            "privacy_classification": "private_no_model",
+            "provenance": {"generation_ids": list(generation_ids)},
+        }
+    ]
+
+
+def test_uuid_generation_ids_are_shown_whole_not_as_accounts() -> None:
+    one, two = _uuid_ending("1234"), _uuid_ending("1234")
+    assert one != two
+    lineage = rx._lineage(_canonical_rows(one, two))  # pylint: disable=protected-access
+    assert lineage["generation_ids"] == ", ".join(sorted([one, two]))
+    assert "Account (" not in json.dumps(lineage)
+
+
+def test_two_uuids_with_the_same_last_digits_give_different_lineage_ids() -> None:
+    one, two = _uuid_ending("1234"), _uuid_ending("1234")
+
+    def sec(gid):
+        rows = _canonical_rows(gid)
+        return [
+            {
+                "widget_id": "w",
+                "status": rx.INCLUDED,
+                "row_count": 1,
+                "lineage": rx._lineage(rows),  # pylint: disable=protected-access
+            }
+        ]
+
+    assert rx.lineage_id(sec(one)) != rx.lineage_id(sec(two))
+
+
+def test_a_non_uuid_id_with_many_digits_is_a_stable_hash_not_an_account() -> None:
+    gid = "gen-20261128-000123456789"
+    lineage = rx._lineage(_canonical_rows(gid))  # pylint: disable=protected-access
+    shown = lineage["generation_ids"]
+    assert "Account (" not in shown and "123456789" not in shown
+    again = rx._lineage(_canonical_rows(gid))  # pylint: disable=protected-access
+    other = rx._lineage(  # pylint: disable=protected-access
+        _canonical_rows("gen-20261128-999993456789")
+    )
+    assert again["generation_ids"] == shown != other["generation_ids"]
+
+
+# -- review F3: the lineage id covers each section's state and masked rows ------------
+def _value_fetch(tmp_path, gens, value):
+    read = reader(tmp_path, gens).read(AS_OF)
+    rows = ac.label_rows([{"label": "Net worth", "value": value}], read)
+    return lambda endpoint, params: rows
+
+
+def test_lineage_id_covers_values_and_section_status(tmp_path) -> None:
+    run = {"report_id": "r1", "view": "networth", "as_of": "2026-11-30"}
+    gens = [positions(), balances()]
+    one = rx.sections(
+        run, _catalog("networth"), _value_fetch(_sub(tmp_path, "a"), gens, 1.0)
+    )
+    two = rx.sections(
+        run, _catalog("networth"), _value_fetch(_sub(tmp_path, "b"), gens, 2.0)
+    )
+    assert one[0]["lineage"] == two[0]["lineage"]  # same generations
+    assert rx.lineage_id(one) != rx.lineage_id(two)  # a value changed
+    gone = [dict(one[0])] + [
+        {**s, "status": rx.UNAVAILABLE, "row_count": None, "rows": []} for s in one[1:]
+    ]
+    if len(one) > 1:
+        assert rx.lineage_id(gone) != rx.lineage_id(one)
+    # the preview reads fewer rows than the approval: same id
+    few = rx.sections(
+        run,
+        _catalog("networth"),
+        _value_fetch(_sub(tmp_path, "c"), gens, 1.0),
+        limit=0,
+    )
+    assert rx.lineage_id(few) == rx.lineage_id(one)
+
+
+def test_approval_after_a_value_changed_is_refused(client, wiz, tmp_path) -> None:
+    rid = run_id(client, wiz)
+    run = rx.run_info(wiz.target, rid)
+    export_id = request_export(client, rid)
+    gens = [positions(), balances()]
+    seen = _value_fetch(_sub(tmp_path, "a"), gens, 1.0)
+    previewed = rx.lineage_id(rx.sections(run, _catalog(run["view"]), seen))
+    moved = _value_fetch(_sub(tmp_path, "b"), gens, 2.0)
+    with pytest.raises(rx.ExportError) as err:
+        _approve(wiz, export_id, moved, run["view"], previewed)
+    assert err.value.status == 409
+    assert [r[1] for r in export_rows(wiz)] == [rx.PENDING]
+    assert files(wiz) == []
+
+
+def test_approval_after_the_store_went_unavailable_is_refused(
+    client, wiz, tmp_path
+) -> None:
+    rid = run_id(client, wiz)
+    run = rx.run_info(wiz.target, rid)
+    export_id = request_export(client, rid)
+    seen = _canonical_fetch(tmp_path, [positions(), balances()])
+    previewed = rx.lineage_id(rx.sections(run, _catalog(run["view"]), seen))
+    assert previewed
+
+    def unavailable(endpoint, params):
+        raise RuntimeError("canonical store unavailable")
+
+    with pytest.raises(rx.ExportError) as err:
+        _approve(wiz, export_id, unavailable, run["view"], previewed)
+    assert err.value.status == 409
+    assert [r[1] for r in export_rows(wiz)] == [rx.PENDING]
+    assert files(wiz) == []
+
+
+def test_csv_only_export_refuses_a_supplied_lineage_id(client, wiz) -> None:
+    rid = run_id(client, wiz)
+    export_id = request_export(client, rid)
+    res = client.post(
+        APPROVE,
+        json={"export_id": export_id, "lineage_id": "0" * rx.LINEAGE_ID_LEN},
+        headers=AUTH,
+    )
+    assert res.status_code == 409, res.text

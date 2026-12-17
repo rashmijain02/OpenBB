@@ -67,6 +67,9 @@ def compose_portfolio_app(
     """Return an isolated MCP composition of approved Portfolio routes."""
     # Imported only for Portfolio profiles so the standard MCP stays optional.
     try:
+        from openbb_portfolio import (  # pylint: disable=import-outside-toplevel
+            canonical,
+        )
         from openbb_portfolio.portfolio_router import (  # pylint: disable=import-outside-toplevel
             router as portfolio_router,
         )
@@ -74,6 +77,17 @@ def compose_portfolio_app(
         raise RuntimeError(
             "Portfolio MCP profiles require the openbb_portfolio extension"
         ) from exc
+    # #1624: with PORTFOLIO_WIDGETS_CANONICAL on, the portfolio_* widgets serve
+    # private_no_model canonical facts; a static policy cannot follow the flag,
+    # so this composition withholds those routes from every MCP profile.
+    withheld = (
+        frozenset(
+            "/portfolio/" + w.removeprefix("portfolio_") for w in canonical.WIDGET_IDS
+        )
+        if canonical.enabled()
+        else frozenset()
+    )
+    approved_paths = APPROVED_PORTFOLIO_PATHS - withheld
 
     composed = copy.copy(source_app)
     composed.router = copy.copy(source_app.router)
@@ -110,17 +124,17 @@ def compose_portfolio_app(
         for route in source_app.router.routes
         if isinstance(route, APIRoute)
         and _is_portfolio_extension_route(route)
-        and route.path in APPROVED_PORTFOLIO_PATHS
+        and route.path in approved_paths
     }
     bare_routes = [
         route
         for route in portfolio_router.routes
-        if isinstance(route, APIRoute) and route.path in APPROVED_PORTFOLIO_PATHS
+        if isinstance(route, APIRoute) and route.path in approved_paths
     ]
     approved_routes = [
         source_portfolio_routes.get(route.path, route) for route in bare_routes
     ]
-    if {route.path for route in approved_routes} != APPROVED_PORTFOLIO_PATHS:
+    if {route.path for route in approved_routes} != approved_paths:
         raise RuntimeError("approved Portfolio route set is incomplete")
 
     for original in approved_routes:
