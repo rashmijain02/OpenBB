@@ -29,7 +29,10 @@ written into the repo, logs or this document.
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
 | `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
-| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES | same | none (never DDL) |
+| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES | same, plus SELECT, INSERT on `schema_migrations` only (the version-table check and record) | none (never DDL) |
+
+`pdp_publisher` also needs SELECT, INSERT on `instruments` and `instrument_source_aliases` (not in the original
+contract): a position that matches no instrument links to an `unsupported` instrument row. **Confirm at G2.**
 
 Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
 canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
@@ -95,6 +98,17 @@ GRANT 'pdp_reader' TO 'pdp_api'@'localhost';
 SET DEFAULT ROLE 'pdp_sync_writer' TO 'pdp_sync'@'localhost';
 SET DEFAULT ROLE 'pdp_reader' TO 'pdp_api'@'localhost';
 ```
+
+Apply order for `openbb_portfolio` (the per-table grants need the tables to exist; `schema_migrations` must exist
+before it can be granted on, so phase 1 has the owner create it):
+
+1. `migrate_core --emit-grants=roles` (phase 1: `CREATE ROLE`, migrator grants, owner-created `schema_migrations`
+   plus its `SELECT, INSERT` grant), run by the owner.
+2. `migrate_core --apply` as `pdp_migrator`.
+3. `migrate_core --emit-grants=tables` (phase 2: per-table role grants), run by the owner.
+
+Bare `--emit-grants` prints both phases under `-- phase 1/2` and `-- phase 2/2` headers in that order. The migrator
+connects with `PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD` only.
 
 FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
 parses it and asserts: no `DELETE`, no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except

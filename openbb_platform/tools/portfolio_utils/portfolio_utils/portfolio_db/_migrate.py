@@ -11,15 +11,22 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   source mirror are refused by name.
 * :func:`run_migration` ``(migration, argv=None, connect=default_connect, out=print)``
   is the whole CLI. Flags: ``--database`` (default the allowed schema),
-  ``--apply``, ``--yes``, ``--emit-grants``. Returns an exit code (0 ok, 2 refused
-  or aborted, 1 failure).
+  ``--apply``, ``--yes``, ``--emit-grants[=roles|tables]``. Returns an exit code
+  (0 ok, 2 refused or aborted, 1 failure incl. any database error, reported as
+  class name and errno only).
+* :func:`default_connect` ``(database, env_prefix="PDP_PORTFOLIO_DB_")`` reads
+  ``<prefix>HOST/PORT/USER/PASSWORD`` only (no ``DB_*``/``MYSQL_*`` fallback);
+  :class:`MissingSettings` if USER or PASSWORD is unset.
+* :class:`Migration` takes an optional ``table_grants`` callable: ``grants`` is
+  phase 1 (roles, migrator), ``table_grants`` phase 2 (per-table, after ``--apply``).
 
 Behaviour: dry run (default) prints the target and DDL and never connects.
 ``--apply`` connects, checks ``SELECT DATABASE()`` equals the target before any
 DDL, creates ``schema_migrations`` if needed, skips a migration whose
 ``(name, version)`` is already recorded, otherwise runs each ``CREATE TABLE IF NOT
 EXISTS`` and records the version. ``--emit-grants`` prints the role GRANT text
-only. The schema itself must already exist (owner creates it). This module never
+only (``=roles`` phase 1, ``=tables`` phase 2, bare both, with headers). The
+schema itself must already exist (owner creates it). This module never
 imports ``openbb_fmp_cached`` and never prints host, user or password.
 """
 
@@ -75,6 +82,11 @@ class Migration:
     tables: tuple[Table, ...]
     grants: Callable[[], str] | None = None
     database: str = PORTFOLIO_DATABASE
+    table_grants: Callable[[], str] | None = None
+
+
+class MissingSettings(RuntimeError):
+    """A required per-component connection setting is not set."""
 
 
 def resolve_target(name: str, allowed: str = PORTFOLIO_DATABASE) -> str:
@@ -86,19 +98,62 @@ def resolve_target(name: str, allowed: str = PORTFOLIO_DATABASE) -> str:
     raise TargetRefused(f"refused: only {allowed} may be migrated")
 
 
-def default_connect(database: str) -> Any:
-    """Open a pymysql connection from ``DB_*`` env (lazy import, no fmp_cached)."""
+DEFAULT_ENV_PREFIX = "PDP_PORTFOLIO_DB_"
+
+
+def default_connect(database: str, env_prefix: str = DEFAULT_ENV_PREFIX) -> Any:
+    """Open a pymysql connection from ``<env_prefix>HOST/PORT/USER/PASSWORD``.
+
+    Per-component settings block (privileges.md section 5): never falls back to
+    ``DB_*``, ``MYSQL_*`` or ``user_settings``. Lazy pymysql import, no fmp_cached.
+    """
     import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
+    env = os.environ
+    user = env.get(f"{env_prefix}USER")
+    password = env.get(f"{env_prefix}PASSWORD")
+    missing = [
+        f"{env_prefix}{n}" for n, v in (("USER", user), ("PASSWORD", password)) if not v
+    ]
+    if missing:
+        raise MissingSettings("missing settings: " + ", ".join(missing))
     return pymysql.connect(
-        host=os.environ.get("DB_HOST", "127.0.0.1"),
-        port=int(os.environ.get("DB_PORT", "3306")),
-        user=os.environ.get("DB_USER", ""),
-        password=os.environ.get("DB_PASSWORD", ""),
+        host=env.get(f"{env_prefix}HOST", "127.0.0.1"),
+        port=int(env.get(f"{env_prefix}PORT", "3306")),
+        user=user,
+        password=password,
         database=database,
         charset="utf8mb4",
         connect_timeout=10,
     )
+
+
+def version_table_grant_sql(database: str, user: str) -> str:
+    """Owner-run SQL so ``user`` can read and record ``schema_migrations``.
+
+    The version table must exist before it can be granted on, so the owner
+    creates it (same DDL the migrator would run) and then grants SELECT, INSERT.
+    """
+    ddl = VERSION_TABLE_DDL.replace(
+        f"EXISTS {VERSION_TABLE}", f"EXISTS {database}.{VERSION_TABLE}"
+    )
+    return (
+        f"{ddl};\n" f"GRANT SELECT, INSERT ON {database}.{VERSION_TABLE} TO '{user}';"
+    )
+
+
+def _db_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+    except ImportError:  # pragma: no cover
+        return ()
+    return (pymysql.MySQLError,)
+
+
+def _describe(exc: BaseException) -> str:
+    """Class name and errno only: server messages can carry user/host/values."""
+    code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else "n/a"
+    return f"database error: {type(exc).__name__} errno={code}"
 
 
 def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], Any]):
@@ -140,7 +195,12 @@ def run_migration(
     parser.add_argument("--apply", action="store_true", help="execute the DDL")
     parser.add_argument("--yes", action="store_true", help="skip the confirmation")
     parser.add_argument(
-        "--emit-grants", action="store_true", help="print role GRANT text only"
+        "--emit-grants",
+        nargs="?",
+        const="all",
+        choices=("all", "roles", "tables"),
+        help="print GRANT text only: roles (phase 1, before --apply), tables "
+        "(phase 2, after --apply) or both (default)",
     )
     args = parser.parse_args(argv)
 
@@ -150,8 +210,7 @@ def run_migration(
         out(str(exc))
         return 2
     if args.emit_grants:
-        out(migration.grants() if migration.grants else "")
-        return 0
+        return _emit_grants(migration, args.emit_grants, out)
     out(f"target database: {target}")
     for table in migration.tables:
         out(table.ddl + ";")
@@ -163,12 +222,36 @@ def run_migration(
         if typed.strip() != target:
             out("aborted: database name did not match")
             return 2
-    conn = connect(target)
+    try:
+        conn = connect(target)
+    except (MissingSettings, *_db_error_types()) as exc:
+        out(str(exc) if isinstance(exc, MissingSettings) else _describe(exc))
+        return 1
     try:
         _apply(migration, target, conn, out)
         return 0
     except TargetMismatch as exc:
         out(f"aborted: {exc}")
         return 2
+    except _db_error_types() as exc:
+        out(_describe(exc))
+        return 1
     finally:
         conn.close()
+
+
+def _emit_grants(migration: Migration, phase: str, out: Callable[[str], Any]) -> int:
+    phase1 = migration.grants() if migration.grants else ""
+    phase2 = migration.table_grants() if migration.table_grants else ""
+    if phase == "roles":
+        out(phase1)
+    elif phase == "tables":
+        out(phase2)
+    elif not migration.table_grants:
+        out(phase1)
+    else:
+        out("-- phase 1/2: roles and migrator grants (run BEFORE --apply)")
+        out(phase1)
+        out("-- phase 2/2: per-table grants (run AFTER --apply)")
+        out(phase2)
+    return 0

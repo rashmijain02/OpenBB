@@ -238,7 +238,76 @@ def _grant_lines():
 def test_emit_grants_prints_grant_text_only(capsys):
     assert mc.run(["--emit-grants"], connect=lambda _d: 1 / 0) == 0
     out = capsys.readouterr().out
-    assert "GRANT SELECT" in out and "CREATE TABLE" not in out
+    assert "GRANT SELECT" in out
+    assert "CREATE TABLE IF NOT EXISTS openbb_portfolio.schema_migrations" in out
+    assert out.count("CREATE TABLE") == 1  # only the owner-run version table
+
+
+def test_migrator_can_read_and_write_schema_migrations():
+    roles = mc.grants_sql("roles")
+    assert (
+        "GRANT SELECT, INSERT ON openbb_portfolio.schema_migrations "
+        "TO 'pdp_migrator';" in roles
+    )
+    assert "schema_migrations" not in mc.grants_sql("tables")
+
+
+def test_grant_phases_split_and_bare_prints_both(capsys):
+    roles, tables = mc.grants_sql("roles"), mc.grants_sql("tables")
+    assert "CREATE ROLE" in roles and "CREATE ROLE" not in tables
+    assert "TO 'pdp_reader'" in tables and "TO 'pdp_reader'" not in roles
+    # every per-table grant names a table created by --apply, never schema_migrations
+    assert mc.run(["--emit-grants=roles"], connect=lambda _d: 1 / 0) == 0
+    assert capsys.readouterr().out.strip() == roles
+    assert mc.run(["--emit-grants=tables"], connect=lambda _d: 1 / 0) == 0
+    assert capsys.readouterr().out.strip() == tables
+    assert mc.run(["--emit-grants"], connect=lambda _d: 1 / 0) == 0
+    out = capsys.readouterr().out
+    assert "-- phase 1/2" in out and "-- phase 2/2" in out
+    assert out.index("-- phase 1/2") < out.index(roles.splitlines()[1])
+    assert out.index(roles.splitlines()[-1]) < out.index("-- phase 2/2")
+    assert out.index("-- phase 2/2") < out.index(tables.splitlines()[-1])
+
+
+EXACT_OWNER_CONTROL = {
+    "consent_policies": "SELECT, INSERT, UPDATE",
+    "connector_bindings": "SELECT, INSERT, UPDATE",
+    "account_source_links": "SELECT, INSERT, UPDATE",
+    "account_classifications": "SELECT, INSERT, UPDATE",
+    "account_annotations": "SELECT, INSERT, UPDATE",
+    "portfolios": "SELECT, INSERT, UPDATE",
+    "portfolio_account_assignments": "SELECT, INSERT, UPDATE",
+    "portfolio_groupings": "SELECT, INSERT, UPDATE",
+    "policy_epochs": "SELECT, INSERT",
+    "connector_lifecycle_events": "SELECT, INSERT",
+}
+
+
+def test_owner_control_matches_privileges_contract_exactly():
+    got = {}
+    for ln in _grant_lines():
+        m = re.match(
+            r"GRANT (.+) ON openbb_portfolio\.(\w+) TO 'pdp_owner_control';", ln
+        )
+        if m:
+            got[m.group(2)] = m.group(1)
+    for table in (
+        "owners",
+        "households",
+        "owner_memberships",
+        "accounts",
+        "application_grants",
+        "instruments",
+        "instrument_source_aliases",
+    ):
+        assert got[table] == "SELECT", table
+    for table, privs in EXACT_OWNER_CONTROL.items():
+        assert got[table] == privs, table
+
+
+def test_active_marker_is_checked_to_one_or_null():
+    for name in ("account_source_links", "instrument_source_aliases"):
+        assert "CHECK (active_marker = 1)" in DDL[name], name
 
 
 def test_grants_are_least_privilege():
