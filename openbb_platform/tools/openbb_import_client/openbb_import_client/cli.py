@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from .client import (
+    CONNECTOR_PROVIDERS,
     ENV_CA_BUNDLE,
     ENV_TOKEN_FILE,
     ENV_URL,
@@ -112,6 +113,15 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--force", action="store_true", help="overwrite existing files")
 
     sub.add_parser("receipts", parents=[common], help="list accepted-upload receipts")
+
+    cs = sub.add_parser(
+        "connector-status",
+        parents=[common],
+        help="broker connector status (operational fields only, no financial data)",
+    )
+    cs.add_argument(
+        "--provider", default="snaptrade", choices=sorted(CONNECTOR_PROVIDERS)
+    )
     return parser
 
 
@@ -256,6 +266,13 @@ def _cmd_receipts(client: ImportClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_connector_status(client: ImportClient, args: argparse.Namespace) -> int:
+    body = client.connector_status(args.provider)
+    text = "\n".join(f"{k}: {'' if v is None else v}" for k, v in body.items())
+    _emit(args, body, text)
+    return EXIT_OK
+
+
 COMMANDS = {
     "upload": _cmd_upload,
     "status": _cmd_status,
@@ -263,6 +280,7 @@ COMMANDS = {
     "accept": _cmd_accept,
     "templates": _cmd_templates,
     "receipts": _cmd_receipts,
+    "connector-status": _cmd_connector_status,
 }
 
 

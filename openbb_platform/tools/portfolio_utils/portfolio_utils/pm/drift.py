@@ -220,7 +220,11 @@ def drift_rows(result: Rollup, config: dict[str, list[dict[str, Any]]]) -> list[
         else:  # a target with no holdings: a real 0 only when the total is known
             actual, status = (0.0 if total else None), result.status
         row = {"group": mask_label(name) or "", "actual": actual} | meta
-        rows.append(_band(row, bands.get(name)) | {"status": status})
+        banded = _band(row, bands.get(name))
+        if result.coverage_blocked and banded["band_status"] != "no target":
+            # Missing/partial canonical coverage: loud, never a confident drift.
+            banded |= {"drift_pp": None, "band_status": "unknown"}
+        rows.append(banded | {"status": status})
     return _sort(rows, "group")
 
 
@@ -284,8 +288,13 @@ def _target_doc(result: Rollup, inputs: Inputs, clf: Classifier) -> dict[str, An
         row = _band(row, targets.get(cls))
         band_pp = row["band_pp"]
         if isinstance(band_pp, float):
-            if classification == "unavailable" or share_pp > band_pp:
-                # The mix itself is uncertain: no drift, so no false alert.
+            if (
+                classification == "unavailable"
+                or share_pp > band_pp
+                or result.coverage_blocked
+            ):
+                # The mix itself is uncertain (or canonical coverage is
+                # missing/partial): no drift, so no false alert.
                 row |= {"drift_pp": None, "band_status": "unknown"}
             else:
                 computed = True

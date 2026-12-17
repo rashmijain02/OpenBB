@@ -628,8 +628,14 @@ def _run(  # pylint: disable=too-many-locals
     start = period_start(period, as_of)
     dim = check_dimension(params.get("group_by", ""))
     scope = check_scope(params.get("account_scope", ""))
+    # Returns history is the legacy CSV snapshot series (the canonical store
+    # exposes only the effective generation), so the base never switches source:
+    # one result never mixes the two.
     base = load(
-        target, as_of=as_of.isoformat(), household_id=params.get("household_id", "")
+        target,
+        as_of=as_of.isoformat(),
+        household_id=params.get("household_id", ""),
+        canonical=None,
     )
     run = _Run(as_of, period, dim, [], False, base.store_status, base)
     if base.store_status != "ok":

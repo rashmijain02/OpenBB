@@ -25,6 +25,16 @@ counted as 0); ``unavailable`` (its source could not be read). A real zero
 balance stays ``0.0``. The savings rate needs cash flow (AC-06, #1497), not on
 this branch, so it is reported ``unknown``.
 
+**Source-aware brokerage value (#1572, FS-031).** When the caller passes
+accepted facts for an account (``broker=``), the account is valued by
+:func:`account_value.resolve` from exactly one source: the legacy CSV positions
+above, a reviewed CSV import, or SnapTrade balances/positions, chosen by the
+account's effective-dated precedence (#1568). Broker net value is used when
+verified and never added to holdings or cash; buying power never counts; a core
+sweep counts once. An account the resolver cannot value without guessing is
+``needs_review`` (no value, shown in coverage with its blocker codes) and blocks
+unattended publication. Without ``broker`` every result is unchanged.
+
 Logs carry counts only. Labels leave through the shared masking helper.
 """
 
@@ -32,14 +42,16 @@ from __future__ import annotations
 
 import calendar
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Protocol
 
 from portfolio_utils.mortgage_amortization import MortgageCalculator
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
-from . import advisor_accounts, config_store
+from . import account_value, advisor_accounts, config_store
 from .importers import BANK_TABLE, POSITIONS_TABLE
 from .masking import mask_label
 
@@ -48,6 +60,8 @@ LOG = logging.getLogger("portfolio_utils.import_wizard")
 FRESH, STALE = advisor_accounts.FRESH, advisor_accounts.STALE
 UNKNOWN, UNAVAILABLE = advisor_accounts.UNKNOWN, advisor_accounts.UNAVAILABLE
 EXCLUDED = "excluded"
+BLOCKED = "needs_review"  # source facts exist but cannot be valued without a guess
+PRECEDENCE_CONFLICT = "source_precedence_conflict"
 
 SCOPES = ("all", "cash", "taxable", "retirement")
 CASH_TYPES = frozenset({"checking", "savings", "credit_card", "cash", "money_market"})
@@ -74,6 +88,12 @@ class Line:  # pylint: disable=too-many-instance-attributes
     value: float | None = None
     status: str = UNKNOWN
     data_date: str = ""
+    # set only for source-resolved accounts (#1572); codes and names, no values
+    method: str = ""
+    blockers: tuple[str, ...] = ()
+    excluded_sources: tuple[str, ...] = ()
+    fx: tuple[account_value.FxRate, ...] = ()
+    mixed_as_of: bool = False
 
     @property
     def signed(self) -> float | None:
@@ -113,12 +133,35 @@ class NetWorth:  # pylint: disable=too-many-instance-attributes
         return self.count(UNKNOWN)
 
 
+class PrecedenceLookup(Protocol):  # pylint: disable=too-few-public-methods
+    """What :class:`~portfolio_db.reconciliation.PrecedenceTable` offers."""
+
+    def lookup(self, account_id: str, resource: str, day: date) -> Any:
+        """Return the rule in force (with ``preferred_source``) or None."""
+
+
+@dataclass(frozen=True)
+class AccountSources:
+    """Accepted source facts for one register account (#1572).
+
+    ``account_id`` is the canonical account id the precedence table is keyed by;
+    ``facts`` are accepted generations from any source (the legacy CSV positions
+    for the label are added automatically).
+    """
+
+    account_id: str
+    facts: tuple[account_value.SourceFacts, ...]
+    precedence: PrecedenceLookup | None = None
+
+
 @dataclass
 class _Sources:
     """Published facts, read once per request (``None``: unreadable)."""
 
     positions: dict[str, list[tuple[str, Decimal]]] | None
     bank: dict[str, list[tuple[str, Decimal, Decimal | None]]] | None
+    broker: Mapping[str, AccountSources] = field(default_factory=dict)
+    fx: account_value.FxInput = field(default_factory=dict)
 
 
 def public_label(label: str) -> str:
@@ -327,6 +370,76 @@ def _in_scope(line: Line, scope: str) -> bool:
     )
 
 
+def _legacy_facts(
+    positions: list[tuple[str, Decimal]] | None,
+) -> list[account_value.SourceFacts]:
+    """Return the legacy ``Portfolio_Positions`` totals as CSV-family facts."""
+    return [
+        account_value.SourceFacts(
+            "csv_legacy",
+            holdings_as_of=date.fromisoformat(day),
+            holdings=(
+                account_value.HoldingFact(
+                    "legacy:total",
+                    account_value.REPORTING_CURRENCY,
+                    Amount(FieldState.VALUE, value),
+                    None,
+                    "no",
+                ),
+            ),
+        )
+        for day, value in positions or []
+    ]
+
+
+def _preferred(acct: AccountSources, at: date) -> tuple[str | None, bool]:
+    """Preferred source family at ``at``; True when resources disagree."""
+    if acct.precedence is None:
+        return None, False
+    picks = set()
+    for resource in ("positions", "balances"):
+        rule = acct.precedence.lookup(acct.account_id, resource, at)
+        if rule is not None:
+            picks.add(str(rule.preferred_source))
+    if len(picks) > 1:
+        return None, True
+    return (picks.pop() if picks else None), False
+
+
+def _resolved(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    line: Line,
+    acct: AccountSources,
+    positions: list[tuple[str, Decimal]] | None,
+    src: _Sources,
+    at: date,
+    cadence: int,
+    start: date | None,
+) -> None:
+    """Value a brokerage line from exactly one source (#1572)."""
+    preferred, conflict = _preferred(acct, at)
+    if conflict:
+        line.source, line.method, line.status = "unresolved", "unresolved", BLOCKED
+        line.blockers = (PRECEDENCE_CONFLICT,)
+        return
+    value = account_value.resolve(
+        [*acct.facts, *_legacy_facts(positions)], at, preferred, src.fx
+    )
+    line.source = value.source_kind or "unresolved"
+    line.method = value.method or "unresolved"
+    line.blockers, line.excluded_sources = value.blockers, value.excluded_sources
+    line.fx, line.mixed_as_of = value.fx, value.mixed_as_of
+    day = value.data_date.isoformat() if value.data_date else ""
+    line.data_date = day
+    if value.total is None:
+        # no snapshot on or before ``at`` yet is unknown, not a review case
+        no_data = value.blockers == (account_value.NO_FACTS,)
+        line.status = UNKNOWN if no_data else BLOCKED
+        return
+    line.value = _money(value.total)
+    line.status = _status(day, at, cadence, start)
+    line.invested = not line.is_liability
+
+
 def _register_line(  # pylint: disable=too-many-arguments
     row: tuple,
     src: _Sources,
@@ -350,7 +463,10 @@ def _register_line(  # pylint: disable=too-many-arguments
     entry = manual.pop(label, None)
     positions = (src.positions or {}).get(label)
     bank = (src.bank or {}).get(label)
-    if positions:
+    acct = src.broker.get(label)
+    if acct is not None and acct.facts:
+        _resolved(line, acct, positions, src, at, int(cadence), start)
+    elif positions:
         line.source = "fidelity"
         day = at.isoformat()
         seen = [p for p in positions if p[0] <= day]
@@ -459,22 +575,45 @@ def _check_scope(scope: str) -> str:
 def _log(results: list[NetWorth]) -> None:
     last = results[-1]
     LOG.info(
-        "networth: %d date(s), %d line(s), %d stale, %d unknown, %d unavailable",
+        "networth: %d date(s), %d line(s), %d stale, %d unknown, %d unavailable, "
+        "%d needs_review",
         len(results),
         len(last.lines),
         last.stale,
         last.unknown,
         last.count(UNAVAILABLE),
+        last.count(BLOCKED),
     )
 
 
-def compute(
-    target: Any, as_of: date, household: str = "", scope: str = "all"
+def _with_broker(
+    src: _Sources,
+    broker: Mapping[str, AccountSources] | None,
+    fx: account_value.FxInput | None,
+) -> _Sources:
+    src.broker, src.fx = dict(broker or {}), dict(fx or {})
+    return src
+
+
+def compute(  # pylint: disable=too-many-arguments
+    target: Any,
+    as_of: date,
+    household: str = "",
+    scope: str = "all",
+    *,
+    broker: Mapping[str, AccountSources] | None = None,
+    fx: account_value.FxInput | None = None,
 ) -> NetWorth:
-    """Net worth at ``as_of`` (stale = older than each account's cadence)."""
+    """Net worth at ``as_of`` (stale = older than each account's cadence).
+
+    ``broker`` maps a register label to its accepted source facts (#1572);
+    ``fx`` gives, per non-USD currency, a rate or a dated series of rates; the
+    rate used is shown in coverage.
+    """
     scope = _check_scope(scope)
     hh = _household(target, household)
-    result = _compute(target, as_of, hh, scope, _load_sources(target, as_of))
+    src = _with_broker(_load_sources(target, as_of), broker, fx)
+    result = _compute(target, as_of, hh, scope, src)
     _log([result])
     return result
 
@@ -490,19 +629,22 @@ def month_ends(as_of: date, months: int) -> list[date]:
     return out[::-1]
 
 
-def history(
+def history(  # pylint: disable=too-many-arguments
     target: Any,
     as_of: date,
     months: int = 12,
     household: str = "",
     scope: str = "all",
+    *,
+    broker: Mapping[str, AccountSources] | None = None,
+    fx: account_value.FxInput | None = None,
 ) -> list[NetWorth]:
     """Month-end net worth; a month with no data for an account is carried forward."""
     if not 1 <= months <= MAX_MONTHS:
         raise ValueError(f"months must be 1-{MAX_MONTHS}")
     scope = _check_scope(scope)
     hh = _household(target, household)
-    src = _load_sources(target, as_of)
+    src = _with_broker(_load_sources(target, as_of), broker, fx)
     results = [
         _compute(target, end, hh, scope, src, end.replace(day=1))
         for end in month_ends(as_of, months)
@@ -512,6 +654,27 @@ def history(
 
 
 # -- presentation -----------------------------------------------------------------
+def _resolution(x: Line) -> dict[str, Any]:
+    """How a source-resolved account was valued (codes, names and FX only)."""
+    if not x.method:
+        return {}
+    return {
+        "method": x.method,
+        "blockers": list(x.blockers),
+        "excluded_sources": list(x.excluded_sources),
+        "mixed_as_of": x.mixed_as_of,
+        "fx": [
+            {
+                "currency": r.currency,
+                "rate": str(r.rate),
+                "source": r.source,
+                "as_of": r.as_of.isoformat(),
+            }
+            for r in x.fx
+        ],
+    }
+
+
 def coverage_rows(lines: list[Line]) -> list[dict[str, Any]]:
     """Which accounts are included, stale, unknown or excluded (labels masked)."""
     return [
@@ -521,6 +684,7 @@ def coverage_rows(lines: list[Line]) -> list[dict[str, Any]]:
             "status": x.status,
             "data_as_of": x.data_date or None,
             "liability": x.is_liability,
+            **_resolution(x),
         }
         for x in lines
     ]
@@ -530,7 +694,7 @@ def _coverage_text(result: NetWorth) -> str:
     counted = [x for x in result.lines if x.in_net_worth]
     known = sum(1 for x in counted if x.value is not None)
     text = f"{known} of {len(counted)} accounts"
-    for status in (STALE, UNKNOWN, UNAVAILABLE):
+    for status in (STALE, UNKNOWN, UNAVAILABLE, BLOCKED):
         if result.count(status):
             text += f" · {result.count(status)} {status}"
     return text
