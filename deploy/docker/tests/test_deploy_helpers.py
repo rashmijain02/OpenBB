@@ -481,6 +481,77 @@ def test_import_wizard_token_is_generated_once(tmp_path):
     assert path.read_text(encoding="utf-8") == first
 
 
+def test_import_wizard_owner_secret_is_generated_distinct_and_private(tmp_path):
+    """#1558: the owner secret is its own 600 file, never the widget token."""
+    assert init_secrets.ensure_token_file(tmp_path, "import_wizard_token")
+    assert init_secrets.ensure_owner_secret(tmp_path)
+    secrets_dir = tmp_path / "secrets"
+    owner = (secrets_dir / "import_wizard_owner_secret").read_text(encoding="utf-8")
+    widget = (secrets_dir / "import_wizard_token").read_text(encoding="utf-8")
+    assert len(owner) >= 32 and "\n" not in owner and owner != widget
+    if os.name != "nt":
+        mode = (secrets_dir / "import_wizard_owner_secret").stat().st_mode
+        assert stat.S_IMODE(mode) == 0o600
+    assert not init_secrets.ensure_owner_secret(tmp_path)  # kept on redeploy
+    assert (secrets_dir / "import_wizard_owner_secret").read_text() == owner
+
+
+def test_import_wizard_owner_secret_equal_to_widget_token_is_replaced(tmp_path):
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "import_wizard_token").write_text("same-value", encoding="utf-8")
+    (secrets_dir / "import_wizard_owner_secret").write_text(
+        "same-value", encoding="utf-8"
+    )
+    assert init_secrets.ensure_owner_secret(tmp_path)
+    owner = (secrets_dir / "import_wizard_owner_secret").read_text(encoding="utf-8")
+    assert owner != "same-value" and len(owner) >= 32
+
+
+def test_init_secrets_main_creates_the_owner_secret(tmp_path, monkeypatch, capsys):
+    release = tmp_path / "release"
+    template = release / "third_party/workspace/backend-api/backend/envs"
+    template.mkdir(parents=True)
+    (template / ".env.sqlite.example").write_text("A=1\n", encoding="utf-8")
+    env_dir = tmp_path / "env"
+    monkeypatch.setenv("OPENBB_ENV_DIR", str(env_dir))
+    monkeypatch.setenv("OPENBB_RELEASE_DIR", str(release))
+    assert init_secrets.main() == 0
+    secrets_dir = env_dir / "secrets"
+    owner = (secrets_dir / "import_wizard_owner_secret").read_text(encoding="utf-8")
+    assert owner != (secrets_dir / "import_wizard_token").read_text(encoding="utf-8")
+    assert owner not in capsys.readouterr().out
+    # the owner id is the owner's to fill; an empty value keeps owner auth closed
+    assert "IMPORT_WIZARD_OWNER_ID=" in init_secrets.SECRETS_TEMPLATE
+
+
+def test_import_wizard_owner_secret_is_mounted_only_into_import_wizard():
+    compose = (DOCKER_DIR / "compose.yaml").read_text()
+    assert (
+        "file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/import_wizard_owner_secret"
+        in compose
+    )
+    block = _service_block(compose, "import-wizard")
+    assert "- import_wizard_owner_secret" in block
+    assert (
+        "IMPORT_WIZARD_OWNER_SECRET_FILE: /run/secrets/import_wizard_owner_secret"
+        in block
+    )
+    assert "IMPORT_WIZARD_OWNER_SECRET:" not in compose  # never a plain env value
+    # the gateway is the only proxy whose X-Forwarded-For is trusted
+    assert "IMPORT_WIZARD_TRUSTED_PROXIES: gateway" in block
+    assert "IMPORT_WIZARD_OWNER_COOKIE_PATH: /import" in block
+    # in-memory control store until openbb_portfolio exists (owner migration)
+    assert "IMPORT_WIZARD_CONTROL_STORE" not in block.replace(
+        "# IMPORT_WIZARD_CONTROL_STORE", ""
+    )
+    # the owner id comes from secrets.env via runtime.env; compose must not
+    # override it with an empty value
+    assert "IMPORT_WIZARD_OWNER_ID:" not in block
+    for other in ("advisor-demo", "portfolio-api", "siteping", "gateway"):
+        assert "import_wizard_owner_secret" not in _service_block(compose, other)
+
+
 def test_pi_widget_backend_token_secret_follows_generated_env(tmp_path):
     """#1535: advisor-demo gets only the PI token, as its own secret file."""
     secret = tmp_path / "secrets" / "pi_widget_backend_token"

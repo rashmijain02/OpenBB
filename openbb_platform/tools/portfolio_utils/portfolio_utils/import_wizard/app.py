@@ -29,6 +29,11 @@ not tax or filing advice. Goals and
 projections (#1504): ``GET /advisor/goals``, ``/advisor/goal_progress``,
 ``/advisor/retirement_projection``, ``/pm/goal_fan``, ``/pm/goal_success``.
 
+Connector control (#1558): ``/owner/session`` and ``/connectors/{provider}/...``
+(see ``connector_routes``). Mutating controls need the token plus an owner
+session (``IMPORT_WIZARD_OWNER_SECRET[_FILE]``, ``IMPORT_WIZARD_OWNER_ID``) and
+its ``X-CSRF-Token``; ``POST .../sync-jobs`` only enqueues.
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -52,6 +57,7 @@ from starlette.concurrency import run_in_threadpool
 
 from portfolio_utils.pm.rebalance import ConfigError as PMConfigError
 from portfolio_utils.pm.widgets import render as pm_render
+from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 
 from . import (
     IMPORTER_VERSION,
@@ -59,11 +65,16 @@ from . import (
     advisor_reads,
     config_store,
     networth,
+    owner_auth,
     tax_estimate,
     tax_lots,
 )
 from .cli_api import register as register_cli_api
 from .config_widgets import readout
+from .connector_routes import (
+    build_control,
+    register as register_connectors,
+)
 from .evidence_widgets import build_router as build_evidence_router
 from .export_routes import register as register_exports
 from .importers import FACT_TABLES
@@ -142,8 +153,10 @@ def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
         return goal_view("retirement_projection", request)
 
 
-def create_app(wizard: Wizard | None = None) -> FastAPI:
-    """Build the app (tests pass their own wizard)."""
+def create_app(
+    wizard: Wizard | None = None, control: ConnectorControl | None = None
+) -> FastAPI:
+    """Build the app (tests pass their own wizard and connector control)."""
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -160,7 +173,7 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
-    state: dict[str, Any] = {"wizard": wizard}
+    state: dict[str, Any] = {"wizard": wizard, "control": control}
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -578,6 +591,14 @@ def create_app(wizard: Wizard | None = None) -> FastAPI:
     register_reports(app, get_wizard)
     register_exports(app, get_wizard, widgets_manifest)
     register_cli_api(app, get_wizard)
+
+    # Connector control plane (#1558): owner session + CSRF on top of the token.
+    def get_control() -> ConnectorControl:
+        if state["control"] is None:
+            state["control"] = build_control()
+        return state["control"]
+
+    register_connectors(app, get_control, owner_auth.OwnerSessions(), configured_token)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")
