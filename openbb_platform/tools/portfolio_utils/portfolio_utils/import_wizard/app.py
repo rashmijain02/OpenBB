@@ -43,6 +43,11 @@ and ``/accounts`` (read only) and the owner-gated
 ``POST /connectors/snaptrade/accounts/{account_ref}/decision`` (see
 ``connector_panel``).
 
+API sync batches (#1571): ``GET /advisor/connectors/snaptrade/sync-batches``
+(read only) and the owner-gated
+``POST /connectors/snaptrade/sync-batches/{batch_id}/decision`` (approve, hold
+or reject the exact reviewed candidate; see ``sync_batches``).
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -108,6 +113,11 @@ from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
 from .store import EvidenceStore, StoreError, check_upload_id
+from .sync_batches import (
+    ReviewSources,
+    default_sources as default_review_sources,
+    register as register_sync_batches,
+)
 from .validate import Limits
 from .widgets import (
     apps_manifest,
@@ -216,8 +226,10 @@ def create_app(
     panel: PanelSources | None = None,
     clock: Callable[[], datetime] | None = None,
     erasure: ErasureService | None = None,
+    review: ReviewSources | None = None,
 ) -> FastAPI:
-    """Build the app (tests pass their own wizard, control, panel, clock, eraser)."""
+    """Build the app (tests pass their own wizard, control, panel, clock, eraser,
+    review)."""
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -714,6 +726,17 @@ def create_app(
 
     register_panel(app, get_panel, sessions, configured_token, clock)
     register_owner_console(app)
+
+    # API sync batch review (#1571): read-only list; approve/hold/reject of the
+    # exact candidate needs the same owner session + CSRF.
+    app.state.review = review
+
+    def get_review() -> ReviewSources:
+        if app.state.review is None:
+            app.state.review = default_review_sources()
+        return app.state.review
+
+    register_sync_batches(app, get_review, sessions)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

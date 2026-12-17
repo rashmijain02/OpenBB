@@ -96,6 +96,7 @@ def test_ready_connector_publishes(pub):
     i = conn.log.index("BEGIN")
     assert conn.log.index(sp.SQL_CONNECTOR_STATES) > i
     assert conn.log.index(sp.SQL_ACTIVE_CONSENT) > i
+    assert conn.log.index(sp.SQL_SOURCE_LINK_KINDS) > i
 
 
 def test_stale_epoch_is_fenced(pub):
@@ -139,6 +140,7 @@ def test_non_connector_sources_are_not_fenced(pub, source):
     c = pub.cand(source_kind=source)
     assert pub.publish(conn, c).outcome == "published"
     assert sp.SQL_CONNECTOR_STATES not in conn.log
+    assert sp.SQL_SOURCE_LINK_KINDS not in conn.log
 
 
 def test_replay_of_a_committed_batch_still_reports_after_pause(pub):
@@ -247,3 +249,55 @@ def test_closed_restore_fence_never_blocks_csv_or_manual(pub, monkeypatch, sourc
     conn2 = pub.conn()
     assert pub.publish(conn2, pub.cand(source_kind=source)).outcome == "published"
     assert sp.SQL_TOMBSTONES not in conn2.log
+
+
+# ---- #1630: candidate source kind vs the account's active source link ------
+
+
+@pytest.mark.parametrize(
+    ("kinds", "code"),
+    [
+        ([], "source_link_missing"),
+        (["csv_legacy"], "source_kind_mismatch"),
+        (["csv_import", "manual"], "source_kind_mismatch"),
+    ],
+)
+def test_candidate_source_kind_must_match_an_active_link(pub, kinds, code):
+    """A ready connector cannot publish into an account it is not linked to."""
+    conn = pub.conn()
+    conn.committed.link_kinds = kinds
+    assert _refused(pub, conn, pub.cand()) == code
+
+
+def test_refusal_carries_the_code_only(pub, caplog):
+    conn = pub.conn()
+    conn.committed.link_kinds = ["csv_legacy"]
+    with caplog.at_level("INFO"), pytest.raises(sp.PublishRefused) as info:
+        pub.publish(conn, pub.cand())
+    assert str(info.value) == "source_kind_mismatch"
+    assert "csv_legacy" not in caplog.text
+    assert ts.ACCOUNT not in caplog.text and ts.OWNER not in caplog.text
+    assert "refused: source_kind_mismatch" in caplog.text
+
+
+def test_matching_link_among_others_publishes(pub):
+    """An account may keep a legacy link next to its SnapTrade link."""
+    conn = pub.conn()
+    conn.committed.link_kinds = ["csv_legacy", "snaptrade"]
+    assert pub.publish(conn, pub.cand()).outcome == "published"
+
+
+def test_link_is_read_for_the_candidate_account_after_the_connector_fence(pub):
+    conn = pub.conn()
+    pub.publish(conn, pub.cand())
+    assert conn.committed.link_params == [(ts.OWNER, ts.ACCOUNT)]
+    log = conn.log
+    assert log.index(sp.SQL_ACTIVE_CONSENT) < log.index(sp.SQL_SOURCE_LINK_KINDS)
+
+
+def test_link_check_runs_after_the_connector_state_check(pub):
+    """A paused connector still reports connector_paused, not a link reason."""
+    conn = pub.conn()
+    conn.committed.connector_states = ["paused"]
+    conn.committed.link_kinds = []
+    assert _refused(pub, conn, pub.cand()) == "connector_paused"

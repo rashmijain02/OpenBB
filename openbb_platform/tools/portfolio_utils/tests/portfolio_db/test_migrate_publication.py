@@ -446,11 +446,16 @@ def test_importer_owner_reader_grants():
             f"GRANT SELECT, INSERT, UPDATE ON openbb_portfolio.{t} TO 'pdp_owner_control';"
             in own
         )
-    # decisions are append-only for the owner role (#1611): no UPDATE at all
+    # decisions are append-only for the owner role (#1611): no UPDATE, and the
+    # INSERT is column-restricted to the mapping repository's columns, never the
+    # owner review column or an approval policy (#1571)
     decision_grants = [ln for ln in own if ".reconciliation_decisions " in ln]
     assert decision_grants == [
-        "GRANT SELECT, INSERT ON openbb_portfolio.reconciliation_decisions "
-        "TO 'pdp_owner_control';"
+        "GRANT SELECT ON openbb_portfolio.reconciliation_decisions "
+        "TO 'pdp_owner_control';",
+        "GRANT INSERT (id, owner_id, candidate_ref, compared_source_kind, "
+        "discrepancy_class, outcome, decided_by, decided_at, policy_epoch) ON "
+        "openbb_portfolio.reconciliation_decisions TO 'pdp_owner_control';",
     ]
     assert (
         "GRANT SELECT ON openbb_portfolio.ingest_receipts TO 'pdp_owner_control';"

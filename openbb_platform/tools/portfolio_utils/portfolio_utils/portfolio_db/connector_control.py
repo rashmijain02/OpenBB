@@ -596,9 +596,10 @@ class ConnectorControl:
         ):
             raise ControlError("invalid secret reference")
         current = self.repo.binding_secret_ref(owner_id, binding.id) or ""
-        if current.startswith(LOCKED_SECRET_PREFIX) and secret_ref in (
-            None,
-            current[len(LOCKED_SECRET_PREFIX) :],
+        # casefold: the DB trigger (#1630) compares in the column's ci collation
+        locked = current[len(LOCKED_SECRET_PREFIX) :].casefold()
+        if current.startswith(LOCKED_SECRET_PREFIX) and (
+            secret_ref is None or secret_ref.casefold() == locked
         ):
             raise ControlError("a new secret reference is required")
         if self.repo.active_consent(owner_id, provider) is None:

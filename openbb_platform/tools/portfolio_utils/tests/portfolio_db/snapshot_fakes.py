@@ -44,6 +44,9 @@ class State:
     # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
     tombstones: list[tuple[str, str]] = field(default_factory=list)
     binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
+    # #1630: source kinds of the account's open included account_source_links
+    link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
+    link_params: list[tuple] = field(default_factory=list)
 
 
 class Cursor:
@@ -141,6 +144,9 @@ class Cursor:
             self._rows = [(b,) for b in s.binding_ids]
         elif sql == sp.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
+        elif sql == sp.SQL_SOURCE_LINK_KINDS:
+            s.link_params.append(tuple(params))
+            self._rows = [(k,) for k in s.link_kinds]
         elif sql == sp.SQL_ACTIVE_CONSENT:
             self._rows = []
             if s.consent_active:

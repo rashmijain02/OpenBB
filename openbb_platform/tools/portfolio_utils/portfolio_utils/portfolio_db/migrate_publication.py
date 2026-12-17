@@ -383,6 +383,39 @@ TABLES = (*NEW_TABLES, *_fk_alters())
 
 # Table groups for grants (privileges.md section 2).
 DECISION_TABLES = ("source_precedence", "approval_policies", "reconciliation_decisions")
+# Exactly the columns the #1606 persister inserts. ``pdp_reconciler`` gets a
+# column-restricted INSERT on these only, so it can never set the owner review
+# column ``migrate_owner_decisions`` adds (#1571, #1618).
+RECONCILER_INSERT_COLUMNS = (
+    "id",
+    "owner_id",
+    "candidate_ref",
+    "compared_source_kind",
+    "tolerance",
+    "discrepancy_class",
+    "outcome",
+    "decided_by",
+    "approval_policy_id",
+    "decided_at",
+    "policy_epoch",
+)
+# The owner control plane keeps writing policies. On decisions it gets a
+# column-restricted INSERT for the account-mapping repository (#1611: one
+# ``account_mapping`` owner row per mapping decision), never UPDATE and never the
+# owner review column; reviewed owner decisions on sync batches are written only
+# by ``pdp_owner_reviewer`` (``migrate_owner_decisions``, #1571).
+OWNER_CONTROL_WRITES = ("source_precedence", "approval_policies")
+OWNER_CONTROL_DECISION_COLUMNS = (
+    "id",
+    "owner_id",
+    "candidate_ref",
+    "compared_source_kind",
+    "discrepancy_class",
+    "outcome",
+    "decided_by",
+    "decided_at",
+    "policy_epoch",
+)
 PUBLISHER_WRITES = (
     "ingest_receipts",
     "canonical_generations",
@@ -449,21 +482,28 @@ def table_grants_sql() -> str:
     for table in DECISION_TABLES:
         lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_publisher';")
     # FS-027 decision persister (#1606): append-only decisions, no UPDATE/DELETE,
-    # so a persisted owner, held or rejected row is never rewritten.
+    # so a persisted owner, held or rejected row is never rewritten. INSERT is
+    # column-restricted (#1571): never the owner review column.
+    lines.append(f"GRANT SELECT ON {DB}.reconciliation_decisions TO 'pdp_reconciler';")
     lines.append(
-        f"GRANT SELECT, INSERT ON {DB}.reconciliation_decisions TO 'pdp_reconciler';"
+        f"GRANT INSERT ({', '.join(RECONCILER_INSERT_COLUMNS)}) ON "
+        f"{DB}.reconciliation_decisions TO 'pdp_reconciler';"
     )
     lines.append(f"GRANT SELECT ON {DB}.approval_policies TO 'pdp_reconciler';")
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
-    for table in DECISION_TABLES:
-        # decisions are append-only for the owner role (no caller updates one)
-        privs = (
-            "SELECT, INSERT"
-            if table == "reconciliation_decisions"
-            else ("SELECT, INSERT, UPDATE")
+    for table in OWNER_CONTROL_WRITES:
+        lines.append(
+            f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
         )
-        lines.append(f"GRANT {privs} ON {DB}.{table} TO 'pdp_owner_control';")
+    # decisions are append-only for the owner role (#1611): column INSERT, no UPDATE
+    lines.append(
+        f"GRANT SELECT ON {DB}.reconciliation_decisions TO 'pdp_owner_control';"
+    )
+    lines.append(
+        f"GRANT INSERT ({', '.join(OWNER_CONTROL_DECISION_COLUMNS)}) ON "
+        f"{DB}.reconciliation_decisions TO 'pdp_owner_control';"
+    )
     for table in NEW_TABLE_NAMES:
         if table not in DECISION_TABLES:
             lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_owner_control';")

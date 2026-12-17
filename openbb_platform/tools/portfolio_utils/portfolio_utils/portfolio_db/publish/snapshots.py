@@ -38,6 +38,9 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
   transaction). A paused, disconnected, verifying or otherwise not-ready
   binding, or a revoked consent, refuses the candidate even when its epoch is
   current. CSV and manual sources are not fenced by the connector (AT-25).
+  The account must also have an open ``included`` ``account_source_links`` row
+  of the candidate's source kind, read ``FOR SHARE`` in the same transaction
+  (``source_link_missing`` / ``source_kind_mismatch``, #1630).
 * **Erasure fence** (FS-039 #1580): for a connector source, the tombstone
   ledger must be fully re-applied to the database (backup-restore fence) and
   the binding must not be erased (``restore_fence_closed`` /
@@ -45,7 +48,9 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs`` plus
-  the fence columns of ``connector_bindings`` and ``consent_policies``.
+  the fence columns of ``connector_bindings`` and ``consent_policies``, and
+  (``migrate_connector_guards`` phase 2) the link columns of
+  ``account_source_links``.
 
 Money stays :class:`~decimal.Decimal`; nothing is rounded, quantized or coerced.
 A value with more digits than its column (data-model 1.2) is refused. Zero, null,
@@ -151,6 +156,14 @@ SQL_BINDING_IDS = (
 )
 # source_kind -> connector provider whose lifecycle fences publication
 FENCED_SOURCES = {"snaptrade": "snaptrade"}
+# #1630: source kinds of the account's open included links, read FOR SHARE so a
+# concurrent link close waits for this transaction (column grant in
+# migrate_connector_guards).
+SQL_SOURCE_LINK_KINDS = (
+    "SELECT source_kind FROM account_source_links WHERE owner_id = %s "
+    "AND account_id = %s AND link_state = 'included' AND active_marker = 1 "
+    "FOR SHARE"
+)
 SQL_APPROVAL = (
     "SELECT outcome, candidate_ref, policy_epoch FROM reconciliation_decisions "
     "WHERE owner_id = %s AND id = %s FOR SHARE"
@@ -651,8 +664,6 @@ def _check_connector_fence(
     provider = FENCED_SOURCES.get(source_kind)
     if provider is None:
         return
-    # TODO(gh-1579 review item 5): cross-check source_kind against the
-    # account's open included account_source_links row (lead files a follow-up).
     _check_erasure_fence(cur, owner_id, provider)
     cur.execute(SQL_CONNECTOR_STATES, (owner_id, provider))
     states = {str(r[0]) for r in cur.fetchall()}
@@ -670,6 +681,25 @@ def _check_connector_fence(
     cutoff = _db_ts(now) - CONSENT_MAX_AGE
     if not any(a is not None and _db_ts(a) > cutoff for a in approved):
         raise PublishRefused("consent_expired")
+
+
+def _check_source_link(
+    cur: Any, owner_id: str, account_id: str, source_kind: str
+) -> None:
+    """Refuse a connector candidate for an account not linked to its source (#1630).
+
+    The account must have an open (``active_marker = 1``) ``included``
+    ``account_source_links`` row of the candidate's ``source_kind``; other open
+    links (e.g. a kept legacy link) do not matter. Codes only, never values.
+    """
+    if source_kind not in FENCED_SOURCES:
+        return
+    cur.execute(SQL_SOURCE_LINK_KINDS, (owner_id, account_id))
+    kinds = {str(r[0]) for r in cur.fetchall()}
+    if not kinds:
+        raise PublishRefused("source_link_missing")
+    if source_kind not in kinds:
+        raise PublishRefused("source_kind_mismatch")
 
 
 def _check_erasure_fence(cur: Any, owner_id: str, provider: str) -> None:
@@ -803,6 +833,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
     _check_connector_fence(cur, owner, c.source_kind, now())
+    _check_source_link(cur, owner, c.account_id, c.source_kind)
     _check_approval(cur, c, approval_ref, epoch)
     fault("checked")
     # 4. newer than the effective generation? (older data never moves it back)
