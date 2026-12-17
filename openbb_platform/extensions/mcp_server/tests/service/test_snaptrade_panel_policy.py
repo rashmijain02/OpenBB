@@ -35,6 +35,9 @@ PANEL_OPERATIONS = (
     ("GET", "/advisor/connectors/snaptrade/auto-publish-policies"),
     ("POST", "/connectors/snaptrade/auto-publish-policies"),
     ("POST", "/connectors/snaptrade/auto-publish-policies/revoke"),
+    # owner-approved pointer rollback (#1640)
+    ("GET", "/owner/pointer-rollback"),
+    ("POST", "/owner/pointer-rollback"),
 )
 SCOPES = (
     "portfolio-venv-core-in-process",
@@ -103,3 +106,16 @@ def test_auto_publish_policy_routes_are_named_in_the_rule(policy) -> None:
         owners["deny-snaptrade-connector-panel"]
     ]
     assert any("#1578" in issue for issue in family.owner_issues)
+
+
+def test_pointer_rollback_route_is_named_in_the_rule(policy) -> None:
+    """The #1640 owner rollback route is listed explicitly (deny-for-AI)."""
+    rule = next(
+        r for r in policy.document.rules if r.id == "deny-snaptrade-connector-panel"
+    )
+    assert "/owner/pointer-rollback" in rule.paths
+    owners = policy.document.traceability.rule_owners
+    family = policy.document.traceability.work_families[
+        owners["deny-snaptrade-connector-panel"]
+    ]
+    assert any("#1640" in issue for issue in family.owner_issues)

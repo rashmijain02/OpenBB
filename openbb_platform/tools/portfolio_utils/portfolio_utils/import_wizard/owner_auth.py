@@ -272,6 +272,16 @@ class OwnerSessions:
             raise OwnerAuthError("CSRF token mismatch")
         return found.owner_id
 
+    def session_owner(self, session_id: str) -> str:
+        """Return a live session's owner id (no CSRF: read-only GETs only)."""
+        if not session_id:
+            raise OwnerAuthError("owner session required")
+        with self._lock:
+            found = self._sessions.get(_digest(session_id))
+        if found is None or found.expires <= self.clock():
+            raise OwnerAuthError("owner session required")
+        return found.owner_id
+
     def end(self, session_id: str) -> None:
         """Forget a session."""
         with self._lock:
@@ -366,6 +376,22 @@ def require_owner(request: Request, sessions: OwnerSessions) -> str:
         raise HTTPException(
             403, {"message": "owner session and CSRF token required"}
         ) from exc
+    if owner != configured_owner_id():
+        raise HTTPException(403, {"message": "owner session required"})
+    return owner
+
+
+def require_owner_session(request: Request, sessions: OwnerSessions) -> str:
+    """Return the owner id of a valid session cookie, else 403.
+
+    For read-only GETs that still need the owner (no state change, so no CSRF
+    token); anything that writes uses :func:`require_owner`.
+    """
+    try:
+        owner = sessions.session_owner(request.cookies.get(COOKIE_NAME, ""))
+    except OwnerAuthError as exc:
+        LOG.info("owner read refused: %s", type(exc).__name__)
+        raise HTTPException(403, {"message": "owner session required"}) from exc
     if owner != configured_owner_id():
         raise HTTPException(403, {"message": "owner session required"})
     return owner
