@@ -10,6 +10,11 @@ without a unique key), for (owner, account scope, resource, ``mode``,
 on existing rows. Same index name; the persister and publishers look policies
 up by id, so no query changes.
 
+Callers must resolve a policy by its explicit ``id``: after this migration a
+``manual`` policy and an auto policy (or the two auto modes) can share (owner,
+account scope, resource, ``effective_from``), so that tuple no longer names one
+policy.
+
 The guard skips the ALTER when ``uq_approval_policies`` already contains
 ``mode`` (``information_schema.STATISTICS``), so a re-run after a partial
 failure is safe. No grant changes: ``pdp_migrator`` already holds ALTER and

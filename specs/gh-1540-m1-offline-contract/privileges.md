@@ -120,7 +120,8 @@ before it can be granted on, so phase 1 has the owner create it):
 1. `--emit-grants=roles` of `migrate_core`, `migrate_facts` and `migrate_publication` (phase 1: `CREATE ROLE`,
    migrator grants, owner-created `schema_migrations` plus its `SELECT, INSERT` grant), run by the owner.
 2. `--apply` of `migrate_core`, then `migrate_facts`, then `migrate_publication`, as `pdp_migrator` (each later
-   one aborts before any DDL if its predecessor's version row is missing).
+   one aborts before any DDL if its predecessor's version row is missing), then `migrate_policy_uniqueness --apply`
+   (after `migrate_publication`; no grants, #1618).
 3. `--emit-grants=tables` of the same three (phase 2: per-table role grants), run by the owner.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
