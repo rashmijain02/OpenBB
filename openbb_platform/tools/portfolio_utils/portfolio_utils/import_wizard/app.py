@@ -79,6 +79,7 @@ from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 from . import (
     IMPORTER_VERSION,
     advisor_accounts,
+    advisor_canonical,
     advisor_reads,
     config_store,
     networth,
@@ -175,6 +176,20 @@ def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
         return pm_render(target, view, params)
     with use_canonical(source):
         return pm_render(target, view, params)
+
+
+def advisor_source(as_of: Any) -> advisor_canonical.AdvisorRead | None:
+    """Return the opt-in canonical advisor read at ``as_of`` (#1573), or None.
+
+    Off by default (``IMPORT_WIZARD_ADVISOR_CANONICAL``): every advisor route
+    then answers exactly as before. On, but missing ``PDP_PORTFOLIO_DB_*`` /
+    ``PDP_READ_API_OWNER_ID``: 503 (names only), never a silent CSV fallback.
+    """
+    try:
+        source = advisor_canonical.from_env()
+    except pm_canonical.CanonicalConfigError as exc:
+        raise HTTPException(503, {"message": str(exc)}) from exc
+    return None if source is None else source.read(as_of)
 
 
 def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
@@ -395,10 +410,14 @@ def create_app(
         snapshot_date: str = "", as_of: str = "", account: str = ""
     ) -> list[dict[str, Any]]:
         wiz, snap, scope = account_context(snapshot_date, as_of, account)
+        canonical = advisor_source(snap.as_of)
         rows = recon_rows(wiz, snap.as_of, scope)
-        return advisor_accounts.health_cards(
+        cards = advisor_accounts.health_cards(
             snap, None if rows is None else advisor_accounts.break_count(rows)
         )
+        if canonical is None:
+            return cards
+        return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/accounts/coverage")
     def accounts_coverage(
@@ -426,7 +445,11 @@ def create_app(
             household_id.strip()[:64],
             keep=keep,
         )
-        return advisor_accounts.coverage_markdown(snap)
+        canonical = advisor_source(snap.as_of)
+        text = advisor_accounts.coverage_markdown(snap)
+        if canonical is None:
+            return text
+        return advisor_canonical.label_markdown(text, canonical)
 
     @app.get("/advisor/accounts/reconciliation")
     def accounts_reconciliation(
@@ -450,13 +473,24 @@ def create_app(
     ) -> list[dict[str, Any]]:
         """Net worth, liquid cash, invested, liabilities, savings rate (#1496)."""
         day = advisor_accounts.parse_as_of(as_of)
+        canonical = advisor_source(day)
+        broker = None if canonical is None else canonical.broker
+        uncovered = None if canonical is None else canonical.uncovered
         try:
             result = networth.compute(
-                get_wizard().target, day, household_id[:64], account_scope
+                get_wizard().target,
+                day,
+                household_id[:64],
+                account_scope,
+                broker=broker,
+                uncovered=uncovered,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
-        return networth.kpi_cards(result)
+        cards = networth.kpi_cards(result)
+        if canonical is None:
+            return cards
+        return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/networth/history")
     def networth_history(
@@ -467,13 +501,25 @@ def create_app(
     ) -> dict[str, Any]:
         """Month-end net worth for the last ``months`` months (#1496)."""
         day = advisor_accounts.parse_as_of(as_of)
+        canonical = advisor_source(day)
+        broker = None if canonical is None else canonical.broker
+        uncovered = None if canonical is None else canonical.uncovered
         try:
             results = networth.history(
-                get_wizard().target, day, months, household_id[:64], account_scope
+                get_wizard().target,
+                day,
+                months,
+                household_id[:64],
+                account_scope,
+                broker=broker,
+                uncovered=uncovered,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
-        return networth.history_figure(results)
+        figure = networth.history_figure(results)
+        if canonical is None:
+            return figure
+        return advisor_canonical.label_figure(figure, canonical)
 
     @app.get("/w/quarantine")
     def quarantine_widget() -> list[dict[str, Any]]:

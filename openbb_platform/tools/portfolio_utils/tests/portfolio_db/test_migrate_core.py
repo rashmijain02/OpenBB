@@ -354,7 +354,7 @@ def test_owner_control_matches_privileges_contract_exactly():
 # Columns the control plane / mapping repository actually update (#1558, #1611).
 EXACT_OWNER_CONTROL_COLUMNS = {
     "consent_policies": "revoked_at",
-    "connector_bindings": "state",
+    "connector_bindings": "state, secret_ref, disconnected_at",
     "account_source_links": "effective_to, link_state, active_marker",
     # only so SELECT ... FOR UPDATE is allowed; a trigger refuses every update
     "policy_epochs": "changed_at",

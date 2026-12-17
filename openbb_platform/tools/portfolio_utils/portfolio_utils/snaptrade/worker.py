@@ -31,6 +31,12 @@ Rules
   a missing/revoked/expired consent records ``blocked`` and fetches nothing.
   The shadow sync re-checks the gate and policy epoch before every resource
   and before every COMMIT.
+* **Credential reference (FS-038 #1579).** ``SNAPTRADE_WORKER_CREDENTIAL_REF``
+  names the mounted key pair (a stable, owner-chosen name, never derived from
+  the key). A run fetches nothing unless the binding's ``secret_ref`` equals
+  it: a local disconnect locks the reference (``locked:...``) and a reconnect
+  needs a new name, so the old key files are unusable until the owner rotates
+  them and sets the new name here.
 * **Single flight.** A process lock file in the state dir, plus the shadow
   sync's per-binding lock and the mirror's locking claim.
 * **No port.** Status is the health file (``<state dir>/health.json``) and
@@ -81,6 +87,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ..portfolio_db import freshness
 from ..portfolio_db._migrate import PORTFOLIO_DATABASE
 from ..portfolio_db.connector_control import (
+    LOCKED_SECRET_PREFIX,
     ConnectorControl,
     ControlError,
     JobRequest,
@@ -98,16 +105,20 @@ from .credentials import PersonalApiKey
 from .retry import ResilientReader, build_reader
 from .schedule import (
     GAP_AFTER_ATTEMPTS,
-    MAX_GAPS,
     MAX_STATUS_POLL_HOURS,
+    NON_STRIKE_REASONS,
     RETRYABLE,
     STUCK_AFTER,
     ScheduleState,
     ScheduleStateFile,
     Watchdog,
+    add_gap,
     backoff,
+    newer_full_progress,
     plan_kind,
     plan_windows,
+    reconcile_due,
+    subtract_range,
 )
 from .sync import PROVIDER, ShadowSync, SyncConfig, SyncReport
 from .transport import Transport, UrllibTransport
@@ -197,6 +208,7 @@ HEALTH_FIELDS = frozenset(
         "last_status_at",
         "known_gaps",
         "state_persisted",
+        "state_issue",
     }
 )
 #: ``health`` fails after these last outcomes (until a later run succeeds).
@@ -226,6 +238,8 @@ _UUID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
 )
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+# A secret-store name (``:`` excluded, so never a locked tombstone).
+_CREDENTIAL_REF = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _TZ_NAME = re.compile(r"^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$")
 _KEY_ID = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _CODE = re.compile(r"^[a-z0-9_]{1,40}$")
@@ -278,6 +292,7 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
     db_user: str = ""
     db_tls: str = "required"
     capacity_bytes: int = DEFAULT_CAPACITY_GB * 1024**3
+    credential_ref: str = ""
     status_poll_hours: int = MAX_STATUS_POLL_HOURS
 
     @classmethod
@@ -300,6 +315,9 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
             resources = check_resources(r.strip() for r in raw.split(",") if r.strip())
         except ControlError:
             raise WorkerRefused("config") from None
+        credential_ref = env.get("SNAPTRADE_WORKER_CREDENTIAL_REF", "").strip()
+        if not _CREDENTIAL_REF.fullmatch(credential_ref):
+            raise WorkerRefused("config")
         host = env.get("PDP_SYNC_DB_HOST", "").strip()
         user = env.get("PDP_SYNC_DB_USER", "").strip()
         if not host or not user:
@@ -325,6 +343,7 @@ class WorkerConfig:  # pylint: disable=too-many-instance-attributes
                 10000,
             )
             * 1024**3,
+            credential_ref=credential_ref,
             status_poll_hours=_int(
                 env.get(
                     "SNAPTRADE_WORKER_STATUS_POLL_HOURS", str(MAX_STATUS_POLL_HOURS)
@@ -889,7 +908,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
                 for name in _SUCCESS_FIELDS
                 if getattr(mem, name) or getattr(state, name)
             }
-            state = mem.with_(**newer)
+            saved, _ = state.clamped(now)  # a future-dated file cannot win
+            state = newer_full_progress(mem, saved).with_(**newer)
         state, dropped = state.clamped(now)
         if dropped:
             logger.warning(
@@ -930,7 +950,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
         )
         counters: dict[str, int] = {}
         # 1. Recent data first, every run (never starved by an old chunk).
-        trailing = "reconcile_90" if kind == "reconcile_90" else "incremental"
+        weekly = kind == "reconcile_90" or reconcile_due(state, now)
+        trailing = "reconcile_90" if weekly else "incremental"
         first = plan_windows(trailing, today)[0] if has_activity else None
         outcome, reason = self._job(
             self._config.resources,
@@ -963,13 +984,16 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             following = chunks[index + 1].end if index + 1 < len(chunks) else None
             got, why = self._job(("transactions",), (chunk.start, chunk.end), counters)
             if got == "complete":
-                state = state.with_(full_cursor=following, chunk_attempts=0)
-            elif got == "incomplete":
+                gaps = subtract_range(state.gaps, chunk.start, chunk.end)
+                state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
+            elif got == "failed" and why in NON_STRIKE_REASONS:
+                return state, (got, why)  # throttled/slow: not the chunk's fault
+            elif got in ("incomplete", "failed"):
                 attempts = state.chunk_attempts + 1
                 if attempts < GAP_AFTER_ATTEMPTS:
                     return state.with_(chunk_attempts=attempts), (got, why)
                 # Persistently incomplete: a recorded known gap, never complete.
-                gaps = (*state.gaps, (chunk.start, chunk.end))[-MAX_GAPS:]
+                gaps = add_gap(state.gaps, chunk.start, chunk.end)
                 state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
                 logger.warning(
                     "snaptrade worker: full-reconcile chunk recorded as a known gap"
@@ -1010,6 +1034,9 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
                 "snaptrade worker: control gate unavailable (%s)", type(exc).__name__
             )
             return "failed", "control_unavailable", {}
+        outcome, reason = self._credential_check(job)
+        if outcome != "ok":
+            return outcome, reason, {}
         watchdog = Watchdog(self._clock, STUCK_AFTER, self._beat)
         try:
             report = self._sync(job, window=window, watchdog=watchdog)
@@ -1058,8 +1085,9 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             # stop. Never retry; the next scheduled slot asks the gate again.
             state = state.with_(retry_at=None, in_flight_since=None)
         self._save(state)
-        if not self.state_persisted:
-            reason = "state_not_persisted"
+        # Keep the real reason; report the persistence problem beside it (#1620).
+        issue = None if self.state_persisted else "state_not_persisted"
+        reason = reason or issue
         self._health.write(
             state="blocked" if outcome == "blocked" else "idle",
             reason=reason,
@@ -1071,11 +1099,27 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             freshness=freshness.classify(state.last_success_at, now),
             known_gaps=len(state.gaps),
             state_persisted=self.state_persisted,
+            state_issue=issue,
         )
         logger.info(
             "snaptrade worker: run %s (%s)", _code(outcome), _code(reason) or "-"
         )
         return outcome
+
+    def _credential_check(self, job: JobRequest) -> tuple[str, str | None]:
+        """Refuse when the binding no longer names this worker's credential."""
+        try:
+            ref = self._control.repo.binding_secret_ref(job.owner_id, job.binding_id)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "snaptrade worker: control gate unavailable (%s)", type(exc).__name__
+            )
+            return "failed", "control_unavailable"
+        if ref is not None and ref.startswith(LOCKED_SECRET_PREFIX):
+            return "blocked", "credential_locked"
+        if ref != self._config.credential_ref:
+            return "blocked", "credential_mismatch"
+        return "ok", None
 
     # -- status poll ---------------------------------------------------------------
 

@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from portfolio_utils import ai_privacy
+from portfolio_utils.import_wizard.account_value import market_day
 
 from .rollup import Position, mask_label
 
@@ -174,7 +175,22 @@ class Conflict(Exception):
 
 
 def _day(value: Any) -> str:
-    return str(value)[:10]
+    """Return the market day (America/New_York) of a date or timestamp as text.
+
+    A timestamp's day is taken in the owner's market timezone, as the #1572
+    resolver does, so a 21:00 ET Nov 30 retrieval is a Nov 30 fact here too
+    (#1573). A naive timestamp is UTC; a bare date is already a market day.
+    """
+    if isinstance(value, datetime):
+        return market_day(value).isoformat()
+    text = str(value).strip()
+    if len(text) > 10:
+        try:
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text[:10]
+        return market_day(stamp).isoformat()
+    return text[:10]
 
 
 def _instant(value: Any) -> datetime | None:
@@ -215,7 +231,18 @@ class CanonicalPositions:
         self._stale_after = stale_after
 
     # -- store -----------------------------------------------------------------
-    def _fetch(self) -> tuple[list, list, list, list]:
+    def _fetch(self, extra: tuple[str, ...] = ()) -> tuple[list, ...]:
+        base = (_GENERATIONS_SQL, _POSITIONS_SQL, _BALANCES_SQL, _BALANCE_ROWS_SQL)
+        return self._run((*base, *extra))
+
+    def query(self, sql: str) -> list:
+        """Rows of one owner-scoped statement in its own read-only snapshot.
+
+        Raises on any store error (the caller decides how to fail closed).
+        """
+        return self._run((sql,))[0]
+
+    def _run(self, statements: tuple[str, ...]) -> tuple[list, ...]:
         conn = self._target.connect()
         try:
             cur = self._target.cursor(conn)
@@ -223,15 +250,10 @@ class CanonicalPositions:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             out = []
-            for sql in (
-                _GENERATIONS_SQL,
-                _POSITIONS_SQL,
-                _BALANCES_SQL,
-                _BALANCE_ROWS_SQL,
-            ):
+            for sql in statements:
                 cur.execute(sql, (self._owner,))
                 out.append(list(cur.fetchall()))
-            return tuple(out)  # type: ignore[return-value]
+            return tuple(out)
         finally:
             for action in ("rollback", "close"):
                 try:
@@ -241,23 +263,37 @@ class CanonicalPositions:
 
     def read(self, as_of: str) -> CanonicalRead:
         """Effective generations dated <= ``as_of`` (see the module docstring)."""
+        return self.read_with(as_of)[0]
+
+    def read_with(
+        self, as_of: str, extra: tuple[str, ...] = ()
+    ) -> tuple[CanonicalRead, list[list]]:
+        """:meth:`read` plus the rows of ``extra`` owner-scoped SQL, ONE snapshot.
+
+        Each ``extra`` statement takes the owner id as its only ``%s`` and runs
+        in the same read-only consistent-snapshot transaction as the generation
+        list, so its rows describe exactly the generations the provenance covers
+        (#1573: the advisor readers reuse this list and its coverage). The extra
+        rows are ``[]`` unless the read is usable (not unavailable or conflict).
+        """
         try:
-            gens, rows, cash, bal_counts = self._fetch()
+            gens, rows, cash, bal_counts, *more = self._fetch(extra)
         except Exception as exc:  # pylint: disable=broad-except
             LOG.warning("canonical positions unavailable: %s", type(exc).__name__)
-            return CanonicalRead(provenance=Provenance("unavailable"))
+            return CanonicalRead(provenance=Provenance("unavailable")), []
         try:
             accounts = self._accounts(gens)
         except Conflict:
             LOG.warning("canonical read refused: mixed generations")
-            return CanonicalRead(provenance=Provenance("conflict"))
+            return CanonicalRead(provenance=Provenance("conflict")), []
         if not accounts:
-            return CanonicalRead(provenance=Provenance("miss"))
+            return CanonicalRead(provenance=Provenance("miss")), list(more)
         try:
-            return self._build(accounts, rows, cash, dict(bal_counts), as_of)
+            got = self._build(accounts, rows, cash, dict(bal_counts), as_of)
         except Conflict:
             LOG.warning("canonical read refused: generation changed")
-            return CanonicalRead(provenance=Provenance("conflict"))
+            return CanonicalRead(provenance=Provenance("conflict")), []
+        return got, list(more)
 
     @staticmethod
     def _accounts(gens: list[tuple]) -> dict[str, _Account]:
@@ -298,7 +334,7 @@ class CanonicalPositions:
             cash_by_gen.setdefault(str(row[0]), []).append(row)
         bound = _day(as_of)
         reference = self._clock()
-        current = bound >= reference.date().isoformat()
+        current = bound >= market_day(reference).isoformat()
         state = _Acc()
         for acct in sorted(accounts.values(), key=lambda a: a.label):
             self._account(acct, by_gen, cash_by_gen, bal_counts, bound, state)

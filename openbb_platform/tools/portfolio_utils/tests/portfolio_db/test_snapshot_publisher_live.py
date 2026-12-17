@@ -69,6 +69,7 @@ class World:
     inst: list[str]
     pub: tuple[str, str]
     reader: tuple[str, str]
+    binding: str = ""
 
     def admin(self):
         return self.s.admin(self.s.core_db)
@@ -182,11 +183,26 @@ def world(applied: Schemas) -> Iterator[World]:
         " VALUES (%s, 1, NOW(6), 'consent')",
         (owner,),
     )
+    # FS-038 connector fence: a ready SnapTrade binding with an active consent.
+    binding = _uid()
+    _exec(
+        admin,
+        "INSERT INTO connector_bindings (id, owner_id, provider, secret_ref, state)"
+        " VALUES (%s, %s, 'snaptrade', 'synthetic-key-ref', 'ready')",
+        (binding, owner),
+    )
+    _exec(
+        admin,
+        "INSERT INTO consent_policies (id, owner_id, provider, policy_version,"
+        " mode, approved_resources, approved_at) VALUES (%s, %s, 'snaptrade',"
+        " 'v1', 'personal_key_read_only', %s, NOW(6))",
+        (_uid(), owner, '["accounts", "positions", "transactions"]'),
+    )
     pub = _user_for(admin, applied.cfg, applied.tag, "publisher")
     reader = _user_for(admin, applied.cfg, applied.tag, "reader")
     applied.users += [pub[0], reader[0]]
     try:
-        yield World(applied, owner, account, inst, pub, reader)
+        yield World(applied, owner, account, inst, pub, reader, binding)
     finally:
         _exec(admin, f"DROP USER IF EXISTS {definer}")
         _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")

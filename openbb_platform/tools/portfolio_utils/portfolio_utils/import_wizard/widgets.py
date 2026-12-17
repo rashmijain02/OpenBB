@@ -23,6 +23,7 @@ from typing import Any
 from portfolio_utils import ai_privacy
 from portfolio_utils.pm.widgets import widgets_manifest_entries as pm_widget_entries
 
+from . import advisor_canonical
 from .config_widgets import widgets_manifest_entries as config_widget_entries
 from .connector_panel import PANEL_WIDGETS
 from .export_routes import EXPORT_WIDGETS
@@ -523,6 +524,11 @@ def widgets_manifest() -> dict[str, Any]:
     out.update(
         {wid: dict(spec, source="import-wizard") for wid, spec in BATCH_WIDGETS.items()}
     )
+    # Advisor readers over canonical generations (#1573, opt-in): their
+    # payloads are private/no-model, so the second control applies to them.
+    if advisor_canonical.enabled():
+        for wid in advisor_canonical.WIDGET_IDS:
+            out[wid]["disableRetrievalForCopilot"] = True
     # Second control (#1559): private/no-model widgets disable AI retrieval.
     return ai_privacy.apply_manifest_controls(out)
 

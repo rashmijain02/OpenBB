@@ -475,7 +475,8 @@ OWNER_APPEND_ONLY = ("policy_epochs", "connector_lifecycle_events")
 # refuses every update, so epochs stay append-only.
 OWNER_COLUMN_UPDATES = {
     "consent_policies": ("revoked_at",),
-    "connector_bindings": ("state",),
+    # secret_ref / disconnected_at: local disconnect and reconnect (#1579)
+    "connector_bindings": ("state", "secret_ref", "disconnected_at"),
     "account_source_links": ("effective_to", "link_state", "active_marker"),
     "policy_epochs": ("changed_at",),
 }
