@@ -1,0 +1,137 @@
+# Privileges and schema resolution (FS-009, #1549)
+
+Status: **Draft for G2** (#1563). Text only: nothing here is executed by an agent. The owner applies grants on the
+owner-PC MySQL 8 instance after G2 approves them. Passwords come from the owner's secret store and are never
+written into the repo, logs or this document.
+
+## 1. Principles
+
+- One MySQL **user per process**, each holding exactly one **role**, activated with `SET DEFAULT ROLE` so no
+  code calls `SET ROLE`.
+- Least privilege by table, and by **column** where a role must move state on otherwise immutable rows.
+- No role gets `DELETE` on evidence or canonical fact tables. Erasure (PRD 15.5) is a separate owner-run
+  procedure with its own temporary grant, outside M1.
+- Accounts are bound to `localhost` / `127.0.0.1` only (no LAN listener for these principals).
+- The FMP cache principal, the AI service principal and widget/reader principals of other apps get **no grant**
+  on `openbb_snaptrade_cache` or `openbb_portfolio`.
+- MySQL cannot do row-level security. Owner/account scope (`owner_id`) is enforced in the repositories and API
+  (mandatory predicate, tested); grants bound the blast radius at table level.
+
+## 2. Roles
+
+| Role | Process | `openbb_snaptrade_cache` | `openbb_portfolio` | Legacy schema |
+|---|---|---|---|---|
+| `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT per mirror table (never `schema_migrations`, which is migrator-only); column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
+| `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (a trigger checks `CURRENT_USER()`; under D4 manual-first no auto rows are written) | none |
+| `pdp_legacy_importer` | legacy migration (FS-012b) | none | SELECT, INSERT on the tables it seeds (households, memberships, accounts, links, classifications, groupings, instruments, aliases, fact, lineage, receipts) and `legacy_import_runs` | SELECT on the named legacy tables only |
+| `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT, UPDATE on consent, epochs, bindings, lifecycle events, account links/classifications/annotations, portfolios, assignments, groupings, precedence, reconciliation decisions, approval policies; SELECT on facts needed for review | none |
+| `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
+| `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
+| `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
+| `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
+| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access) | same | none (never DDL) |
+
+Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
+canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
+payloads.
+
+## 3. Sample statements (text only, illustrative, not exhaustive)
+
+```sql
+-- Roles
+CREATE ROLE IF NOT EXISTS 'pdp_sync_writer', 'pdp_publisher', 'pdp_legacy_importer',
+  'pdp_owner_control', 'pdp_reader', 'pdp_mirror_reader', 'pdp_payload_reader', 'pdp_migrator';
+
+-- Sync writer: append-only mirror, column-limited state updates
+-- per mirror table (one GRANT each); NOT a schema-wide grant, so schema_migrations is excluded
+GRANT SELECT, INSERT ON openbb_snaptrade_cache.source_accounts TO 'pdp_sync_writer';  -- ... repeated for every source_* table
+GRANT UPDATE (state, attempts, counters, error_class, started_at, heartbeat_at, finished_at)
+  ON openbb_snaptrade_cache.source_sync_runs TO 'pdp_sync_writer';
+GRANT UPDATE (completion_state, page_count, row_count, payload_set_hmac, content_sha256, committed_at)
+  ON openbb_snaptrade_cache.source_snapshot_batches TO 'pdp_sync_writer';
+GRANT UPDATE (last_observed_at) ON openbb_snaptrade_cache.source_accounts TO 'pdp_sync_writer';
+GRANT SELECT ON openbb_portfolio.consent_policies TO 'pdp_sync_writer';
+GRANT SELECT ON openbb_portfolio.policy_epochs TO 'pdp_sync_writer';
+GRANT SELECT (id, owner_id, provider, secret_ref, state)
+  ON openbb_portfolio.connector_bindings TO 'pdp_sync_writer';
+GRANT SELECT ON openbb_portfolio.account_source_links TO 'pdp_sync_writer';
+
+-- Publisher: reads typed mirror (not payloads), appends canonical facts
+GRANT SELECT ON openbb_snaptrade_cache.source_position_snapshots TO 'pdp_publisher';
+GRANT SELECT ON openbb_snaptrade_cache.source_balance_snapshots  TO 'pdp_publisher';
+GRANT SELECT ON openbb_snaptrade_cache.source_transactions       TO 'pdp_publisher';
+GRANT SELECT ON openbb_snaptrade_cache.source_snapshot_batches   TO 'pdp_publisher';
+GRANT SELECT, INSERT ON openbb_portfolio.position_snapshots      TO 'pdp_publisher';
+GRANT SELECT, INSERT ON openbb_portfolio.ingest_receipts         TO 'pdp_publisher';
+GRANT SELECT, INSERT, UPDATE (effective_marker, superseded_at)
+  ON openbb_portfolio.canonical_generations TO 'pdp_publisher';
+GRANT SELECT ON openbb_portfolio.approval_policies TO 'pdp_publisher';
+
+-- Legacy importer: SELECT-only on named legacy tables (schema name is a parameter)
+GRANT SELECT ON openbb_fmp_cache_test.Portfolio_Positions TO 'pdp_legacy_importer';
+GRANT SELECT ON openbb_fmp_cache_test.account_activity    TO 'pdp_legacy_importer';
+GRANT SELECT ON openbb_fmp_cache_test.open_lots           TO 'pdp_legacy_importer';
+GRANT SELECT ON openbb_fmp_cache_test.realized_lots       TO 'pdp_legacy_importer';
+
+-- Reader: canonical SELECT, secret_ref excluded by column grant
+GRANT SELECT ON openbb_portfolio.accounts           TO 'pdp_reader';
+GRANT SELECT ON openbb_portfolio.position_snapshots TO 'pdp_reader';
+GRANT SELECT (id, owner_id, provider, state, read_only_evidence_at, created_at, disconnected_at)
+  ON openbb_portfolio.connector_bindings TO 'pdp_reader';
+
+-- Payload reader: raw evidence only
+GRANT SELECT ON openbb_snaptrade_cache.source_payloads TO 'pdp_payload_reader';
+
+-- Locked view definer
+CREATE USER IF NOT EXISTS 'pdp_view_definer'@'localhost' ACCOUNT LOCK;
+GRANT SELECT ON openbb_fmp_cache_test.equity_grants TO 'pdp_view_definer'@'localhost';
+-- CREATE SQL SECURITY DEFINER DEFINER='pdp_view_definer'@'localhost'
+--   VIEW openbb_portfolio.legacy_equity_grants AS SELECT ... FROM openbb_fmp_cache_test.equity_grants;
+
+-- One user per process
+CREATE USER IF NOT EXISTS 'pdp_sync'@'localhost' IDENTIFIED BY '<from secret store>';
+CREATE USER IF NOT EXISTS 'pdp_api'@'localhost' IDENTIFIED BY '<from secret store>';
+GRANT 'pdp_sync_writer' TO 'pdp_sync'@'localhost';
+GRANT 'pdp_reader' TO 'pdp_api'@'localhost';
+SET DEFAULT ROLE 'pdp_sync_writer' TO 'pdp_sync'@'localhost';
+SET DEFAULT ROLE 'pdp_reader' TO 'pdp_api'@'localhost';
+```
+
+FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
+parses it and asserts: no `DELETE`, no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
+the SELECT lines above, and no grant at all to the FMP/AI/widget principals.
+
+## 4. Pre-apply audit (owner runs at G2/G3)
+
+Existing principals can reach new schemas through **global** or **wildcard** grants, which a new schema inherits
+silently. Before apply, the owner runs and records (counts only, no data):
+
+```sql
+SELECT user, host FROM mysql.user
+ WHERE Select_priv='Y' OR Insert_priv='Y' OR Update_priv='Y' OR Delete_priv='Y';   -- global privileges
+SELECT user, host, db FROM mysql.db;      -- review every db pattern with an unescaped % or _ (wildcard)
+SHOW GRANTS FOR '<fmp principal>'@'<host>';                                         -- per existing principal
+```
+
+Any FMP, AI or widget principal with `*.*` or an `openbb%`-style wildcard grant must be narrowed **before** the new
+schemas are created (open question Q3 in [plan.md](plan.md)). SC-007 is then verified with `SHOW GRANTS`.
+
+## 5. Explicit schema resolution per connection
+
+FMP's `DatabaseConfig` prefers `user_settings` `mysql_*` over `DB_NAME`, which is why
+`openbb_platform/tools/portfolio_utils/portfolio_utils/db_target.py` exists. The new components must not depend on
+it or on any process-global database setting:
+
+- Each component builds its own connection from its **own** settings block (proposed env names
+  `PDP_MIRROR_DB_*`, `PDP_PORTFOLIO_DB_*`, `PDP_LEGACY_DB_*`), each with a **required** database name. No fallback
+  to `DB_NAME`, `MYSQL_DATABASE`, `user_settings.json`, or `openbb_fmp_cached` configuration; a missing value is a
+  startup error.
+- The connection factory runs `SELECT DATABASE()` after connect and refuses a mismatch, and refuses
+  `openbb_fmp_cache_test` / `openbb_fmp_cache` as a write target outright.
+- Cross-schema SQL (mirror reads by the publisher, legacy reads by the importer) uses fully qualified
+  `schema.table` names supplied from validated identifiers, never string-concatenated user input.
+- Packages under `portfolio_db/`, `snaptrade_cache/` and `snaptrade/` must not import `openbb_fmp_cached` (AST
+  import-boundary test).
+- Tests use generated throwaway schema names (prefix `pdp_test_`) or SQL-text assertions, with dead `DB_*` and
+  `MYSQL_*` and sockets blocked.
+- Target instance: the owner-PC MySQL. The masterslab Docker MySQL is a test environment only.

@@ -22,6 +22,10 @@ values that must never appear in logs, exceptions or AI-visible output.
 
 from __future__ import annotations
 
+import asyncio
+import asyncio.base_events
+import asyncio.selector_events
+import importlib
 import json
 import os
 import socket
@@ -83,7 +87,7 @@ def install_socket_block() -> Callable[[], None]:
     ``socket.socketpair`` is exempt: on Windows it is built on a loopback
     ``connect`` that asyncio's event loop needs.
     """
-    originals: dict[str, Any] = {}
+    originals: list[tuple[Any, str, Any]] = []
     targets: list[tuple[Any, str]] = [
         (socket.socket, "connect"),
         (socket.socket, "connect_ex"),
@@ -91,7 +95,23 @@ def install_socket_block() -> Callable[[], None]:
         (socket, "getaddrinfo"),
         (socket, "gethostbyname"),
         (socket, "gethostbyname_ex"),
+        (asyncio.base_events.BaseEventLoop, "create_connection"),
+        (asyncio.base_events.BaseEventLoop, "sock_connect"),
+        (asyncio.selector_events.BaseSelectorEventLoop, "sock_connect"),
     ]
+    # Windows Proactor loops connect via _overlapped.ConnectEx, bypassing
+    # socket.connect and (for numeric IPs) getaddrinfo.
+    for mod_name, cls_name, attr in (
+        ("asyncio.proactor_events", "BaseProactorEventLoop", "sock_connect"),
+        ("asyncio.windows_events", "IocpProactor", "connect"),
+    ):
+        try:
+            module = importlib.import_module(mod_name)
+        except (ImportError, AttributeError):
+            continue
+        cls = getattr(module, cls_name, None)
+        if cls is not None and hasattr(cls, attr):
+            targets.append((cls, attr))
     orig_connect = socket.socket.connect
     orig_connect_ex = socket.socket.connect_ex
     orig_socketpair = socket.socketpair
@@ -113,17 +133,24 @@ def install_socket_block() -> Callable[[], None]:
         finally:
             _allow.depth -= 1
 
-    replacements = {
+    replacements: dict[tuple[Any, str], Any] = {
         (socket.socket, "connect"): guarded_connect,
         (socket.socket, "connect_ex"): guarded_connect_ex,
     }
+
+    async def _blocked_async(*_args: Any, **_kwargs: Any) -> Any:
+        return _blocked()
+
     for owner, name in targets:
-        originals[(id(owner), name)] = (owner, name, owner.__dict__.get(name))
-        setattr(owner, name, replacements.get((owner, name), _blocked))
+        originals.append((owner, name, owner.__dict__.get(name)))
+        if owner is not socket.socket and owner is not socket:
+            setattr(owner, name, _blocked_async)
+        else:
+            setattr(owner, name, replacements.get((owner, name), _blocked))
     socket.socketpair = guarded_socketpair  # type: ignore[assignment]
 
     def restore() -> None:
-        for owner, name, value in originals.values():
+        for owner, name, value in originals:
             if value is None:
                 delattr(owner, name)
             else:

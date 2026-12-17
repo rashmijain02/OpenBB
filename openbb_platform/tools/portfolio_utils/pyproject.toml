@@ -24,6 +24,9 @@ openpyxl = "*"
 beautifulsoup4 = "*"
 # Owner configuration (#1493): YAML templates, parsed with the safe loader only.
 pyyaml = "*"
+# Brokerage source mirror (#1554): AES-256-GCM payload encryption. Floor keeps a
+# maintained AEAD backend; 48.0 is the repo lock (cli/), 50.0.2 the dev venv.
+cryptography = ">=48.0"
 
 [tool.poetry.plugins."openbb_job_extension"]
 portfolio_utils = "portfolio_utils.jobs:get_job_definitions"

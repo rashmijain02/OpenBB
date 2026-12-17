@@ -24,6 +24,7 @@ import os
 import sys
 from pathlib import Path
 
+from ..snaptrade_cache.retention import is_brokerage_schema
 from .app import build_target
 from .report_exports import prune
 from .store import EvidenceStore
@@ -45,6 +46,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     target = None
     if not args.no_db:
+        kind = os.environ.get("IMPORT_WIZARD_PUBLISH_TARGET", "").strip().lower()
+        database = os.environ.get("IMPORT_WIZARD_MYSQL_DATABASE", "")
+        if kind == "mysql" and is_brokerage_schema(database):
+            # PRD 15.4 (#1554): durable brokerage schemas are never a prune
+            # target. Refuse before any file or row is touched.
+            print(
+                "refusing: export pruning never targets a brokerage schema",
+                file=sys.stderr,
+            )
+            return 2
         try:
             target = build_target(Path(root))
         except Exception as exc:  # pylint: disable=broad-except
