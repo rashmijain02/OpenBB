@@ -59,6 +59,9 @@ __all__ = [
     "MAX_STATUS_POLL_HOURS",
     "RECONCILE_DAYS",
     "RECONCILE_EVERY",
+    "newer_full_progress",
+    "reconcile_due",
+    "subtract_range",
     "RETRYABLE",
     "STUCK_AFTER",
     "ScheduleState",
@@ -118,6 +121,54 @@ def plan_kind(state: ScheduleState, now: datetime, requested: str = "auto") -> s
     ):
         return "reconcile_90"
     return "incremental"
+
+
+def reconcile_due(state: ScheduleState, now: datetime) -> bool:
+    """Return True when a weekly 90-day reconcile is overdue (never before a first one).
+
+    Lets a pending full reconcile still carry the weekly 90-day trailing window
+    (#1620); a brand-new state keeps the plain recent window.
+    """
+    last = state.last_reconcile_at
+    return last is not None and now - last >= RECONCILE_EVERY
+
+
+def subtract_range(
+    gaps: tuple[tuple[date, date], ...], start: date, end: date
+) -> tuple[tuple[date, date], ...]:
+    """Remove ``start..end`` (inclusive) from ``gaps``, keeping uncovered pieces.
+
+    A gap that a later full run has re-fetched disappears; one only partly
+    covered shrinks to the part still missing (the next chunk covers the rest).
+    """
+    kept: list[tuple[date, date]] = []
+    for g_start, g_end in gaps:
+        if g_end < start or g_start > end:
+            kept.append((g_start, g_end))
+            continue
+        if g_start < start:
+            kept.append((g_start, start - timedelta(days=1)))
+        if g_end > end:
+            kept.append((end + timedelta(days=1), g_end))
+    return tuple(kept)
+
+
+def newer_full_progress(memory: ScheduleState, saved: ScheduleState) -> ScheduleState:
+    """Take the full-reconcile progress from ``saved`` when it is newer (#1620).
+
+    A ``once`` run in another process may have advanced the cursor, attempts and
+    gaps; the daemon's older memory must not undo that and re-fetch history.
+    Newer is judged by ``last_full_attempt_at``, which every full pass sets.
+    """
+    mine, theirs = memory.last_full_attempt_at, saved.last_full_attempt_at
+    if theirs is None or (mine is not None and mine >= theirs):
+        return memory
+    return memory.with_(
+        full_cursor=saved.full_cursor,
+        chunk_attempts=saved.chunk_attempts,
+        gaps=saved.gaps,
+        last_full_attempt_at=theirs,
+    )
 
 
 def plan_windows(kind: str, today: date, cursor: date | None = None) -> list[Window]:

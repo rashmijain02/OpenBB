@@ -253,11 +253,32 @@ def test_status_shows_connection_freshness_and_coverage(h: Harness) -> None:
 
 @pytest.mark.parametrize(
     ("age", "expected"),
-    [(None, "never"), (35, "fresh"), (37, "warn"), (73, "stale")],
+    [
+        (None, "never"),
+        (35, "fresh"),
+        (35.99, "fresh"),
+        (36, "warn"),
+        (37, "warn"),
+        (71.99, "warn"),
+        (72, "escalate"),
+        (73, "escalate"),
+    ],
 )
 def test_freshness_thresholds_follow_prd_16(age, expected) -> None:
     last = None if age is None else NOW - timedelta(hours=age)
     assert cp.freshness(last, NOW) == expected
+
+
+def test_panel_uses_the_shared_freshness_constants() -> None:
+    from portfolio_utils.portfolio_db import freshness as shared  # noqa: PLC0415
+
+    # No private copy of the thresholds (#1620): the panel reads the shared one.
+    assert not hasattr(cp, "WARN_AFTER") and not hasattr(cp, "STALE_AFTER")
+    just_warn = NOW - shared.WARN_AFTER
+    just_escalate = NOW - shared.ESCALATE_AFTER
+    assert cp.freshness(just_warn, NOW) == "warn"
+    assert cp.freshness(just_escalate, NOW) == "escalate"
+    assert cp.freshness(NOW + timedelta(minutes=5), NOW) is None  # future: unknown
 
 
 def test_unknown_is_not_zero_when_sources_are_missing(h: Harness) -> None:
