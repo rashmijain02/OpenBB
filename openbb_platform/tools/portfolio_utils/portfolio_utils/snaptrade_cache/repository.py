@@ -55,13 +55,13 @@ from urllib.parse import unquote_plus
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..snaptrade.normalize import (
+from ..snaptrade_normalize import (
     NORMALIZER_VERSION,
     NormalizationError,
     normalize_balances,
     normalize_positions,
 )
-from ..snaptrade.normalize.types import Amount, FieldState
+from ..snaptrade_normalize.types import Amount, FieldState
 from . import migrate_source_mirror as mm
 
 logger = logging.getLogger(__name__)
