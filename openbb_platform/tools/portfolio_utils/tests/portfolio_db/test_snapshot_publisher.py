@@ -636,3 +636,42 @@ def test_owner_acceptance_releases_an_automatic_hold(conn):
         publish(conn, c)
     del conn.committed.decisions[(OWNER, held)]
     assert publish(conn, c).outcome == "published"
+
+
+# ---- #1578 F2: a paused or revoked auto policy stops persisted approvals -------
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_automatic_approval_needs_its_policy_still_open(conn, ended):
+    c = cand([pos()])
+    ref = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER, ref, c.candidate_ref, 1, decided_by="auto_policy", policy="p1"
+    )
+    conn.committed.policies["p1"] = datetime(2026, 12, 17, 12) if ended else None
+    if not ended:
+        assert sp.publish_snapshot(conn, c, approval_ref=ref).outcome == "published"
+        return
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=ref)
+    assert info.value.code == "approval_policy_ended"
+    assert conn.committed.generations == {}
+    # an owner acceptance never depends on an auto policy
+    assert publish(conn, c).outcome == "published"
+
+
+def test_automatic_approval_with_a_missing_policy_is_refused(conn):
+    c = cand([pos()])
+    ref = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER, ref, c.candidate_ref, 1, decided_by="auto_policy", policy="gone"
+    )
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=ref)
+    assert info.value.code == "approval_policy_ended"
+
+
+def test_policy_check_is_a_locking_read_inside_the_publish_transaction():
+    assert sp.SQL_DECISION_POLICY.endswith("FOR SHARE")
+    assert sp.SQL_POLICY_OPEN.endswith("FOR SHARE")
+    assert "approval_policies" in sp.SQL_POLICY_OPEN

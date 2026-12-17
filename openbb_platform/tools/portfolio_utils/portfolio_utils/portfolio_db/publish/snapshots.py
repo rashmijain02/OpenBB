@@ -174,6 +174,17 @@ SQL_REF_DECISIONS = (
     "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
     "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
 )
+# #1578: an automatic approval publishes only while its approval policy is still
+# open. A pause (gate) or revoke (owner) ends the row; FOR SHARE waits for an
+# in-flight pause and sees it once committed.
+SQL_DECISION_POLICY = (
+    "SELECT decided_by, approval_policy_id FROM reconciliation_decisions "
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
+)
+SQL_POLICY_OPEN = (
+    "SELECT effective_to FROM approval_policies WHERE owner_id = %s AND id = %s "
+    "FOR SHARE"
+)
 SQL_SNAPSHOT_OBSERVED = (
     "SELECT observed_at FROM account_snapshots WHERE owner_id = %s AND id = %s"
 )
@@ -745,6 +756,26 @@ def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> Non
         raise PublishRefused("approval_overridden")
 
 
+def check_auto_policy_open(cur: Any, owner_id: str, ref: str) -> None:
+    """Refuse an ``auto_policy`` decision whose approval policy has ended (#1578).
+
+    The gate persists automatic decisions before publication; a pause or revoke
+    that lands in between ends the policy row (a pause does not bump the epoch),
+    so the publisher re-checks it inside its own transaction. Owner decisions
+    never depend on a policy and are not checked here.
+    """
+    cur.execute(SQL_DECISION_POLICY, (owner_id, ref))
+    row = cur.fetchone()
+    if row is None or row[0] != "auto_policy":
+        return
+    if row[1] is None:
+        raise PublishRefused("approval_policy_ended")
+    cur.execute(SQL_POLICY_OPEN, (owner_id, row[1]))
+    found = cur.fetchone()
+    if found is None or found[0] is not None:
+        raise PublishRefused("approval_policy_ended")
+
+
 def blocking_decisions(rows: Any, approval_id: str, tolerated: Any = None) -> list:
     """Holds/rejections naming the approved ref that win over the approval (#1606).
 
@@ -835,6 +866,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     _check_connector_fence(cur, owner, c.source_kind, now())
     _check_source_link(cur, owner, c.account_id, c.source_kind)
     _check_approval(cur, c, approval_ref, epoch)
+    check_auto_policy_open(cur, owner, approval_ref)
     fault("checked")
     # 4. newer than the effective generation? (older data never moves it back)
     as_of, observed = _db_ts(c.valid_as_of), _db_ts(c.observed_at)
