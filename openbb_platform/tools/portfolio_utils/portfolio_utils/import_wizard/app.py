@@ -229,7 +229,8 @@ def create_app(
     review: ReviewSources | None = None,
 ) -> FastAPI:
     """Build the app (tests pass their own wizard, control, panel, clock, eraser,
-    review)."""
+    review).
+    """
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
