@@ -13,6 +13,16 @@ from pathlib import Path
 
 import pytest
 
+# The provider and its in-tree dependency ``portfolio_utils`` are not installed
+# in the portfolio venv (local CI per-package runs, the MCP coverage "head
+# evidence" step and a plain ``pytest tests`` from the provider directory all
+# run without them), so put both on ``sys.path`` before any test module loads.
+_PROVIDER_ROOT = Path(__file__).resolve().parents[1]
+_PORTFOLIO_UTILS = _PROVIDER_ROOT.parents[1] / "tools" / "portfolio_utils"
+for _root in (_PORTFOLIO_UTILS, _PROVIDER_ROOT):
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
+
 _ISOLATION = (
     Path(__file__).resolve().parents[3]
     / "tools"

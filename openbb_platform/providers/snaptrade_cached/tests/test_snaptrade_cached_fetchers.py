@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -403,6 +404,9 @@ def test_provider_import_never_loads_the_worker_adapter():
         text=True,
         check=True,
         timeout=120,
+        # The provider and portfolio_utils are not installed; hand the child
+        # the same import roots that tests/conftest.py gave this process.
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     assert out.stdout.strip().splitlines()[-1] == "[]"
 

@@ -23,3 +23,12 @@ build-backend = "poetry.core.masonry.api"
 # routed, served over HTTP or inventoried by the MCP server by default (#1562).
 [tool.poetry.plugins."openbb_provider_extension"]
 snaptrade_cached = "openbb_snaptrade_cached:snaptrade_cached_provider"
+
+# Neither this provider nor portfolio_utils is installed in the portfolio venv;
+# tests/conftest.py also adds both paths when the repo-root pytest.ini applies.
+[tool.pytest.ini_options]
+pythonpath = [".", "../../tools/portfolio_utils"]
+testpaths = ["tests"]
+markers = [
+    "integration: opt-in live test (throwaway MySQL or real service; skipped by default)",
+]
