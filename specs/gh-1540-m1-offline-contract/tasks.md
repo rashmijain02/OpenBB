@@ -107,7 +107,7 @@ G1 #1545 + FS-009/010/012b/014/015/018/019/021 ─> FS-022 G2 #1563
 
 - [ ] T024 [US7] Migration for data-model 3.10-3.11 (decisions, receipts, generations with `effective_marker`, lineage, privacy classifications, `legacy_import_runs`).
 - [ ] T025 [US7] Legacy importer for `Portfolio_Positions`, `account_activity`, `open_lots`, `realized_lots`, owner config and account register per data-model section 4; SELECT-only on legacy (SQL-text test); idempotent re-run inserts zero rows; checksums unchanged.
-- [ ] T026 [US7] Compat views `legacy_equity_grants`, `legacy_equity_vests`, `legacy_bank_transactions` (definer views) and `compat_portfolio_positions` in `openbb_portfolio`; legacy CSV regression suite unchanged.
+- [ ] T026 [US7] Compat views `legacy_equity_grants`, `legacy_equity_vests`, `legacy_bank_transactions` (definer views) in `openbb_portfolio` (`compat_portfolio_positions` moved to the publisher, #1569); legacy CSV regression suite unchanged.
 
 ## Phase 7: User Story 5 - consent and mapping (P2)
 
