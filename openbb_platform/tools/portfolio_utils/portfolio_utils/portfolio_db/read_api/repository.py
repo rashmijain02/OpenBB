@@ -35,10 +35,17 @@ _ACCOUNT_FROM = (
     "FROM accounts a JOIN owners o ON o.owner_id = %s AND o.id = a.owner_id "
     "AND o.status = 'active' WHERE a.owner_id = %s AND a.lifecycle <> 'excluded'"
 )
+# ``newer_published`` (#1640): generations of the same chain with a higher number
+# published by the reference instant. A generation in force while a newer one
+# exists is an owner rollback (the publishers never move the pointer back).
 _GENERATION_SELECT = (
     "SELECT g.id, g.generation_no, g.snapshot_id, g.valid_as_of, g.published_at, "
     "g.superseded_at, s.completeness, s.row_count, s.source_kind, "
-    "s.observed_at AS retrieved_at, s.valid_as_of AS source_as_of "
+    "s.observed_at AS retrieved_at, s.valid_as_of AS source_as_of, "
+    "(SELECT COUNT(*) FROM canonical_generations n WHERE n.owner_id = %s "
+    "AND n.owner_id = g.owner_id AND n.account_id = g.account_id "
+    "AND n.resource = g.resource AND n.generation_no > g.generation_no "
+    "AND n.published_at <= %s) AS newer_published "
     "FROM canonical_generations g LEFT JOIN account_snapshots s "
     "ON s.owner_id = %s AND s.owner_id = g.owner_id AND s.id = g.snapshot_id "
     "WHERE g.owner_id = %s AND g.account_id = %s AND g.resource = %s"
@@ -111,6 +118,7 @@ QUERIES: dict[str, str] = {
 _MIN_KEY = ""
 _MIN_DATE = date(1, 1, 1)
 _MAX_DATE = date(9999, 12, 31)
+_MAX_INSTANT = datetime(9999, 12, 31, 23, 59, 59)
 
 
 class SqlSession:
@@ -143,7 +151,8 @@ class SqlSession:
         as_of: datetime | None,
     ) -> dict[str, Any] | None:
         """Return the effective generation, or the one in force at ``as_of``."""
-        base = (owner_id, owner_id, account_id, resource)
+        horizon = _MAX_INSTANT if as_of is None else as_of
+        base = (owner_id, horizon, owner_id, owner_id, account_id, resource)
         if as_of is None:
             rows = self._rows("generation_effective", base)
         else:

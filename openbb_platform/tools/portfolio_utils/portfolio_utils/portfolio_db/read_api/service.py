@@ -170,6 +170,8 @@ def _generation_meta(gen: dict[str, Any]) -> dict[str, Any]:
         "valid_as_of": codec.instant(gen["valid_as_of"]),
         "published_at": codec.instant(gen["published_at"]),
         "superseded_at": codec.instant(gen["superseded_at"]),
+        # #1640: an owner rollback put this older generation in force
+        "rolled_back": bool(gen.get("newer_published")),
     }
 
 
@@ -401,6 +403,14 @@ class ReadService:
             state = "verified-empty"
         else:
             state = "hit"
+        if gen.get("newer_published"):
+            warnings.append(
+                {
+                    "code": "rolled_back",
+                    "message": "owner rollback: an earlier accepted generation "
+                    "is in force",
+                }
+            )
         if completeness == "partial":
             warnings.append(
                 {"code": "incomplete_generation", "message": "generation is partial"}

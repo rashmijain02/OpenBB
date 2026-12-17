@@ -416,3 +416,20 @@ def test_excluded_account_is_not_found_by_id(store, svc):
 def test_as_of_at_date_limits_is_invalid_request_not_overflow(svc, edge):
     with pytest.raises(errors.InvalidRequest):
         svc.read_resource(OWNER, ACCOUNT, "positions", as_of=edge)
+
+
+# ---- #1640: owner-approved pointer rollback label -------------------------------
+
+
+def test_rolled_back_generation_is_labelled(store, svc):
+    store.generations[(OWNER, ACCOUNT, "positions")] = generation(1, newer_published=1)
+    env = svc.read_resource(OWNER, ACCOUNT, "positions")
+    assert env["meta"]["generation"]["rolled_back"] is True
+    assert "rolled_back" in [w["code"] for w in env["warnings"]]
+
+
+def test_head_generation_is_not_labelled(store, svc):
+    store.generations[(OWNER, ACCOUNT, "positions")] = generation(1, newer_published=0)
+    env = svc.read_resource(OWNER, ACCOUNT, "positions")
+    assert env["meta"]["generation"]["rolled_back"] is False
+    assert "rolled_back" not in [w["code"] for w in env["warnings"]]

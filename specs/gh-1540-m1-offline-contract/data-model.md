@@ -458,11 +458,31 @@ Because `mode` is part of the key, a `manual` policy and an auto policy (or the 
 | `source_lineage` | id ROWID, owner_id, canonical_table VARCHAR(48), canonical_ref VARCHAR(64), source_kind, source_ref VARCHAR(200), normalizer_version, receipt_id | INDEX(canonical_table, canonical_ref) |
 | `privacy_classifications` | id ROWID, owner_id, subject_table, subject_ref, class ENUM('private_no_model','status_only','public_reference'), propagated_from JSON, assigned_at | UNIQUE(subject_table, subject_ref) |
 | `legacy_import_runs` | id ID, owner_id, legacy_schema VARCHAR(64), legacy_table VARCHAR(64), max_legacy_id BIGINT, row_count BIGINT, checksum HASH, receipt_id, imported_at | UNIQUE(legacy_table, max_legacy_id, checksum) |
+| `pointer_rollback_decisions` (#1640, `migrate_pointer_rollback`) | id ID, owner_id, account_id, resource ENUM('positions','balances'), from_generation_id ID, from_generation_no, to_generation_id ID, to_generation_no, to_source_kind, to_prior_superseded_at TS NULL, decided_by ENUM('owner'), channel ENUM('owner_session','operator_cli'), reason VARCHAR(500), decision_sha256 HASH, decided_at TS | UNIQUE(owner_id, decision_sha256); CHECK to_generation_no < from_generation_no; FK account (owner-scoped); no FK on the generation ids (erasure may delete a SnapTrade generation, the decision stays as audit); triggers refuse UPDATE and DELETE |
 
 Default classification for every SnapTrade-sourced and legacy brokerage fact is `private_no_model`; derived rows
 inherit the strictest input class (D5, PRD 15.3).
 
 Publication commits facts + receipt + generation pointer + lineage in one InnoDB transaction (PRD 13.7).
+
+Owner-approved rollback (#1640, PRD 21 step 3): `publish/pointer_rollback.py` moves one account/resource's
+`effective_marker` to an earlier accepted generation (receipt `committed`, approval `accepted` and not overridden,
+not erased, SnapTrade targets behind the erasure fence) and appends one `pointer_rollback_decisions` row in the
+same transaction; facts are never deleted or edited. Activities are out of scope (per-activity revision pointers).
+When the generation rolled away from, or a newer one of the chain, is SnapTrade-sourced, PRD 21 steps 1-2 must be
+done first: the owner's SnapTrade binding is `paused` or `disconnected`, or the account has no open `included`
+SnapTrade link (refusal `connector_fence_open`).
+
+**History caveat (#1643).** Making the target effective again sets its `superseded_at` to NULL, so its as-known-at
+window reopens from its original `published_at`. The read API's as-of query picks the highest `generation_no` whose
+window matches, so this is only correct while no lower generation of the chain was in force after the target was
+first superseded. The rollback refuses such a move (`history_conflict`: a lower generation's `superseded_at` is later
+than the target's prior `superseded_at`, kept in the decision row). Example: g1 CSV, g2 CSV, g3 SnapTrade; roll back
+to g1 at T; g4 publishes; rolling back g4 -> g2 would make an as-of read at T return g2 instead of g1, so it is
+refused. Erasure's `_restore_effective` reopens a window the same way. A general fix (window history kept as
+intervals rather than one `superseded_at`) is tracked in #1643.
+A generation in force below a newer one of its chain is labelled `rolled_back` by the read API and the PM/advisor
+coverage. A later publish passes the usual fences and, if newer than the generation in force, supersedes it.
 
 ## 4. Legacy tables: disposition (one writable copy only)
 

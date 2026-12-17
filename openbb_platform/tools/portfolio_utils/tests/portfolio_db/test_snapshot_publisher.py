@@ -696,3 +696,50 @@ def test_policy_check_is_a_locking_read_inside_the_publish_transaction():
     assert sp.SQL_DECISION_POLICY.endswith("FOR SHARE")
     assert sp.SQL_POLICY_OPEN.endswith("FOR SHARE")
     assert "approval_policies" in sp.SQL_POLICY_OPEN
+
+
+# ---- #1640: publishing after an owner-approved pointer rollback ---------------
+
+
+def _roll_back(conn: FakeConn, from_id: str, to_id: str) -> None:
+    """Mimic what ``pointer_rollback`` commits: an older generation in force."""
+    gens = conn.committed.generations
+    gens[from_id]["effective_marker"] = None
+    gens[from_id]["superseded_at"] = datetime(2026, 12, 9)
+    gens[to_id]["effective_marker"] = 1
+    gens[to_id]["superseded_at"] = None
+
+
+def test_publish_after_rollback_supersedes_the_generation_in_force(conn):
+    r1 = publish(conn, cand())
+    r2 = publish(conn, cand(positions=(pos(INST_B),), as_of=T0 + timedelta(days=2)))
+    _roll_back(conn, r2.generation_id, r1.generation_id)
+    r3 = publish(conn, cand(positions=(pos(units="7"),), as_of=T0 + timedelta(days=3)))
+    assert r3.outcome == sp.OUTCOME_PUBLISHED and r3.generation_no == 3
+    assert r3.superseded_generation_id == r1.generation_id
+    assert [g["id"] for g in conn.effective(ACCOUNT, "positions")] == [r3.generation_id]
+    gens = conn.committed.generations
+    assert gens[r1.generation_id]["superseded_at"] is not None
+    assert sp.SQL_LOCK_EFFECTIVE in conn.log
+
+
+def test_after_rollback_newness_is_judged_against_the_generation_in_force(conn):
+    r1 = publish(conn, cand())
+    r2 = publish(conn, cand(positions=(pos(INST_B),), as_of=T0 + timedelta(days=4)))
+    _roll_back(conn, r2.generation_id, r1.generation_id)
+    # older than the rolled-away head, newer than the generation in force
+    mid = publish(conn, cand(positions=(pos(units="5"),), as_of=T0 + timedelta(days=1)))
+    assert mid.outcome == sp.OUTCOME_PUBLISHED and mid.generation_no == 3
+    # older than the generation in force: archived, the pointer stays
+    old = publish(conn, cand(positions=(pos(units="2"),), as_of=T0 - timedelta(days=1)))
+    assert old.outcome == sp.OUTCOME_ARCHIVED
+    assert [g["id"] for g in conn.effective(ACCOUNT, "positions")] == [
+        mid.generation_id
+    ]
+
+
+def test_normal_chain_never_runs_the_effective_lock(conn):
+    publish(conn, cand())
+    publish(conn, cand(positions=(pos(INST_B),), as_of=T0 + timedelta(days=1)))
+    assert sp.SQL_LOCK_EFFECTIVE not in conn.log
+    assert sp.SQL_LOCK_EFFECTIVE.rstrip().endswith("FOR UPDATE")
