@@ -15,12 +15,11 @@ All data is synthetic.
 """
 
 # pylint: disable=redefined-outer-name,unused-import,too-many-locals,too-many-statements
-# ruff: noqa: S101,S608,D103,F401,F811,T201
+# ruff: noqa: S101,S608,D102,D103,F401,F811,T201
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import date
 
 import pymysql
 import pytest
@@ -34,8 +33,8 @@ from portfolio_utils.portfolio_db.reconciliation import (
     reconcile_positions,
 )
 
-from .reconcile_helpers import ACCT, AFTER, CUT, act, pos, snap, table
-from .test_activity_publisher_live import KEY_A, KEY_B, cand, fix, row, val
+from .reconcile_helpers import ACCT, CUT, act, pos, snap, table
+from .test_activity_publisher_live import cand, fix, row, val
 from .test_ddl_live_smoke import (
     _connect,
     _exec,
@@ -55,153 +54,182 @@ from .test_snapshot_publisher_live import (
 
 pytestmark = pytest.mark.integration
 
-KEY_C = "snaptrade:bind1:acct1:cccc"
+DAY = date(2026, 11, 30)  # the activity rows' trade date
 AUTO = {(ACCT, "activities"), (ACCT, "positions")}
 
 
-def _policy(w: World, resource: str) -> str:
-    pid = _uid()
-    _exec(
-        w.admin(),
-        "INSERT INTO approval_policies (id, owner_id, resource, mode,"
-        " effective_from, policy_epoch) VALUES"
-        " (%s,%s,%s,'auto_within_tolerance','2026-01-01',1)",
-        (pid, w.owner, resource),
-    )
-    return pid
+def key(name: str) -> str:
+    return f"snaptrade:bind1:{ACCT}:{name}"
 
 
-def _decisions(w: World) -> int:
-    return w.count("reconciliation_decisions")
+def ev(name: str, cash: str, **kw):
+    kw.setdefault("kind", "buy")
+    return act("snaptrade", f"{ACCT}:{name}", DAY, cash=cash, **kw)
 
 
-def test_engine_to_persister_to_both_publishers(world: World):
-    w = world
-    user = _user_for(w.admin(), w.s.cfg, w.s.tag, "reconciler")
-    w.s.users.append(user[0])
+class Env:
+    """The world plus a ``pdp_reconciler`` user and the three policy kinds."""
 
-    def reconciler():
-        conn = _connect(w.s.cfg, w.s.core_db, *user)
+    def __init__(self, w: World) -> None:
+        self.w = w
+        self.user = _user_for(w.admin(), w.s.cfg, w.s.tag, "reconciler")
+        w.s.users.append(self.user[0])
+        # UNIQUE(owner, account, resource, effective_from): one per start time
+        self.tolerance = self.policy("activities", "auto_within_tolerance", 1)
+        self.cancel = self.policy("activities", "auto_source_cancellation", 2)
+        self.positions = self.policy("positions", "auto_within_tolerance", 1)
+
+    def policy(self, resource: str, mode: str, day: int) -> str:
+        pid = _uid()
+        _exec(
+            self.w.admin(),
+            "INSERT INTO approval_policies (id, owner_id, resource, mode,"
+            " effective_from, policy_epoch) VALUES (%s,%s,%s,%s,%s,1)",
+            (pid, self.w.owner, resource, mode, date(2026, 1, day)),
+        )
+        return pid
+
+    def reconciler(self):
+        conn = _connect(self.w.s.cfg, self.w.s.core_db, *self.user)
         conn.autocommit(False)
         return conn
 
-    act_policy = _policy(w, "activities")
-    pos_policy = _policy(w, "positions")
-
-    def persist(result, bindings, **kw):
-        conn = reconciler()
+    def persist(self, evidence, c, **kw):
+        kw.setdefault("approval_policy_id", self.tolerance)
+        kw.setdefault("cancellation_policy_id", self.cancel)
+        result = reconcile_activities(evidence, table(cutover=CUT), auto_approved=AUTO)
+        conn = self.reconciler()
         try:
-            kw.setdefault("resource", "activities")
-            kw.setdefault("approval_policy_id", act_policy)
-            return dp.persist_decisions(
+            return dp.persist_activity_decisions(
                 conn,
                 result,
-                tuple(bindings),
-                owner_id=w.owner,
-                account_id=w.account,
-                source_kind="snaptrade",
-                policy_epoch=1,
-                database=w.s.core_db,
+                evidence,
+                c,
+                source_account_id=ACCT,
+                database=self.w.s.core_db,
                 **kw,
             )
         finally:
             conn.close()
 
-    def publish(c, approvals):
-        conn = w.publisher()
+    def publish(self, c, approvals):
+        conn = self.w.publisher()
         try:
             return ap.publish_activities(
-                conn, c, approvals=approvals, database=w.s.core_db
+                conn, c, approvals=approvals, database=self.w.s.core_db
             )
         finally:
             conn.close()
 
+    def owner_decision(self, ref: str, outcome: str, klass: str) -> str:
+        did = _uid()
+        _exec(
+            self.w.admin(),
+            "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
+            " compared_source_kind, discrepancy_class, outcome, decided_by,"
+            " decided_at, policy_epoch) VALUES"
+            " (%s,%s,%s,'snaptrade',%s,%s,'owner',NOW(6),1)",
+            (did, self.w.owner, ref, klass, outcome),
+        )
+        return did
+
+    def decisions(self) -> int:
+        return self.w.count("reconciliation_decisions")
+
+
+def rows3(w: World):
+    a1 = row(w, key("A"), amount="-10")
+    b1 = row(w, key("B"), amount="-20", activity_class="dividend")
+    c1 = row(w, key("C"), amount="-30", activity_class="dividend")
+    run1 = [
+        ev("A", "-10"),
+        ev("B", "-20", kind="dividend"),
+        ev("C", "-30", kind="dividend", flags=("source_flagged",)),
+    ]
+    return a1, b1, c1, run1
+
+
+def test_engine_to_persister_to_both_publishers(world: World):
+    e = Env(world)
+    w = e.w
+    a1, b1, c1, run1 = rows3(w)
+    first, held = cand(w, [a1, b1], "batch:1"), cand(w, [c1], "batch:held")
+
     # ---- run 1: two new activities and one held (flagged) row --------------------
-    a1, b1 = row(w, KEY_A), row(w, KEY_B, activity_class="dividend")
-    c1 = row(w, KEY_C, activity_class="dividend", amount="7")
-    first = cand(w, [a1, b1], "batch:1")
-    held = cand(w, [c1], "batch:held")
-    ev1 = [
-        act("snaptrade", "A", AFTER),
-        act("snaptrade", "B", AFTER),
-        act("snaptrade", "C", AFTER, flags=("source_flagged",)),
-    ]
-    res1 = reconcile_activities(ev1, table(cutover=CUT), auto_approved=AUTO)
-    bind1 = [
-        dp.DecisionBinding("snaptrade:A#r1", first.revision_ref(a1)),
-        dp.DecisionBinding("snaptrade:B#r1", first.revision_ref(b1)),
-        dp.DecisionBinding("snaptrade:C#r1", held.revision_ref(c1)),
-    ]
-    dry = persist(res1, bind1)  # default: dry run
-    assert dry.applied is False and dry.counts["inserted"] == 3
-    assert _decisions(w) == 0
-    rep1 = persist(res1, bind1, apply=True)
-    assert rep1.counts["inserted"] == 3 and _decisions(w) == 3
-    approvals = {
-        KEY_A: rep1.approvals[first.revision_ref(a1)],
-        KEY_B: rep1.approvals[first.revision_ref(b1)],
-    }
-    assert publish(first, approvals).counts["created"] == 2
+    dry = e.persist(run1, first)  # default: dry run
+    assert dry.applied is False and dry.counts["inserted"] == 2
+    assert e.decisions() == 0
+    rep1 = e.persist(run1, first, apply=True)
+    assert rep1.counts["inserted"] == 2 and e.decisions() == 2
+    assert e.publish(first, rep1.approvals).counts["created"] == 2
+    hrep = e.persist(run1, held, apply=True)
+    assert hrep.statuses[key("C")] == "held" and hrep.approvals == {}
 
     # ---- run 2: A cancelled at source, B corrected, C still held -----------------
     a2 = fix(a1, lifecycle="cancelled")
-    b2 = fix(b1, amount=val("-1500.30"))
+    b2 = fix(b1, amount=val("-25"))
     second = cand(w, [a2, b2], "batch:2")
-    ev2 = ev1 + [
-        act("snaptrade", "A", AFTER, revision=2, status="cancelled"),
-        act("snaptrade", "B", AFTER, cash="99.99", revision=2),
+    run2 = run1 + [
+        ev("A", "-10", revision=2, status="cancelled"),
+        ev("B", "-25", kind="dividend", revision=2),
     ]
-    res2 = reconcile_activities(ev2, table(cutover=CUT), auto_approved=AUTO)
-    bind2 = [
-        dp.DecisionBinding("snaptrade:A#r2", second.revision_ref(a2)),
-        dp.DecisionBinding("snaptrade:B#r2", second.revision_ref(b2)),
-        dp.DecisionBinding("snaptrade:C#r1", held.revision_ref(c1)),
-    ]
-    rep2 = persist(res2, bind2, apply=True)
-    assert rep2.counts["inserted"] == 2 and rep2.counts["existing"] == 1
-    assert rep2.statuses[held.revision_ref(c1)] == "held"
-    assert rep2.statuses[second.revision_ref(a2)] == "cancellation"
-    res = publish(
-        second,
-        {
-            KEY_A: rep2.approvals[second.revision_ref(a2)],
-            KEY_B: rep2.approvals[second.revision_ref(b2)],
-        },
-    )
+    # manual first: without the cancellation opt-in the cancellation waits
+    pending = e.persist(run2, second, apply=True, cancellation_policy_id=None)
+    assert pending.statuses[key("A")] == "owner_pending"
+    assert key("A") not in pending.approvals
+    rep2 = e.persist(run2, second, apply=True)
+    assert rep2.statuses[key("A")] == "cancellation"
+    res = e.publish(second, rep2.approvals)
     assert (res.counts["cancelled"], res.counts["corrected"]) == (1, 1)
 
     # the held row is refused, by its persisted (deferred) decision or by none
-    held_id = _exec(
+    found = _exec(
         w.admin(),
-        "SELECT id, outcome, decided_by, policy_epoch FROM reconciliation_decisions"
-        " WHERE candidate_ref=%s",
+        "SELECT id, outcome, decided_by, policy_epoch, approval_policy_id"
+        " FROM reconciliation_decisions WHERE candidate_ref=%s",
         (held.revision_ref(c1),),
     ).fetchall()
-    assert [(r[1], r[2], r[3]) for r in held_id] == [("deferred", "auto_policy", 1)]
+    assert [tuple(r[1:]) for r in found] == [("deferred", "auto_policy", 1, None)]
     with pytest.raises(ap.PublishRefused) as info:
-        publish(held, {KEY_C: held_id[0][0]})
+        e.publish(held, {key("C"): found[0][0]})
     assert info.value.code == "approval_not_accepted"
-    assert held.revision_ref(c1) not in rep2.approvals
+    hrep2 = e.persist(run2, held, apply=True)
+    assert hrep2.counts["existing"] == 1 and hrep2.approvals == {}
 
     # ---- idempotent re-run: nothing new is written ---------------------------------
-    before = _decisions(w)
-    again = persist(res2, bind2, apply=True)
-    assert again.counts["inserted"] == 0 and _decisions(w) == before
+    before = e.decisions()
+    again = e.persist(run2, second, apply=True)
+    assert again.counts["inserted"] == 0 and e.decisions() == before
     assert again.approvals == rep2.approvals
 
+    # ---- hostile binding: run-1 engine output cannot approve the correction ------
+    with pytest.raises(dp.PersistRefused) as info:
+        e.persist(run1, cand(w, [b2], "batch:x"), apply=True)
+    assert info.value.code == "revision_mismatch"
+    assert e.decisions() == before
+
     # ---- snapshot publisher through the same persister ---------------------------
-    api = snap("snaptrade", [pos("snaptrade", "p1", day=AFTER)], day=AFTER)
-    pos_result = reconcile_positions([api], table(cutover=CUT), auto_approved=AUTO)
-    (pd,) = [d for d in pos_result.decisions if d.candidate_ref == api.snapshot_id]
-    assert pd.outcome == "accepted"
     sc = snap_cand(w, [snap_pos(w.inst[0], "10", "1000.00")])
-    srep = persist(
-        pos_result,
-        [dp.DecisionBinding(api.snapshot_id, sc.candidate_ref)],
-        resource="positions",
-        approval_policy_id=pos_policy,
-        apply=True,
+    s_ev = snap(
+        "snaptrade",
+        [pos("snaptrade", "p1", qty="10", value="1000.00", day=sc.valid_as_of.date())],
+        day=sc.valid_as_of.date(),
     )
+    pos_result = reconcile_positions([s_ev], table(cutover=CUT), auto_approved=AUTO)
+    conn = e.reconciler()
+    try:
+        srep = dp.persist_snapshot_decision(
+            conn,
+            pos_result,
+            s_ev,
+            sc,
+            source_account_id=ACCT,
+            approval_policy_id=e.positions,
+            database=w.s.core_db,
+            apply=True,
+        )
+    finally:
+        conn.close()
     conn = w.publisher()
     try:
         out = sp.publish_snapshot(
@@ -214,8 +242,8 @@ def test_engine_to_persister_to_both_publishers(world: World):
         conn.close()
     assert out.outcome == "published" and out.row_count == 1
 
-    # ---- the reconciler role cannot rewrite or remove a decision ------------------
-    conn = reconciler()
+    # ---- least privilege: reconciler cannot rewrite; publisher cannot write --------
+    conn = e.reconciler()
     for sql in (
         "UPDATE reconciliation_decisions SET outcome = 'accepted'",
         "DELETE FROM reconciliation_decisions",
@@ -228,69 +256,83 @@ def test_engine_to_persister_to_both_publishers(world: World):
         assert err.value.args[0] in (1142, 1143), sql
     conn.rollback()
     conn.close()
-    # counts for the report (ids and counts only)
+    conn = w.publisher()
+    with pytest.raises(pymysql.MySQLError) as err:
+        _exec(
+            conn,
+            "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
+            " compared_source_kind, discrepancy_class, outcome, decided_by,"
+            " decided_at, policy_epoch) VALUES (UUID(), %s, 'x', 'snaptrade',"
+            " 'none', 'accepted', 'owner', NOW(6), 1)",
+            (w.owner,),
+        )
+    assert err.value.args[0] == 1142
+    conn.rollback()
+    conn.close()
     print(
         "live counts:",
         {
-            "decisions": _decisions(w),
+            "decisions": e.decisions(),
             "activities": w.count("activities"),
             "activity_revisions": w.count("activity_revisions"),
             "receipts": w.count("ingest_receipts"),
+            "generations": w.count("canonical_generations"),
         },
     )
 
 
-def test_owner_rejection_survives_engine_runs_live(world: World):
-    w = world
-    user = _user_for(w.admin(), w.s.cfg, w.s.tag, "reconciler")
-    w.s.users.append(user[0])
-    pid = _policy(w, "activities")
-    a1 = row(w, KEY_A)
-    c = cand(w, [a1])
-    owner_id = _uid()
-    _exec(
-        w.admin(),
-        "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
-        " compared_source_kind, discrepancy_class, outcome, decided_by, decided_at,"
-        " policy_epoch) VALUES (%s,%s,%s,'snaptrade','owner_rejected','rejected',"
-        "'owner',NOW(6),1)",
-        (owner_id, w.owner, c.revision_ref(a1)),
-    )
-    res = reconcile_activities(
-        [act("snaptrade", "A", AFTER)], table(cutover=CUT), auto_approved=AUTO
-    )
-    conn = _connect(w.s.cfg, w.s.core_db, *user)
-    conn.autocommit(False)
-    try:
-        rep = dp.persist_decisions(
-            conn,
-            res,
-            (dp.DecisionBinding("snaptrade:A#r1", c.revision_ref(a1)),),
-            owner_id=w.owner,
-            account_id=w.account,
-            resource="activities",
-            source_kind="snaptrade",
-            policy_epoch=1,
-            approval_policy_id=pid,
-            database=w.s.core_db,
-            apply=True,
-        )
-    finally:
-        conn.close()
-    assert rep.statuses[c.revision_ref(a1)] == "owner_rejected"
-    assert rep.approvals == {}
+def test_owner_decisions_win_live(world: World):
+    """Check owner rejections, later owner holds and owner-accepted cancellations.
+
+    An owner rejection is kept; a later owner hold beats a stale approval; an
+    owner acceptance of a cancelled revision publishes it under manual first.
+    """
+    e = Env(world)
+    w = e.w
+    a1, b1, _c1, run1 = rows3(w)
+    first = cand(w, [a1, b1], "batch:1")
+
+    # an owner rejection recorded before the run is never overridden
+    rej = e.owner_decision(first.revision_ref(b1), "rejected", "owner_rejected")
+    rep = e.persist(run1, first, apply=True)
+    assert rep.statuses[key("B")] == "owner_rejected" and key("B") not in rep.approvals
     rows = _exec(
         w.admin(),
-        "SELECT id, outcome FROM reconciliation_decisions WHERE candidate_ref=%s",
-        (c.revision_ref(a1),),
+        "SELECT id FROM reconciliation_decisions WHERE candidate_ref=%s",
+        (first.revision_ref(b1),),
     ).fetchall()
-    assert [tuple(r) for r in rows] == [(owner_id, "rejected")]
+    assert [r[0] for r in rows] == [rej]
+
+    # an owner hold recorded AFTER the persist beats the stale approval
+    only_a = cand(w, [a1], "batch:a")
+    arep = e.persist(run1, only_a, apply=True)
+    e.owner_decision(only_a.revision_ref(a1), "deferred", "owner_review")
     with pytest.raises(ap.PublishRefused) as info:
-        conn = w.publisher()
-        try:
-            ap.publish_activities(
-                conn, c, approvals={KEY_A: owner_id}, database=w.s.core_db
-            )
-        finally:
-            conn.close()
-    assert info.value.code == "approval_not_accepted"
+        e.publish(only_a, arep.approvals)
+    assert info.value.code == "approval_overridden"
+    assert w.count("activities") == 0
+
+    # manual first: the owner accepts the source cancellation of a published row
+    b_only = cand(w, [replace_key(w, b1, "D")], "batch:d")
+    d1 = b_only.rows[0]
+    run_d = [ev("D", "-20", kind="dividend")]
+    drep = e.persist(run_d, b_only, apply=True)
+    assert e.publish(b_only, drep.approvals).counts["created"] == 1
+    d2 = fix(d1, lifecycle="cancelled")
+    cancel = cand(w, [d2], "batch:d2")
+    run_d2 = run_d + [ev("D", "-20", kind="dividend", revision=2, status="cancelled")]
+    pend = e.persist(run_d2, cancel, apply=True, cancellation_policy_id=None)
+    assert pend.statuses[key("D")] == "owner_pending"
+    mine = e.owner_decision(cancel.revision_ref(d2), "accepted", "none")
+    ok = e.persist(run_d2, cancel, apply=True, cancellation_policy_id=None)
+    assert ok.approvals == {key("D"): mine}
+    assert e.publish(cancel, ok.approvals).counts["cancelled"] == 1
+
+
+def replace_key(w: World, r, name: str):
+    return row(
+        w,
+        key(name),
+        amount=format(r.amount.value, "f"),
+        activity_class=r.activity_class,
+    )

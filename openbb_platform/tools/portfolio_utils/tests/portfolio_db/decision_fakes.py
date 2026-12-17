@@ -82,9 +82,14 @@ class Cursor:
                 raise exc
             if row["id"] in s.decisions:
                 raise DuplicateKey()
-            if row["decided_by"] == "auto_policy":
+            if row["decided_by"] == "auto_policy" and row["outcome"] != "deferred":
+                cancel = (row["outcome"], row["discrepancy_class"]) == (
+                    "rejected",
+                    "cancelled_at_source",
+                )
+                mode = dp.CANCEL_MODE if cancel else dp.AUTO_MODE
                 p = s.policies.get(row["approval_policy_id"] or "")
-                if p is None or p[0] != row["owner_id"] or p[1] != dp.AUTO_MODE:
+                if p is None or p[0] != row["owner_id"] or p[1] != mode:
                     raise RuntimeError("trigger: auto_policy needs a policy")
             s.decisions[row["id"]] = row
         else:  # pragma: no cover - unknown SQL is a test bug
