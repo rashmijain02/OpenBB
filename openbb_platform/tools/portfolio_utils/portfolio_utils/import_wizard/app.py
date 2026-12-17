@@ -48,6 +48,11 @@ API sync batches (#1571): ``GET /advisor/connectors/snaptrade/sync-batches``
 ``POST /connectors/snaptrade/sync-batches/{batch_id}/decision`` (approve, hold
 or reject the exact reviewed candidate; see ``sync_batches``).
 
+Auto-publish policies (#1578): ``GET /advisor/connectors/snaptrade/auto-publish-policies``
+(read only) and the owner-gated ``POST .../auto-publish-policies`` (create a
+version; refused unless ``PDP_AUTO_PUBLISH_ENABLED=1``) and
+``POST .../auto-publish-policies/revoke`` (see ``auto_publish_routes``).
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -86,6 +91,11 @@ from . import (
     owner_auth,
     tax_estimate,
     tax_lots,
+)
+from .auto_publish_routes import (
+    PolicyStore,
+    default_store as default_policy_store,
+    register as register_auto_publish,
 )
 from .cli_api import register as register_cli_api
 from .config_widgets import readout
@@ -224,8 +234,9 @@ def create_app(
     panel: PanelSources | None = None,
     clock: Callable[[], datetime] | None = None,
     review: ReviewSources | None = None,
+    policies: PolicyStore | None = None,
 ) -> FastAPI:
-    """Build the app (tests pass their own wizard, control, panel, clock, review)."""
+    """Build the app (tests pass wizard, control, panel, clock, review, policies)."""
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -721,6 +732,17 @@ def create_app(
         return app.state.review
 
     register_sync_batches(app, get_review, sessions)
+
+    # Auto-publish policy versions (#1578): off by default; create and revoke
+    # need the same owner session + CSRF.
+    app.state.policies = policies
+
+    def get_policies() -> PolicyStore | None:
+        if app.state.policies is None:
+            app.state.policies = default_policy_store()
+        return app.state.policies
+
+    register_auto_publish(app, get_policies, sessions)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

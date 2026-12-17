@@ -24,6 +24,13 @@ PANEL_OPERATIONS = (
         "POST",
         "/connectors/snaptrade/sync-batches/batch_0123456789abcdef01234567/decision",
     ),
+    # auto-publish policy versions (#1578)
+    ("GET", "/advisor/connectors/{provider}/auto-publish-policies"),
+    ("POST", "/connectors/{provider}/auto-publish-policies"),
+    ("POST", "/connectors/{provider}/auto-publish-policies/revoke"),
+    ("GET", "/advisor/connectors/snaptrade/auto-publish-policies"),
+    ("POST", "/connectors/snaptrade/auto-publish-policies"),
+    ("POST", "/connectors/snaptrade/auto-publish-policies/revoke"),
 )
 SCOPES = (
     "portfolio-venv-core-in-process",
@@ -74,3 +81,21 @@ def test_sync_batch_routes_are_named_in_the_rule(policy) -> None:
         owners["deny-snaptrade-connector-panel"]
     ]
     assert any("#1571" in issue for issue in family.owner_issues)
+
+
+def test_auto_publish_policy_routes_are_named_in_the_rule(policy) -> None:
+    """The #1578 owner policy routes are listed explicitly (deny-for-AI)."""
+    rule = next(
+        r for r in policy.document.rules if r.id == "deny-snaptrade-connector-panel"
+    )
+    for path in (
+        "/advisor/connectors/{provider}/auto-publish-policies",
+        "/connectors/{provider}/auto-publish-policies",
+        "/connectors/{provider}/auto-publish-policies/revoke",
+    ):
+        assert path in rule.paths
+    owners = policy.document.traceability.rule_owners
+    family = policy.document.traceability.work_families[
+        owners["deny-snaptrade-connector-panel"]
+    ]
+    assert any("#1578" in issue for issue in family.owner_issues)
