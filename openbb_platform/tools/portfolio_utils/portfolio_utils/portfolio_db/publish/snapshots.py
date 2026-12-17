@@ -47,7 +47,13 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
 * **Erasure fence** (FS-039 #1580): for a connector source, the tombstone
   ledger must be fully re-applied to the database (backup-restore fence) and
   the binding must not be erased (``restore_fence_closed`` /
-  ``connector_erased``); an unconfigured or damaged ledger also refuses.
+  ``connector_erased``); an unconfigured or damaged ledger also refuses, and
+  so does one that does not extend the owner's DB anchor (#1637:
+  ``ledger_truncated`` / ``ledger_replaced``). It runs right after the chain
+  lock and **before** the replay lookup (#1637), so a retry of a candidate
+  committed before an erasure, or against a tampered ledger, is refused rather
+  than reported as ``already_published``. The duplicate-key replay path runs
+  it too.
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs`` plus
@@ -82,8 +88,13 @@ from portfolio_utils.snaptrade_normalize.types import (
 )
 
 from .._migrate import default_connect
-from ..connector_control import CONSENT_MAX_AGE
-from ..erasure_ledger import LedgerError, fence_refusal, ledger_from_env
+from ..connector_control import CONSENT_MAX_AGE, LedgerAnchor
+from ..erasure_ledger import (
+    LedgerError,
+    anchor_refusal,
+    fence_refusal,
+    ledger_from_env,
+)
 from ..reconciliation.types import canon_amount, sha256_json
 
 logger = logging.getLogger(__name__)
@@ -159,6 +170,11 @@ SQL_ACTIVE_CONSENT = (
 SQL_TOMBSTONES = (
     "SELECT id, binding_id FROM erasure_tombstones WHERE owner_id = %s "
     "AND provider = %s FOR SHARE"
+)
+# #1637: the owner's ledger tail anchor (the file must extend it)
+SQL_LEDGER_ANCHOR = (
+    "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors "
+    "WHERE owner_id = %s FOR SHARE"
 )
 SQL_BINDING_IDS = (
     "SELECT id FROM connector_bindings WHERE owner_id = %s AND provider = %s "
@@ -656,6 +672,8 @@ def _replay_lookup(conn: Any, cur: Any, c: SnapshotCandidate) -> PublishResult |
     cur.execute(SQL_ISOLATION)
     conn.begin()
     try:
+        # #1637: an erasure fence refusal wins over a replayed success
+        _check_source_erasure(cur, c.owner_id, c.source_kind)
         cur.execute(
             SQL_RECEIPT,
             (c.owner_id, RECEIPT_TARGET[c.resource], c.candidate_sha256),
@@ -674,18 +692,28 @@ def _current_epoch(cur: Any, owner_id: str) -> int:
     return max(epochs)
 
 
+def _check_source_erasure(cur: Any, owner_id: str, source_kind: str) -> None:
+    """Run :func:`_check_erasure_fence` for a connector source (no-op for CSV)."""
+    provider = FENCED_SOURCES.get(source_kind)
+    if provider is not None:
+        _check_erasure_fence(cur, owner_id, provider)
+
+
 def _check_connector_fence(
-    cur: Any, owner_id: str, source_kind: str, now: datetime
+    cur: Any, owner_id: str, source_kind: str, now: datetime, *, erasure: bool = True
 ) -> None:
     """Refuse a connector-sourced candidate unless the connector is live.
 
     Consent must be unrevoked and younger than the control plane's maximum
-    age (:data:`~..connector_control.CONSENT_MAX_AGE`, 365 days).
+    age (:data:`~..connector_control.CONSENT_MAX_AGE`, 365 days). Runs the
+    erasure fence first unless the caller already ran it in this transaction
+    (``erasure=False``; the publishers run it before the replay lookup).
     """
     provider = FENCED_SOURCES.get(source_kind)
     if provider is None:
         return
-    _check_erasure_fence(cur, owner_id, provider)
+    if erasure:
+        _check_erasure_fence(cur, owner_id, provider)
     cur.execute(SQL_CONNECTOR_STATES, (owner_id, provider))
     states = {str(r[0]) for r in cur.fetchall()}
     if not states:
@@ -731,12 +759,21 @@ def _check_erasure_fence(cur: Any, owner_id: str, provider: str) -> None:
     restore it is not, and nothing publishes until the tombstones are
     re-applied (``restore_fence_closed``). A binding that was erased never
     publishes again (``connector_erased``), even if a restore made it ``ready``.
-    An unconfigured, missing or damaged ledger refuses too (fail closed).
+    An unconfigured, missing or damaged ledger refuses too (fail closed), and
+    so does one that does not extend the owner's DB anchor (#1637:
+    ``ledger_truncated`` / ``ledger_replaced``).
     """
     try:
-        ledger = [t for t in ledger_from_env().entries() if t.provider == provider]
+        entries, chain = ledger_from_env().state()
     except LedgerError as exc:
         raise PublishRefused(exc.code) from None
+    cur.execute(SQL_LEDGER_ANCHOR, (owner_id,))
+    row = cur.fetchone()
+    anchor = None if row is None else LedgerAnchor(int(row[0]), str(row[1]))
+    reason = anchor_refusal(chain, anchor)
+    if reason:
+        raise PublishRefused(reason)
+    ledger = [t for t in entries if t.provider == provider]
     cur.execute(SQL_TOMBSTONES, (owner_id, provider))
     rows = cur.fetchall()
     if fence_refusal(ledger, owner_id, (r[1] for r in rows)):
@@ -862,23 +899,26 @@ def _publish_txn(  # pylint: disable=too-many-locals
     cur.execute(SQL_LOCK_CHAIN, (owner, c.account_id, c.resource))
     head = cur.fetchone()
     fault("locked")
-    # 2. replay: already committed (crash after commit, retry, duplicate worker)
+    # 2. erasure fence BEFORE the replay (#1637): a retry after an erasure, a
+    #    restore or a tampered ledger is refused, never reported as replayed
+    _check_source_erasure(cur, owner, c.source_kind)
+    # 3. replay: already committed (crash after commit, retry, duplicate worker)
     cur.execute(SQL_RECEIPT, (owner, target, sha))
     receipt = cur.fetchone()
     if receipt is not None:
         result = _replay_result(cur, c, receipt)
         conn.rollback()
         return result
-    # 3. policy epoch and approval, re-checked under locks inside this transaction
+    # 4. policy epoch and approval, re-checked under locks inside this transaction
     epoch = _current_epoch(cur, owner)
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
-    _check_connector_fence(cur, owner, c.source_kind, now())
+    _check_connector_fence(cur, owner, c.source_kind, now(), erasure=False)
     _check_source_link(cur, owner, c.account_id, c.source_kind)
     _check_approval(cur, c, approval_ref, epoch)
     check_auto_policy_open(cur, owner, approval_ref)
     fault("checked")
-    # 4. newer than the effective generation? (older data never moves it back)
+    # 5. newer than the effective generation? (older data never moves it back)
     as_of, observed = _db_ts(c.valid_as_of), _db_ts(c.observed_at)
     effective = None
     current = head if head is not None and head[2] == 1 else None
@@ -894,7 +934,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     newer = effective is None or (as_of, observed) > effective
     stamp = _db_ts(now())
     rows = c.rows
-    # 5. evidence: header, rows, receipt
+    # 6. evidence: header, rows, receipt
     snapshot_id = str(uuid.uuid4())
     cur.execute(
         SQL_INSERT_SNAPSHOT,
@@ -945,7 +985,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
         ),
     )
     fault("receipt")
-    # 6. flip the pointer: clear the old marker, then set the new one
+    # 7. flip the pointer: clear the old marker, then set the new one
     superseded = None
     generation_id = None
     generation_no = None
@@ -974,7 +1014,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
             ),
         )
         fault("generation")
-    # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
+    # 8. lineage and the default AI-exclusion class (D5, PRD 15.3)
     cur.execute(
         SQL_INSERT_LINEAGE,
         (

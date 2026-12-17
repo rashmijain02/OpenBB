@@ -49,6 +49,7 @@ from portfolio_utils.portfolio_db import (
     _migrate,
     migrate_core,
     migrate_erasure,
+    migrate_erasure_hardening,
     migrate_facts,
     migrate_publication,
 )
@@ -282,6 +283,7 @@ PORTFOLIO = (
     migrate_facts.MIGRATION,
     migrate_publication.MIGRATION,
     migrate_erasure.MIGRATION,
+    migrate_erasure_hardening.MIGRATION,
 )
 
 
@@ -412,6 +414,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_facts.TABLE_NAMES)
         + len(migrate_publication.NEW_TABLE_NAMES)
         + len(migrate_erasure.TABLES)
+        + len(migrate_erasure_hardening.TABLES)
         + 1
     )
     core_triggers = _count(
@@ -424,6 +427,8 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_facts.TRIGGERS)
         + len(migrate_publication.TRIGGERS)
         + len(migrate_erasure.TRIGGERS)
+        + len(migrate_erasure_hardening.TRIGGERS)
+        - len(migrate_erasure_hardening.REPLACED_GUARDS)  # #1637 v2 replace v1
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 
 from portfolio_utils.portfolio_db import (
-    migrate_erasure as me,
+    migrate_erasure_hardening as meh,
     migrate_pointer_rollback as mr,
 )
 from portfolio_utils.portfolio_db.publish import pointer_rollback as pr
@@ -27,8 +27,9 @@ def _run(argv: list[str]) -> tuple[int, str]:
     return code, "\n".join(lines)
 
 
-def test_requires_the_erasure_migration_and_targets_the_portfolio_schema():
-    assert mr.MIGRATION.requires == ((me.MIGRATION_NAME, me.MIGRATION_VERSION),)
+def test_requires_the_erasure_hardening_migration_and_targets_the_portfolio_schema():
+    # #1637: the reused erasure fence reads erasure_ledger_anchors
+    assert mr.MIGRATION.requires == ((meh.MIGRATION_NAME, meh.MIGRATION_VERSION),)
     assert mr.MIGRATION.database == "openbb_portfolio"
 
 
@@ -128,6 +129,10 @@ def test_reader_select_covers_every_column_the_writer_reads():
     )
     for col in ("completeness", "row_count"):
         assert f"s.{col}" in pr.SQL_LIST_CHAIN
+
+
+def test_erasure_fence_anchor_read_is_granted():
+    assert mr.READ_COLUMNS[meh.ANCHORS] == ("owner_id", "entry_count", "tail_sha256")
 
 
 def test_connector_fence_reads_are_granted():

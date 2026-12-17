@@ -99,13 +99,14 @@ def build_erasure(control: ConnectorControl) -> ErasureService | None:
         # the MySQL store's tombstones live in the DB the control plane reads;
         # an in-memory control store would never see them (fence open)
         return None
-    store = erasure_store_from_env()
-    if store is None:
-        return None
     try:
         ledger = ledger_from_env()
         ledger.entries()
     except LedgerError:
+        return None
+    # the store re-reads the ledger under the anchor lock (#1637)
+    store = erasure_store_from_env(ledger)
+    if store is None:
         return None
     return ErasureService(control, store, ledger)
 

@@ -23,8 +23,9 @@ import wizard's owner route and the operator CLI, ``PDP_POINTER_ROLLBACK_DB_*``)
   amount), read ``FOR SHARE`` where the publishers do. No
   DELETE, no table UPDATE, no LOCK TABLES, no GRANT OPTION, no ``*.*``.
 
-DRY RUN by default. Runs AFTER ``portfolio_erasure`` (``requires``; the role
-reads ``erasure_tombstones``), which itself runs after ``portfolio_publication``.
+DRY RUN by default. Runs AFTER ``portfolio_erasure_hardening`` (``requires``;
+the role reads ``erasure_tombstones`` and ``erasure_ledger_anchors``), which
+itself runs after ``portfolio_erasure`` and ``portfolio_publication``.
 The triggers are ``information_schema``-guarded, so a re-run is a no-op.
 
 Apply order (owner; PDP_PORTFOLIO_DB_* set for the migrator)::
@@ -49,9 +50,10 @@ import sys
 from ._migrate import Migration, Table, run_migration, signal, trigger
 from .migrate_connector_guards import PUBLISHER_LINK_COLUMNS
 from .migrate_core import ID, SOURCE_KINDS, TS
-from .migrate_erasure import (
-    MIGRATION_NAME as ERASURE_NAME,
-    MIGRATION_VERSION as ERASURE_VERSION,
+from .migrate_erasure_hardening import (
+    ANCHORS,
+    MIGRATION_NAME as HARDENING_NAME,
+    MIGRATION_VERSION as HARDENING_VERSION,
 )
 from .migrate_facts import HASH, UUID_PK, _fk, _table
 
@@ -95,6 +97,9 @@ READ_COLUMNS: dict[str, tuple[str, ...]] = {
         "discrepancy_class",
     ),
     "erasure_tombstones": ("id", "owner_id", "provider", "binding_id"),
+    # #1637: the publishers' erasure fence (reused for SnapTrade targets) also
+    # reads the ledger tail anchor FOR SHARE
+    ANCHORS: ("owner_id", "entry_count", "tail_sha256"),
     # erasure fence (binding ids) and the connector fence (state, PRD 21 1-2)
     "connector_bindings": ("id", "owner_id", "provider", "state"),
     # connector fence: is the account's SnapTrade link still included?
@@ -174,7 +179,7 @@ MIGRATION = Migration(
     tables=TABLES,
     grants=roles_sql,
     table_grants=table_grants_sql,
-    requires=((ERASURE_NAME, ERASURE_VERSION),),
+    requires=((HARDENING_NAME, HARDENING_VERSION),),
 )
 
 

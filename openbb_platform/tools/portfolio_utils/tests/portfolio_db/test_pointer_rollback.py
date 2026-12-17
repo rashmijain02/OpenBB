@@ -49,6 +49,7 @@ class State:
     rollbacks: list[dict[str, Any]] = field(default_factory=list)
     tombstones: list[tuple[str, str]] = field(default_factory=list)
     binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
+    ledger_anchor: tuple | None = None  # #1637: no erasure committed yet
     # PRD 21 steps 1-2 done by default: the connector is paused
     connector_states: list[str] = field(default_factory=lambda: ["paused"])
     link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
@@ -156,6 +157,8 @@ class Cursor:
             self._rows = [(x,) for x in s.link_kinds]
         elif sql == sp.SQL_TOMBSTONES:
             self._rows = list(s.tombstones)
+        elif sql == sp.SQL_LEDGER_ANCHOR:
+            self._rows = [s.ledger_anchor] if s.ledger_anchor else []
         elif sql == sp.SQL_BINDING_IDS:
             self._rows = [(b,) for b in s.binding_ids]
         elif sql == pr.SQL_UNSET_CURRENT:
@@ -497,6 +500,15 @@ def test_snaptrade_target_passes_the_erasure_fence():
     conn.committed.tombstones = [("t-1", "old-binding")]
     conn.committed.binding_ids = ["old-binding"]  # the erased binding is back
     assert refused(conn, req(g1, g2)) == "connector_erased"
+
+
+def test_snaptrade_target_refuses_a_ledger_behind_the_db_anchor():
+    # #1637: the DB anchor says the ledger had more entries than the file holds
+    conn = FakeConn()
+    g1 = conn.gen(1, source="snaptrade")
+    g2 = conn.gen(2, source="csv_import", effective=True)
+    conn.committed.ledger_anchor = (5, "c" * 64)
+    assert refused(conn, req(g1, g2)) == "ledger_truncated"
 
 
 def test_csv_target_is_not_fenced_by_the_connector_ledger(monkeypatch, world):

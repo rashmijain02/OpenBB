@@ -33,14 +33,39 @@ keeps one tombstone per binding, so a binding is "erased" once any row for it
 exists. A second confirm for a binding the ledger already names is refused
 (``erasure_pending``) until :func:`reapply` finishes the first one.
 
-**Threat model (what the chain does not detect).** The chain proves the file is
-internally consistent, not that it is complete or current. It does **not**
-detect: a truncated tail (the last N lines removed), a rollback to an older
-copy of the file (a prefix of the true chain), or replacement by a different
-valid ledger (including a fresh empty one). Each of these silently reopens the
-fence for the lost tombstones. Mitigations are operational: an owner-only
-directory outside the database and its backups, read-only for the worker, and
-an independent copy kept elsewhere. The database rows remain the second record.
+**Tail anchor (#1637).** The chain alone proves the file is internally
+consistent, not that it is complete or current: a truncated tail, a rollback
+to an older copy (a prefix of the true chain) or a replacement by another valid
+ledger (a fresh empty one included) would each reopen the fence for the lost
+tombstones. So every erasure transaction also writes the owner's
+:class:`LedgerAnchor` (entry count and chain hash of the ledger it appended to)
+to ``erasure_ledger_anchors`` (``migrate_erasure_hardening``), in the same
+transaction as the tombstone row. Every fence (:func:`anchor_refusal`) then
+requires the file to *extend* the anchor: at least ``entry_count`` entries, and
+the chain hash after exactly ``entry_count`` entries equal to ``tail_sha256``.
+A shorter file is ``ledger_truncated`` (truncation or rollback to an older
+prefix); a different hash at that position is ``ledger_replaced``. Both fail
+closed. A database restored from an older backup carries an older anchor, which
+the current file still extends, so the restore fence works as before. The anchor
+only moves forward (``BEFORE UPDATE`` trigger) and is never deleted.
+
+**Backfill.** An owner erased before #1637 has tombstones but no anchor, so
+:func:`anchor_refusal` refuses nothing for them until their next erasure.
+``--anchor`` (dry run unless ``--apply``, runs as ``pdp_eraser``) verifies the
+chain, requires every DB tombstone of the owner to be in the file, and then
+writes :func:`tail_anchor` of the current chain only when the owner has no
+anchor row. It never moves an existing anchor (the trigger would refuse a
+backwards move anyway).
+
+**Residual risk.** Rolling back *both* the database (to a backup) and the file
+(to the matching prefix) is not detected; nor is the loss of a ledger line
+whose erasure never reached the database (an ``incomplete`` erasure). Someone
+holding both the ``pdp_eraser`` credentials and write access to the ledger
+file (the import-wizard process has both) could append forged lines and move
+the anchor forward; they cannot delete tombstones or roll the database back,
+so the restore fence still holds for every real tombstone. Keep the
+ledger in an owner-only directory outside the database and its backups,
+read-only for the worker, with an independent copy elsewhere.
 
 Secret-reference names are at most 64 characters (``_SECRET_REF_RE``); a
 longer legacy name is cut to 64 when it is locked (``locked:<first 64>``), so
@@ -53,6 +78,7 @@ Operator CLI (dry run unless ``--apply``)::
     python -m portfolio_utils.portfolio_db.erasure_ledger --create
     python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid>
     python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --reapply [--apply]
+    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --anchor [--apply]
 """
 
 # CLI: prints are its output (counts and reason classes only).
@@ -68,7 +94,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +103,7 @@ from typing import Any, Protocol
 from .connector_control import (
     LOCKED_SECRET_PREFIX,
     ControlRepository,
+    LedgerAnchor,
     LifecycleEvent,
     PolicyChange,
     Tombstone,
@@ -139,6 +166,29 @@ def _tombstone(rec: Mapping[str, Any]) -> Tombstone:
     return Tombstone(**{**rec, "erased_at": at})
 
 
+def anchor_refusal(chain: Sequence[str], anchor: LedgerAnchor | None) -> str | None:
+    """Return why the ledger does not extend the DB ``anchor`` (``None`` if it does).
+
+    ``chain[i]`` is the chain hash after ``i`` entries (``chain[0]`` the
+    genesis), as :meth:`TombstoneLedger.chain` returns it. No anchor yet (no
+    erasure ever committed for the owner) refuses nothing.
+    """
+    if anchor is None:
+        return None
+    if anchor.entry_count < 0 or anchor.entry_count >= len(chain):
+        return "ledger_truncated"
+    if chain[anchor.entry_count] != anchor.tail_sha256:
+        return "ledger_replaced"
+    return None
+
+
+def tail_anchor(chain: Sequence[str]) -> LedgerAnchor:
+    """Return the anchor for the whole of ``chain`` (its last entry)."""
+    if not chain:
+        raise LedgerError("ledger_corrupt")
+    return LedgerAnchor(len(chain) - 1, chain[-1])
+
+
 class TombstoneLedger:
     """Append-only, hash-chained tombstone file (one JSON object per line)."""
 
@@ -175,11 +225,12 @@ class TombstoneLedger:
             out.append(obj)
         return out
 
-    def _verified(self) -> tuple[list[Tombstone], str]:
+    def _verified(self) -> tuple[list[Tombstone], list[str]]:
+        """Return the tombstones and the chain hashes (``[genesis, h1, ...]``)."""
         lines = self._lines()
         if not lines or lines[0] != {**_HEADER, "h": _GENESIS}:
             raise LedgerError("ledger_corrupt")
-        prev, out = _GENESIS, []
+        prev, out, chain = _GENESIS, [], [_GENESIS]
         for seq, obj in enumerate(lines[1:], start=1):
             if set(obj) != {"seq", "prev", "t", "h"} or obj["seq"] != seq:
                 raise LedgerError("ledger_corrupt")
@@ -190,18 +241,33 @@ class TombstoneLedger:
                 raise LedgerError("ledger_corrupt")
             out.append(_tombstone(obj["t"]))
             prev = digest
-        return out, prev
+            chain.append(digest)
+        return out, chain
 
     def entries(self) -> tuple[Tombstone, ...]:
         """Every tombstone, after verifying the whole chain (fails closed)."""
         return tuple(self._verified()[0])
 
-    def append(self, tombstone: Tombstone) -> None:
-        """Append ``tombstone`` durably (flush + fsync); idempotent by id."""
+    def state(self) -> tuple[tuple[Tombstone, ...], tuple[str, ...]]:
+        """Tombstones and chain hashes from one verified read (fails closed)."""
+        entries, chain = self._verified()
+        return tuple(entries), tuple(chain)
+
+    def chain(self) -> tuple[str, ...]:
+        """Chain hashes ``[genesis, h1, ..., hN]`` (``chain[i]`` after ``i`` entries)."""
+        return self.state()[1]
+
+    def append(self, tombstone: Tombstone) -> tuple[str, ...]:
+        """Append ``tombstone`` durably (flush + fsync); idempotent by id.
+
+        Returns the chain after the append, so the caller can anchor its tail in
+        the DB in the erasure transaction.
+        """
         with _LOCK:
-            entries, prev = self._verified()
+            entries, chain = self._verified()
             if any(t.id == tombstone.id for t in entries):
-                return
+                return tuple(chain)
+            prev = chain[-1]
             rec = _record(tombstone)
             digest = hashlib.sha256((prev + _canon(rec)).encode()).hexdigest()
             line = {"seq": len(entries) + 1, "prev": prev, "t": rec, "h": digest}
@@ -210,6 +276,7 @@ class TombstoneLedger:
                 fh.flush()
                 os.fsync(fh.fileno())
         LOG.info("erasure ledger: tombstone appended (%d total)", len(entries) + 1)
+        return (*chain, digest)
 
 
 def ledger_from_env(env: Mapping[str, str] | None = None) -> TombstoneLedger:
@@ -279,9 +346,12 @@ def connector_refusal(
     if ledger is None:
         return "ledger_unconfigured"
     try:
-        entries = ledger.entries()
+        entries, chain = ledger.state()
     except LedgerError as exc:
         return exc.code
+    reason = anchor_refusal(chain, repo.ledger_anchor(owner_id))
+    if reason:
+        return reason
     db = repo.tombstones(owner_id, provider)
     reason = fence_refusal(
         (t for t in entries if t.provider == provider),
@@ -296,8 +366,31 @@ def connector_refusal(
 class ErasureApplier(Protocol):
     """What :func:`reapply` needs from the erasure store (``erasure.ErasureStore``)."""
 
-    def apply(self, tombstone: Tombstone) -> dict[str, int]:
-        """Erase the tombstone's scope and record it; idempotent."""
+    def apply(self, tombstone: Tombstone, chain: Sequence[str]) -> dict[str, int]:
+        """Erase the tombstone's scope, record it and anchor ``chain``; idempotent."""
+
+
+class AnchorWriter(Protocol):
+    """What ``--anchor`` needs from the erasure store (``pdp_eraser``)."""
+
+    def anchor(self, owner_id: str, chain: Sequence[str]) -> bool:
+        """Insert the first anchor of ``owner_id``; ``False`` if one exists."""
+
+
+def missing_from_ledger(
+    ledger: Iterable[Tombstone], owner_id: str, db: Iterable[Tombstone]
+) -> int:
+    """Count DB tombstones of ``owner_id`` whose binding the file does not name.
+
+    A complete ledger names every erased binding; a missing one means the
+    file was truncated, rolled back or replaced, and must never be anchored.
+    """
+    named = {(t.owner_id, t.binding_id) for t in ledger}
+    return sum(
+        1
+        for t in db
+        if t.owner_id == owner_id and (owner_id, t.binding_id) not in named
+    )
 
 
 @dataclass(frozen=True)
@@ -325,9 +418,17 @@ def reapply(
     reference, epoch bump), then re-runs the erasure through ``store`` (which
     writes the tombstone row in the same transaction as the deletions). The
     fence opens only when every ledger tombstone is in the DB again.
+
+    Refuses (:class:`LedgerError`) a ledger that does not extend the owner's
+    DB anchor (#1637): re-applying from a truncated, rolled-back or replaced
+    file would anchor the forged tail.
     """
+    entries, chain = ledger.state()
+    reason = anchor_refusal(chain, repo.ledger_anchor(owner_id))
+    if reason:
+        raise LedgerError(reason)
     todo = pending(
-        (t for t in ledger.entries() if t.provider == provider),
+        (t for t in entries if t.provider == provider),
         owner_id,
         (t.binding_id for t in repo.tombstones(owner_id, provider)),
     )
@@ -362,7 +463,7 @@ def reapply(
                     ),
                 )
             )
-        counts = store.apply(t)
+        counts = store.apply(t, chain)
         erased += sum(counts.values())
     LOG.info("erasure ledger: %d tombstones re-applied", len(todo))
     return ReapplyReport(len(todo), len(todo), erased)
@@ -380,12 +481,14 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     store: ErasureApplier | None = None,
     out: Callable[[str], None] = print,
 ) -> int:
-    """Operator CLI: ledger status (default), ``--create``, ``--reapply [--apply]``.
+    """Operator CLI: ledger status (default), ``--create``, ``--reapply [--apply]``,
+    ``--anchor [--apply]``.
 
     Dry run unless ``--apply``. Prints counts and reason classes only. The
-    erasure runs as ``pdp_eraser`` (``PDP_ERASER_DB_*``); the tombstone read and
-    the binding lock go through the control plane (``PDP_PORTFOLIO_DB_*``, a
-    ``pdp_owner_control`` user). ``repo`` and ``store`` are injectable for tests.
+    erasure and the anchor backfill run as ``pdp_eraser`` (``PDP_ERASER_DB_*``);
+    the tombstone and anchor reads and the binding lock go through the control
+    plane (``PDP_PORTFOLIO_DB_*``, a ``pdp_owner_control`` user). ``repo`` and
+    ``store`` are injectable for tests.
     """
     parser = argparse.ArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.erasure_ledger",
@@ -399,7 +502,14 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     action.add_argument(
         "--reapply", action="store_true", help="re-apply tombstones missing in the DB"
     )
-    parser.add_argument("--apply", action="store_true", help="execute (--reapply)")
+    action.add_argument(
+        "--anchor",
+        action="store_true",
+        help="anchor the ledger tail for an owner with no anchor yet (#1637)",
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="execute (--reapply / --anchor)"
+    )
     args = parser.parse_args(argv)
     try:
         ledger = ledger_from_env()
@@ -417,19 +527,26 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
             return 1
         out("ledger created (0 tombstones)")
         return 0
-    if args.apply and not args.reapply:
-        out("refused: --apply needs --reapply")
+    if args.apply and not (args.reapply or args.anchor):
+        out("refused: --apply needs --reapply or --anchor")
         return 2
     if not args.owner or not _UUID.match(args.owner):
         out("refused: --owner must be a UUID")
         return 2
     try:
-        entries = [t for t in ledger.entries() if t.provider == args.provider]
+        all_entries, chain = ledger.state()
     except LedgerError as exc:
         out(f"refused: {exc.code}")
         return 2
+    entries = [t for t in all_entries if t.provider == args.provider]
     try:
         repo = repo or _control_repo()
+        reason = anchor_refusal(chain, repo.ledger_anchor(args.owner))
+        if reason:
+            out(f"refused: {reason}")
+            return 2
+        if args.anchor:
+            return _anchor_action(args, all_entries, chain, repo, store, out)
         todo = pending(
             entries,
             args.owner,
@@ -453,6 +570,34 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     return 0
 
 
+def _anchor_action(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    args: argparse.Namespace,
+    entries: Sequence[Tombstone],
+    chain: Sequence[str],
+    repo: ControlRepository,
+    store: Any,
+    out: Callable[[str], None],
+) -> int:
+    """``--anchor``: write the first anchor of an owner erased before #1637."""
+    if repo.ledger_anchor(args.owner) is not None:
+        out("anchor: present, unchanged")  # never moved by this tool
+        return 0
+    db = repo.tombstones(args.owner, args.provider)
+    if missing_from_ledger(entries, args.owner, db):
+        out("refused: ledger_incomplete")
+        return 2
+    tail = tail_anchor(chain)
+    if not args.apply:
+        out(f"dry run: would anchor {tail.entry_count} entries (add --apply)")
+        return 0
+    writer: AnchorWriter = store or _eraser_store()
+    if not writer.anchor(args.owner, chain):
+        out("anchor: present, unchanged")
+        return 0
+    out(f"anchored {tail.entry_count} entries")
+    return 0
+
+
 def _control_repo() -> ControlRepository:
     # pylint: disable=import-outside-toplevel
     from .connector_control_mysql import MySqlControlRepository  # noqa: PLC0415
@@ -460,11 +605,11 @@ def _control_repo() -> ControlRepository:
     return MySqlControlRepository()
 
 
-def _eraser_store() -> ErasureApplier:
+def _eraser_store() -> Any:
     # pylint: disable=import-outside-toplevel
     from .erasure_mysql import MySqlErasureStore  # noqa: PLC0415
 
-    return MySqlErasureStore()
+    return MySqlErasureStore(ledger=ledger_from_env())
 
 
 if __name__ == "__main__":
