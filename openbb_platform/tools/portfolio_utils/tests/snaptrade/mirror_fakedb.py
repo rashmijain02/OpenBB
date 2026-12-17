@@ -111,6 +111,9 @@ class _FakeCursor:
         if head.startswith("SELECT DATABASE()"):
             self._result = [(db.database,)]
             return 1
+        if head.startswith("SELECT GET_LOCK("):
+            self._result = [(db.lock_result,)]
+            return 1
         if head.startswith("SET "):
             self._result = []
             return 0
@@ -186,6 +189,8 @@ class FakeMirrorDB:
         self.fail_on: str | None = None
         # Raised instead of the default when ``fail_on`` matches (e.g. errno 1213).
         self.fail_exc: Exception | None = None
+        # What ``SELECT GET_LOCK(...)`` answers (1 = acquired, 0 = held).
+        self.lock_result: int | None = 1
         self.connections = 0
         self.open_connections = 0
         self.commits = 0

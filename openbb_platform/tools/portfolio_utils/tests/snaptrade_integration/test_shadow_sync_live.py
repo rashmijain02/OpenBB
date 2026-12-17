@@ -145,10 +145,36 @@ def world(tmp_path: Path, connect) -> World:
     return w
 
 
-def test_concurrent_claims_admit_exactly_one_run(connect):
+@pytest.fixture
+def isolation(connect, request):
+    """Set the SERVER default isolation for new sessions; restore afterwards."""
+    level = request.param
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT @@GLOBAL.transaction_isolation")
+        before = cur.fetchone()[0]
+        cur.execute(f"SET GLOBAL transaction_isolation = '{level}'")
+        yield level
+        cur.execute(f"SET GLOBAL transaction_isolation = '{before}'")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "isolation", ["REPEATABLE-READ", "READ-COMMITTED"], indirect=True
+)
+def test_concurrent_claims_admit_exactly_one_run(connect, isolation):
+    probe = connect.writer()
+    try:
+        cur = probe.cursor()
+        cur.execute("SELECT @@SESSION.transaction_isolation")
+        assert cur.fetchone()[0] == isolation
+    finally:
+        probe.close()
     repo = MirrorRepository(connect.writer, Keys(), StoragePolicy(10**12))
-    binding = "44444444-4444-4444-8444-444444444444"
-    barrier = threading.Barrier(4)
+    binding = f"44444444-4444-4444-8444-4444444444{len(isolation):02d}"
+    barrier = threading.Barrier(8)
     won: list[str] = []
     lost: list[str] = []
 
@@ -167,12 +193,12 @@ def test_concurrent_claims_admit_exactly_one_run(connect):
         except MirrorError as exc:  # live run seen, or a lost lock race
             lost.append(exc.error_class or "")
 
-    threads = [threading.Thread(target=claim) for _ in range(4)]
+    threads = [threading.Thread(target=claim) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(won) == 1 and len(lost) == 3
+    assert len(won) == 1 and len(lost) == 7
     assert set(lost) == {"in_flight"}  # a lost deadlock is in_flight, not failed
     rows = _query(
         connect,
@@ -201,6 +227,20 @@ def test_full_shadow_run_then_no_change_on_real_ddl(world, connect):
     assert again.outcome == "complete" and again.counters["no_change"] == 2
     ((after,),) = _query(connect, "SELECT COUNT(*) FROM source_snapshot_batches")
     assert after == batches
+
+
+def test_pause_while_positions_in_flight_commits_nothing_on_real_ddl(world, connect):
+    world.transport.hooks["/positions/all"] = lambda _q: world.control.pause(
+        OWNER, "snaptrade"
+    )
+    report = world.sync.run(world.job())
+    assert report.outcome == "paused"
+    rows = _query(
+        connect,
+        "SELECT COUNT(*) FROM source_snapshot_batches WHERE sync_run_id = %s",
+        (report.run_id,),
+    )
+    assert rows == ((0,),)
 
 
 def test_kill_switch_between_pages_on_real_ddl(world, connect):

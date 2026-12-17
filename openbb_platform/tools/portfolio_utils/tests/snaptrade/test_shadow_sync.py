@@ -570,3 +570,43 @@ def test_worker_that_loses_the_claim_race_reports_in_flight_once(world):
     assert world.transport.calls == []
     claims = [s for s, _ in world.db.statements if "FOR UPDATE" in s]
     assert len(claims) == 1  # no retry storm
+
+
+def test_pause_while_positions_read_is_in_flight_commits_nothing(world):
+    def pause_mid_read(_query):
+        world.control.pause(OWNER, "snaptrade")  # response still arrives
+
+    world.transport.hooks["/positions/all"] = pause_mid_read
+    report = world.sync.run(world.job())
+    assert (report.outcome, report.reason) == ("paused", "paused")
+    assert world.db.rows("source_snapshot_batches") == []
+    assert world.coverage("positions_all") == []
+    assert world.run_row(report.run_id)["state"] == "paused"
+
+
+def test_revoke_while_last_transactions_page_is_in_flight_commits_nothing(world):
+    def revoke_on_last_page(query):
+        if query.get("offset") == "8":
+            world.control.revoke_consent(OWNER, "snaptrade")
+
+    world.transport.hooks["/transactions"] = revoke_on_last_page
+    report = world.sync.run(world.job())
+    assert report.outcome == "cancelled"
+    # All three pages were fetched, but the window was never committed.
+    assert world.coverage("transactions") == []
+    assert world.run_row(report.run_id)["state"] == "cancelled"
+
+
+def test_epoch_bump_while_balances_in_flight_is_rolled_back(world):
+    def bump(_query):
+        world.control.pause(OWNER, "snaptrade")
+        world.control.resume(OWNER, "snaptrade")  # unpaused, but a new epoch
+
+    world.transport.hooks["/balances/v2"] = bump
+    report = world.sync.run(world.job())
+    assert (report.outcome, report.reason) == ("cancelled", "stale_epoch")
+    assert not [
+        b
+        for b in world.db.rows("source_snapshot_batches")
+        if b["resource"] == "balances_v2"
+    ]

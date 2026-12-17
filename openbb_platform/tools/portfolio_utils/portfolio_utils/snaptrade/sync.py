@@ -15,7 +15,9 @@ Rules
   without the $0 :class:`~portfolio_utils.snaptrade.cost_guard.CostGuard`
   is refused at construction.
 * **Consent, kill switch and policy epoch.** The FS-017 gate is re-read
-  before the run, before every resource and between every transaction page.
+  before the run, before every resource, between every transaction page and
+  as the last step inside every mirror write transaction before COMMIT
+  (PRD 15.2); a change there rolls the write back.
   A paused binding, a revoked/expired consent, a changed binding or consent,
   a resource no longer approved or any policy-epoch change stops the run.
   Pages fetched for the interrupted resource are discarded (never written),
@@ -59,6 +61,7 @@ from typing import Any, Protocol
 
 from ..portfolio_db.connector_control import ConnectorControl, JobRequest
 from ..snaptrade_cache.repository import (
+    CommitVetoed,
     FetchCompleteness,
     MirrorError,
     MirrorRepository,
@@ -349,6 +352,15 @@ class ShadowSync:
             return "resource_not_approved"
         return None
 
+    def _commit_check(self, run: _Run) -> Callable[[], str | None]:
+        """Re-check kill switch and epoch as the last step before each COMMIT.
+
+        The control store is a different database, so this runs inside the
+        mirror write transaction just before COMMIT; a stop rolls the write
+        back. Every batch's run row records the epoch it was fetched under.
+        """
+        return lambda: self._stop_reason(run.job)
+
     def _check(self, run: _Run) -> None:
         """Kill switch + epoch, then the heartbeat (proves MySQL is writable)."""
         reason = self._stop_reason(run.job)
@@ -407,6 +419,11 @@ class ShadowSync:
         run = _Run(job, claimed)
         try:
             self._sync(run)
+        except CommitVetoed as veto:
+            # The kill switch / epoch moved while this resource was in flight:
+            # its write was rolled back before COMMIT.
+            state = _STOP_STATE.get(veto.reason, "cancelled")
+            return self._close(run, state, veto.reason)
         except _Stop as stop:
             state = _STOP_STATE.get(stop.reason, "cancelled")
             return self._close(run, state, stop.reason)
@@ -520,6 +537,7 @@ class ShadowSync:
             pages=pages or [],
             state=state,
             schema_version=self._config.schema_version,
+            before_commit=self._commit_check(run),
             error_class=reason,
             **extra,
         )
@@ -622,6 +640,7 @@ class ShadowSync:
                     batch_id=prior[0],
                     initial_sync_state=initial,
                     schema_version=self._config.schema_version,
+                    before_commit=self._commit_check(run),
                 )
                 run.add(
                     ResourceOutcome(
@@ -647,6 +666,7 @@ class ShadowSync:
                 initial_sync_state=initial,
             ),
             schema_version=self._config.schema_version,
+            before_commit=self._commit_check(run),
             adapter_version=ADAPTER_VERSION,
             source_as_of=_db_time(as_of),
         )
@@ -713,6 +733,7 @@ class ShadowSync:
             initial_sync_state=_initial_sync_state(initial_flag),
             error_class=reason,
             schema_version=self._config.schema_version,
+            before_commit=self._commit_check(run),
         )
         run.add(
             ResourceOutcome(

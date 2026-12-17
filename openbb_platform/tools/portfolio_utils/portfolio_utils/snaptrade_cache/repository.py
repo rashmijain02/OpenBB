@@ -147,6 +147,19 @@ class SyncRunInFlight(MirrorError):
     error_class = "in_flight"
 
 
+class CommitVetoed(MirrorError):
+    """The caller's pre-commit check said stop: the write was rolled back."""
+
+    error_class = "commit_vetoed"
+
+    def __init__(self, reason: str) -> None:
+        """Keep the caller's reason code (e.g. ``paused``, ``stale_epoch``)."""
+        super().__init__(
+            "write vetoed immediately before commit; rolled back", "commit_vetoed"
+        )
+        self.reason = reason
+
+
 class PayloadIntegrityError(MirrorError):
     """A stored payload cannot be decrypted or does not match its address."""
 
@@ -743,6 +756,21 @@ def _lock_conflict(exc: BaseException) -> bool:
     return bool(args) and isinstance(args[0], int) and args[0] in LOCK_CONFLICT_ERRNOS
 
 
+def _veto(before_commit: Callable[[], str | None] | None) -> None:
+    """Run the caller's last check inside the write transaction, pre-COMMIT."""
+    if before_commit is None:
+        return
+    reason = before_commit()
+    if reason is not None:
+        raise CommitVetoed(reason)
+
+
+def _claim_lock_name(binding_id: str) -> str:
+    """Server-wide advisory lock name for one binding's claim (<= 64 chars)."""
+    digest = hashlib.sha256(binding_id.encode("utf-8")).hexdigest()[:40]
+    return f"pdp_sync_claim:{digest}"
+
+
 def counters_json(counters: Mapping[str, int]) -> str:
     """Serialize run counters: short keys and non-negative integer counts only."""
     out: dict[str, int] = {}
@@ -938,6 +966,15 @@ class MirrorRepository:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
         with self._transaction() as cur:
             try:
+                # Isolation-independent single flight: a server-wide advisory
+                # lock per binding, held until this connection commits and
+                # closes. The locking read below then sees every committed run.
+                cur.execute("SELECT GET_LOCK(%s, 0)", (_claim_lock_name(binding_id),))
+                got = cur.fetchone()
+                if not got or got[0] != 1:
+                    raise SyncRunInFlight(
+                        "another worker is claiming this binding", "in_flight"
+                    )
                 cur.execute(
                     "SELECT id, heartbeat_at FROM source_sync_runs "
                     "WHERE binding_id = %s AND state IN (%s, %s) FOR UPDATE",
@@ -1121,6 +1158,7 @@ class MirrorRepository:
         complete_through: str | None = None,
         batch_id: str | None = None,
         error_class: str | None = None,
+        before_commit: Callable[[], str | None] | None = None,
     ) -> ObservationResult:
         """Store fetched pages as evidence plus one coverage record, atomically.
 
@@ -1218,6 +1256,7 @@ class MirrorRepository:
                         now,
                     ),
                 )
+                _veto(before_commit)
         except StorageThresholdExceeded:
             self._pause_run(sync_run_id, "storage_threshold")
             raise
@@ -1270,8 +1309,14 @@ class MirrorRepository:
         schema_version: str,
         adapter_version: str,
         source_as_of: str | None = None,
+        before_commit: Callable[[], str | None] | None = None,
     ) -> BatchResult:
-        """Store one fetch batch atomically and seal it before the commit."""
+        """Store one fetch batch atomically and seal it before the commit.
+
+        ``before_commit`` (optional) runs as the last step inside the write
+        transaction; a non-``None`` reason rolls everything back and raises
+        :class:`CommitVetoed` (FS-024 kill switch / policy epoch, PRD 15.2).
+        """
         if resource not in _BUILDERS:
             raise ValueError(f"resource {resource!r} has no mirror writer yet")
         if not pages:
@@ -1400,6 +1445,7 @@ class MirrorRepository:
                         batch_id,
                     ),
                 )
+                _veto(before_commit)
         except StorageThresholdExceeded:
             self._pause_run(sync_run_id, "storage_threshold")
             raise

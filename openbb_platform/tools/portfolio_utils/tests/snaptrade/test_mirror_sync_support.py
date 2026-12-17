@@ -493,3 +493,61 @@ def test_emitted_writer_grants_cover_exactly_what_sync_updates():
             in text
         )
     assert "DELETE" not in text
+
+
+def test_write_batch_veto_rolls_back_everything(repo, db):
+    from portfolio_utils.snaptrade_cache.repository import CommitVetoed
+
+    run = _claim(repo)
+    with pytest.raises(CommitVetoed) as err:
+        repo.write_batch(
+            run,
+            binding_id=BINDING,
+            remote_account_id=ACCOUNT,
+            resource="positions_all",
+            pages=[
+                Page(
+                    body=load_fixture("positions/positions_all.json"),
+                    operation="get_positions",
+                )
+            ],
+            completeness=FetchCompleteness(complete=True, expected_pages=1),
+            before_commit=lambda: "stale_epoch",
+            **VERSIONS,
+        )
+    assert err.value.reason == "stale_epoch"
+    for table in (
+        "source_snapshot_batches",
+        "source_payloads",
+        "source_payload_observations",
+        "source_fetch_coverage",
+        "source_position_snapshots",
+    ):
+        assert db.rows(table) == []
+
+
+def test_observation_veto_rolls_back_and_none_commits(repo, db):
+    from portfolio_utils.snaptrade_cache.repository import CommitVetoed
+
+    run = _claim(repo)
+    kw = {
+        "binding_id": BINDING,
+        "remote_account_id": ACCOUNT,
+        "resource": "transactions",
+        "pages": [_txn_page("transactions_page_1")],
+        "state": "incomplete",
+        "schema_version": "s",
+    }
+    with pytest.raises(CommitVetoed):
+        repo.record_observation(run, before_commit=lambda: "paused", **kw)
+    assert db.rows("source_fetch_coverage") == [] and db.rows("source_payloads") == []
+    repo.record_observation(run, before_commit=lambda: None, **kw)
+    assert len(db.rows("source_fetch_coverage")) == 1
+
+
+def test_claim_refused_while_another_worker_holds_the_advisory_lock(repo, db):
+    db.lock_result = 0
+    with pytest.raises(SyncRunInFlight):
+        _claim(repo)
+    assert db.rows("source_sync_runs") == []
+    assert any("GET_LOCK" in s for s, _ in db.statements)
