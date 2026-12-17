@@ -163,6 +163,9 @@ class AdvisorRead:
     )
     unmapped: int = 0  # accounts with no approved register label (not valued)
     unverified: int = 0  # partial / legacy_unverified generations (not valued)
+    # the valued generations dated on or before the as-of (#1624): the lineage
+    # an export approval records; opaque ids, no amounts
+    generation_ids: tuple[str, ...] = ()
 
     @property
     def cache_state(self) -> str:
@@ -187,6 +190,7 @@ class AdvisorRead:
             "coverage": [dict(c) for c in self.provenance.coverage],
             "unmapped_accounts": self.unmapped,
             "unverified_generations": self.unverified,
+            "generation_ids": list(self.generation_ids),
             ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
         }
 
@@ -292,6 +296,13 @@ class AdvisorCanonical:
                 )
             )
         out.broker = self._facts(gens, balances, holdings, precedence)
+        out.generation_ids = tuple(
+            sorted(
+                gid
+                for gid, g in gens.items()
+                if account_value.market_day(g.as_of) <= as_of
+            )
+        )
         LOG.info(
             "advisor canonical: %d account(s), %d unmapped, %d unverified, %s",
             len(out.broker),
