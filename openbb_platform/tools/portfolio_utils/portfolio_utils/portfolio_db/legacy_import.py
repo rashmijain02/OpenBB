@@ -34,7 +34,8 @@ Rules honoured:
   the account register and ``Account_Owner`` (owner names need owner review),
   ``bank_transactions``/``equity_*`` (compat views instead).
 
-Owner commands (settings: ``PDP_PORTFOLIO_DB_*`` for the canonical side and
+Owner commands (the legacy connection selects no default database, so column-level grants suffice;
+settings: ``PDP_PORTFOLIO_DB_*`` for the canonical side and
 ``PDP_LEGACY_DB_*`` for a SELECT-only legacy principal)::
 
     python -m portfolio_utils.portfolio_db.legacy_import --legacy-schema <schema> \
@@ -1193,6 +1194,31 @@ class MissingOwner(RuntimeError):
     """The named owner does not exist (the importer never creates owners)."""
 
 
+def grants_sql(legacy_schema: str) -> str:
+    """GRANT text for ``pdp_legacy_importer`` (text only; the owner applies it).
+
+    The canonical-table grants (SELECT, INSERT on what the importer seeds, no
+    UPDATE or DELETE) come from ``migrate_core``, ``migrate_facts`` and
+    ``migrate_publication``. This adds what only the importer run needs: SELECT on
+    ``owners`` (it never creates owners) and column-level SELECT on exactly the
+    columns it reads of the four legacy tables.
+    """
+    if not _IDENT.match(legacy_schema):
+        raise ValueError("invalid legacy schema name")
+    lines = [
+        "-- legacy importer (FS-012b): read-only on the legacy schema.",
+        "CREATE ROLE IF NOT EXISTS 'pdp_legacy_importer';",
+        f"GRANT SELECT ON {PORTFOLIO_DATABASE}.owners TO 'pdp_legacy_importer';",
+    ]
+    for table in LEGACY_TABLES:
+        cols = ", ".join(f"`{c}`" for c in LEGACY_COLUMNS[table])
+        lines.append(
+            f"GRANT SELECT ({cols}) ON `{legacy_schema}`.`{table}` "
+            "TO 'pdp_legacy_importer';"
+        )
+    return "\n".join(lines)
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -1204,7 +1230,10 @@ def main(
     """CLI. Exit codes: 0 ok, 2 refused/aborted, 1 failure (class and errno only)."""
     parser = argparse.ArgumentParser(description="legacy import (dry run by default)")
     parser.add_argument("--legacy-schema", required=True)
-    parser.add_argument("--owner-label", required=True)
+    parser.add_argument("--owner-label")
+    parser.add_argument(
+        "--emit-grants", action="store_true", help="print the importer GRANT text only"
+    )
     parser.add_argument("--database", default=PORTFOLIO_DATABASE)
     parser.add_argument("--household-slug", default=HOUSEHOLD_SLUG_DEFAULT)
     parser.add_argument("--apply", action="store_true")
@@ -1221,6 +1250,12 @@ def main(
     ):
         out("refused: invalid or forbidden legacy schema name")
         return 2
+    if args.emit_grants:
+        out(grants_sql(args.legacy_schema))
+        return 0
+    if not args.owner_label:
+        out("refused: --owner-label is required")
+        return 2
     typed = ""
     if args.apply and not args.yes:
         typed = confirm(f"type the database name to apply to {target}: ").strip()
@@ -1228,7 +1263,7 @@ def main(
         out("aborted: database name did not match")
         return 2
     connect_legacy = legacy_connect or (
-        lambda db: default_connect(db, LEGACY_ENV_PREFIX)
+        lambda _db: default_connect(None, LEGACY_ENV_PREFIX)  # type: ignore[arg-type]
     )
     legacy_conn = writer_conn = None
     try:

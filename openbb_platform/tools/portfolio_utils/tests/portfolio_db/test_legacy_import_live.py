@@ -337,3 +337,110 @@ def test_compat_views_read_legacy_and_effective_generation(
         for name in reversed(mv.view_names()):
             _exec(admin, f"DROP VIEW IF EXISTS {name}")
         _exec(admin, "DROP USER IF EXISTS 'pdp_view_definer'@'localhost'")
+
+
+def _statements(text: str) -> list[str]:
+    body = "\n".join(ln for ln in text.splitlines() if not ln.startswith("--"))
+    return [s.strip() for s in body.split(";") if s.strip()]
+
+
+def test_importer_and_view_creator_work_with_only_the_emitted_grants(
+    applied: Schemas, legacy
+) -> None:
+    """Apply as users holding exactly the emitted roles (never root)."""
+    import pymysql
+    from portfolio_utils.portfolio_db.migrate_core import DB
+
+    from .test_ddl_live_smoke import _user_for
+
+    legacy_name, _ = legacy
+    tag = applied.tag
+    admin = applied.admin(applied.core_db)
+    owner_id = str(uuid.uuid4())
+    _exec(
+        admin,
+        "INSERT INTO owners (id, owner_id, label) VALUES (%s,%s,'synthetic')",
+        (owner_id, owner_id),
+    )
+    mig = mv.build_migration(legacy_name)
+
+    def scoped(text: str) -> str:
+        text = text.replace(DB, applied.core_db)
+        for role in ("pdp_legacy_importer", "pdp_view_creator", "pdp_reader"):
+            text = text.replace(f"'{role}'", f"'{tag}_{role}'")
+        return text
+
+    emitted = "\n".join(
+        [li.grants_sql(legacy_name), mig.grants()]  # type: ignore[misc]
+    )
+    for stmt in _statements(scoped(emitted)):
+        _exec(admin, stmt)
+    importer = _user_for(admin, applied.cfg, tag, "legacy_importer")
+    creator = _user_for(admin, applied.cfg, tag, "view_creator")
+    reader = _user_for(admin, applied.cfg, tag, "reader")
+    applied.users += [importer[0], creator[0], reader[0]]
+    try:
+        # importer: read-only legacy (no database selected), INSERT-only canonical
+        def run_as_importer() -> li.Report:
+            lconn = _connect(applied.cfg, None, *importer)
+            wconn = _connect(applied.cfg, applied.core_db, *importer)
+            wconn.autocommit(False)
+            try:
+                return li.run_import(
+                    li.LegacyReader(lconn, legacy_name), wconn, owner_label="synthetic"
+                )
+            finally:
+                lconn.close()
+                wconn.close()
+
+        first = run_as_importer()
+        assert first.written["Portfolio_Positions"]["inserted"] == 3
+        assert all(
+            v == {"skipped_unchanged": 1} for v in run_as_importer().written.values()
+        )
+        probe = _connect(applied.cfg, None, *importer)
+        for sql in (
+            f"SELECT * FROM `{legacy_name}`.equity_grants",
+            f"SELECT description FROM `{legacy_name}`.realized_lots",
+            f"UPDATE `{legacy_name}`.open_lots SET quantity = 1",
+            f"DELETE FROM `{legacy_name}`.open_lots",
+            f"UPDATE `{applied.core_db}`.accounts SET lifecycle = 'closed'",
+            f"DELETE FROM `{applied.core_db}`.activities",
+            f"INSERT INTO `{applied.core_db}`.owners (id, owner_id, label)"
+            " VALUES ('x','x','y')",
+        ):
+            with pytest.raises(pymysql.MySQLError) as info:
+                _exec(probe, sql)
+            assert info.value.args[0] in (1142, 1143, 1044, 1045), sql
+        probe.close()
+
+        # view creator: only CREATE VIEW (+ SET_USER_ID), not root
+        scratch = dataclasses.replace(mig, database=applied.core_db)
+
+        def connect(_db: str):
+            conn = _connect(applied.cfg, applied.core_db, *creator)
+            conn.autocommit(False)
+            return conn
+
+        for _ in range(2):  # re-apply is a no-op
+            assert (
+                _migrate.run_migration(
+                    scratch,
+                    ["--apply", "--yes"],
+                    connect=connect,
+                    out=lambda _line: None,
+                )
+                == 0
+            )
+        for stmt in _statements(scoped(mig.table_grants())):  # type: ignore[misc]
+            _exec(admin, stmt)  # phase 2: after the views exist
+        # reader holds a view SELECT only; the locked definer supplies the rest
+        rconn = _connect(applied.cfg, applied.core_db, *reader)
+        assert _count(rconn, "SELECT COUNT(*) FROM legacy_equity_grants") == 1
+        assert _count(rconn, "SELECT COUNT(*) FROM compat_portfolio_positions") == 0
+        with pytest.raises(pymysql.MySQLError):
+            _exec(rconn, f"SELECT 1 FROM `{legacy_name}`.equity_grants")
+        rconn.close()
+    finally:
+        _exec(admin, "DROP USER IF EXISTS 'pdp_view_definer'@'localhost'")
+        _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")

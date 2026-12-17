@@ -1,7 +1,7 @@
 """Read-only compat views in ``openbb_portfolio`` (FS-012b, #1553, task T026).
 
 DRY RUN by default (prints the view DDL, never connects). Creates only
-``CREATE OR REPLACE VIEW`` objects inside ``openbb_portfolio``; nothing is ever
+``CREATE VIEW`` objects (each guarded by an ``information_schema`` check) inside ``openbb_portfolio``; nothing is ever
 created in the legacy schema (data-model 4.1 item 3).
 
 * ``legacy_equity_grants``, ``legacy_equity_vests``, ``legacy_bank_transactions``:
@@ -47,6 +47,14 @@ from .migrate_publication import (
 MIGRATION_NAME = "portfolio_compat_views"
 MIGRATION_VERSION = "1"
 DEFINER = "'pdp_view_definer'@'localhost'"
+CREATOR_ROLE = "pdp_view_creator"
+CANONICAL_SOURCES = (
+    "position_snapshots",
+    "account_snapshots",
+    "canonical_generations",
+    "accounts",
+    "instruments",
+)
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 LEGACY_VIEW_COLUMNS: dict[str, tuple[str, str, tuple[str, ...]]] = {
@@ -114,8 +122,18 @@ LEGACY_VIEW_COLUMNS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 COMPAT_POSITIONS_VIEW = "compat_portfolio_positions"
 
 
+_VIEW_EXISTS = (
+    "SELECT 1 FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() "
+    "AND TABLE_NAME = %s"
+)
+
+
+def _view_guard(name: str) -> tuple[str, tuple[str, ...]]:
+    return (_VIEW_EXISTS, (name,))
+
+
 def _view_head(name: str) -> str:
-    return f"CREATE OR REPLACE DEFINER = {DEFINER} SQL SECURITY DEFINER VIEW {name} AS"
+    return f"CREATE DEFINER = {DEFINER} SQL SECURITY DEFINER VIEW {name} AS"
 
 
 def legacy_view(name: str, legacy_schema: str) -> Table:
@@ -125,7 +143,7 @@ def legacy_view(name: str, legacy_schema: str) -> Table:
     table, _, cols = LEGACY_VIEW_COLUMNS[name]
     collist = ", ".join(f"`{c}`" for c in cols)
     ddl = f"{_view_head(name)}\nSELECT {collist}\nFROM `{legacy_schema}`.`{table}`"
-    return Table(name, ddl)
+    return Table(name, ddl, _view_guard(name))
 
 
 def positions_view() -> Table:
@@ -163,7 +181,7 @@ JOIN accounts a
   ON a.owner_id = s.owner_id AND a.id = s.account_id
 JOIN instruments i
   ON i.owner_id = ps.owner_id AND i.id = ps.instrument_id"""
-    return Table(COMPAT_POSITIONS_VIEW, ddl)
+    return Table(COMPAT_POSITIONS_VIEW, ddl, _view_guard(COMPAT_POSITIONS_VIEW))
 
 
 def view_names() -> tuple[str, ...]:
@@ -182,22 +200,42 @@ def build_migration(legacy_schema: str) -> Migration:
 
     def roles_sql() -> str:
         lines = [
-            "-- Locked definer of the compat views (privileges.md); owner-run, once.",
+            "-- Compat views (FS-012b). Text only; owner applies. Phase 1, before --apply.",
             f"CREATE USER IF NOT EXISTS {DEFINER} ACCOUNT LOCK;",
+            f"CREATE ROLE IF NOT EXISTS '{CREATOR_ROLE}';",
+            "-- View creator: CREATE VIEW only (no DROP, no write). A DEFINER other than",
+            "-- the creator needs SET_ANY_DEFINER (MySQL 8.2+; SET_USER_ID before), a",
+            "-- global privilege: grant this role ONLY to a short-lived owner-run",
+            "-- account, never to pdp_migrator or an app.",
+            f"GRANT CREATE VIEW ON {DB}.* TO '{CREATOR_ROLE}';",
+            f"GRANT SET_ANY_DEFINER ON *.* TO '{CREATOR_ROLE}';",
+            "-- schema_migrations: CREATE (IF NOT EXISTS check), SELECT, INSERT.",
+            f"GRANT CREATE, SELECT, INSERT ON {DB}.schema_migrations TO '{CREATOR_ROLE}';",
         ]
-        for name in LEGACY_VIEW_COLUMNS:
-            lines.append(
-                f"GRANT SELECT ON `{legacy_schema}`.{LEGACY_VIEW_COLUMNS[name][0]} "
-                f"TO {DEFINER};"
-            )
-        for table in (
-            "position_snapshots",
-            "account_snapshots",
-            "canonical_generations",
-            "accounts",
-            "instruments",
-        ):
-            lines.append(f"GRANT SELECT ON {DB}.{table} TO {DEFINER};")
+        lines.append(
+            "-- CREATE VIEW needs the creator to hold SELECT on what the view reads"
+        )
+        lines.append(
+            "-- (MySQL checks it), so creator and definer get the same read grants."
+        )
+        lines.append("-- Revoke the creator role after --apply.")
+        for principal in (f"'{CREATOR_ROLE}'", DEFINER):
+            for table, _, cols in LEGACY_VIEW_COLUMNS.values():
+                collist = ", ".join(f"`{c}`" for c in cols)
+                lines.append(
+                    f"GRANT SELECT ({collist}) ON `{legacy_schema}`.{table} "
+                    f"TO {principal};"
+                )
+            if principal != DEFINER:
+                for table in CANONICAL_SOURCES:
+                    lines.append(f"GRANT SELECT ON {DB}.{table} TO {principal};")
+        lines += [
+            "-- Definer: table-level SELECT on the canonical tables was NOT honoured when a",
+            "-- role-based reader selects compat_portfolio_positions (MySQL 8.4.13, live",
+            "-- test: error 1143 for the definer), a schema-level grant is. The account is",
+            "-- locked (no login) and no view body reads connector_bindings.secret_ref.",
+            f"GRANT SELECT ON {DB}.* TO {DEFINER};",
+        ]
         return "\n".join(lines)
 
     def table_grants_sql() -> str:

@@ -349,3 +349,66 @@ def test_table_fingerprint_changes_with_content():
     base = li.table_fingerprint(rows)
     assert base[:2] == (2, 2)
     assert li.table_fingerprint([pos_row(id=1), pos_row(id=2, quantity=D("9"))]) != base
+
+
+def _importer_grant_lines() -> list[str]:
+    from portfolio_utils.portfolio_db import (
+        migrate_core,
+        migrate_facts,
+        migrate_publication,
+    )
+
+    lines = [li.grants_sql("legacy_src")]
+    for mod in (migrate_core, migrate_facts, migrate_publication):
+        text = mod.MIGRATION.table_grants()  # type: ignore[misc]
+        lines.append(text)
+    return [
+        ln
+        for block in lines
+        for ln in block.splitlines()
+        if "'pdp_legacy_importer'" in ln and ln.startswith("GRANT")
+    ]
+
+
+def test_importer_grants_are_read_only_on_legacy_and_cover_every_insert():
+    import inspect
+
+    grants = _importer_grant_lines()
+    legacy = [g for g in grants if "`legacy_src`" in g]
+    assert len(legacy) == len(li.LEGACY_TABLES)
+    for g in legacy:
+        assert g.startswith("GRANT SELECT (") and "INSERT" not in g
+    for table in li.LEGACY_TABLES:
+        cols = ", ".join(f"`{c}`" for c in li.LEGACY_COLUMNS[table])
+        assert any(f"({cols}) ON `legacy_src`.`{table}`" in g for g in legacy)
+    for g in grants:
+        assert not re.search(r"UPDATE|DELETE|ALL PRIVILEGES|GRANT OPTION|\*\.\*", g)
+    assert any(g.endswith("owners TO 'pdp_legacy_importer';") for g in grants)
+    inserted = {
+        m.group(1)
+        for m in re.finditer(
+            r'self\.insert\(\s*"(\w+)"', inspect.getsource(li.Writer), re.S
+        )
+    }
+    granted = {
+        m.group(1)
+        for g in grants
+        for m in [re.match(r"GRANT SELECT, INSERT ON \w+\.(\w+) ", g)]
+        if m
+    }
+    assert inserted and inserted <= granted, inserted - granted
+
+
+def test_emit_grants_needs_no_connection_or_owner(capsys):
+    out: list[str] = []
+
+    def boom(_db):
+        raise AssertionError("no connection")
+
+    code = li.main(
+        ["--legacy-schema", "legacy_src", "--emit-grants"],
+        legacy_connect=boom,
+        target_connect=boom,
+        out=out.append,
+    )
+    assert code == 0 and "GRANT SELECT (" in out[0]
