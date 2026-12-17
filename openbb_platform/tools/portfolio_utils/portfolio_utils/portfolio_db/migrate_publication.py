@@ -12,8 +12,8 @@ Ordering: runs AFTER ``portfolio_facts`` (``Migration.requires``; ``--apply`` ab
 with exit code 2 before any DDL when that version row is missing). It also adds the
 foreign keys FS-012a deferred: ``generation_id`` of ``realized_lots``,
 ``activity_revisions`` and ``order_observations`` to ``canonical_generations``, and
-``decision_id`` of ``activity_source_links`` and ``transfer_links`` to
-``reconciliation_decisions``. Each is ``ALTER TABLE ... ADD CONSTRAINT`` with a
+``decision_id`` of ``activity_source_links``, ``transfer_links`` and (core's)
+``account_source_links`` to ``reconciliation_decisions``. Each is ``ALTER TABLE ... ADD CONSTRAINT`` with a
 ``Table.guard`` (``information_schema`` check), so a re-run after a partial failure
 is safe; the triggers are guarded the same way. All FKs are owner-scoped
 ``(owner_id, <parent>_id) -> (owner_id, id)``.
@@ -326,6 +326,7 @@ DEFERRED_FKS = (
     ("order_observations", "generation_id", "canonical_generations"),
     ("activity_source_links", "decision_id", "reconciliation_decisions"),
     ("transfer_links", "decision_id", "reconciliation_decisions"),
+    ("account_source_links", "decision_id", "reconciliation_decisions"),
 )
 
 

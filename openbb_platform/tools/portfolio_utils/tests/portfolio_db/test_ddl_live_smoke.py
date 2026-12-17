@@ -244,12 +244,12 @@ def schemas(smoke: Smoke) -> Iterator[Schemas]:
         admin.close()
 
 
-def _run_mirror(schemas: Schemas) -> int:
-    """Run the mirror migration CLI against the scratch schema."""
+def _run_mirror(schemas: Schemas, user=None, password=None) -> int:
+    """Run the mirror migration CLI against the scratch schema (admin default)."""
     target = mirror.TARGET_DATABASE
 
     def connect(_database: str):
-        conn = _connect(schemas.cfg, schemas.mirror_db)
+        conn = _connect(schemas.cfg, schemas.mirror_db, user=user, password=password)
         conn.autocommit(False)
         return conn
 
@@ -861,6 +861,21 @@ def test_unmapped_link_needs_no_account_but_included_does(applied: Schemas) -> N
     _exec(conn, sql, (_uid(), own, None, "snaptrade:b:u2", "candidate"))
     _rejected(conn, sql, (_uid(), own, None, "snaptrade:b:u3", "included"), code=3819)
     _exec(conn, sql, (_uid(), own, acct, "snaptrade:b:u4", "included"))
+    # decision_id is owner-scoped: another owner's decision is refused.
+    other, _ = _base(conn, db, "map2")
+    mine = _decision_sql(db, own, "owner", None)
+    _exec(conn, *mine)
+    theirs = _decision_sql(db, other, "owner", None)
+    _exec(conn, *theirs)
+    with_decision = (
+        f"INSERT INTO `{db}`.account_source_links (id, owner_id, source_kind,"
+        " source_key, effective_from, decision_id) VALUES"
+        " (%s,%s,'snaptrade',%s,NOW(6),%s)"
+    )
+    _exec(conn, with_decision, (_uid(), own, "snaptrade:b:u5", mine[1][0]))
+    _rejected(
+        conn, with_decision, (_uid(), own, "snaptrade:b:u6", theirs[1][0]), code=1452
+    )
     conn.close()
 
 
@@ -966,4 +981,92 @@ def test_grant_text_is_valid_and_secret_columns_denied(applied: Schemas) -> None
             if stmt.startswith("CREATE ROLE"):
                 roles = stmt.split("EXISTS", 1)[1].strip().rstrip(";")
                 _exec(admin, f"DROP ROLE IF EXISTS {roles}")
+        admin.close()
+
+
+# ---- mirror applied as pdp_migrator (trigger definer) -------------------------
+
+
+def test_mirror_applied_as_migrator_accepts_writer_and_still_freezes(
+    schemas: Schemas, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FS-010 applied by a pdp_migrator-only user: its triggers run as that user.
+
+    The writer (and root) can insert a batch and its children and commit it only
+    when phase 2 gives the migrator SELECT on the columns the trigger bodies read.
+    A post-commit change is still refused by the trigger, not by a grant.
+    """
+    _apply_env(monkeypatch, schemas.cfg, schemas.mirror_db, schemas.core_db)
+    admin = schemas.admin()
+    tag, db = schemas.tag, schemas.mirror_db
+
+    def scoped(phase: str) -> list[str]:
+        text = "\n".join(mirror.grant_statements(phase))
+        return _scoped(text, tag, mirror.TARGET_DATABASE, db)
+
+    phase1 = scoped("roles")
+    roles = phase1[0].split("EXISTS", 1)[1].strip().rstrip(";")
+    users: list[str] = []
+    try:
+        _exec(admin, "SET GLOBAL log_bin_trust_function_creators = 1")
+        for stmt in phase1:
+            _exec(admin, stmt)
+        migrator = _user_for(admin, schemas.cfg, tag, "migrator")
+        users.append(migrator[0])
+        assert _run_mirror(schemas, *migrator) == 0
+        definers = {
+            r[0]
+            for r in _exec(
+                admin,
+                "SELECT DISTINCT definer FROM information_schema.triggers"
+                " WHERE trigger_schema=%s",
+                (db,),
+            ).fetchall()
+        }
+        assert definers == {f"{migrator[0]}@%"}
+        for stmt in scoped("tables"):
+            _exec(admin, stmt)
+        # The definer account may be locked after apply; its triggers still run.
+        _exec(admin, f"ALTER USER '{migrator[0]}'@'%' ACCOUNT LOCK")
+        name, pw = _user_for(admin, schemas.cfg, tag, "sync_writer")
+        users.append(name)
+        writer = _connect(schemas.cfg, db, user=name, password=pw)
+        ids = _seed_mirror(writer, schemas)
+        batch = ids["batch"]
+        _position(writer, db, batch)
+        _exec(
+            writer,
+            f"INSERT INTO `{db}`.source_balance_snapshots (batch_id, component,"
+            " currency, amount, amount_state) VALUES (%s,'cash','USD',1,'value')",
+            (batch,),
+        )
+        _exec(
+            writer,
+            f"UPDATE `{db}`.source_snapshot_batches SET completion_state='complete',"
+            " row_count=2, page_count=1, content_sha256=REPEAT('a',64),"
+            " committed_at=NOW(6) WHERE id=%s",
+            (batch,),
+        )
+        # Post-commit: the trigger (definer = migrator) still refuses changes.
+        assert "frozen" in _rejected(
+            writer,
+            f"UPDATE `{db}`.source_snapshot_batches SET page_count=9 WHERE id=%s",
+            (batch,),
+            code=1644,
+        )
+        with pytest.raises(Exception, match="frozen"):
+            _position(writer, db, batch, "ins-late")
+        # root is subject to the same definer privileges: also refused by trigger.
+        assert "frozen" in _rejected(
+            admin,
+            f"UPDATE `{db}`.source_position_snapshots SET batch_id=batch_id"
+            " WHERE batch_id=%s",
+            (batch,),
+            code=1644,
+        )
+        writer.close()
+    finally:
+        for user in users:
+            _exec(admin, f"DROP USER IF EXISTS '{user}'@'%'")
+        _exec(admin, f"DROP ROLE IF EXISTS {roles}")
         admin.close()

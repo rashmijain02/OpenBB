@@ -31,6 +31,7 @@ EXPECTED = [
 DDL = {t.name: t.ddl for t in mp.NEW_TABLES}
 FACT_DDL = {t.name: t.ddl for t in mf.TABLES}
 CORE_NAMES = {t.name for t in mc.TABLES}
+CORE_DDL = {t.name: t.ddl for t in mc.TABLES}
 FACTS = (mf.MIGRATION_NAME, mf.MIGRATION_VERSION)
 quiet = lambda _s: None  # noqa: E731
 
@@ -272,6 +273,7 @@ DEFERRED = [
     ("order_observations", "generation_id", "canonical_generations"),
     ("activity_source_links", "decision_id", "reconciliation_decisions"),
     ("transfer_links", "decision_id", "reconciliation_decisions"),
+    ("account_source_links", "decision_id", "reconciliation_decisions"),
 ]
 
 
@@ -279,8 +281,10 @@ def test_every_deferred_fact_column_gets_an_fk_after_its_parent():
     assert list(mp.DEFERRED_FKS) == DEFERRED
     names = [t.name for t in mp.TABLES]
     for table, col, parent in DEFERRED:
-        # column exists in the facts DDL and is still FK-less there
-        assert col in _columns(FACT_DDL[table])
+        # column exists in the facts (or core) DDL and is still FK-less there
+        ddl = FACT_DDL.get(table) or CORE_DDL[table]
+        assert col in _columns(ddl)
+        assert f"FOREIGN KEY (owner_id, {col})" not in ddl
         alter = next(t for t in mp.TABLES if t.name == f"fk_{table}_{col}")
         assert alter.ddl == (
             f"ALTER TABLE {table} ADD CONSTRAINT fk_{table}_{col} "
@@ -303,7 +307,7 @@ def test_apply_adds_missing_fks_and_skips_existing_ones():
     conn = Conn(applied={tuple(FACTS)})
     assert _run(conn) == 0
     alters = [s for s in conn.sql() if s.startswith("ALTER TABLE")]
-    assert len(alters) == 5
+    assert len(alters) == len(DEFERRED)
     # second (partial-failure style) run: pretend version row missing but FKs exist
     conn.applied = {tuple(FACTS)}
     conn.log.clear()
@@ -316,7 +320,7 @@ def test_fk_check_is_scoped_to_database_table_and_constraint():
     conn = Conn(applied={tuple(FACTS)})
     _run(conn)
     checks = [(s, p) for s, p in conn.log if "TABLE_CONSTRAINTS" in s]
-    assert len(checks) == 5
+    assert len(checks) == len(DEFERRED)
     assert all("CONSTRAINT_SCHEMA = DATABASE()" in s for s, _ in checks)
     assert checks[0][1] == ("realized_lots", "fk_realized_lots_generation_id")
 

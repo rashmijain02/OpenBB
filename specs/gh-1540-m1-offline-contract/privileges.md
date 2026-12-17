@@ -29,7 +29,7 @@ written into the repo, logs or this document.
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
 | `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
-| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access) | same, plus (phase 2) column SELECT that its triggers read as their definer: `account_snapshots (id, completeness)`; `snapshot_id` on `balances`, `position_snapshots`, `open_lot_snapshots`; `approval_policies (id, owner_id, mode)`; `reconciliation_decisions (owner_id, decided_by, approval_policy_id)` | none (never DDL) |
+| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access); (phase 2) column SELECT that its triggers read as their definer: `source_snapshot_batches (id, committed_at, completion_state, content_sha256, row_count)`; `batch_id` on `source_balance_snapshots`, `source_position_snapshots`, `source_tax_lot_snapshots`; `source_payload_observations (id, payload_id, batch_id, sync_run_id, page_locator, observed_at, created_at)` | same, plus (phase 2) column SELECT that its triggers read as their definer: `account_snapshots (id, completeness)`; `snapshot_id` on `balances`, `position_snapshots`, `open_lot_snapshots`; `approval_policies (id, owner_id, mode)`; `reconciliation_decisions (owner_id, decided_by, approval_policy_id)` | none (never DDL) |
 
 `pdp_publisher` also needs SELECT, INSERT on `instruments` and `instrument_source_aliases` (not in the original
 contract): a position that matches no instrument links to an `unsupported` instrument row. **Confirm at G2.**
@@ -100,6 +100,9 @@ SET DEFAULT ROLE 'pdp_sync_writer' TO 'pdp_sync'@'localhost';
 SET DEFAULT ROLE 'pdp_reader' TO 'pdp_api'@'localhost';
 ```
 
+Apply order for `openbb_snaptrade_cache` is the same with one module: `migrate_source_mirror --emit-grants=roles`
+(owner), `--apply` as `pdp_migrator`, then `--emit-grants=tables` (owner).
+
 Apply order for `openbb_portfolio` (the per-table grants need the tables to exist; `schema_migrations` must exist
 before it can be granted on, so phase 1 has the owner create it):
 
@@ -116,9 +119,21 @@ Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
   triggers. **Confirm at G2.** This applies to the FS-010 mirror triggers too.
 - Triggers run with their definer's privileges, including SELECT on every column a body reads (`OLD.`/`NEW.`
   too). Without the phase-2 migrator column grants above, every insert into a guarded table fails with error
-  1142/1143. The immutability triggers read no column and need none. The FS-010 mirror triggers do read columns
-  (`batch_id`, `committed_at`, ...) and grant the migrator none, so by the same rule guarded mirror inserts would fail if the
-  mirror is applied as `pdp_migrator` (not exercised: the smoke test applies the mirror as admin). **Follow-up for FS-010.**
+  1142/1143, for every writer including root. The canonical immutability triggers read no column and need none.
+  The FS-010 mirror grants cover the insert and batch-commit path (identifiers, batch state, the rebuild hash; no
+  amount, price, quantity or payload column). The live smoke test applies the mirror as a `pdp_migrator`-only
+  user, then the sync writer inserts a batch and its children and commits it, and a post-commit change is still
+  refused by the trigger.
+- Not covered by those grants: the BEFORE UPDATE evidence-compare triggers of the observed mirror tables
+  (`source_transactions`, `source_order_observations`, `source_instruments`, `source_accounts`, ...) and of
+  `source_payloads` read every evidence column, including amounts, prices and payload columns. Applied as
+  `pdp_migrator`, a `last_observed_at` move or a payload erasure fails with 1143 (verified on 8.4). Options: grant
+  the migrator SELECT on those columns (it can be locked, see below), or apply FS-010 as an owner account that may
+  hold them. **Decide at G2.**
+- The triggers are owned by the migrator **user** that applied the DDL (their `DEFINER`), not by the role. That
+  account must be kept (it may be locked with `ACCOUNT LOCK`; triggers still run) and must keep `pdp_migrator` as
+  its default role. If the user is dropped, or loses the role or its default role, every insert into a guarded
+  table fails.
 
 Bare `--emit-grants` prints both phases under `-- phase 1/2` and `-- phase 2/2` headers in that order. The migrator
 connects with `PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD` only.

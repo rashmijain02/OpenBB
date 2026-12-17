@@ -14,8 +14,12 @@ INDEX, REFERENCES and TRIGGER on it; set the ``PDP_MIRROR_DB_*`` variables)::
     # 2. apply (asks to retype the database name unless --yes is given)
     python -m portfolio_utils.snaptrade_cache.migrate_source_mirror --apply
 
-    # 3. print (never execute) the GRANT text for the mirror roles
-    python -m portfolio_utils.snaptrade_cache.migrate_source_mirror --emit-grants
+    # print (never execute) the GRANT text: phase 1 before --apply, phase 2 after
+    python -m portfolio_utils.snaptrade_cache.migrate_source_mirror --emit-grants=roles
+    python -m portfolio_utils.snaptrade_cache.migrate_source_mirror --emit-grants=tables
+
+The triggers' definer is the applying account; phase 2 gives ``pdp_migrator``
+SELECT on the columns the insert/commit-path trigger bodies read.
 
 Connection settings come only from ``PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME``.
 There is no fallback to ``DB_NAME``, ``MYSQL_*``, ``user_settings.json`` or the
@@ -608,8 +612,12 @@ def _signal(message: str) -> str:
     return f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}';"
 
 
-def _trigger(table: str, suffix: str, event: str, body: str) -> Statement:
-    name = f"trg_{table}_{suffix}"
+_EVENT_SUFFIX = {"INSERT": "i", "UPDATE": "u", "DELETE": "d"}
+
+
+def _trigger(table: str, event: str, body: str) -> Statement:
+    """``BEFORE <event>`` trigger named ``trg_<table>_b<i|u|d>``."""
+    name = f"trg_{table}_b{_EVENT_SUFFIX[event]}"
     sql = (
         f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW\n"
         f"BEGIN\n{body}\nEND"
@@ -625,7 +633,6 @@ def _immutable_compare(table: _Table, extra_mutable: frozenset[str]) -> str:
 def _delete_blocker(table: str) -> Statement:
     return _trigger(
         table,
-        "bd",
         "DELETE",
         f"    {_signal(table + ' is append-only: rows are never removed')}",
     )
@@ -646,7 +653,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         out.append(
             _trigger(
                 name,
-                "bu",
                 "UPDATE",
                 f"    IF NOT ({_immutable_compare(table, mutable)}) THEN\n"
                 f"        {_signal(name + ' is append-only: evidence columns are immutable')}\n"
@@ -658,7 +664,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
             out.append(
                 _trigger(
                     name,
-                    "bi",
                     "INSERT",
                     f"    IF {_committed_batch('NEW')} THEN\n"
                     f"        {_signal(name + ': rows of a committed batch are frozen')}\n"
@@ -670,7 +675,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         out.append(
             _trigger(
                 name,
-                "bu",
                 "UPDATE",
                 f"    IF NOT ({cond})\n"
                 "       OR (NOT (OLD.ciphertext <=> NEW.ciphertext) "
@@ -684,10 +688,10 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         )
         out.append(_delete_blocker(name))
     elif table.guard == "child":
-        for suffix, event, ref in (
-            ("bi", "INSERT", "NEW"),
-            ("bu", "UPDATE", "OLD"),
-            ("bd", "DELETE", "OLD"),
+        for event, ref in (
+            ("INSERT", "NEW"),
+            ("UPDATE", "OLD"),
+            ("DELETE", "OLD"),
         ):
             msg = f"{name}: rows of a committed batch are frozen"
             cond = _committed_batch(ref)
@@ -696,7 +700,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
             out.append(
                 _trigger(
                     name,
-                    suffix,
                     event,
                     f"    IF {cond} THEN\n        {_signal(msg)}\n    END IF;",
                 )
@@ -705,7 +708,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         out.append(
             _trigger(
                 name,
-                "bi",
                 "INSERT",
                 "    IF NEW.committed_at IS NOT NULL THEN\n"
                 f"        {_signal('a batch cannot be inserted already committed')}\n"
@@ -715,7 +717,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         out.append(
             _trigger(
                 name,
-                "bu",
                 "UPDATE",
                 "    IF OLD.committed_at IS NOT NULL THEN\n"
                 f"        {_signal('committed batch is frozen')}\n"
@@ -734,7 +735,6 @@ def _guard_triggers(table: _Table) -> list[Statement]:
         out.append(
             _trigger(
                 name,
-                "bd",
                 "DELETE",
                 "    IF OLD.committed_at IS NOT NULL THEN\n"
                 f"        {_signal('committed batch is frozen')}\n"
@@ -776,19 +776,85 @@ _TYPED = (
 )
 
 
-def grant_statements() -> list[str]:
-    """GRANT text for the mirror roles (privileges.md). Never executed here."""
+# Columns the guard triggers read on the INSERT / batch-commit path. A trigger
+# runs with its definer's privileges, and the definer is the account that
+# applied the DDL (pdp_migrator), so the migrator needs SELECT on exactly these.
+# Identifiers, batch state and the rebuild hash only: no amount, price, quantity
+# or payload column is listed.
+MIGRATOR_TRIGGER_COLUMNS: dict[str, tuple[str, ...]] = {
+    "source_snapshot_batches": (
+        "id",
+        "committed_at",
+        "completion_state",
+        "content_sha256",
+        "row_count",
+    ),
+    "source_balance_snapshots": ("batch_id",),
+    "source_position_snapshots": ("batch_id",),
+    "source_tax_lot_snapshots": ("batch_id",),
+    "source_payload_observations": (
+        "id",
+        "payload_id",
+        "batch_id",
+        "sync_run_id",
+        "page_locator",
+        "observed_at",
+        "created_at",
+    ),
+}
+
+_ROLES = (
+    "pdp_sync_writer",
+    "pdp_publisher",
+    "pdp_owner_control",
+    "pdp_mirror_reader",
+    "pdp_payload_reader",
+    "pdp_migrator",
+)
+
+
+def _role_grants() -> list[str]:
+    """Phase 1 (owner, BEFORE ``--apply``): roles, migrator DDL, version table."""
     s = TARGET_DATABASE
-    roles = (
-        "pdp_sync_writer",
-        "pdp_publisher",
-        "pdp_owner_control",
-        "pdp_mirror_reader",
-        "pdp_payload_reader",
-        "pdp_migrator",
+    quoted = ", ".join(f"'{r}'" for r in _ROLES)
+    version_ddl = VERSION_TABLE_DDL.replace(
+        "EXISTS schema_migrations", f"EXISTS {s}.schema_migrations"
     )
-    quoted = ", ".join(f"'{r}'" for r in roles)
-    out = [f"CREATE ROLE IF NOT EXISTS {quoted};"]
+    return [
+        f"CREATE ROLE IF NOT EXISTS {quoted};",
+        "GRANT CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES "
+        f"ON {s}.* TO 'pdp_migrator';",
+        # schema_migrations must exist before it can be granted on.
+        f"{version_ddl};",
+        f"GRANT SELECT, INSERT ON {s}.schema_migrations TO 'pdp_migrator';",
+    ]
+
+
+def _migrator_trigger_grants() -> list[str]:
+    s = TARGET_DATABASE
+    return [
+        f"GRANT SELECT ({', '.join(cols)}) ON {s}.{table} TO 'pdp_migrator';"
+        for table, cols in MIGRATOR_TRIGGER_COLUMNS.items()
+    ]
+
+
+def grant_statements(phase: str = "all") -> list[str]:
+    """GRANT text for the mirror roles (privileges.md). Never executed here.
+
+    ``roles`` is phase 1 (before ``--apply``), ``tables`` phase 2 (after it:
+    per-table grants need the tables), ``all`` both in that order.
+    """
+    if phase == "roles":
+        return _role_grants()
+    if phase == "tables":
+        return _table_grants()
+    return _role_grants() + _table_grants()
+
+
+def _table_grants() -> list[str]:
+    """Phase 2 (owner, AFTER ``--apply``): per-table role and trigger grants."""
+    s = TARGET_DATABASE
+    out: list[str] = []
     out += [
         # per-table: schema_migrations is migrator-only (no schema-wide grant)
         *(
@@ -830,10 +896,8 @@ def grant_statements() -> list[str]:
     out += [
         f"GRANT SELECT ON {s}.source_payloads TO 'pdp_payload_reader';",
         f"GRANT SELECT ON {s}.source_payload_observations TO 'pdp_payload_reader';",
-        "GRANT CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES "
-        f"ON {s}.* TO 'pdp_migrator';",
-        f"GRANT SELECT, INSERT ON {s}.schema_migrations TO 'pdp_migrator';",
     ]
+    out += _migrator_trigger_grants()
     return out
 
 
@@ -963,8 +1027,12 @@ def run(
     parser.add_argument("--yes", action="store_true", help="skip the confirmation")
     parser.add_argument(
         "--emit-grants",
-        action="store_true",
-        help="print the GRANT text for the mirror roles (never executed)",
+        nargs="?",
+        const="all",
+        default=None,
+        choices=("all", "roles", "tables"),
+        help="print the GRANT text for the mirror roles (never executed): roles "
+        "(phase 1, before --apply), tables (phase 2, after --apply) or both",
     )
     args = parser.parse_args(argv)
 
@@ -974,8 +1042,14 @@ def run(
         print(str(exc), file=sys.stderr)
         return 2
 
+    if args.emit_grants == "all":
+        print("-- phase 1/2: roles and migrator grants (run BEFORE --apply)")
+        print("\n".join(grant_statements("roles")))
+        print("-- phase 2/2: per-table grants (run AFTER --apply)")
+        print("\n".join(grant_statements("tables")))
+        return 0
     if args.emit_grants:
-        print("\n".join(grant_statements()))
+        print("\n".join(grant_statements(args.emit_grants)))
         return 0
 
     print(f"target database: {target}")
