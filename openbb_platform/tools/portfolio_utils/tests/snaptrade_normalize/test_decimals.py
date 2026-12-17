@@ -3,8 +3,8 @@
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize._common import parse_amount
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize._common import parse_amount
 
 SPEC = t.MONEY
 
@@ -92,3 +92,19 @@ def test_scale_constants_named():
     assert (t.PRICE.precision, t.PRICE.scale) == (24, 10)
     assert (t.FX_RATE.precision, t.FX_RATE.scale) == (24, 12)
     assert t.CURRENCY_NOT_REPORTED == "XXX"
+
+
+def test_decimal_input_over_28_digits_scale_checked():
+    """Exact-tuple digit check: no rounding by the default context."""
+    with pytest.raises(t.NormalizationError):
+        parse_amount(Decimal("1." + "0" * 40 + "1"), t.MONEY, "x")
+
+
+def test_units_with_many_integer_digits_no_raw_invalid_operation():
+    """UNITS allows 18 integer digits; quantize must not raise raw errors."""
+    a = parse_amount("123456789012345678.5", t.UNITS, "x")
+    assert a.value == Decimal("123456789012345678.5")
+    with pytest.raises(t.NormalizationError):
+        parse_amount("1234567890123456789", t.UNITS, "x")
+    with pytest.raises(t.NormalizationError):
+        parse_amount(Decimal("1E+500"), t.UNITS, "x")

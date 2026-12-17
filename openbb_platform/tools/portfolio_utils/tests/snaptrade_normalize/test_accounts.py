@@ -3,10 +3,10 @@
 import copy
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.accounts import normalize_accounts
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.accounts import normalize_accounts
 
-from ..isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT
+from ..snaptrade.isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def test_hash_includes_normalizer_version(raw, monkeypatch):
     """Hash includes normalizer version."""
     h1 = normalize_accounts(raw).content_hash
     monkeypatch.setattr(t, "NORMALIZER_VERSION", "other")
-    from portfolio_utils.snaptrade.normalize import _common
+    from portfolio_utils.snaptrade_normalize import _common
 
     monkeypatch.setattr(_common, "NORMALIZER_VERSION", "other")
     assert normalize_accounts(raw).content_hash != h1
@@ -133,3 +133,17 @@ def test_not_a_list_rejected():
     """Not a list rejected."""
     with pytest.raises(t.NormalizationError):
         normalize_accounts({"id": "x"})
+
+
+def test_duplicate_provider_account_id_flagged(raw):
+    """Same provider id twice in a batch is a coverage note."""
+    dup = copy.deepcopy(raw)
+    dup.append(copy.deepcopy(dup[0]))
+    res = normalize_accounts(dup)
+    codes = [(n.code, n.subject) for n in res.notes]
+    assert (t.NOTE_DUPLICATE_PROVIDER_ACCOUNT_ID, dup[0]["id"]) in codes
+    assert not [
+        n
+        for n in normalize_accounts(raw).notes
+        if n.code == "duplicate_provider_account_id"
+    ]

@@ -10,12 +10,12 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import (
+from portfolio_utils.snaptrade_normalize import (
     activities as act,
     activity_types as at,
 )
 
-from .isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT, CANARY_SYMBOL
+from ..snaptrade.isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT, CANARY_SYMBOL
 
 ACCT = CANARY_ACCOUNT_NUMBER
 T = "transactions/"
@@ -707,3 +707,110 @@ def test_docstring_documents_sign_convention():
     """Check docstring documents sign convention."""
     assert "cash_effect" in act.__doc__ and "quantity_effect" in act.__doc__
     assert "sign" in act.__doc__.lower()
+
+
+# ---- review fixes (#1555/#1556) ----
+
+
+@pytest.mark.parametrize(
+    "rec,flag",
+    [
+        ({"transaction_id": "1", "type": "BUY"}, "missing_amount"),
+        ({"transaction_id": "1", "type": "BUY"}, "missing_units"),
+        ({"transaction_id": "1", "type": "BUY"}, "missing_date"),
+        (raw(amount=None), "missing_amount"),
+        (raw(units=None), "missing_units"),
+        (raw(date=None), "missing_date"),
+    ],
+)
+def test_missing_core_fields_block_publication(rec, flag):
+    """A bare BUY must not publish as zero cash in XXX."""
+    a = one(rec)
+    assert flag in a.review_flags
+    assert a.publishable is False
+
+
+def test_explicit_zero_amount_is_publishable():
+    """Explicit zero stays distinct from missing."""
+    a = one(raw(amount="0", units="0"))
+    assert a.publishable is True
+
+
+def test_missing_units_ok_for_dividend():
+    """Dividend has no qty_sign so units may be absent."""
+    rec = raw(type="DIVIDEND", amount="5")
+    rec.pop("units")
+    assert one(rec).publishable is True
+
+
+def test_conflict_prior_order_independent():
+    """Same-batch conflicts passed back as prior never replay."""
+    batch = act.normalize_activity_pages(
+        [{"data": [raw(amount="-10.00"), raw(amount="-11.00")]}], account_ref="A-1"
+    )
+    conflicts = list(batch.activities)
+    assert len(conflicts) == 2
+    outs = []
+    for order in (conflicts, conflicts[::-1]):
+        for rec in (raw(amount="-10.00"), raw(amount="-11.00")):
+            r = act.normalize_activity_pages(
+                [{"data": [rec]}], account_ref="A-1", prior=order
+            )
+            outs.append((rec["amount"], r))
+    for amount in ("-10.00", "-11.00"):
+        mine = [r for a, r in outs if a == amount]
+        assert mine[0].batch_hash == mine[1].batch_hash
+        assert mine[0].counts == mine[1].counts
+        (a0,) = mine[0].activities
+        assert a0.outcome == at.OUTCOME_CORRECTION
+        assert a0.publishable is False
+        assert a0.revision == 2
+
+
+@pytest.mark.parametrize(
+    "val",
+    ["1E+5", "1_0", "+5", " 5", "5 ", "1e2", "٥"],
+)
+def test_decimal_parsing_matches_common(val):
+    """Both normalizers reject the same malformed text."""
+    a = one(raw(amount=val))
+    assert a.states["amount"] == "unsupported"
+    assert a.cash_effect is None
+
+
+def test_negative_zero_normalised():
+    """-0 has no sign."""
+    a = one(raw(amount="-0", type="DIVIDEND"))
+    assert a.cash_effect == 0 and not a.cash_effect.is_signed()
+    assert a.states["amount"] == "zero"
+
+
+def test_scale_checked_without_context_rounding():
+    """30 fractional digits are not rounded away by a 28-digit context."""
+    a = one(raw(amount="1." + "0" * 20 + "1"))
+    assert a.states["amount"] == "unsupported"
+    a = one(raw(amount=Decimal("1." + "0" * 40 + "1")))
+    assert a.states["amount"] == "unsupported"
+
+
+def test_offset_timestamp_keeps_local_date():
+    """A -05:00 evening timestamp stays on the provider's local date."""
+    a = one(raw(date="2024-01-01T19:00:00-05:00"))
+    assert a.event_date == date(2024, 1, 1)
+    assert a.date_precision == "datetime"
+    assert a.event_time == "2024-01-02T00:00:00Z"
+
+
+def test_bad_settlement_date_flagged():
+    """Unparsable settlement date is flagged, not dropped."""
+    a = one(raw(settlement_date="garbage"))
+    assert "unsupported_settlement_date" in a.review_flags
+    assert a.publishable is False
+
+
+@pytest.mark.parametrize("code", ["usd1", "US", "ßss", "", "US$", "us d"])
+def test_invalid_currency_flagged(code):
+    """Bad codes become XXX plus a flag."""
+    a = one(raw(priced_in={"kind": "cash", "code": code}))
+    assert a.cash_currency == "XXX"
+    assert "unsupported_currency" in a.review_flags

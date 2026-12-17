@@ -94,6 +94,7 @@ NOTE_POSSIBLE_DUPLICATE_ACCOUNT = "possible_duplicate_account"
 NOTE_INITIAL_SYNC_INCOMPLETE = "initial_sync_incomplete"
 NOTE_HOLDINGS_UNAVAILABLE = "holdings_unavailable"
 NOTE_CURRENCY_NOT_PROVIDED = "currency_not_provided"
+NOTE_DUPLICATE_PROVIDER_ACCOUNT_ID = "duplicate_provider_account_id"
 
 
 class NormalizationError(ValueError):

@@ -7,7 +7,7 @@ separately gated resource).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -48,8 +48,8 @@ class NormalizedInstrument:
     provider_instrument_id: str | None
     kind: str
     identifiers: tuple[tuple[str, str], ...]
-    symbol: str | None
-    description: str | None
+    symbol: str | None = field(repr=False)
+    description: str | None = field(repr=False)
     exchange: str | None
     currency: str
     supported: bool

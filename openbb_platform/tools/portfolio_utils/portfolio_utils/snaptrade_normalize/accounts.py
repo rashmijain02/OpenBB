@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -162,6 +163,10 @@ def normalize_accounts(raw: Any) -> AccountsNormalization:
         accounts.append(acct)
         notes.extend(acct_notes)
     accounts.sort(key=lambda a: a.provider_account_id)
+    id_counts = Counter(a.provider_account_id for a in accounts)
+    for acct_id, n in sorted(id_counts.items()):
+        if n > 1:
+            notes.append(t.CoverageNote(t.NOTE_DUPLICATE_PROVIDER_ACCOUNT_ID, acct_id))
     seen: dict[str, list[NormalizedAccount]] = {}
     for a in accounts:
         if a.institution_account_id:

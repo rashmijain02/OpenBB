@@ -28,8 +28,8 @@ Absent values stay distinct in ``states``: ``zero``, ``present``, ``null``,
 ``missing`` or ``unsupported`` (floats, NaN/Infinity, unparsable text).
 Decimals are built from strings only; floats are rejected as unsupported.
 
-Dates: a bare date or midnight-UTC timestamp is date-only (no time invented);
-other timestamps are kept as UTC. Settlement date is carried only when given.
+Dates: a bare date or local-midnight timestamp is date-only (no time invented);
+other timestamps keep the provider's local date and carry the UTC instant. Settlement date is carried only when given.
 
 Identity (PRD 11.2): key = sha256(source, account, provider id). Id-less
 records use a fingerprint of their economic content plus an occurrence index
@@ -50,21 +50,30 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from typing import Any
 
 from portfolio_utils.import_wizard.masking import mask_account_number
-from portfolio_utils.snaptrade.normalize import activity_types as at
-from portfolio_utils.snaptrade.normalize.activity_types import (
+from portfolio_utils.snaptrade_normalize import activity_types as at
+from portfolio_utils.snaptrade_normalize._common import parse_amount
+from portfolio_utils.snaptrade_normalize.activity_types import (
     ActivityBatch,
     ActivityNormalizationError,
     NormalizedActivity,
     Raw,
 )
+from portfolio_utils.snaptrade_normalize.types import (
+    MISSING,
+    FieldState,
+    NormalizationError,
+    ScaleSpec,
+)
 
+_CURRENCY = re.compile(r"[A-Z]{3}")
 _INSTRUMENT_KEYS = (
     "kind",
     "id",
@@ -88,45 +97,26 @@ def _canon_dec(value: Decimal | None) -> str | None:
     return format(value.normalize(), "f")
 
 
-def _fits(value: Decimal, precision: tuple[int, int]) -> bool:
-    """Return True when ``value`` fits DECIMAL(p, s) exactly (no rounding)."""
-    total, scale = precision
-    exp = value.normalize().as_tuple().exponent
-    frac = max(0, -int(exp)) if isinstance(exp, int) else 0
-    int_digits = max(0, value.normalize().adjusted() + 1)
-    return frac <= scale and int_digits <= total - scale
-
-
 def _decimal(
     rec: Raw, key: str, precision: tuple[int, int]
 ) -> tuple[Decimal | None, str]:
-    """Return (value, state) for a decimal field; floats and excess digits are
-    unsupported (rejected, never rounded).
+    """Return (value, state) for a decimal field.
+
+    Parsing is ``_common.parse_amount`` (shared with FS-014) so both
+    normalizers accept exactly the same text. Anything it rejects (floats,
+    exponent form, padding, excess digits, NaN) is ``unsupported``.
     """
-    if key not in rec:
+    try:
+        amount = parse_amount(
+            rec.get(key, MISSING), ScaleSpec(precision[0], precision[1]), key
+        )
+    except NormalizationError:
+        return None, "unsupported"
+    if amount.state is FieldState.ABSENT:
         return None, "missing"
-    raw = rec[key]
-    if raw is None:
+    if amount.state is FieldState.NULL:
         return None, "null"
-    if isinstance(raw, (bool, float)):
-        return None, "unsupported"
-    try:
-        if isinstance(raw, Decimal):
-            value = raw
-        elif isinstance(raw, (str, int)):
-            value = Decimal(str(raw).strip())
-        else:
-            return None, "unsupported"
-    except ArithmeticError:
-        return None, "unsupported"
-    if not value.is_finite():
-        return None, "unsupported"
-    try:
-        fits = _fits(value, precision)
-    except ArithmeticError:
-        return None, "unsupported"
-    if not fits:
-        return None, "unsupported"
+    value = amount.value
     return value, ("zero" if value == 0 else "present")
 
 
@@ -145,10 +135,12 @@ def _parse_date(raw: Any) -> tuple[date | None, str | None, str | None, str]:
         return None, None, None, "unsupported"
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
+    # The provider's own calendar date is kept (no UTC conversion before the
+    # date is taken); ``event_time`` carries the UTC instant separately.
+    if parsed.time() == time(0):
+        return parsed.date(), "date", None, "present"
     utc = parsed.astimezone(timezone.utc)
-    if (utc.hour, utc.minute, utc.second, utc.microsecond) == (0, 0, 0, 0):
-        return utc.date(), "date", None, "present"
-    return utc.date(), "datetime", utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "present"
+    return parsed.date(), "datetime", utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "present"
 
 
 def _instrument(rec: Raw) -> tuple[str | None, dict[str, str] | None]:
@@ -181,7 +173,10 @@ def _currency_raw(rec: Raw) -> tuple[str | None, str]:
         return None, ("missing" if "priced_in" not in rec else "null")
     if priced.get("kind", "cash") != "cash" or not isinstance(priced.get("code"), str):
         return None, "unsupported"
-    return priced["code"].strip().upper(), "present"
+    code = priced["code"].strip().upper()
+    if not (code.isascii() and _CURRENCY.fullmatch(code)):
+        return None, "unsupported"
+    return code, "present"
 
 
 def _clean_id(value: Any) -> str | None:
@@ -245,8 +240,9 @@ def _parse(rec: Raw, source: str, account_ref: str) -> _Parsed:
     if "date" not in rec:
         s_date = "missing"
     settle = None
+    s_settle = None
     if rec.get("settlement_date") is not None:
-        settle, _p, _t, _s = _parse_date(rec.get("settlement_date"))
+        settle, _p, _t, s_settle = _parse_date(rec.get("settlement_date"))
     inst_kind, inst = _instrument(rec)
 
     states = {
@@ -258,10 +254,20 @@ def _parse(rec: Raw, source: str, account_ref: str) -> _Parsed:
         "currency": s_ccy,
         "date": s_date,
     }
+    if s_settle == "unsupported":
+        states["settlement_date"] = s_settle
     for name, state in states.items():
         if state == "unsupported":
             flags.append(f"unsupported_{name}")
 
+    if rule is not None and (rule.cash_sign or rule.qty_sign):
+        # The rule depends on these facts: absence must never publish as zero.
+        if rule.cash_sign and s_cash in ("missing", "null"):
+            flags.append("missing_amount")
+        if rule.qty_sign and s_qty in ("missing", "null"):
+            flags.append("missing_units")
+        if s_date in ("missing", "null"):
+            flags.append("missing_date")
     if rule is not None:
         if _sign_conflict(cash, rule.cash_sign):
             flags.append("sign_conflict_cash")
@@ -435,11 +441,19 @@ def normalize_activity_pages(
     records, totals = _extract_records(pages)
     masked = mask_account_number(account_ref)
 
-    latest: dict[str, NormalizedActivity] = {}
+    # Highest revision per identity. Ties (e.g. the two rev-1 records of a
+    # same-batch conflict) are kept together and ordered by content hash, so
+    # the result never depends on the iteration order of ``prior``.
+    tops: dict[str, list[NormalizedActivity]] = {}
     for p in prior:
-        cur = latest.get(p.identity_key)
-        if cur is None or p.revision > cur.revision:
-            latest[p.identity_key] = p
+        group = tops.setdefault(p.identity_key, [])
+        if not group or p.revision > group[0].revision:
+            tops[p.identity_key] = [p]
+        elif p.revision == group[0].revision:
+            group.append(p)
+    for group in tops.values():
+        group.sort(key=lambda a: a.content_hash)
+    latest = {k: g[0] for k, g in tops.items()}
 
     parsed_all = [_parse(r, source, account_ref) for r in records]
     by_id: dict[str, dict[str, _Parsed]] = {}
@@ -460,20 +474,38 @@ def normalize_activity_pages(
     distinct_id_records = sum(len(v) for v in by_id.values())
     counts["page_duplicates"] += raw_with_id - distinct_id_records
 
-    def classify(key: str, parsed: _Parsed) -> tuple[str, int, str | None]:
+    def classify(
+        key: str, parsed: _Parsed
+    ) -> tuple[str, int, str | None, tuple[str, ...]]:
         prior_rev = latest.get(key)
         if prior_rev is None:
             counts["new"] += 1
-            return at.OUTCOME_NEW, 1, None
+            return at.OUTCOME_NEW, 1, None, ()
+        if any(p.status == at.STATUS_CONFLICT for p in tops[key]):
+            # An unresolved same-batch conflict is never a replay: whatever
+            # arrives next is a correction that must be reviewed.
+            counts["correction"] += 1
+            return (
+                at.OUTCOME_CORRECTION,
+                prior_rev.revision + 1,
+                prior_rev.content_hash,
+                ("prior_conflict_unresolved",),
+            )
         if prior_rev.content_hash == parsed.content_hash:
             counts["replay"] += 1
             return (
                 at.OUTCOME_REPLAY,
                 prior_rev.revision,
                 prior_rev.supersedes_content_hash,
+                (),
             )
         counts["correction"] += 1
-        return at.OUTCOME_CORRECTION, prior_rev.revision + 1, prior_rev.content_hash
+        return (
+            at.OUTCOME_CORRECTION,
+            prior_rev.revision + 1,
+            prior_rev.content_hash,
+            (),
+        )
 
     for pid in sorted(by_id):
         variants = by_id[pid]
@@ -499,7 +531,7 @@ def normalize_activity_pages(
                 )
             continue
         (parsed,) = variants.values()
-        outcome, rev, sup = classify(key, parsed)
+        outcome, rev, sup, cflags = classify(key, parsed)
         act = _build(
             parsed,
             source=source,
@@ -508,17 +540,17 @@ def normalize_activity_pages(
             identity_key=key,
             identity_kind="provider_id",
             occurrence=1,
-            extra_flags=(),
+            extra_flags=cflags,
             status=None,
             revision=rev,
             outcome=outcome,
             supersedes=sup,
         )
         if outcome == at.OUTCOME_CORRECTION:
-            old = latest[key]
-            superseded.append(
-                _replace_status(old, at.STATUS_SUPERSEDED, act.content_hash)
-            )
+            for old in tops[key]:
+                superseded.append(
+                    _replace_status(old, at.STATUS_SUPERSEDED, act.content_hash)
+                )
         out.append(act)
 
     for chash in sorted(idless):
@@ -527,7 +559,7 @@ def normalize_activity_pages(
         for occ in range(1, len(group) + 1):
             parsed = group[occ - 1]
             key = _sha("snaptrade-activity-fpkey", fp, str(occ))
-            outcome, rev, sup = classify(key, parsed)
+            outcome, rev, sup, cflags = classify(key, parsed)
             out.append(
                 _build(
                     parsed,
@@ -539,7 +571,8 @@ def normalize_activity_pages(
                     occurrence=occ,
                     extra_flags=(
                         ("ambiguous_identical_records",) if len(group) > 1 else ()
-                    ),
+                    )
+                    + cflags,
                     status=None,
                     revision=rev,
                     outcome=outcome,
@@ -548,7 +581,7 @@ def normalize_activity_pages(
             )
 
     out.sort(key=lambda a: (a.identity_key, a.revision, a.content_hash))
-    superseded.sort(key=lambda a: (a.identity_key, a.revision))
+    superseded.sort(key=lambda a: (a.identity_key, a.revision, a.content_hash))
 
     notes: list[str] = []
     known_totals = {t for t in totals if t is not None}

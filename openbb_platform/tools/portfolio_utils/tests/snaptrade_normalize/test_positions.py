@@ -5,10 +5,10 @@ import dataclasses
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.positions import normalize_positions
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.positions import normalize_positions
 
-from ..isolation import CANARY_AMOUNT
+from ..snaptrade.isolation import CANARY_AMOUNT
 
 ACCT = "00000000-0000-4000-8000-000000000101"
 
@@ -284,3 +284,21 @@ def test_error_message_has_no_value(raw):
     with pytest.raises(t.NormalizationError) as ei:
         normalize_positions(ACCT, bad)
     assert "5555" not in str(ei.value)
+
+
+def test_instrument_repr_hides_symbol_and_description():
+    """NormalizedInstrument repr must not leak symbol/description."""
+    from portfolio_utils.snaptrade_normalize.positions import NormalizedInstrument
+
+    inst = NormalizedInstrument(
+        identity_key="k",
+        provider_instrument_id="p",
+        kind="stock",
+        identifiers=(),
+        symbol="CANARYSYM",
+        description="CANARYDESC",
+        exchange=None,
+        currency="USD",
+        supported=True,
+    )
+    assert "CANARYSYM" not in repr(inst) and "CANARYDESC" not in repr(inst)
