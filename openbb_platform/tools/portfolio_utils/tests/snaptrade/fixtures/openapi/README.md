@@ -15,6 +15,9 @@ it by hand; refresh it deliberately and re-run the conformance test.
 | SHA-256 (LF line endings) | `aff0b68b1f5692f6bb54711e53f6a9fadc14ea9a0077cfdf69b9b8a9eeee5e3b` |
 | OpenAPI version | 3.0.0 (`info.version` 1.0.0) |
 
+`LICENSE` in this folder is the upstream MIT licence (copyright Konfig, Inc.)
+that covers `api.yaml`.
+
 The SDK pin and hashes live in
 `portfolio_utils/snaptrade/requirements-snaptrade-sdk.txt`.
 
