@@ -115,6 +115,50 @@ def test_new_links_default_to_excluded():
     assert "DEFAULT 'excluded'" in DDL["account_source_links"]
 
 
+def test_unmapped_links_may_have_no_account_but_included_needs_one():
+    """FS-016: discovered-but-unmapped and excluded links exist without an account."""
+    ddl = DDL["account_source_links"]
+    assert _columns(ddl)["account_id"] == f"{ID_TYPE} NULL"
+    assert "CHECK (link_state <> 'included' OR account_id IS NOT NULL)" in ddl
+
+
+CORE_FKS = [
+    ("owner_memberships", "household_id", "households"),
+    ("connector_lifecycle_events", "binding_id", "connector_bindings"),
+    ("accounts", "household_id", "households"),
+    ("account_source_links", "account_id", "accounts"),
+    ("account_source_links", "binding_id", "connector_bindings"),
+    ("account_classifications", "account_id", "accounts"),
+    ("account_annotations", "account_id", "accounts"),
+    ("portfolios", "household_id", "households"),
+    ("portfolio_account_assignments", "portfolio_id", "portfolios"),
+    ("portfolio_account_assignments", "account_id", "accounts"),
+    ("portfolio_groupings", "portfolio_id", "portfolios"),
+    ("instrument_source_aliases", "instrument_id", "instruments"),
+]
+
+
+@pytest.mark.parametrize("name,col,parent", CORE_FKS)
+def test_child_fks_are_owner_scoped_composites(name, col, parent):
+    assert (
+        f"CONSTRAINT fk_{name}_{col} FOREIGN KEY (owner_id, {col}) "
+        f"REFERENCES {parent} (owner_id, id)" in DDL[name]
+    )
+    assert f"UNIQUE KEY uq_{parent}_owner_id (owner_id, id)" in DDL[parent]
+
+
+def test_no_fk_references_a_bare_parent_id_except_owners():
+    for name, ddl in DDL.items():
+        for cols, parent in re.findall(
+            r"FOREIGN KEY \(([\w, ]+)\) REFERENCES (\w+)", ddl
+        ):
+            assert (
+                cols == "owner_id"
+                if parent == "owners"
+                else cols.startswith("owner_id, ")
+            ), (name, cols, parent)
+
+
 def test_design_unique_keys_present():
     expect = {
         "households": "(owner_id, slug)",
@@ -136,7 +180,9 @@ def test_instrument_symbol_and_cusip_are_not_unique_identity():
     ddl = DDL["instruments"]
     assert "INDEX idx_instruments_symbol (owner_id, primary_symbol)" in ddl
     assert "INDEX idx_instruments_cusip (owner_id, cusip)" in ddl
-    assert "UNIQUE" not in ddl
+    # only the owner-scoped id key is unique; symbol and cusip never are
+    uniques = re.findall(r"UNIQUE KEY \w+ \(([^)]*)\)", ddl)
+    assert uniques == ["owner_id, id"]
 
 
 def test_currency_never_defaulted_and_weights_are_fractions():
@@ -238,7 +284,76 @@ def _grant_lines():
 def test_emit_grants_prints_grant_text_only(capsys):
     assert mc.run(["--emit-grants"], connect=lambda _d: 1 / 0) == 0
     out = capsys.readouterr().out
-    assert "GRANT SELECT" in out and "CREATE TABLE" not in out
+    assert "GRANT SELECT" in out
+    assert "CREATE TABLE IF NOT EXISTS openbb_portfolio.schema_migrations" in out
+    assert out.count("CREATE TABLE") == 1  # only the owner-run version table
+
+
+def test_migrator_can_read_and_write_schema_migrations():
+    roles = mc.grants_sql("roles")
+    assert (
+        "GRANT SELECT, INSERT ON openbb_portfolio.schema_migrations "
+        "TO 'pdp_migrator';" in roles
+    )
+    assert "schema_migrations" not in mc.grants_sql("tables")
+
+
+def test_grant_phases_split_and_bare_prints_both(capsys):
+    roles, tables = mc.grants_sql("roles"), mc.grants_sql("tables")
+    assert "CREATE ROLE" in roles and "CREATE ROLE" not in tables
+    assert "TO 'pdp_reader'" in tables and "TO 'pdp_reader'" not in roles
+    # every per-table grant names a table created by --apply, never schema_migrations
+    assert mc.run(["--emit-grants=roles"], connect=lambda _d: 1 / 0) == 0
+    assert capsys.readouterr().out.strip() == roles
+    assert mc.run(["--emit-grants=tables"], connect=lambda _d: 1 / 0) == 0
+    assert capsys.readouterr().out.strip() == tables
+    assert mc.run(["--emit-grants"], connect=lambda _d: 1 / 0) == 0
+    out = capsys.readouterr().out
+    assert "-- phase 1/2" in out and "-- phase 2/2" in out
+    assert out.index("-- phase 1/2") < out.index(roles.splitlines()[1])
+    assert out.index(roles.splitlines()[-1]) < out.index("-- phase 2/2")
+    assert out.index("-- phase 2/2") < out.index(tables.splitlines()[-1])
+
+
+EXACT_OWNER_CONTROL = {
+    "consent_policies": "SELECT, INSERT, UPDATE",
+    "connector_bindings": "SELECT, INSERT, UPDATE",
+    "account_source_links": "SELECT, INSERT, UPDATE",
+    "account_classifications": "SELECT, INSERT, UPDATE",
+    "account_annotations": "SELECT, INSERT, UPDATE",
+    "portfolios": "SELECT, INSERT, UPDATE",
+    "portfolio_account_assignments": "SELECT, INSERT, UPDATE",
+    "portfolio_groupings": "SELECT, INSERT, UPDATE",
+    "policy_epochs": "SELECT, INSERT",
+    "connector_lifecycle_events": "SELECT, INSERT",
+}
+
+
+def test_owner_control_matches_privileges_contract_exactly():
+    got = {}
+    for ln in _grant_lines():
+        m = re.match(
+            r"GRANT (.+) ON openbb_portfolio\.(\w+) TO 'pdp_owner_control';", ln
+        )
+        if m:
+            got[m.group(2)] = m.group(1)
+    for table in (
+        "owners",
+        "households",
+        "owner_memberships",
+        "accounts",
+        "application_grants",
+        "instruments",
+        "instrument_source_aliases",
+    ):
+        assert got[table] == "SELECT", table
+    for table, privs in EXACT_OWNER_CONTROL.items():
+        assert got[table] == privs, table
+
+
+def test_active_marker_is_checked_to_one_or_null():
+    for name in ("account_source_links", "instrument_source_aliases"):
+        assert "CHECK (active_marker = 1)" in DDL[name], name
 
 
 def test_grants_are_least_privilege():

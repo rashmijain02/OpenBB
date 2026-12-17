@@ -6,12 +6,14 @@ by default; it only ever ``CREATE TABLE IF NOT EXISTS`` and never touches a
 legacy table (``owner_config_*``, ``advisor_account_register`` land here later
 through the FS-012b legacy importer as a *source*).
 
-Owner commands (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD set for a migrator
-account; the empty ``openbb_portfolio`` schema must already exist)::
+Owner commands (PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD set for the migrator
+account; the empty ``openbb_portfolio`` schema must already exist; ``DB_*`` is
+never read)::
 
-    python -m portfolio_utils.portfolio_db.migrate_core              # dry run
-    python -m portfolio_utils.portfolio_db.migrate_core --emit-grants  # GRANT text
+    python -m portfolio_utils.portfolio_db.migrate_core                      # dry run
+    python -m portfolio_utils.portfolio_db.migrate_core --emit-grants=roles  # 1: before
     python -m portfolio_utils.portfolio_db.migrate_core --apply
+    python -m portfolio_utils.portfolio_db.migrate_core --emit-grants=tables # 2: after
 
 Design rules enforced here (see specs/gh-1540-m1-offline-contract/data-model.md):
 opaque ``CHAR(36)`` UUID keys; ``owner_id`` on every table; remote provider ids
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import sys
 
-from ._migrate import Migration, Table, run_migration
+from ._migrate import Migration, Table, run_migration, version_table_grant_sql
 
 MIGRATION_NAME = "portfolio_core"
 MIGRATION_VERSION = "1"
@@ -43,8 +45,19 @@ TAIL = "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 CREATED = "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"
 
 
+def owner_id_key(table: str) -> str:
+    """Return ``UNIQUE (owner_id, id)``, the target of every owner-scoped FK."""
+    return f"UNIQUE KEY uq_{table}_owner_id (owner_id, id)"
+
+
 def _table(name: str, columns: list[str], keys: list[str]) -> Table:
-    """Render one ``CREATE TABLE IF NOT EXISTS`` (``owner_id`` is checked in tests)."""
+    """Render one ``CREATE TABLE IF NOT EXISTS`` (``owner_id`` is checked in tests).
+
+    Every table with a UUID ``id`` (except ``owners``, whose ``owner_id = id``)
+    gets :func:`owner_id_key`, so children reference ``(owner_id, id)``.
+    """
+    if columns[0].startswith(f"id {ID}") and name != "owners":
+        keys = [owner_id_key(name), *keys]
     body = ",\n    ".join([*columns, CREATED, *keys])
     ddl = f"CREATE TABLE IF NOT EXISTS {name} (\n    {body}\n) {TAIL}"
     return Table(name, ddl)
@@ -56,8 +69,19 @@ def _owner_fk(table: str) -> str:
     )
 
 
-def _fk(table: str, col: str, parent: str) -> str:
-    return f"CONSTRAINT fk_{table}_{col} FOREIGN KEY ({col}) REFERENCES {parent} (id)"
+def fk(table: str, col: str, parent: str) -> str:
+    """Owner-scoped composite FK: a child row can only reference its own owner's parent.
+
+    MySQL skips the check when ``col`` is NULL (MATCH SIMPLE), so optional links
+    stay optional.
+    """
+    return (
+        f"CONSTRAINT fk_{table}_{col} FOREIGN KEY (owner_id, {col}) "
+        f"REFERENCES {parent} (owner_id, id)"
+    )
+
+
+_fk = fk
 
 
 def _build_tables() -> tuple[Table, ...]:
@@ -234,7 +258,7 @@ def _build_tables() -> tuple[Table, ...]:
             [
                 f"id {ID} NOT NULL PRIMARY KEY",
                 f"owner_id {ID} NOT NULL",
-                f"account_id {ID} NOT NULL",
+                f"account_id {ID} NULL",  # NULL: discovered, not yet mapped (FS-016)
                 f"source_kind {SOURCE_KINDS} NOT NULL",
                 f"binding_id {ID} NULL",
                 f"remote_account_id {RID} NULL",
@@ -246,6 +270,9 @@ def _build_tables() -> tuple[Table, ...]:
                 f"effective_from {TS} NOT NULL",
                 f"effective_to {TS} NULL",
                 "active_marker TINYINT NULL",  # 1 or NULL; NULLs never collide
+                "CHECK (active_marker = 1)",
+                "CONSTRAINT ck_account_source_links_included CHECK "
+                "(link_state <> 'included' OR account_id IS NOT NULL)",
             ],
             [
                 "UNIQUE KEY uq_account_source_links_active (source_key, active_marker)",
@@ -404,6 +431,7 @@ def _build_tables() -> tuple[Table, ...]:
                 f"source_kind {SOURCE_KINDS} NOT NULL",
                 f"source_key {SKEY} NOT NULL",  # snaptrade:<remote id> | csv_legacy:<sym>
                 "active_marker TINYINT NULL",
+                "CHECK (active_marker = 1)",
             ],
             [
                 "UNIQUE KEY uq_instrument_source_aliases_active "
@@ -423,16 +451,11 @@ DB = "openbb_portfolio"
 
 READER_TABLES = tuple(n for n in TABLE_NAMES if n != "connector_bindings")
 OWNER_MUTABLE = (
-    "owners",
-    "households",
-    "owner_memberships",
-    "application_grants",
     "consent_policies",
     "connector_bindings",
     "account_source_links",
     "account_classifications",
     "account_annotations",
-    "accounts",
     "portfolios",
     "portfolio_account_assignments",
     "portfolio_groupings",
@@ -454,19 +477,25 @@ BINDING_PUBLIC_COLUMNS = (
 )
 
 
-def grants_sql() -> str:
-    """Return role GRANT text for the core tables (text only; never executed here).
+def _roles_sql() -> str:
+    return "\n".join(
+        [
+            "-- openbb_portfolio core grants (FS-011). Text only; owner applies after G2.",
+            "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_sync_writer', "
+            "'pdp_publisher', 'pdp_legacy_importer', 'pdp_owner_control', "
+            "'pdp_reader';",
+            f"GRANT CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES ON {DB}.* "
+            "TO 'pdp_migrator';",
+            "-- owner-run: schema_migrations must exist before it can be granted on",
+            version_table_grant_sql(DB, "pdp_migrator"),
+        ]
+    )
 
-    No DELETE, no GRANT OPTION, no ``*.*``. Principals of the FMP cache, the AI
-    service and widgets receive nothing. ``pdp_reader`` is denied
-    ``connector_bindings.secret_ref`` by a column-level grant.
-    """
+
+def _tables_sql() -> str:
     lines = [
-        "-- openbb_portfolio core grants (FS-011). Text only; owner applies after G2.",
-        "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_sync_writer', "
-        "'pdp_publisher', 'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader';",
-        f"GRANT CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES ON {DB}.* "
-        "TO 'pdp_migrator';",
+        "-- openbb_portfolio per-table grants (FS-011). Run AFTER --apply created "
+        "the tables.",
         f"GRANT SELECT ON {DB}.consent_policies TO 'pdp_sync_writer';",
         f"GRANT SELECT ON {DB}.policy_epochs TO 'pdp_sync_writer';",
         f"GRANT SELECT (id, owner_id, provider, secret_ref, state) ON "
@@ -475,6 +504,7 @@ def grants_sql() -> str:
     ]
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
+    # Unmatched positions link to an `unsupported` instrument; confirm at G2.
     for table in ("instruments", "instrument_source_aliases"):
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_publisher';")
     for table in TABLE_NAMES:
@@ -497,11 +527,28 @@ def grants_sql() -> str:
     return "\n".join(lines)
 
 
+def grants_sql(phase: str = "all") -> str:
+    """Return role GRANT text (text only; never executed here).
+
+    ``phase`` is ``roles`` (phase 1: roles, migrator; before ``--apply``),
+    ``tables`` (phase 2: per-table grants; after ``--apply``) or ``all``.
+    No DELETE, no GRANT OPTION, no ``*.*``. Principals of the FMP cache, the AI
+    service and widgets receive nothing. ``pdp_reader`` is denied
+    ``connector_bindings.secret_ref`` by a column-level grant.
+    """
+    if phase == "roles":
+        return _roles_sql()
+    if phase == "tables":
+        return _tables_sql()
+    return _roles_sql() + "\n" + _tables_sql()
+
+
 MIGRATION = Migration(
     name=MIGRATION_NAME,
     version=MIGRATION_VERSION,
     tables=TABLES,
-    grants=grants_sql,
+    grants=_roles_sql,
+    table_grants=_tables_sql,
 )
 
 

@@ -174,3 +174,182 @@ def test_helper_never_imports_fmp_cached():
         if (n.module if isinstance(n, ast.ImportFrom) else a.name)
     ]
     assert not [n for n in names if "fmp_cached" in n]
+
+
+def test_db_errors_exit_1_with_class_and_errno_only():
+    pymysql = pytest.importorskip("pymysql")
+
+    class Denied(FakeCursor):
+        def execute(self, sql, params=None):
+            if sql.strip().upper().startswith("SELECT 1 FROM SCHEMA_MIGRATIONS"):
+                raise pymysql.err.OperationalError(
+                    1142, "SELECT command denied to user 'secretuser'@'h'"
+                )
+            super().execute(sql, params)
+
+    conn = FakeConn()
+    conn.cursor = lambda: Denied(conn)
+    out: list[str] = []
+    rc = m.run_migration(
+        MIG, ["--apply", "--yes"], connect=lambda _d: conn, out=out.append
+    )
+    text = "\n".join(out)
+    assert rc == 1 and conn.closed
+    assert "OperationalError" in text and "1142" in text
+    assert "secretuser" not in text and "denied" not in text
+
+
+def test_generic_mysql_error_without_errno_exit_1():
+    pymysql = pytest.importorskip("pymysql")
+
+    def boom(_d):
+        raise pymysql.err.MySQLError("password=hunter2")
+
+    out: list[str] = []
+    assert m.run_migration(MIG, ["--apply", "--yes"], connect=boom, out=out.append) == 1
+    assert "hunter2" not in "\n".join(out)
+
+
+def test_two_phase_grants_option():
+    mig = m.Migration(
+        name="d",
+        version="1",
+        tables=MIG.tables,
+        grants=lambda: "P1",
+        table_grants=lambda: "P2",
+    )
+    for arg, want in (
+        ("--emit-grants=roles", ["P1"]),
+        ("--emit-grants=tables", ["P2"]),
+    ):
+        out: list[str] = []
+        assert m.run_migration(mig, [arg], connect=_no_connect, out=out.append) == 0
+        assert out == want
+    out = []
+    m.run_migration(mig, ["--emit-grants"], connect=_no_connect, out=out.append)
+    text = "\n".join(out)
+    assert "-- phase 1/2" in text and "-- phase 2/2" in text
+    assert text.index("P1") < text.index("-- phase 2/2") < text.index("P2")
+
+
+_ENV = {
+    "PDP_PORTFOLIO_DB_HOST": "10.1.1.1",
+    "PDP_PORTFOLIO_DB_PORT": "3307",
+    "PDP_PORTFOLIO_DB_USER": "u1",
+    "PDP_PORTFOLIO_DB_PASSWORD": "p1",
+}
+
+
+def _capture_connect(monkeypatch):
+    pymysql = pytest.importorskip("pymysql")
+    seen: dict = {}
+    monkeypatch.setattr(pymysql, "connect", lambda **kw: seen.update(kw) or "conn")
+    return seen
+
+
+def test_default_connect_uses_component_prefix(monkeypatch):
+    seen = _capture_connect(monkeypatch)
+    for k, v in _ENV.items():
+        monkeypatch.setenv(k, v)
+    assert m.default_connect("openbb_portfolio") == "conn"
+    assert (seen["host"], seen["port"], seen["user"], seen["password"]) == (
+        "10.1.1.1",
+        3307,
+        "u1",
+        "p1",
+    )
+    assert seen["database"] == "openbb_portfolio"
+
+
+def test_default_connect_ignores_shared_db_env(monkeypatch):
+    seen = _capture_connect(monkeypatch)
+    for k in _ENV:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in {
+        "DB_HOST": "h",
+        "DB_USER": "x",
+        "DB_PASSWORD": "y",
+        "MYSQL_HOST": "h",
+        "MYSQL_USER": "x",
+        "MYSQL_PASSWORD": "y",
+    }.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(m.MissingSettings):
+        m.default_connect("openbb_portfolio")
+    assert not seen
+
+
+def test_connect_prefix_is_a_parameter(monkeypatch):
+    seen = _capture_connect(monkeypatch)
+    monkeypatch.setenv("PDP_MIRROR_DB_HOST", "m")
+    monkeypatch.setenv("PDP_MIRROR_DB_USER", "mu")
+    monkeypatch.setenv("PDP_MIRROR_DB_PASSWORD", "mp")
+    m.default_connect("openbb_snaptrade_cache", env_prefix="PDP_MIRROR_DB_")
+    assert seen["host"] == "m" and seen["user"] == "mu"
+
+
+def test_shared_host_and_port_env_never_leak_into_component_settings(monkeypatch):
+    seen = _capture_connect(monkeypatch)
+    monkeypatch.setenv("PDP_PORTFOLIO_DB_USER", "u1")
+    monkeypatch.setenv("PDP_PORTFOLIO_DB_PASSWORD", "p1")
+    for k in ("PDP_PORTFOLIO_DB_HOST", "PDP_PORTFOLIO_DB_PORT"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DB_HOST", "shared-host")
+    monkeypatch.setenv("DB_PORT", "9999")
+    m.default_connect("openbb_portfolio")
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 3306)
+
+
+class GuardCursor(FakeCursor):
+    def execute(self, sql, params=None):
+        if sql.startswith("SELECT 1 FROM information_schema"):
+            self.conn.log.append(sql)
+            self.conn.guard_params.append(params)
+            self._row = (1,) if params in self.conn.present else None
+            return
+        super().execute(sql, params)
+
+
+class GuardConn(FakeConn):
+    def __init__(self, present=()):
+        super().__init__()
+        self.present = set(present)
+        self.guard_params: list = []
+
+    def cursor(self):
+        return GuardCursor(self)
+
+
+def test_table_guard_skips_statements_already_present():
+    fk = m.Table(
+        "fk_t2_x",
+        "ALTER TABLE t2 ADD CONSTRAINT fk_t2_x FOREIGN KEY (x) REFERENCES t1 (id)",
+        m.fk_guard("t2", "fk_t2_x"),
+    )
+    trg = m.trigger("trg_t2_bu", "t2", "UPDATE", "    SIGNAL SQLSTATE '45000';")
+    mig = m.Migration(name="g", version="1", tables=(*MIG.tables, fk, trg))
+    conn = GuardConn(present={("t2", "fk_t2_x")})
+    out: list[str] = []
+    rc = m.run_migration(
+        mig, ["--apply", "--yes"], connect=lambda _d: conn, out=out.append
+    )
+    assert rc == 0
+    assert not [s for s in conn.log if s.startswith("ALTER TABLE")]
+    assert [s for s in conn.log if s.startswith("CREATE TRIGGER trg_t2_bu")]
+    assert conn.guard_params == [("t2", "fk_t2_x"), ("trg_t2_bu",)]
+    assert any("fk_t2_x already present" in ln for ln in out)
+    assert MIG.tables[0].guard is None  # plain CREATE TABLE IF NOT EXISTS: no guard
+
+
+def test_trigger_statement_shape_and_dry_run_delimiters():
+    trg = m.trigger("trg_t1_bu", "t1", "UPDATE", "    SIGNAL SQLSTATE '45000';")
+    assert trg.ddl == (
+        "CREATE TRIGGER trg_t1_bu BEFORE UPDATE ON t1 FOR EACH ROW\n"
+        "BEGIN\n    SIGNAL SQLSTATE '45000';\nEND"
+    )
+    assert "information_schema.TRIGGERS" in trg.guard[0]
+    assert "TRIGGER_SCHEMA = DATABASE()" in trg.guard[0]
+    mig = m.Migration(name="g", version="1", tables=(*MIG.tables, trg))
+    out: list[str] = []
+    m.run_migration(mig, [], connect=_no_connect, out=out.append)
+    assert f"DELIMITER //\n{trg.ddl}//\nDELIMITER ;" in out
