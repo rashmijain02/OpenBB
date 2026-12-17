@@ -51,7 +51,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from portfolio_utils.snaptrade.normalize.types import (
+from portfolio_utils.snaptrade_normalize.types import (
     MONEY,
     PRICE,
     UNITS,

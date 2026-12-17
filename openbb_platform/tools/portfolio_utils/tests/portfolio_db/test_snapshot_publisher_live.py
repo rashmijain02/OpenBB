@@ -31,7 +31,7 @@ import pymysql
 import pytest
 from portfolio_utils.portfolio_db import _migrate, migrate_compat
 from portfolio_utils.portfolio_db.publish import snapshots as sp
-from portfolio_utils.snaptrade.normalize.types import Amount, FieldState
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from .test_ddl_live_smoke import (
     Schemas,

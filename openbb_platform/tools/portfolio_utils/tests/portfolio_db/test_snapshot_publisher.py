@@ -20,7 +20,7 @@ from decimal import Decimal
 
 import pytest
 from portfolio_utils.portfolio_db.publish import snapshots as sp
-from portfolio_utils.snaptrade.normalize.types import Amount, FieldState
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from .snapshot_fakes import FakeConn
 
