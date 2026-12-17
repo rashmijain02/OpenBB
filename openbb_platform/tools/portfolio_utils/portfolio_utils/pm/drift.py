@@ -220,7 +220,11 @@ def drift_rows(result: Rollup, config: dict[str, list[dict[str, Any]]]) -> list[
         else:  # a target with no holdings: a real 0 only when the total is known
             actual, status = (0.0 if total else None), result.status
         row = {"group": mask_label(name) or "", "actual": actual} | meta
-        rows.append(_band(row, bands.get(name)) | {"status": status})
+        banded = _band(row, bands.get(name))
+        if result.coverage_blocked and banded["band_status"] != "no target":
+            # Missing/partial canonical coverage: loud, never a confident drift.
+            banded |= {"drift_pp": None, "band_status": "unknown"}
+        rows.append(banded | {"status": status})
     return _sort(rows, "group")
 
 
