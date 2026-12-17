@@ -101,6 +101,8 @@ def cand(rows=(A2, B2, C1), epoch=1) -> ap.ActivityCandidate:
 
 C = cand()
 REF = {r.lineage_key: C.revision_ref(r) for r in C.rows}
+SHA = C.candidate_sha256
+OTHER_SHA = "f" * 64  # another reviewed batch sharing the ref
 
 
 @pytest.fixture
@@ -278,7 +280,7 @@ def test_tolerance_policy_cannot_stand_in_for_the_cancellation_policy(state):
 
 def test_owner_acceptance_of_the_cancellation_is_the_approval(state):
     mine = str(uuid.UUID(int=20))
-    owner_row(state, OWNER, mine, REF[key("A")], "accepted", klass="none")
+    owner_row(state, OWNER, mine, REF[key("A")], "accepted", klass="none", review=SHA)
     rep = persist(FakeConn(state), apply=True, cancellation_policy_id=None)
     assert rep.approvals[key("A")] == mine
 
@@ -303,7 +305,7 @@ def test_owner_rejection_is_kept_and_never_becomes_accepted(state):
 
 def test_owner_acceptance_is_never_overwritten_by_an_engine_run(state):
     mine = str(uuid.UUID(int=11))
-    owner_row(state, OWNER, mine, REF[key("C")], "accepted", klass="none")
+    owner_row(state, OWNER, mine, REF[key("C")], "accepted", klass="none", review=SHA)
     conn = FakeConn(state)
     rep = persist(conn, apply=True)
     assert rep.approvals[key("C")] == mine
@@ -316,8 +318,58 @@ def test_owner_acceptance_is_never_overwritten_by_an_engine_run(state):
     assert len(c) == 1
 
 
+# ---- owner approvals are bound to the reviewed batch hash (#1626) -------------
+
+
+def test_owner_acceptance_of_another_batch_is_not_an_approval(state):
+    other = str(uuid.UUID(int=30))
+    owner_row(state, OWNER, other, REF[key("C")], "accepted", review=OTHER_SHA)
+    rep = persist(FakeConn(state), apply=True)
+    assert rep.statuses[key("C")] == "owner_pending"
+    assert key("C") not in rep.approvals
+
+
+def test_owner_acceptance_without_a_review_hash_is_not_an_approval(state):
+    owner_row(state, OWNER, str(uuid.UUID(int=31)), REF[key("C")], "accepted")
+    rep = persist(FakeConn(state), apply=True)
+    assert rep.statuses[key("C")] == "owner_pending"
+    assert key("C") not in rep.approvals
+
+
+def test_matching_owner_acceptance_wins_over_a_lower_id_for_another_batch(state):
+    lower, mine = str(uuid.UUID(int=32)), str(uuid.UUID(int=33))
+    owner_row(state, OWNER, lower, REF[key("C")], "accepted", review=OTHER_SHA)
+    owner_row(state, OWNER, mine, REF[key("C")], "accepted", review=SHA)
+    assert lower < mine
+    rep = persist(FakeConn(state), apply=True)
+    assert rep.statuses[key("C")] == "owner_accepted"
+    assert rep.approvals[key("C")] == mine
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [("deferred", "owner_pending"), ("rejected", "owner_rejected")],
+)
+def test_owner_hold_or_rejection_of_another_batch_still_blocks(state, outcome, status):
+    owner_row(state, OWNER, str(uuid.UUID(int=34)), REF[key("C")], outcome)
+    owner_row(
+        state, OWNER, str(uuid.UUID(int=35)), REF[key("C")], "accepted", review=SHA
+    )
+    rep = persist(FakeConn(state), apply=True)
+    assert rep.statuses[key("C")] == status
+    assert key("C") not in rep.approvals
+
+
 def test_owner_acceptance_from_an_old_epoch_does_not_approve(state):
-    owner_row(state, OWNER, str(uuid.UUID(int=12)), REF[key("B")], "accepted", epoch=0)
+    owner_row(
+        state,
+        OWNER,
+        str(uuid.UUID(int=12)),
+        REF[key("B")],
+        "accepted",
+        epoch=0,
+        review=SHA,
+    )
     rep = persist(FakeConn(state), apply=True)
     assert rep.statuses[key("B")] == "owner_pending"
     assert key("B") not in rep.approvals

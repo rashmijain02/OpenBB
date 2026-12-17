@@ -75,6 +75,7 @@ class Cursor:
                     d["decided_by"],
                     d["policy_epoch"],
                     d["discrepancy_class"],
+                    d.get("owner_review_sha256"),
                 )
                 for did, d in s.decisions.items()
                 if d["owner_id"] == owner and d["candidate_ref"] == ref
@@ -155,6 +156,7 @@ def owner_row(  # pylint: disable=too-many-arguments
     epoch: int = 1,
     decided_by: str = "owner",
     klass: str = "owner_review",
+    review: str | None = None,
 ) -> None:
     state.decisions[did] = {
         "id": did,
@@ -164,4 +166,5 @@ def owner_row(  # pylint: disable=too-many-arguments
         "decided_by": decided_by,
         "policy_epoch": epoch,
         "discrepancy_class": klass,
+        "owner_review_sha256": review,
     }

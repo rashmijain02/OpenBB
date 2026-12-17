@@ -681,3 +681,61 @@ def test_find_accepts_the_same_candidate_listed_twice(h: Harness) -> None:
         h.login(), handle, {"action": "approve", "candidate_sha256": c.candidate_sha256}
     )
     assert res.status_code == 200, res.text
+
+
+# ---- the list applies the same slot rule; naive retrieval times (#1626) --------
+
+
+def _activity_rows(h: Harness) -> dict[str, dict]:
+    return {r["candidate_sha256"]: r for r in h.rows() if r["resource"] == "activities"}
+
+
+def test_list_marks_a_superseded_candidate_without_an_approve_action(
+    h: Harness,
+) -> None:
+    old = activities()
+    new = activities(
+        rows=(*activities().rows, act_row("tx-4")), observed_at=T0.replace(hour=23)
+    )
+    _slot(h, staged(new), staged(old))  # newest first: order must not matter
+    rows = _activity_rows(h)
+    assert rows[old.candidate_sha256]["review_state"] == sb.SUPERSEDED
+    assert rows[old.candidate_sha256]["next_action"] == "no action available"
+    assert rows[new.candidate_sha256]["review_state"] == "awaiting owner review"
+    assert "approve" in rows[new.candidate_sha256]["next_action"]
+
+
+def test_list_marks_two_newest_candidates_ambiguous(h: Harness) -> None:
+    a = activities()
+    b = activities(rows=(act_row("tx-1"),))
+    _slot(h, staged(a), staged(b))
+    rows = _activity_rows(h)
+    for c in (a, b):
+        assert rows[c.candidate_sha256]["review_state"] == sb.AMBIGUOUS
+        assert "approve" not in rows[c.candidate_sha256]["next_action"]
+
+
+def test_list_shows_the_same_candidate_twice_as_current(h: Harness) -> None:
+    c = activities()
+    _slot(h, staged(c), staged(c))
+    states = [r["review_state"] for r in h.rows() if r["resource"] == "activities"]
+    assert states == ["awaiting owner review", "awaiting owner review"]
+
+
+def test_naive_retrieval_time_is_refused_not_read_as_local(h: Harness) -> None:
+    naive = activities(observed_at=T0.replace(hour=22, tzinfo=None))
+    with pytest.raises(ValueError, match="naive_timestamp"):
+        sb._retrieved(staged(naive))  # pylint: disable=protected-access
+    handle = _slot(h, staged(naive), staged(activities(rows=(act_row("tx-1"),))))
+    rows = [r for r in h.rows() if r["resource"] == "activities"]
+    assert {r["review_state"] for r in rows} == {sb.NOT_REVIEWABLE}
+    assert all("approve" not in r["next_action"] for r in rows)
+    assert {r["retrieved_at"] for r in rows} >= {"unknown"}
+    res = h.decide(
+        h.login(),
+        handle,
+        {"action": "approve", "candidate_sha256": naive.candidate_sha256},
+    )
+    assert res.status_code == 409
+    assert res.json()["detail"]["reason"] == "naive_timestamp"
+    assert h.conn.rows == []

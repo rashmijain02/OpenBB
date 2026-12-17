@@ -121,9 +121,11 @@ class Env:
         finally:
             conn.close()
 
-    def owner_decision(self, ref: str, outcome: str, klass: str, review: str) -> str:
+    def owner_decision(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self, ref: str, outcome: str, klass: str, review: str, did: str | None = None
+    ) -> str:
         """Insert an owner row bound to the reviewed batch hash (#1571, #1626)."""
-        did = _uid()
+        did = did or _uid()
         _exec(
             self.w.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
@@ -334,6 +336,48 @@ def test_owner_decisions_win_live(world: World):
     ok = e.persist(run_d2, cancel, apply=True, cancellation_policy_id=None)
     assert ok.approvals == {key("D"): mine}
     assert e.publish(cancel, ok.approvals).counts["cancelled"] == 1
+
+
+def test_owner_approval_of_another_batch_is_not_chosen_live(world: World):
+    """Two owner approvals of one ref under different batch hashes (#1626).
+
+    The owner approves batch A (the cancellation plus another row), then batch B
+    (the cancellation alone). A's approval has the lower id; the persister must
+    still hand the publisher B's approval, and B publishes.
+    """
+    e = Env(world)
+    w = e.w
+    _a1, b1, _c1, _run1 = rows3(w)
+    base = cand(w, [replace_key(w, b1, "D")], "batch:d")
+    d1 = base.rows[0]
+    run_d = [ev("D", "-20", kind="dividend")]
+    assert (
+        e.publish(base, e.persist(run_d, base, apply=True).approvals).counts["created"]
+        == 1
+    )
+    d2 = fix(d1, lifecycle="cancelled")
+    run_d2 = run_d + [ev("D", "-20", kind="dividend", revision=2, status="cancelled")]
+    batch_a = cand(w, [d2, replace_key(w, b1, "E")], "batch:a")
+    batch_b = cand(w, [d2], "batch:b")
+    ref = batch_b.revision_ref(d2)
+    assert batch_a.revision_ref(d2) == ref
+    assert batch_a.candidate_sha256 != batch_b.candidate_sha256
+
+    low = e.owner_decision(
+        ref, "accepted", "none", batch_a.candidate_sha256, did="0" + _uid()[1:]
+    )
+    only_a = e.persist(run_d2, batch_b, apply=True, cancellation_policy_id=None)
+    assert only_a.statuses[key("D")] == "owner_pending"
+    assert key("D") not in only_a.approvals
+
+    high = e.owner_decision(
+        ref, "accepted", "none", batch_b.candidate_sha256, did="f" + _uid()[1:]
+    )
+    assert low < high
+    ok = e.persist(run_d2, batch_b, apply=True, cancellation_policy_id=None)
+    assert ok.statuses[key("D")] == "owner_accepted"
+    assert ok.approvals == {key("D"): high}
+    assert e.publish(batch_b, ok.approvals).counts["cancelled"] == 1
 
 
 def replace_key(w: World, r, name: str):

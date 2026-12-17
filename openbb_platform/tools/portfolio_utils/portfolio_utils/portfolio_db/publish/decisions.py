@@ -32,8 +32,19 @@ every ref from it and checks each one against the engine before writing:
   (1062) retries and resolves to ``existing``.
 * **Owner decisions win.** If any ``decided_by='owner'`` row names the ref, the
   persister writes nothing: an owner rejection or hold is kept and never
-  approved; an owner acceptance at the current epoch is returned as the approval.
+  approved, whatever batch it was given to (#1606, most restrictive wins). An
+  owner acceptance is returned as the approval only when it is at the current
+  epoch **and** its ``owner_review_sha256`` equals this candidate's
+  ``candidate_sha256`` (#1626): an approval the owner gave to another batch
+  sharing the ref is never handed to the publisher (which would refuse it with
+  ``approval_hash_mismatch``). With no matching acceptance the ref is
+  ``owner_pending``. Several matching acceptances resolve to the lowest id.
   Only ``auto_policy`` rows are written, never an owner row.
+
+  **Any other stager** that builds the publisher's ``approvals`` map (or a
+  snapshot ``approval_ref``) from owner rows must select them the same way:
+  accepted, current epoch, ``owner_review_sha256 == candidate_sha256``, and no
+  owner hold or rejection on the ref.
 * **Holds stick.** An engine acceptance is not written for a ref that already has
   a non-accepted ``auto_policy`` row; only an owner decision releases it. Held
   rows are written without a policy (the trigger allows ``deferred`` alone).
@@ -140,7 +151,8 @@ SQL_POLICY = (
     "FROM approval_policies WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 SQL_EXISTING = (
-    "SELECT id, outcome, decided_by, policy_epoch, discrepancy_class "
+    "SELECT id, outcome, decided_by, policy_epoch, discrepancy_class, "
+    "owner_review_sha256 "
     "FROM reconciliation_decisions WHERE owner_id = %s AND candidate_ref = %s "
     "ORDER BY id FOR SHARE"
 )
@@ -421,12 +433,21 @@ def _status(d: Decision, fact_decisions: set[str]) -> str:
     return ST_HELD if d.outcome == OUTCOME_NEEDS_REVIEW else ST_REJECTED
 
 
-def _plan_owner(key: str, owner_rows: list[tuple], epoch: int) -> _Plan:
+def _plan_owner(
+    key: str, owner_rows: list[tuple], epoch: int, candidate_sha256: str
+) -> _Plan:
+    # holds and rejections block whatever hash they carry (#1606); only an
+    # acceptance of *this* reviewed candidate is an approval (#1626)
     outcomes = {r[1] for r in owner_rows}
     if "rejected" in outcomes:
         return _Plan(key, ST_OWNER_REJECTED, "skipped", None)
     accepted = sorted(
-        r[0] for r in owner_rows if r[1] == "accepted" and int(r[3]) == epoch
+        r[0]
+        for r in owner_rows
+        if r[1] == "accepted"
+        and int(r[3]) == epoch
+        and r[5] is not None
+        and r[5] == candidate_sha256
     )
     if accepted and "deferred" not in outcomes:
         return _Plan(key, ST_OWNER_ACCEPTED, "skipped", accepted[0])
@@ -453,7 +474,7 @@ def _plan_one(  # pylint: disable=too-many-return-statements
     existing = [tuple(r) for r in cur.fetchall()]
     owner_rows = [r for r in existing if r[2] == DECIDED_OWNER]
     if owner_rows:
-        return _plan_owner(b.key, owner_rows, ctx["epoch"])
+        return _plan_owner(b.key, owner_rows, ctx["epoch"], ctx["candidate_sha256"])
     if d.decided_by != DECIDED_AUTO:
         return _Plan(b.key, ST_OWNER_PENDING, "skipped", None)  # never forge
     status = _status(d, fact_decisions)
@@ -584,6 +605,7 @@ def _context(  # pylint: disable=too-many-arguments
     resource: str,
     source_kind: str,
     policy_epoch: int,
+    candidate_sha256: str,
     approval_policy_id: str | None,
     cancellation_policy_id: str | None,
     now: Callable[[], datetime],
@@ -603,6 +625,7 @@ def _context(  # pylint: disable=too-many-arguments
         "resource": resource,
         "source_kind": source_kind,
         "epoch": policy_epoch,
+        "candidate_sha256": candidate_sha256,
         "policy_id": approval_policy_id,
         "cancellation_policy_id": cancellation_policy_id,
         "now": at,
@@ -638,6 +661,7 @@ def persist_activity_decisions(  # pylint: disable=too-many-arguments
         resource=RESOURCE_ACTIVITIES,
         source_kind=candidate.source_kind,
         policy_epoch=candidate.policy_epoch,
+        candidate_sha256=candidate.candidate_sha256,
         approval_policy_id=approval_policy_id,
         cancellation_policy_id=cancellation_policy_id,
         now=now,
@@ -669,6 +693,7 @@ def persist_snapshot_decision(  # pylint: disable=too-many-arguments
         resource=RESOURCE_POSITIONS,
         source_kind=candidate.source_kind,
         policy_epoch=candidate.policy_epoch,
+        candidate_sha256=candidate.candidate_sha256,
         approval_policy_id=approval_policy_id,
         cancellation_policy_id=None,
         now=now,
