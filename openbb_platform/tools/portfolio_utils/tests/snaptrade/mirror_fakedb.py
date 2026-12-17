@@ -7,7 +7,8 @@ the repository and the DDL fails here. Key guard triggers are emulated.
 
 MySQL-only statements are intercepted: ``SELECT DATABASE()`` returns the
 configured name, ``SET SESSION`` is a no-op and the ``information_schema`` size
-probe returns ``schema_bytes``. ``%s`` placeholders become ``?``.
+probe returns ``schema_bytes``, a trailing ``FOR UPDATE`` is dropped (SQLite
+has no row locks). ``%s`` placeholders become ``?``.
 """
 
 from __future__ import annotations
@@ -105,10 +106,13 @@ class _FakeCursor:
         db.statements.append((sql, params))
         db.events.append(("execute", sql))
         if db.fail_on and db.fail_on in sql:
-            raise FakeOperationalError("injected failure")
+            raise db.fail_exc or FakeOperationalError("injected failure")
         head = " ".join(sql.split()).upper()
         if head.startswith("SELECT DATABASE()"):
             self._result = [(db.database,)]
+            return 1
+        if head.startswith("SELECT GET_LOCK("):
+            self._result = [(db.lock_result,)]
             return 1
         if head.startswith("SET "):
             self._result = []
@@ -116,6 +120,9 @@ class _FakeCursor:
         if "INFORMATION_SCHEMA" in head:
             self._result = [(db.schema_bytes,)]
             return 1
+        if head.endswith(" FOR UPDATE"):
+            # SQLite has no row locks; one writer at a time is its default.
+            sql = sql.rstrip()[: -len(" FOR UPDATE")]
         if "%s" not in sql and params:
             raise AssertionError("parameters given without placeholders")
         self._cur.execute(sql.replace("%s", "?"), tuple(_param(p) for p in params))
@@ -180,6 +187,10 @@ class FakeMirrorDB:
         self.database = database
         self.schema_bytes = schema_bytes
         self.fail_on: str | None = None
+        # Raised instead of the default when ``fail_on`` matches (e.g. errno 1213).
+        self.fail_exc: Exception | None = None
+        # What ``SELECT GET_LOCK(...)`` answers (1 = acquired, 0 = held).
+        self.lock_result: int | None = 1
         self.connections = 0
         self.open_connections = 0
         self.commits = 0

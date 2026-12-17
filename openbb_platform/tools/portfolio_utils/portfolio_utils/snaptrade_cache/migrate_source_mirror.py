@@ -21,7 +21,9 @@ INDEX, REFERENCES and TRIGGER on it; set the ``PDP_MIRROR_DB_*`` variables)::
 The triggers' definer is the applying account; phase 2 gives ``pdp_migrator``
 SELECT on the columns the insert/commit-path trigger bodies read.
 
-Connection settings come only from ``PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME``.
+Connection settings come only from ``PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME``,
+plus ``PDP_MIRROR_DB_TLS`` (``required`` by default; ``verify`` with
+``PDP_MIRROR_DB_TLS_CA``; ``disabled`` only for a loopback host; #1610).
 There is no fallback to ``DB_NAME``, ``MYSQL_*``, ``user_settings.json`` or the
 fmp_cached configuration, and this package never imports ``openbb_fmp_cached``.
 After connecting, ``SELECT DATABASE()`` must equal the target. Output carries
@@ -39,6 +41,8 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from ..db_tls import tls_kwargs_from_env
 
 TARGET_DATABASE = "openbb_snaptrade_cache"
 MIGRATION_VERSION = "source_mirror_001"
@@ -938,6 +942,11 @@ def _env(name: str) -> str:
     return os.environ.get(f"PDP_MIRROR_DB_{name}", "")
 
 
+def _tls() -> dict[str, Any]:
+    """``PDP_MIRROR_DB_TLS``: required (default), verify or disabled (#1610)."""
+    return tls_kwargs_from_env("PDP_MIRROR_DB_", _env("HOST"))
+
+
 def _check_settings(target: str) -> None:
     missing = [f"PDP_MIRROR_DB_{n}" for n in _SETTING_NAMES if not _env(n)]
     if missing:
@@ -950,6 +959,7 @@ def _check_settings(target: str) -> None:
             f"refusing: PDP_MIRROR_DB_NAME must equal {target!r}, got a different "
             "database name"
         )
+    _tls()  # DbTlsError is a ValueError: refuse a bad TLS setting up front
 
 
 def _connect(database: str) -> Any:
@@ -963,6 +973,7 @@ def _connect(database: str) -> Any:
         database=database,
         charset="utf8mb4",
         connect_timeout=10,
+        **_tls(),
     )
 
 
