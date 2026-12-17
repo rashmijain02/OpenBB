@@ -79,8 +79,13 @@ from portfolio_utils.snaptrade_normalize.types import (
 )
 
 from .._migrate import default_connect
-from ..connector_control import CONSENT_MAX_AGE
-from ..erasure_ledger import LedgerError, fence_refusal, ledger_from_env
+from ..connector_control import CONSENT_MAX_AGE, LedgerAnchor
+from ..erasure_ledger import (
+    LedgerError,
+    anchor_refusal,
+    fence_refusal,
+    ledger_from_env,
+)
 from ..reconciliation.types import canon_amount, sha256_json
 
 logger = logging.getLogger(__name__)
@@ -149,6 +154,11 @@ SQL_ACTIVE_CONSENT = (
 SQL_TOMBSTONES = (
     "SELECT id, binding_id FROM erasure_tombstones WHERE owner_id = %s "
     "AND provider = %s FOR SHARE"
+)
+# #1637: the owner's ledger tail anchor (the file must extend it)
+SQL_LEDGER_ANCHOR = (
+    "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors "
+    "WHERE owner_id = %s FOR SHARE"
 )
 SQL_BINDING_IDS = (
     "SELECT id FROM connector_bindings WHERE owner_id = %s AND provider = %s "
@@ -710,12 +720,21 @@ def _check_erasure_fence(cur: Any, owner_id: str, provider: str) -> None:
     restore it is not, and nothing publishes until the tombstones are
     re-applied (``restore_fence_closed``). A binding that was erased never
     publishes again (``connector_erased``), even if a restore made it ``ready``.
-    An unconfigured, missing or damaged ledger refuses too (fail closed).
+    An unconfigured, missing or damaged ledger refuses too (fail closed), and
+    so does one that does not extend the owner's DB anchor (#1637:
+    ``ledger_truncated`` / ``ledger_replaced``).
     """
     try:
-        ledger = [t for t in ledger_from_env().entries() if t.provider == provider]
+        entries, chain = ledger_from_env().state()
     except LedgerError as exc:
         raise PublishRefused(exc.code) from None
+    cur.execute(SQL_LEDGER_ANCHOR, (owner_id,))
+    row = cur.fetchone()
+    anchor = None if row is None else LedgerAnchor(int(row[0]), str(row[1]))
+    reason = anchor_refusal(chain, anchor)
+    if reason:
+        raise PublishRefused(reason)
+    ledger = [t for t in entries if t.provider == provider]
     cur.execute(SQL_TOMBSTONES, (owner_id, provider))
     rows = cur.fetchall()
     if fence_refusal(ledger, owner_id, (r[1] for r in rows)):

@@ -45,6 +45,7 @@ class State:
     consent_age_days: int = 1  # days before the publisher's "now"
     # FS-039 erasure fence: (tombstone id, binding id) rows and binding ids.
     tombstones: list[tuple[str, str]] = field(default_factory=list)
+    ledger_anchor: tuple[int, str] | None = None  # #1637 (count, tail hash)
     binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
     # #1630: source kinds of the account's open included account_source_links
     link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
@@ -127,6 +128,8 @@ class Cursor:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
         elif sql == ap.SQL_TOMBSTONES:
             self._rows = list(s.tombstones)
+        elif sql == ap.SQL_LEDGER_ANCHOR:
+            self._rows = [s.ledger_anchor] if s.ledger_anchor else []
         elif sql == ap.SQL_BINDING_IDS:
             self._rows = [(b,) for b in s.binding_ids]
         elif sql == ap.SQL_CONNECTOR_STATES:

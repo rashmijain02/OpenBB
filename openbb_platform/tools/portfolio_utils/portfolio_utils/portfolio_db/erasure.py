@@ -19,7 +19,12 @@ Flow:
    confirms exactly what was shown (``preview_changed`` otherwise).
 3. **Erase**: the tombstone goes to the ledger first (fence closes), then the
    policy epoch is bumped with an ``erase_request`` lifecycle event, then the
-   store erases the scope and writes the tombstone row in one transaction.
+   store erases the scope and writes the tombstone row and the ledger tail
+   anchor (#1637) in one transaction.
+
+Preview and confirm refuse a ledger that does not extend the owner's DB anchor
+(``ledger_truncated`` / ``ledger_replaced``), so a forged file is never appended
+to and anchored.
 
 Only ``actor="owner"`` is accepted; agents, MCP tools, schedules and
 maintenance jobs are refused (``actor_not_owner``) before anything is read.
@@ -39,7 +44,7 @@ import json
 import logging
 import secrets
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
@@ -53,7 +58,13 @@ from .connector_control import (
     PolicyChange,
     Tombstone,
 )
-from .erasure_ledger import LedgerError, TombstoneLedger, secret_ref_digest
+from .erasure_ledger import (
+    LedgerError,
+    TombstoneLedger,
+    anchor_refusal,
+    secret_ref_digest,
+    tail_anchor,
+)
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure")
 
@@ -144,8 +155,11 @@ class ErasureStore(Protocol):
     def scope(self, owner_id: str, provider: str, binding_id: str) -> ErasureScope:
         """Count what an erasure of the binding would touch (read only)."""
 
-    def apply(self, tombstone: Tombstone) -> dict[str, int]:
-        """Erase the scope and insert the tombstone row atomically; idempotent."""
+    def apply(self, tombstone: Tombstone, chain: Sequence[str]) -> dict[str, int]:
+        """Erase the scope, insert the tombstone row and anchor the ledger
+        ``chain`` atomically (refused if ``chain`` does not extend the anchor);
+        idempotent.
+        """
 
 
 def _utc(value: datetime) -> datetime:
@@ -204,14 +218,19 @@ class ErasureService:
         # never be re-applied and the fence would stay closed for good. The
         # operator finishes it with ``python -m ...erasure_ledger --reapply``.
         try:
-            pending = any(
-                t.owner_id == owner_id
-                and t.provider == provider
-                and t.binding_id == binding.id
-                for t in self.ledger.entries()
-            )
+            entries, chain = self.ledger.state()
         except LedgerError as exc:
             raise ErasureRefused(exc.code) from None
+        # #1637: never append to (and anchor) a truncated or replaced ledger
+        reason = anchor_refusal(chain, self.control.repo.ledger_anchor(owner_id))
+        if reason:
+            raise ErasureRefused(reason)
+        pending = any(
+            t.owner_id == owner_id
+            and t.provider == provider
+            and t.binding_id == binding.id
+            for t in entries
+        )
         if pending:
             raise ErasureRefused("erasure_pending")
         if binding.state != "disconnected":
@@ -339,7 +358,7 @@ class ErasureService:
         )
         # 1. ledger first: from here the restore fence is closed until the DB
         #    holds the tombstone too (a crash below fails closed).
-        self.ledger.append(tombstone)
+        chain = self.ledger.append(tombstone)
         # 2. epoch bump + audit event: every queued or in-flight job goes stale.
         self.control.repo.commit_change(
             PolicyChange(
@@ -358,7 +377,7 @@ class ErasureService:
         )
         # 3. erase + tombstone row, one transaction (idempotent on replay)
         try:
-            counts = self.store.apply(tombstone)
+            counts = self.store.apply(tombstone, chain)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             LOG.warning("erasure incomplete: %s", type(exc).__name__)
             return {
@@ -443,10 +462,14 @@ class InMemoryErasureStore:
             preserved=_count(kept),
         )
 
-    def apply(self, tombstone: Tombstone) -> dict[str, int]:
+    def apply(self, tombstone: Tombstone, chain: Sequence[str]) -> dict[str, int]:
         """See :class:`ErasureStore`."""
         if self.fail:
             raise RuntimeError("simulated failure")
+        anchored = self.repo.anchors.get(tombstone.owner_id)
+        reason = anchor_refusal(chain, anchored)
+        if reason:
+            raise ErasureRefused(reason)
         ev, der = self._scoped(tombstone.owner_id, tombstone.binding_id)
         gone = {id(r) for r in (*ev, *der)}
         self.mirror = [r for r in self.mirror if id(r) not in gone]
@@ -457,6 +480,9 @@ class InMemoryErasureStore:
             for t in self.repo.erasures
         ):
             self.repo.erasures.append(tombstone)
+        tail = tail_anchor(chain)
+        if anchored is None or tail.entry_count > anchored.entry_count:
+            self.repo.anchors[tombstone.owner_id] = tail
         return {**_count(ev), **_count(der)}
 
 

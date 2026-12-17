@@ -158,6 +158,7 @@ SQL_CONNECTOR_STATES = _snap.SQL_CONNECTOR_STATES
 SQL_ACTIVE_CONSENT = _snap.SQL_ACTIVE_CONSENT
 SQL_TOMBSTONES = _snap.SQL_TOMBSTONES
 SQL_BINDING_IDS = _snap.SQL_BINDING_IDS
+SQL_LEDGER_ANCHOR = _snap.SQL_LEDGER_ANCHOR
 SQL_SOURCE_LINK_KINDS = _snap.SQL_SOURCE_LINK_KINDS
 # discrepancy_class too: FS-027 records a source cancellation as a rejected,
 # ``cancelled_at_source`` decision, which publishes a cancellation revision.

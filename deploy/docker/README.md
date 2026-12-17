@@ -107,6 +107,21 @@ SitePing (1425) is not deployed: see "Not deployed" below.
 | `/mnt/data1/openbb-backups/` | data1 | `nightly-*` (last 7) and `pre-deploy-*` (last 10) volume snapshots |
 | `/mnt/data1/openbb-ci/` | data1 | CI trees, work repos, caches, logs |
 | `/mnt/data2/openbb-evidence/` | data2 | import wizard evidence store (#1488): `inbox/`, `quarantine/`, `originals/` (sha256-named, read-only), `receipts/` (immutable JSON), `staging/` (wizard state + publish sandbox); every dir mode 700, created by `remote.sh` without sudo |
+| `/mnt/data2/openbb-erasure/` | data2 | erasure tombstone ledger (#1580, #1637): `erasure.ledger`, owned by uid 1000, mode 700; created **by the owner** (below), never by `remote.sh`, never in `backup.sh` |
+
+**Create the erasure ledger directory before the first `docker compose up`**
+(`remote.sh up` or a deploy). The import wizard (read-write) and the SnapTrade
+worker (read-only) bind-mount it; if it does not exist, Docker creates it
+owned by root and the wizard (uid 1000) cannot write the ledger, so erasure and
+every SnapTrade job fail closed:
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure
+```
+
+If Docker already created it as root: `sudo chown 1000:1000
+/mnt/data2/openbb-erasure && sudo chmod 0700 /mnt/data2/openbb-erasure`, then
+restart the import wizard.
 
 ## Secrets
 
@@ -496,7 +511,9 @@ Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
 5. Create the erasure tombstone ledger once (#1580). The worker refuses every
    run without it (`ledger_unconfigured` / `ledger_missing`). It lives in
    `/mnt/data2/openbb-erasure` (override with `OPENBB_ERASURE_DIR`), outside
-   the database and outside `backup.sh`, and must be readable by uid 1000:
+   the database and outside `backup.sh`. The directory must exist, owned by
+   uid 1000, before the first `docker compose up` ("Layout on the Docker
+   host" above; skip the `install` line if you already ran it):
 
    ```bash
    sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure
@@ -529,7 +546,8 @@ continuity check passes; a mismatch goes to owner review.
 ### Local erasure (#1580)
 
 Erasure is owner-only (session + CSRF, preview then confirm) and stays off
-(503) until the owner applies `migrate_erasure` and `migrate_mirror_erasure`,
+(503) until the owner applies `migrate_erasure`, `migrate_erasure_hardening`
+(#1637) and `migrate_mirror_erasure` (each with its phase-2 grants),
 switches the wizard to the MySQL control store, and sets `PDP_ERASER_DB_*`
 (a user holding only `pdp_eraser`) for the erasure window. The ledger
 (`PDP_ERASURE_LEDGER`, above) is written before the database; the worker and
@@ -546,10 +564,15 @@ python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --rea
 `--reapply --apply` runs the erasure as `pdp_eraser` (`PDP_ERASER_DB_*`) and
 re-locks the restored binding through the control plane
 (`PDP_PORTFOLIO_DB_*`, a `pdp_owner_control` user). Threat model: the hash
-chain detects edits, reordering and lines removed from the middle; it does
-**not** detect a truncated tail, a rollback to an older copy, or a wholesale
-replacement of the file. Keep the directory owner-only and keep a copy outside
-the database backups. Once a binding is erased, that owner cannot connect
+chain detects edits, reordering and lines removed from the middle. Since #1637
+every erasure also anchors the ledger's entry count and tail hash in the
+database (`erasure_ledger_anchors`), and every fence requires the file to
+extend that anchor, so a truncated tail or a rollback to an older copy
+(`ledger_truncated`) and a replaced file (`ledger_replaced`) fail closed too.
+Not detected: rolling back the database *and* the file to matching older
+states together. Keep the directory owner-only and keep a copy outside the
+database backups; a lost ledger can only be restored from that copy (a fresh
+empty ledger is refused as `ledger_truncated`). Once a binding is erased, that owner cannot connect
 SnapTrade again with any binding (owner decision pending).
 
 To stop: pause the binding (kill switch), then
@@ -638,7 +661,8 @@ Docker-in-Docker report NOT-REPRODUCIBLE there.
    `pwsh -File deploy/docker/windows/install-llm-tunnel.ps1` (see "LLM
    access"). Cleanup: you may remove the Windows firewall rule "OpenBB
    <docker-host> - LiteLLM 4000"; it is no longer needed.
-4. Fill in `~/openbb-env/secrets.env` on the Docker host, then `remote.sh up`.
+4. On the Docker host, create the erasure ledger directory
+   (`sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure`), fill in `~/openbb-env/secrets.env`, then `remote.sh up`.
 5. Before the first write-enabled start, back up `openbb_fmp_cache_test`.
 
 ## Notes and known gaps
