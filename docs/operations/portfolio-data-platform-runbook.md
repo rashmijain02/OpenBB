@@ -88,17 +88,18 @@ Controls are owner-only HTTP routes on the import wizard. Every route except
 `/health`, `/widgets.json` and `/apps.json` needs the widget bearer token
 (`Authorization: Bearer <IMPORT_WIZARD_TOKEN>`, from `IMPORT_WIZARD_TOKEN_FILE`);
 the control routes also need an owner session cookie and the `X-CSRF-Token`
-header. Keep both secrets in files, never in command arguments (they would show
+header (kept in `hdr` below). Keep both secrets in files, never in command arguments (they would show
 in the process list):
 
 ```bash
 W=<import-wizard-base-url>     # https://..., or http://localhost... (see below)
 umask 077
 printf 'Authorization: Bearer %s\n' "$(cat <widget-token-file>)" > hdr   # printf is a shell builtin
-jq -n --rawfile s <owner-secret-file> '{secret: ($s | rtrimstr("\n"))}' \
+jq -n --rawfile s <owner-secret-file> '{secret: ($s | sub("\\s+$"; ""))}' \
   | curl -s -c jar -H @hdr -H 'Content-Type: application/json' \
          -X POST "$W/owner/session" --data-binary @-            # returns csrf_token
 CSRF=<csrf_token from the response>
+printf 'X-CSRF-Token: %s\n' "$CSRF" >> hdr     # CSRF header goes in the header file too
 ```
 
 The owner cookie carries the `Secure` flag by default
@@ -111,7 +112,7 @@ is served under. All later `curl` calls below add `-H @hdr`.
 **Step 1: disable scheduling and increment the policy epoch.**
 
 ```bash
-curl -s -b jar -H @hdr -X POST "$W/connectors/snaptrade/pause" -H "X-CSRF-Token: $CSRF"
+curl -s -b jar -H @hdr -X POST "$W/connectors/snaptrade/pause"
 # stop the scheduler itself
 deploy/docker/compose.sh --profile snaptrade stop snaptrade-worker
 # then set SNAPTRADE_WORKER_ENABLED=false in secrets.env and run remote.sh up
@@ -155,7 +156,7 @@ widgets keep serving stored data; verify with the drill (section 6).
 **Step 6: rotate or revoke credentials if compromise is suspected.** See
 section 5. Pause or disconnect alone does not revoke the SnapTrade key.
 
-End the session when done: `curl -s -b jar -H @hdr -X POST "$W/owner/session/end" -H "X-CSRF-Token: $CSRF"`, then delete `jar` and `hdr`.
+End the session when done: `curl -s -b jar -H @hdr -X POST "$W/owner/session/end"`, then delete `jar` and `hdr`.
 
 ## 4. Recovery
 

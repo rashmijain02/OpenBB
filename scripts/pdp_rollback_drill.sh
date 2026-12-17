@@ -9,6 +9,14 @@
 # Usage: scripts/pdp_rollback_drill.sh [python-executable]
 set -euo pipefail
 PY="${1:-python}"
+# The script cd's later: resolve the interpreter to an absolute path first.
+if [ "${PY#/}" = "$PY" ] && [ "${PY#?:}" = "$PY" ]; then
+  PY="$(command -v "$PY" || true)"
+fi
+if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+  echo "python interpreter not found or not executable; pass an absolute path" >&2
+  exit 2
+fi
 PORT=34063
 NAME="pdp-rollback-drill-$$"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
