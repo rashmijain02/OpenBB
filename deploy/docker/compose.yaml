@@ -666,6 +666,70 @@ services:
       retries: 3
       start_period: 10s
 
+  # --- SnapTrade connector worker (#1564; profile `snaptrade`) -------------
+  # Disabled by default: remote.sh never starts a profile, and the worker
+  # exits 0 unless SNAPTRADE_WORKER_ENABLED=true (runtime.env). The owner
+  # enables both at G3. Only this service gets the SnapTrade key and the
+  # pdp_sync_writer password (secret files, never env). No ports: status is
+  # the health file and the exit status. Its own network (no other container
+  # can reach it); outbound HTTPS goes only to the pinned SnapTrade host with
+  # verified TLS and no proxy (enforced in code; see README "SnapTrade worker").
+  snaptrade-worker:
+    image: openbb-snaptrade-worker:${OPENBB_RELEASE:?set by compose.sh}
+    profiles: ["snaptrade"]
+    pull_policy: build
+    build:
+      context: ../..
+      dockerfile: deploy/docker/snaptrade-worker.Dockerfile
+      args:
+        OPENBB_REVISION: ${OPENBB_RELEASE}
+    container_name: openbb-snaptrade-worker
+    # Exit 0 (disabled) stays down; exit 78 (refused config) retries 3 times.
+    restart: on-failure:3
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 512m
+    tmpfs:
+      - /run/snaptrade-worker:uid=1000,gid=1000,mode=0700,size=1m
+      - /tmp:uid=1000,gid=1000,mode=0700,size=16m
+    # Its own settings file (rendered by init_secrets.py); never runtime.env
+    # or generated.env, which other services share.
+    env_file:
+      - ${OPENBB_ENV_DIR:?set by compose.sh}/snaptrade-worker.env
+    environment:
+      SNAPTRADE_WORKER_SECRETS_DIR: /run/secrets
+      SNAPTRADE_WORKER_STATE_DIR: /run/snaptrade-worker
+      # Blank any proxy the Docker client would inject; the worker refuses a
+      # non-empty proxy or CA override and never uses a proxy anyway.
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      all_proxy: ""
+    secrets:
+      - snaptrade_client_id
+      - snaptrade_consumer_key
+      - snaptrade_sync_db_password
+      - snaptrade_mirror_keys
+      - snaptrade_sync_db_ca
+    networks:
+      - openbb-connector-net
+    logging: *logging
+    # A run is never interrupted mid-resource (atomic batches); a SIGKILLed
+    # run's heartbeat goes stale and the next claim closes it.
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "python", "-m", "portfolio_utils.snaptrade.worker", "health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
   # --- Local CI runner (profile `ci`; not started by default) -----------
   ci-runner:
     image: openbb-ci-runner:${OPENBB_RELEASE}
@@ -727,6 +791,19 @@ secrets:
     file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/advisor_demo_token
   siteping_reporter_token:
     file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/siteping_reporter_token
+  # #1564: SnapTrade worker only; rendered from secrets.env by init_secrets.py
+  # (empty until the owner's G3).
+  snaptrade_client_id:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/snaptrade_client_id
+  snaptrade_consumer_key:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/snaptrade_consumer_key
+  snaptrade_sync_db_password:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/snaptrade_sync_db_password
+  snaptrade_mirror_keys:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/snaptrade_mirror_keys
+  # Owner-placed MySQL CA (PEM) for PDP_SYNC_DB_TLS=verify; created empty.
+  snaptrade_sync_db_ca:
+    file: ${OPENBB_ENV_DIR:?set by compose.sh}/secrets/snaptrade_sync_db_ca
 
 volumes:
   openbb-data:
@@ -749,3 +826,6 @@ networks:
       config:
         - subnet: ${OPENBB_NET_SUBNET:-192.168.48.0/20}
           gateway: ${OPENBB_NET_GATEWAY:-192.168.48.1}
+  # #1564: the SnapTrade worker's own bridge; no other service joins it.
+  openbb-connector-net:
+    name: openbb-connector-net
