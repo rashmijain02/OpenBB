@@ -314,3 +314,112 @@ def test_retry_logs_carry_no_urls_or_secrets(caplog):
     assert ACCOUNT_ID not in text
     assert "api.snaptrade.com" not in text
     assert "Signature" not in text
+
+
+# -- header hardening: non-ASCII digits and HTTP-date Retry-After -----------
+
+
+def _http_date(clock: FakeClock, offset: float) -> str:
+    from email.utils import formatdate
+
+    return formatdate(clock.now + offset, usegmt=True)
+
+
+@pytest.mark.parametrize("bad", ["²", "٣", "１", "²³"])
+def test_tracker_ignores_non_ascii_digit_headers(bad):
+    tracker = RateLimitTracker(clock=FakeClock())
+    tracker.observe_headers(
+        {
+            "x-ratelimit-limit": bad,
+            "x-ratelimit-remaining": bad,
+            "x-ratelimit-reset": bad,
+            "retry-after": bad,
+        }
+    )
+    assert tracker.wait_needed() == 0
+    assert tracker.state.remaining is None
+    assert tracker.state.limit is None
+
+
+def test_success_with_superscript_headers_does_not_crash():
+    reader, _, _ = make_reader(
+        [ok_json([], **{"X-RateLimit-Remaining": "²", "Retry-After": "²"})]
+    )
+    assert reader.read("list_accounts").attempts == 1
+
+
+def test_429_with_superscript_retry_after_falls_back_to_backoff():
+    reader, transport, clock = make_reader(
+        [status(429, **{"Retry-After": "²"}), ok_json([])],
+        policy=RetryPolicy(base_delay=1.0),
+    )
+    reader.read("list_accounts")
+    assert len(transport.calls) == 2
+    assert sum(clock.sleeps) == pytest.approx(1.0)
+
+
+def test_tracker_reads_http_date_retry_after():
+    clock = FakeClock()
+    tracker = RateLimitTracker(clock=clock)
+    tracker.observe_headers({"retry-after": _http_date(clock, 30)})
+    assert tracker.wait_needed() == pytest.approx(30, abs=1)
+
+
+def test_tracker_past_http_date_means_zero():
+    clock = FakeClock()
+    tracker = RateLimitTracker(clock=clock)
+    tracker.observe_headers({"retry-after": _http_date(clock, -3600)})
+    assert tracker.wait_needed() == 0
+
+
+def test_tracker_far_future_http_date_is_clamped():
+    clock = FakeClock()
+    tracker = RateLimitTracker(clock=clock)
+    tracker.observe_headers({"retry-after": _http_date(clock, 10**7)})
+    assert tracker.wait_needed() == pytest.approx(120, abs=1)
+
+
+@pytest.mark.parametrize("junk", ["soon", "Wed, 99 Foo 2026", "1e3", "-5", ""])
+def test_tracker_garbage_retry_after_is_unknown(junk):
+    tracker = RateLimitTracker(clock=FakeClock())
+    tracker.observe_headers({"retry-after": junk})
+    assert tracker.wait_needed() == 0
+
+
+def test_429_http_date_retry_after_is_honored():
+    reader, transport, clock = make_reader(
+        [ok_json([])], policy=RetryPolicy(base_delay=1.0)
+    )
+    transport.responses = [
+        status(429, **{"Retry-After": _http_date(clock, 30)}),
+        ok_json([]),
+    ]
+    reader.read("list_accounts")
+    assert len(transport.calls) == 2
+    assert sum(clock.sleeps) == pytest.approx(30, abs=1)
+
+
+def test_429_past_http_date_uses_backoff():
+    reader, transport, clock = make_reader(
+        [ok_json([])], policy=RetryPolicy(base_delay=1.0)
+    )
+    transport.responses = [
+        status(429, **{"Retry-After": _http_date(clock, -600)}),
+        ok_json([]),
+    ]
+    reader.read("list_accounts")
+    assert len(transport.calls) == 2
+    assert sum(clock.sleeps) == pytest.approx(1.0)
+
+
+def test_429_far_future_http_date_clamped_and_budget_enforced():
+    reader, transport, clock = make_reader(
+        [ok_json([])], policy=RetryPolicy(total_budget=60, max_rate_limit_wait=300)
+    )
+    transport.responses = [
+        status(429, **{"Retry-After": _http_date(clock, 10**7)}),
+        ok_json([]),
+    ]
+    with pytest.raises(RetryExhausted):
+        reader.read("list_accounts")
+    assert len(transport.calls) == 1

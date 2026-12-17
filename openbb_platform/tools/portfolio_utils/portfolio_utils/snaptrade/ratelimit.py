@@ -12,6 +12,7 @@ It is also a client guard: as a callable it vetoes a request (raising
 exhausted. It never sleeps itself; the retrying reader decides whether to
 wait or abort.
 
+``Retry-After`` may be delta-seconds or an HTTP-date (clamped, past is 0).
 ``X-RateLimit-Reset`` is read as seconds-until-reset, or as an absolute Unix
 time when the value is at least ``1e9``. Malformed or negative values are
 ignored, never guessed.
@@ -25,12 +26,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from .errors import OperationDenied
+from .headers import (
+    non_negative_int as _non_negative_int,
+    parse_retry_after,
+)
 from .operations import PreparedRequest
 
 __all__ = ["RateLimitExhausted", "RateLimitState", "RateLimitTracker"]
 
 _EPOCH_THRESHOLD = 1_000_000_000
-_MAX_HEADER_DIGITS = 12
 
 
 class RateLimitExhausted(OperationDenied):
@@ -48,13 +52,6 @@ class RateLimitState:
     reset_at: float | None = None
     retry_after_until: float | None = None
     observed_at: float | None = None
-
-
-def _non_negative_int(value: object) -> int | None:
-    text = str(value).strip() if value is not None else ""
-    if not text.isdigit() or len(text) > _MAX_HEADER_DIGITS:
-        return None
-    return int(text)
 
 
 class RateLimitTracker:
@@ -96,7 +93,7 @@ class RateLimitTracker:
                 reset_at = float(reset) if reset >= _EPOCH_THRESHOLD else now + reset
             state = replace(state, remaining=remaining, reset_at=reset_at)
         self._state = state
-        retry_after = _non_negative_int(lowered.get("retry-after"))
+        retry_after = parse_retry_after(lowered.get("retry-after"), now)
         if retry_after is not None:
             self.observe_retry_after(retry_after)
 

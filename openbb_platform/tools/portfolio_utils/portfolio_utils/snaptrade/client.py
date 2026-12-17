@@ -50,6 +50,7 @@ from .errors import (
     SnapTradeHTTPError,
     TransportError,
 )
+from .headers import parse_retry_after
 from .operations import (
     CAPABILITIES,
     OFFICIAL_BASE_URL,
@@ -223,7 +224,9 @@ class SnapTradeReadClient:
         if 300 <= status < 400:
             raise RedirectRefused("snaptrade redirect refused")
         if not 200 <= status < 300:
-            raise SnapTradeHTTPError(status, _retry_after(headers))
+            raise SnapTradeHTTPError(
+                status, _retry_after(headers, float(self._clock()))
+            )
         data: Any = None
         decoded = True
         try:
@@ -382,6 +385,5 @@ def _txn_query(
     return {k: v for k, v in pairs if v is not None}
 
 
-def _retry_after(headers: Mapping[str, str]) -> int | None:
-    value = headers.get("retry-after", "").strip()
-    return int(value) if value.isdigit() else None
+def _retry_after(headers: Mapping[str, str], now: float) -> int | None:
+    return parse_retry_after(headers.get("retry-after"), now)

@@ -13,7 +13,7 @@ entry point worker jobs should use for reads:
   failure; both need owner action (PRD 16: auth failures stop).
 * Exponential backoff ``base_delay * 2**(n-1)`` capped at ``max_delay``,
   with jitter that only ever shortens a delay, and never less than the
-  ``Retry-After`` / rate-limit reset the server asked for.
+  ``Retry-After`` (seconds or HTTP-date) / rate-limit reset the server asked for.
 * Three attempts by default (PRD 16), at most five, and a total time budget
   per read. A wait the budget or ``max_rate_limit_wait`` cannot cover aborts
   with :class:`RetryExhausted` instead of hammering.
