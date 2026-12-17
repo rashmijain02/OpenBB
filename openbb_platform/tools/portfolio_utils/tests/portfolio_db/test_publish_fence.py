@@ -143,3 +143,16 @@ def test_replay_of_a_committed_batch_still_reports_after_pause(pub):
     conn.committed.connector_states = ["paused"]
     assert pub.publish(conn, c).outcome == "already_published"
     assert pub.written(conn) == before
+
+
+def test_expired_consent_is_fenced(pub):
+    """Consent older than the 365-day maximum blocks publication."""
+    conn = pub.conn()
+    conn.committed.consent_age_days = 366
+    assert _refused(pub, conn, pub.cand()) == "consent_expired"
+
+
+def test_consent_inside_its_window_publishes(pub):
+    conn = pub.conn()
+    conn.committed.consent_age_days = 364
+    assert pub.publish(conn, pub.cand()).outcome == "published"

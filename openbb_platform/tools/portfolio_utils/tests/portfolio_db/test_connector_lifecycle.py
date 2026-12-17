@@ -90,7 +90,7 @@ def test_disconnect_revokes_local_use_bumps_epoch_and_locks_secret_ref() -> None
     assert epoch == job.policy_epoch + 1
     binding = repo.binding(OWNER, "snaptrade")
     assert binding.state == "disconnected"
-    assert repo.secret_ref(BIND) == f"{cc.LOCKED_SECRET_PREFIX}{BIND}"
+    assert repo.secret_ref(BIND) == f"{cc.LOCKED_SECRET_PREFIX}snaptrade-key-1"
     assert repo.disconnected_at[BIND] is not None
     assert repo.active_consent(OWNER, "snaptrade") is None  # local use revoked
     assert repo.lifecycle[-1].event == "disconnect"
@@ -171,23 +171,23 @@ def test_complete_reconnect_only_from_verifying_and_matching_binding() -> None:
     ok = ccont.ContinuityResult(True, (), 1, 1, 0)
     control, _, _ = world("ready")
     with pytest.raises(cc.ControlError):
-        control.complete_reconnect(OWNER, "snaptrade", BIND, ok)
+        control.complete_reconnect(OWNER, "snaptrade", BIND, ok, 0)
     control, _, _ = world("reconnect_required")
-    control.reconnect(OWNER, "snaptrade")
+    epoch = control.reconnect(OWNER, "snaptrade")
     with pytest.raises(cc.ControlError):
-        control.complete_reconnect(OWNER, "snaptrade", "other-binding", ok)
+        control.complete_reconnect(OWNER, "snaptrade", "other-binding", ok, epoch)
 
 
 def test_complete_reconnect_continuous_goes_ready_mismatch_goes_review() -> None:
     control, repo, _ = world("reconnect_required")
-    control.reconnect(OWNER, "snaptrade")
+    epoch = control.reconnect(OWNER, "snaptrade")
     bad = ccont.ContinuityResult(False, ("new_remote_account",), 2, 1, 1)
-    control.complete_reconnect(OWNER, "snaptrade", BIND, bad)
+    control.complete_reconnect(OWNER, "snaptrade", BIND, bad, epoch)
     assert repo.binding(OWNER, "snaptrade").state == "mapping_required"
     assert repo.lifecycle[-1].outcome_class == "continuity_review"
-    control.reconnect(OWNER, "snaptrade")  # owner re-verifies after review
+    epoch = control.reconnect(OWNER, "snaptrade")  # owner re-verifies after review
     ok = ccont.ContinuityResult(True, (), 1, 1, 0)
-    control.complete_reconnect(OWNER, "snaptrade", BIND, ok)
+    control.complete_reconnect(OWNER, "snaptrade", BIND, ok, epoch)
     assert repo.binding(OWNER, "snaptrade").state == "ready"
     assert repo.lifecycle[-1].outcome_class == "continuity_ok"
 
@@ -329,11 +329,17 @@ def test_records_from_another_binding_are_refused() -> None:
 
 def test_finish_reconnect_drives_the_state_and_logs_no_ids(caplog) -> None:
     control, repo, _ = world("reconnect_required")
-    control.reconnect(OWNER, "snaptrade")
+    epoch = control.reconnect(OWNER, "snaptrade")
     engine, _ = mapped_engine()
     caplog.set_level(logging.DEBUG)
     res = ccont.finish_reconnect(
-        control, engine, OWNER, "snaptrade", [disc("remote-1")], now=T0
+        control,
+        engine,
+        OWNER,
+        "snaptrade",
+        [disc("remote-1")],
+        reconnect_epoch=epoch,
+        now=T0,
     )
     assert res.continuous
     assert repo.binding(OWNER, "snaptrade").state == "ready"
@@ -342,15 +348,74 @@ def test_finish_reconnect_drives_the_state_and_logs_no_ids(caplog) -> None:
         assert secret not in text
 
 
-def test_complete_reconnect_cannot_overwrite_a_racing_pause(monkeypatch) -> None:
-    """State is compare-and-set inside the commit: a pause that lands first wins."""
+def test_complete_reconnect_cannot_overwrite_a_racing_disconnect(monkeypatch) -> None:
+    """State is compare-and-set inside the commit: a disconnect that lands wins."""
     control, repo, _ = world("reconnect_required")
-    control.reconnect(OWNER, "snaptrade")
+    epoch = control.reconnect(OWNER, "snaptrade")
     stale = repo.binding(OWNER, "snaptrade")  # verifying, read before the race
-    control.pause(OWNER, "snaptrade")  # the owner's pause commits in between
+    after = control.disconnect(OWNER, "snaptrade", confirm="disconnect")
     monkeypatch.setattr(repo, "binding", lambda *_a: stale)
     ok = ccont.ContinuityResult(True, (), 1, 1, 0)
+    for attempt in (epoch, after):  # stale epoch, then a current one: both refused
+        with pytest.raises(cc.ControlError) as exc:
+            control.complete_reconnect(OWNER, "snaptrade", BIND, ok, attempt)
+        assert exc.value.kind == "conflict"
+    assert repo.bindings[(OWNER, "snaptrade")].state == "disconnected"
+
+
+# -- review fixes: continuity bypass, key rotation, stale result, expiry ------
+
+
+@pytest.mark.parametrize("state", ["verifying", "mapping_required"])
+def test_pause_resume_cannot_skip_continuity(state) -> None:
+    """FR-043: pause is refused while continuity is pending (use disconnect)."""
+    control, repo, _ = world(state)
     with pytest.raises(cc.ControlError) as exc:
-        control.complete_reconnect(OWNER, "snaptrade", BIND, ok)
+        control.pause(OWNER, "snaptrade")
     assert exc.value.kind == "conflict"
-    assert repo.bindings[(OWNER, "snaptrade")].state == "paused"
+    assert repo.binding(OWNER, "snaptrade").state == state
+
+
+@pytest.mark.parametrize("state", ["verifying", "mapping_required"])
+def test_revoke_reapprove_cannot_skip_continuity(state) -> None:
+    """Revoke keeps a pending-continuity state; re-approval never yields ready."""
+    control, repo, _ = world(state)
+    control.revoke_consent(OWNER, "snaptrade")
+    assert repo.binding(OWNER, "snaptrade").state == state
+    control.approve_consent(OWNER, "snaptrade", "v2", ["accounts", "positions"])
+    assert repo.binding(OWNER, "snaptrade").state == state
+
+
+def test_revoke_and_reapprove_from_ready_round_trips() -> None:
+    control, repo, _ = world("ready")
+    control.revoke_consent(OWNER, "snaptrade")
+    assert repo.binding(OWNER, "snaptrade").state == "consent_required"
+    control.approve_consent(OWNER, "snaptrade", "v2", ["positions"])
+    assert repo.binding(OWNER, "snaptrade").state == "ready"
+
+
+def test_reconnect_refuses_the_locked_secret_ref_and_accepts_a_new_one() -> None:
+    control, repo, _ = world()
+    control.disconnect(OWNER, "snaptrade", confirm="disconnect")
+    control.approve_consent(OWNER, "snaptrade", "v2", ["accounts", "positions"])
+    with pytest.raises(cc.ControlError):
+        control.reconnect(OWNER, "snaptrade", secret_ref="snaptrade-key-1")
+    assert repo.binding(OWNER, "snaptrade").state == "disconnected"
+    control.reconnect(OWNER, "snaptrade", secret_ref="snaptrade-key-2")
+    assert repo.secret_ref(BIND) == "snaptrade-key-2"
+
+
+def test_stale_continuity_result_cannot_complete_a_newer_reconnect() -> None:
+    control, repo, _ = world("reconnect_required")
+    first = control.reconnect(OWNER, "snaptrade")
+    bad = ccont.ContinuityResult(False, ("new_remote_account",), 2, 1, 1)
+    control.complete_reconnect(OWNER, "snaptrade", BIND, bad, first)
+    newer = control.reconnect(OWNER, "snaptrade")
+    assert newer > first
+    ok = ccont.ContinuityResult(True, (), 1, 1, 0)
+    with pytest.raises(cc.ControlError) as exc:  # result of the first attempt
+        control.complete_reconnect(OWNER, "snaptrade", BIND, ok, first)
+    assert exc.value.kind == "conflict"
+    assert repo.binding(OWNER, "snaptrade").state == "verifying"
+    control.complete_reconnect(OWNER, "snaptrade", BIND, ok, newer)
+    assert repo.binding(OWNER, "snaptrade").state == "ready"

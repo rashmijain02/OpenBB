@@ -240,7 +240,7 @@ def table_grants_sql() -> str:
         "-- FS-038 connector fence: binding state and consent, read FOR SHARE.",
         f"GRANT SELECT (id, owner_id, provider, state) ON {DB}.connector_bindings "
         "TO 'pdp_publisher';",
-        f"GRANT SELECT (id, owner_id, provider, revoked_at) ON "
+        f"GRANT SELECT (id, owner_id, provider, approved_at, revoked_at) ON "
         f"{DB}.consent_policies TO 'pdp_publisher';",
     ]
     for view in VIEW_NAMES:

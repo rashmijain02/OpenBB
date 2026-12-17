@@ -162,7 +162,9 @@ class World:
             policy=RetryPolicy(),
         )
         self.repo = InMemoryControlRepository()
-        self.repo.add_binding(Binding(BINDING, OWNER, "snaptrade", "active"))
+        self.repo.add_binding(
+            Binding(BINDING, OWNER, "snaptrade", "ready")
+        )  # DDL state (FS-038)
         self.repo.record_consent(
             ConsentRecord(
                 CONSENT,

@@ -127,12 +127,13 @@ def finish_reconnect(  # pylint: disable=too-many-arguments
     provider: str,
     observed: Iterable[DiscoveredAccount],
     *,
+    reconnect_epoch: int,
     now: datetime,
 ) -> ContinuityResult:
-    """Verify continuity for the owner's verifying binding and record it."""
+    """Verify continuity for the reconnect that returned ``reconnect_epoch``."""
     binding = control.repo.binding(owner_id, provider)
     if binding is None or binding.owner_id != owner_id:
         raise ValueError("binding_missing")
     result = verify_continuity(engine, owner_id, binding.id, observed, now=now)
-    control.complete_reconnect(owner_id, provider, binding.id, result)
+    control.complete_reconnect(owner_id, provider, binding.id, result, reconnect_epoch)
     return result

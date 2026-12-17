@@ -138,6 +138,14 @@ class MySqlControlRepository:
         finally:
             conn.close()
 
+    def binding_secret_ref(self, owner_id: str, binding_id: str) -> str | None:
+        """See :class:`ControlRepository` (a secret-store name, never a value)."""
+        row = self._one(
+            "SELECT secret_ref FROM connector_bindings WHERE id = %s AND owner_id = %s",
+            (binding_id, owner_id),
+        )
+        return str(row[0]) if row else None
+
     def consent_version_exists(
         self, owner_id: str, provider: str, policy_version: str
     ) -> bool:
@@ -166,7 +174,10 @@ class MySqlControlRepository:
                 (change.owner_id,),
             )
             row = cur.fetchone()
-            epoch = int(row[0] if row else 0) + 1
+            current = int(row[0] if row else 0)
+            if change.expected_epoch is not None and current != change.expected_epoch:
+                raise ControlError("policy epoch changed", kind="conflict")
+            epoch = current + 1
             if change.revoke_active_consent:
                 cur.execute(
                     "UPDATE consent_policies SET revoked_at = %s WHERE owner_id = %s "

@@ -147,7 +147,9 @@ def test_disconnect_fences_publication_and_keeps_history(world: World, pub):
         " connector_bindings WHERE id=%s",
         (w.binding,),
     ).fetchone()
-    assert row == ("disconnected", f"{cc.LOCKED_SECRET_PREFIX}{w.binding}", 1)
+    assert row == ("disconnected", f"{cc.LOCKED_SECRET_PREFIX}synthetic-key-ref", 1)
+    repo = control.repo
+    assert repo.binding_secret_ref(w.owner, w.binding).startswith("locked:")
     events = _exec(
         w.admin(),
         "SELECT `event`, outcome_class FROM connector_lifecycle_events"
@@ -226,6 +228,8 @@ def test_reconnect_lifecycle_and_state_compare_and_set(world: World):
     control = control_for(w)
     control.disconnect(w.owner, "snaptrade", confirm="disconnect")
     control.approve_consent(w.owner, "snaptrade", "v2", ["accounts", "positions"])
+    with pytest.raises(cc.ControlError):  # the locked (old) name is refused
+        control.reconnect(w.owner, "snaptrade", secret_ref="synthetic-key-ref")
     epoch = control.reconnect(w.owner, "snaptrade", secret_ref="synthetic-key-ref-2")
     state = "SELECT state, secret_ref FROM connector_bindings WHERE id=%s"
     assert _exec(w.admin(), state, (w.binding,)).fetchone() == (
@@ -245,7 +249,7 @@ def test_reconnect_lifecycle_and_state_compare_and_set(world: World):
     control.repo.binding = lambda *_a: control.pause_check
     ok = ContinuityResult(True, (), 1, 1, 0)
     with pytest.raises(cc.ControlError):
-        control.complete_reconnect(w.owner, "snaptrade", w.binding, ok)
+        control.complete_reconnect(w.owner, "snaptrade", w.binding, ok, epoch)
     assert _exec(w.admin(), state, (w.binding,)).fetchone()[0] == "paused"
     control.repo.binding = real
     _exec(
@@ -253,6 +257,21 @@ def test_reconnect_lifecycle_and_state_compare_and_set(world: World):
         "UPDATE connector_bindings SET state='verifying' WHERE id=%s",
         (w.binding,),
     )
-    ready = control.complete_reconnect(w.owner, "snaptrade", w.binding, ok)
+    with pytest.raises(cc.ControlError):  # a stale attempt's epoch is refused
+        control.complete_reconnect(w.owner, "snaptrade", w.binding, ok, epoch - 1)
+    ready = control.complete_reconnect(w.owner, "snaptrade", w.binding, ok, epoch)
     assert _exec(w.admin(), state, (w.binding,)).fetchone()[0] == "ready"
     assert pub.publish(w, ready).outcome == "published"
+
+
+def test_expired_consent_is_fenced(world: World, pub):
+    """Consent older than 365 days blocks publication (publisher grants only)."""
+    w = world
+    _exec(
+        w.admin(),
+        "UPDATE consent_policies SET approved_at = NOW(6) - INTERVAL 366 DAY"
+        " WHERE owner_id=%s",
+        (w.owner,),
+    )
+    assert refused(lambda: pub.publish(w, 1)) == "consent_expired"
+    assert pub.committed(w) == 0

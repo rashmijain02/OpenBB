@@ -168,7 +168,7 @@ def test_grants_reader_on_views_and_publisher_on_policy_epochs():
         "openbb_portfolio.connector_bindings TO 'pdp_publisher';"
     ) in text
     assert (
-        "GRANT SELECT (id, owner_id, provider, revoked_at) ON "
+        "GRANT SELECT (id, owner_id, provider, approved_at, revoked_at) ON "
         "openbb_portfolio.consent_policies TO 'pdp_publisher';"
     ) in text
     assert "secret_ref" not in text

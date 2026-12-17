@@ -263,3 +263,12 @@ def test_expected_state_is_a_compare_and_set_in_the_transaction() -> None:
     assert conn.rolled_back and not conn.committed
     upd = next(s for s, p in conn.log if s.startswith("UPDATE connector_bindings"))
     assert "AND state = %s" in upd
+
+
+def test_expected_epoch_is_checked_under_the_epoch_lock() -> None:
+    conn = FakeConn(rows=[(5,)])  # current epoch 5; the change expects 4
+    change = cc.PolicyChange(OWNER, "snaptrade", "continuity_ok", AT, expected_epoch=4)
+    with pytest.raises(cc.ControlError):
+        repo_with(conn).commit_change(change)
+    assert conn.rolled_back and not conn.committed
+    assert not any(s.startswith("INSERT") for s, _ in conn.log)

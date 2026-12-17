@@ -729,7 +729,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
     # FS-038 connector fence: paused / disconnected / revoked never publishes
-    _snap._check_connector_fence(cur, owner, c.source_kind)
+    _snap._check_connector_fence(cur, owner, c.source_kind, now())
     plans: list[_Plan] = []
     for r in c.rows:
         ref = approvals[r.lineage_key]

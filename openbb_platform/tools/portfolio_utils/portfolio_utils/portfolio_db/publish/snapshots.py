@@ -69,6 +69,7 @@ from portfolio_utils.snaptrade_normalize.types import (
 )
 
 from .._migrate import default_connect
+from ..connector_control import CONSENT_MAX_AGE
 from ..reconciliation.types import canon_amount, sha256_json
 
 logger = logging.getLogger(__name__)
@@ -130,8 +131,8 @@ SQL_CONNECTOR_STATES = (
     "FOR SHARE"
 )
 SQL_ACTIVE_CONSENT = (
-    "SELECT id FROM consent_policies WHERE owner_id = %s AND provider = %s "
-    "AND revoked_at IS NULL FOR SHARE"
+    "SELECT approved_at FROM consent_policies WHERE owner_id = %s "
+    "AND provider = %s AND revoked_at IS NULL FOR SHARE"
 )
 # source_kind -> connector provider whose lifecycle fences publication
 FENCED_SOURCES = {"snaptrade": "snaptrade"}
@@ -618,11 +619,19 @@ def _current_epoch(cur: Any, owner_id: str) -> int:
     return max(epochs)
 
 
-def _check_connector_fence(cur: Any, owner_id: str, source_kind: str) -> None:
-    """Refuse a connector-sourced candidate unless the connector is live."""
+def _check_connector_fence(
+    cur: Any, owner_id: str, source_kind: str, now: datetime
+) -> None:
+    """Refuse a connector-sourced candidate unless the connector is live.
+
+    Consent must be unrevoked and younger than the control plane's maximum
+    age (:data:`~..connector_control.CONSENT_MAX_AGE`, 365 days).
+    """
     provider = FENCED_SOURCES.get(source_kind)
     if provider is None:
         return
+    # TODO(gh-1579 review item 5): cross-check source_kind against the
+    # account's open included account_source_links row (lead files a follow-up).
     cur.execute(SQL_CONNECTOR_STATES, (owner_id, provider))
     states = {str(r[0]) for r in cur.fetchall()}
     if not states:
@@ -633,8 +642,12 @@ def _check_connector_fence(cur: Any, owner_id: str, source_kind: str) -> None:
     if states != {"ready"}:
         raise PublishRefused("connector_not_ready")
     cur.execute(SQL_ACTIVE_CONSENT, (owner_id, provider))
-    if not cur.fetchall():
+    approved = [r[0] for r in cur.fetchall()]
+    if not approved:
         raise PublishRefused("consent_revoked")
+    cutoff = _db_ts(now) - CONSENT_MAX_AGE
+    if not any(a is not None and _db_ts(a) > cutoff for a in approved):
+        raise PublishRefused("consent_expired")
 
 
 def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> None:
@@ -719,7 +732,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     epoch = _current_epoch(cur, owner)
     if epoch != c.policy_epoch:
         raise PublishRefused("policy_epoch_changed")
-    _check_connector_fence(cur, owner, c.source_kind)
+    _check_connector_fence(cur, owner, c.source_kind, now())
     _check_approval(cur, c, approval_ref, epoch)
     fault("checked")
     # 4. newer than the effective generation? (older data never moves it back)

@@ -45,10 +45,14 @@ def _b64(n: int, fill: int) -> str:
 KEYS_TEXT = f"active=k1;k1={_b64(32, 1)};addressing={_b64(32, 2)}"
 
 
+CRED_REF = "snaptrade-key-1"  # secret-store name (FS-038), never a value
+
+
 def _env(tmp_path: Path, **over: str) -> dict[str, str]:
     env = {
         "SNAPTRADE_WORKER_ENABLED": "true",
         "SNAPTRADE_WORKER_OWNER_ID": OWNER,
+        "SNAPTRADE_WORKER_CREDENTIAL_REF": CRED_REF,
         "SNAPTRADE_WORKER_SECRETS_DIR": str(tmp_path / "secrets"),
         "SNAPTRADE_WORKER_STATE_DIR": str(tmp_path / "state"),
         "PDP_SYNC_DB_HOST": "127.0.0.1",
@@ -550,9 +554,11 @@ def test_next_run_is_strictly_in_the_future():
 
 
 # --- worker run: kill switch, single flight, health ------------------------------
-def _control(state: str = "active", revoked: bool = False) -> ConnectorControl:
+def _control(
+    state: str = "active", revoked: bool = False, ref: str = CRED_REF
+) -> ConnectorControl:
     repo = InMemoryControlRepository()
-    repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state))
+    repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state), ref)
     repo.record_consent(
         ConsentRecord(
             id=CONSENT,
@@ -770,3 +776,32 @@ def test_owner_id_is_kept_verbatim(tmp_path):
     upper = OWNER.upper()
     cfg = w.WorkerConfig.from_env(_env(tmp_path, SNAPTRADE_WORKER_OWNER_ID=upper))
     assert cfg.owner_id == upper  # owner_id is ascii_bin (case-sensitive)
+
+
+# --- FS-038 #1579: the configured credential must be the binding's -------------
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [
+        ("locked:snaptrade-key-1", "credential_locked"),
+        ("snaptrade-key-2", "credential_mismatch"),
+    ],
+)
+def test_worker_refuses_a_locked_or_rotated_credential(tmp_path, ref, reason):
+    sync = FakeSync()
+    worker = _worker(tmp_path, control=_control(ref=ref), sync=sync)
+    assert worker.run_once() == "blocked"
+    assert sync.jobs == []  # nothing fetched with a key the binding disowns
+    health = json.loads((tmp_path / "state" / "health.json").read_text())
+    assert health["reason"] == reason
+
+
+def test_worker_runs_when_the_credential_matches(tmp_path):
+    sync = FakeSync()
+    assert _worker(tmp_path, sync=sync).run_once() == "complete"
+    assert len(sync.jobs) == 1
+
+
+@pytest.mark.parametrize("bad", ["", "locked:x", "a b", "x" * 65])
+def test_credential_ref_is_required_and_validated(tmp_path, bad):
+    with pytest.raises(w.WorkerRefused):
+        w.WorkerConfig.from_env(_env(tmp_path, SNAPTRADE_WORKER_CREDENTIAL_REF=bad))

@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from portfolio_utils.portfolio_db.publish import snapshots as sp
@@ -39,6 +40,7 @@ class State:
     # FS-038 connector fence: the owner's SnapTrade binding states and consent.
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
+    consent_age_days: int = 1  # days before the publisher's "now"
 
 
 class Cursor:
@@ -133,7 +135,11 @@ class Cursor:
         elif sql == sp.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
         elif sql == sp.SQL_ACTIVE_CONSENT:
-            self._rows = [("consent-1",)] if s.consent_active else []
+            self._rows = []
+            if s.consent_active:
+                now = self.conn.fence_now or datetime.now(timezone.utc)
+                approved = now.replace(tzinfo=None) - timedelta(days=s.consent_age_days)
+                self._rows = [(approved,)]
         elif sql == sp.SQL_APPROVAL:
             owner, decision = params
             row = s.decisions.get((owner, decision))
@@ -204,6 +210,7 @@ class FakeConn:
         self.work = self.committed
         self.in_txn = False
         self.log: list[str] = []
+        self.fence_now = None
         self.autocommitted: list[str] = []
         self.commits = 0
         self.rollbacks = 0
