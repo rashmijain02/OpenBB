@@ -600,15 +600,49 @@ def test_decision_bumps_the_policy_epoch(h: Harness) -> None:
     )
     assert res.status_code == 200
     after = h.control_repo.current_epoch(OWNER)
-    assert after == before + 1 == res.json()["policy_epoch"]
+    assert after == before + 2 == res.json()["policy_epoch"]
     assert h.control_repo.epochs[-1][2] == "mapping_decision"
 
 
-def test_refused_decision_does_not_bump_the_epoch(h: Harness) -> None:
+def test_refused_decision_leaves_the_epoch_advanced_and_errors(h: Harness) -> None:
+    """The pre-decision fence stays: an extra bump only stales batches."""
     before = h.control_repo.current_epoch(OWNER)
     owner = h.login()
-    _decide(h, owner, {"action": "map_existing", "target_account_id": "nope"})
-    assert h.control_repo.current_epoch(OWNER) == before
+    res = _decide(h, owner, {"action": "map_existing", "target_account_id": "nope"})
+    assert res.status_code == 409 and not h.engine.decisions(OWNER)
+    assert h.control_repo.current_epoch(OWNER) == before + 1
+
+
+def test_epoch_bump_failure_leaves_no_decision(h, monkeypatch) -> None:
+    def broken(_change):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(h.control_repo, "commit_change", broken)
+    owner = h.login()
+    res = _decide(h, owner, {"action": "exclude"})
+    assert res.status_code == 503
+    assert not h.engine.decisions(OWNER)
+    assert "store down" not in res.text
+
+
+def test_decision_is_bracketed_by_two_epoch_bumps(h: Harness) -> None:
+    calls: list[str] = []
+    original_commit = h.control_repo.commit_change
+    original_decide = h.engine.decide
+
+    def commit(change):
+        calls.append(f"bump:{change.reason_class}")
+        return original_commit(change)
+
+    def decide(req, now):
+        calls.append("decide")
+        return original_decide(req, now=now)
+
+    h.control_repo.commit_change = commit  # type: ignore[method-assign]
+    h.engine.decide = decide  # type: ignore[method-assign]
+    owner = h.login()
+    assert _decide(h, owner, {"action": "exclude"}).status_code == 200
+    assert calls == ["bump:mapping_decision", "decide", "bump:mapping_decision"]
 
 
 def test_decision_without_a_connector_binding_is_refused(h: Harness) -> None:

@@ -652,11 +652,25 @@ def register(
                 503, {"message": "account mapping review not configured"}
             )
         control = sources.control()
+        # Fence ordering (#1558/#1569). The mapping engine and the control plane
+        # are separate stores, so the decision is bracketed by two epoch bumps:
+        # 1. bump BEFORE deciding; if it fails, abort with no decision. A bump
+        #    without a decision only makes in-flight batches stale (safe);
+        # 2. decide;
+        # 3. bump AFTER, so a batch fetched or approved between 1 and 3 (under
+        #    the mapping that is being replaced) carries a stale epoch too.
+        # A crash between 2 and 3 still leaves the decision fenced by bump 1.
         try:
             control.require_binding(who, provider)
+            control.record_mapping_change(who, provider)
         except ControlError as exc:
             raise HTTPException(
                 409, {"message": "connector is not configured"}
+            ) from exc
+        except Exception as exc:  # noqa: BLE001  # store outage: no decision
+            LOG.warning("connector panel: epoch fence failed (%s)", type(exc).__name__)
+            raise HTTPException(
+                503, {"message": "policy fence unavailable; no decision recorded"}
             ) from exc
         at = now()
         try:
@@ -666,9 +680,20 @@ def register(
             raise HTTPException(
                 409, {"message": "decision refused", "reason": exc.reason}
             ) from exc
-        # Fence (#1558/#1569): anything fetched or approved under the old
-        # mapping carries the previous epoch and can no longer publish.
-        epoch = control.record_mapping_change(who, provider)
+        try:
+            epoch = control.record_mapping_change(who, provider)
+        except Exception as exc:  # noqa: BLE001  # decision stands, fenced by bump 1
+            LOG.warning(
+                "connector panel: second epoch fence failed (%s)", type(exc).__name__
+            )
+            raise HTTPException(
+                503,
+                {
+                    "message": "decision recorded; second policy fence failed, retry "
+                    "a read before publishing",
+                    "decision_id": decision.id,
+                },
+            ) from exc
         state = engine.link_state(who, rec.source_key)
         sources.pending[(who, rec.source_key)] = (state, at)
         return {
