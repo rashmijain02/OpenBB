@@ -21,18 +21,15 @@ written into the repo, logs or this document.
 
 | Role | Process | `openbb_snaptrade_cache` | `openbb_portfolio` | Legacy schema |
 |---|---|---|---|---|
-| `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT per mirror table (never `schema_migrations`, which is migrator-only); column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
-| `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (under D4 manual-first no auto rows are written). A trigger refuses an `auto_policy` row unless it names an `auto_within_tolerance` policy of the same owner. Restricting `auto_policy` rows to the publisher account by trigger is **deferred**: inside a trigger `CURRENT_USER()` is the trigger's definer, not the inserting account, so this stays a grant-level rule | none |
+| `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT on all mirror tables; column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
+| `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (a trigger checks `CURRENT_USER()`; under D4 manual-first no auto rows are written) | none |
 | `pdp_legacy_importer` | legacy migration (FS-012b) | none | SELECT, INSERT on the tables it seeds (households, memberships, accounts, links, classifications, groupings, instruments, aliases, fact, lineage, receipts) and `legacy_import_runs` | SELECT on the named legacy tables only |
 | `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT, UPDATE on consent, epochs, bindings, lifecycle events, account links/classifications/annotations, portfolios, assignments, groupings, precedence, reconciliation decisions, approval policies; SELECT on facts needed for review | none |
 | `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
 | `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
-| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access); (phase 2) column SELECT that its triggers read as their definer: `source_snapshot_batches (id, committed_at, completion_state, content_sha256, row_count)`; `batch_id` on `source_balance_snapshots`, `source_position_snapshots`, `source_tax_lot_snapshots`; `source_payload_observations (id, payload_id, batch_id, sync_run_id, page_locator, observed_at, created_at)` | same, plus (phase 2) column SELECT that its triggers read as their definer: `account_snapshots (id, completeness)`; `snapshot_id` on `balances`, `position_snapshots`, `open_lot_snapshots`; `approval_policies (id, owner_id, mode)`; `reconciliation_decisions (owner_id, decided_by, approval_policy_id)` | none (never DDL) |
-
-`pdp_publisher` also needs SELECT, INSERT on `instruments` and `instrument_source_aliases` (not in the original
-contract): a position that matches no instrument links to an `unsupported` instrument row. **Confirm at G2.**
+| `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES | same | none (never DDL) |
 
 Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
 canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
@@ -46,8 +43,7 @@ CREATE ROLE IF NOT EXISTS 'pdp_sync_writer', 'pdp_publisher', 'pdp_legacy_import
   'pdp_owner_control', 'pdp_reader', 'pdp_mirror_reader', 'pdp_payload_reader', 'pdp_migrator';
 
 -- Sync writer: append-only mirror, column-limited state updates
--- per mirror table (one GRANT each); NOT a schema-wide grant, so schema_migrations is excluded
-GRANT SELECT, INSERT ON openbb_snaptrade_cache.source_accounts TO 'pdp_sync_writer';  -- ... repeated for every source_* table
+GRANT SELECT, INSERT ON openbb_snaptrade_cache.* TO 'pdp_sync_writer';
 GRANT UPDATE (state, attempts, counters, error_class, started_at, heartbeat_at, finished_at)
   ON openbb_snaptrade_cache.source_sync_runs TO 'pdp_sync_writer';
 GRANT UPDATE (completion_state, page_count, row_count, payload_set_hmac, content_sha256, committed_at)
@@ -99,44 +95,6 @@ GRANT 'pdp_reader' TO 'pdp_api'@'localhost';
 SET DEFAULT ROLE 'pdp_sync_writer' TO 'pdp_sync'@'localhost';
 SET DEFAULT ROLE 'pdp_reader' TO 'pdp_api'@'localhost';
 ```
-
-Apply order for `openbb_snaptrade_cache` is the same with one module: `migrate_source_mirror --emit-grants=roles`
-(owner), `--apply` as `pdp_migrator`, then `--emit-grants=tables` (owner).
-
-Apply order for `openbb_portfolio` (the per-table grants need the tables to exist; `schema_migrations` must exist
-before it can be granted on, so phase 1 has the owner create it):
-
-1. `--emit-grants=roles` of `migrate_core`, `migrate_facts` and `migrate_publication` (phase 1: `CREATE ROLE`,
-   migrator grants, owner-created `schema_migrations` plus its `SELECT, INSERT` grant), run by the owner.
-2. `--apply` of `migrate_core`, then `migrate_facts`, then `migrate_publication`, as `pdp_migrator` (each later
-   one aborts before any DDL if its predecessor's version row is missing).
-3. `--emit-grants=tables` of the same three (phase 2: per-table role grants), run by the owner.
-
-Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
-
-- With binary logging on (the 8.4 default) a definer without SUPER cannot create triggers (error 1419). Before
-  step 2 the owner either sets `log_bin_trust_function_creators = 1` or applies as an account allowed to create
-  triggers. **Confirm at G2.** This applies to the FS-010 mirror triggers too.
-- Triggers run with their definer's privileges, including SELECT on every column a body reads (`OLD.`/`NEW.`
-  too). Without the phase-2 migrator column grants above, every insert into a guarded table fails with error
-  1142/1143, for every writer including root. The canonical immutability triggers read no column and need none.
-  The FS-010 mirror grants cover the insert and batch-commit path (identifiers, batch state, the rebuild hash; no
-  amount, price, quantity or payload column). The live smoke test applies the mirror as a `pdp_migrator`-only
-  user, then the sync writer inserts a batch and its children and commits it, and a post-commit change is still
-  refused by the trigger.
-- Not covered by those grants: the BEFORE UPDATE evidence-compare triggers of the observed mirror tables
-  (`source_transactions`, `source_order_observations`, `source_instruments`, `source_accounts`, ...) and of
-  `source_payloads` read every evidence column, including amounts, prices and payload columns. Applied as
-  `pdp_migrator`, a `last_observed_at` move or a payload erasure fails with 1143 (verified on 8.4). Options: grant
-  the migrator SELECT on those columns (it can be locked, see below), or apply FS-010 as an owner account that may
-  hold them. **Decide at G2.**
-- The triggers are owned by the migrator **user** that applied the DDL (their `DEFINER`), not by the role. That
-  account must be kept (it may be locked with `ACCOUNT LOCK`; triggers still run) and must keep `pdp_migrator` as
-  its default role. If the user is dropped, or loses the role or its default role, every insert into a guarded
-  table fails.
-
-Bare `--emit-grants` prints both phases under `-- phase 1/2` and `-- phase 2/2` headers in that order. The migrator
-connects with `PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD` only.
 
 FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
 parses it and asserts: no `DELETE`, no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
