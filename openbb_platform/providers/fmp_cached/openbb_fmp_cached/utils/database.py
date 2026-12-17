@@ -286,6 +286,31 @@ def get_connection_pool() -> ConnectionPool:
     return _connection_pool
 
 
+# Durable brokerage schemas (#1554, PRD 15.4). Freshness expiry is not
+# retention expiry: no fmp_cached prune or cleanup job may run against them.
+# Kept equal to ``portfolio_utils.snaptrade_cache.retention.BROKERAGE_SCHEMAS``
+# (checked by a test there; this package must not import portfolio_utils).
+BROKERAGE_SCHEMAS = frozenset({"openbb_snaptrade_cache", "openbb_portfolio"})
+
+
+def refuse_brokerage_database(job: str) -> None:
+    """Raise ``ValueError`` when the active connection targets a brokerage schema.
+
+    Prune jobs call this before any SQL. Without a resolvable configuration
+    nothing can connect, so there is nothing to refuse.
+    """
+    try:
+        params = get_connection_pool().connection_params
+    except ValueError:
+        return
+    name = str(params.get("database") or "").strip().strip("`").lower()
+    if name in BROKERAGE_SCHEMAS:
+        raise ValueError(
+            f"{job} refuses database {name!r}: brokerage schemas are durable "
+            "and never pruned (PRD 15.4)"
+        )
+
+
 def execute_query(query: str, params: tuple = ()) -> Any:
     """Execute a MySQL query and return results."""
     pool = get_connection_pool()

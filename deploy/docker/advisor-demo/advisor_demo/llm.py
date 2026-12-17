@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import privacy
 from .registry import CHROME, LIVE, MOCK_TITLE, NOT_CONNECTED, REGISTRY
 
 LOG = logging.getLogger("advisor_demo.llm")
@@ -38,6 +39,11 @@ HISTORY_TURNS = 6
 HISTORY_CHARS = 2_000
 CITE_OPEN = "[cite:"
 CITE_HOLD_LIMIT = 160  # longest marker we wait for before flushing as text
+CONTEXT_FOOTER = "**Context sent to assistant**"
+# Separates the assembled context from the user's own question in the final
+# message. JSON never contains a raw blank line, so the first occurrence is
+# always ours, never something a widget payload put there.
+QUESTION_PREFIX = "\n\nQuestion: "
 
 SYSTEM_PROMPT = """\
 You are the Advisor Assistant in the right sidebar of an OpenBB Workspace \
@@ -170,10 +176,15 @@ def build_context(
     received: list[dict[str, Any]],
     hidden_ids: frozenset[str],
     cfg: Config,
+    excluded_ids: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Return the workspace context the model sees (budgeted, labelled)."""
+    """Return the workspace context the model sees (budgeted, labelled).
+
+    ``received`` must already be screened by ``privacy.screen``; the widgets it
+    excluded are listed by id in ``excluded_ids``.
+    """
     widgets: list[dict[str, Any]] = []
-    excluded: list[str] = []
+    excluded: list[str] = list(excluded_ids)
     for widget in received:
         wid = str(widget.get("widget_id") or "")
         if wid in hidden_ids:
@@ -217,7 +228,12 @@ def build_context(
 
 
 def _history(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Earlier plain-text turns (function-call rounds and the question excluded)."""
+    """Earlier plain-text turns (function-call rounds and the question excluded).
+
+    Cached outputs never re-enter the prompt: an earlier answer's "Context sent
+    to assistant" echo is cut off, and a turn carrying the private/no-model
+    classification is dropped (#1559).
+    """
     turns: list[dict[str, str]] = []
     last_human = max(
         (i for i, m in enumerate(messages) if m.get("role") == "human"), default=-1
@@ -233,6 +249,9 @@ def _history(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
                     continue  # a function call, not prose
             except ValueError:
                 pass
+            content = content.split(CONTEXT_FOOTER, 1)[0].rstrip()
+        if not content or privacy.carries_private(content):
+            continue
         turns.append(
             {
                 "role": "user" if role == "human" else "assistant",
@@ -251,7 +270,8 @@ def build_messages(
         + json.dumps(context, indent=1, default=str)
         + "\n```\n\n"
         + "Answer with [cite:<widget_id>] markers and (MOCK) labels as the "
-        + "rules require.\n\nQuestion: "
+        + "rules require."
+        + QUESTION_PREFIX
         + (question or "(no question text)")
     )
     return [
@@ -312,6 +332,24 @@ def _default_opener() -> Opener:
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
+def _model_payload(messages: list[dict[str, str]]) -> list[Any]:
+    """Every part of ``messages`` except the user's own current question.
+
+    The last-line check runs over this: the system prompt, history (already
+    screened) and the assembled context. The question is the user's text, so
+    asking *about* the classification must not refuse the request.
+    """
+    parts: list[Any] = [m for m in messages[:-1]]
+    if messages:
+        last = dict(messages[-1])
+        if last.get("role") == "user":
+            last["content"] = str(last.get("content") or "").partition(QUESTION_PREFIX)[
+                0
+            ]
+        parts.append(last)
+    return parts
+
+
 def stream_chat(
     messages: list[dict[str, str]],
     cfg: Config,
@@ -319,6 +357,11 @@ def stream_chat(
     opener: Opener | None = None,
 ) -> Iterator[str]:
     """Yield content deltas from the proxy; raise ``LLMError`` on failure."""
+    if privacy.carries_private(_model_payload(messages)):
+        # Last line (#1559): classified content is never sent, whatever path
+        # assembled it.
+        stats.status = "privacy_denied"
+        raise LLMError("the request carried private/no-model data and was not sent")
     if not cfg.base_url:
         stats.status = "not_configured"
         raise LLMError("the AI proxy URL (LITELLM_BASE_URL) is not configured")
