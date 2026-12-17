@@ -308,6 +308,10 @@ def preview_markdown(run: dict[str, Any], secs: list[dict[str, Any]]) -> str:
         more = sec["row_count"] - min(len(sec["rows"]), PREVIEW_ROWS)
         if more > 0:
             lines.append(f"\n_{more} more rows in the export._")
+    if any(sec.get("lineage") for sec in secs):
+        # a section read from a private/no-model source: the whole preview is
+        # classified (#1573; the agent drops text carrying the marker)
+        lines.insert(0, ai_privacy.TEXT_MARKER)
     return "\n".join(lines)
 
 

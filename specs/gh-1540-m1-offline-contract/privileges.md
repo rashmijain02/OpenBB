@@ -87,6 +87,11 @@ GRANT SELECT ON openbb_fmp_cache_test.realized_lots       TO 'pdp_legacy_importe
 -- Reader: canonical SELECT, secret_ref excluded by column grant
 GRANT SELECT ON openbb_portfolio.accounts           TO 'pdp_reader';
 GRANT SELECT ON openbb_portfolio.position_snapshots TO 'pdp_reader';
+-- #1573: the advisor readers resolve one source per account by the owner's
+-- effective-dated precedence. source_precedence holds configuration only
+-- (account id, resource, preferred source kind, dates, epoch), never amounts.
+-- Emitted by migrate_publication --emit-grants=tables.
+GRANT SELECT ON openbb_portfolio.source_precedence  TO 'pdp_reader';
 GRANT SELECT (id, owner_id, provider, state, read_only_evidence_at, created_at, disconnected_at)
   ON openbb_portfolio.connector_bindings TO 'pdp_reader';
 

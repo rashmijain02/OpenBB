@@ -458,6 +458,7 @@ def create_app(
         day = advisor_accounts.parse_as_of(as_of)
         canonical = advisor_source(day)
         broker = None if canonical is None else canonical.broker
+        uncovered = None if canonical is None else canonical.uncovered
         try:
             result = networth.compute(
                 get_wizard().target,
@@ -465,6 +466,7 @@ def create_app(
                 household_id[:64],
                 account_scope,
                 broker=broker,
+                uncovered=uncovered,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
@@ -484,6 +486,7 @@ def create_app(
         day = advisor_accounts.parse_as_of(as_of)
         canonical = advisor_source(day)
         broker = None if canonical is None else canonical.broker
+        uncovered = None if canonical is None else canonical.uncovered
         try:
             results = networth.history(
                 get_wizard().target,
@@ -492,6 +495,7 @@ def create_app(
                 household_id[:64],
                 account_scope,
                 broker=broker,
+                uncovered=uncovered,
             )
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc

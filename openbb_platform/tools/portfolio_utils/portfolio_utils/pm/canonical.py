@@ -49,6 +49,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from portfolio_utils import ai_privacy
+from portfolio_utils.import_wizard.account_value import market_day
 
 from .rollup import Position, mask_label
 
@@ -161,7 +162,22 @@ class Conflict(Exception):
 
 
 def _day(value: Any) -> str:
-    return str(value)[:10]
+    """Return the market day (America/New_York) of a date or timestamp as text.
+
+    A timestamp's day is taken in the owner's market timezone, as the #1572
+    resolver does, so a 21:00 ET Nov 30 retrieval is a Nov 30 fact here too
+    (#1573). A naive timestamp is UTC; a bare date is already a market day.
+    """
+    if isinstance(value, datetime):
+        return market_day(value).isoformat()
+    text = str(value).strip()
+    if len(text) > 10:
+        try:
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text[:10]
+        return market_day(stamp).isoformat()
+    return text[:10]
 
 
 def _instant(value: Any) -> datetime | None:
@@ -203,6 +219,17 @@ class CanonicalPositions:
 
     # -- store -----------------------------------------------------------------
     def _fetch(self, extra: tuple[str, ...] = ()) -> tuple[list, ...]:
+        base = (_GENERATIONS_SQL, _POSITIONS_SQL, _BALANCES_SQL, _BALANCE_ROWS_SQL)
+        return self._run((*base, *extra))
+
+    def query(self, sql: str) -> list:
+        """Rows of one owner-scoped statement in its own read-only snapshot.
+
+        Raises on any store error (the caller decides how to fail closed).
+        """
+        return self._run((sql,))[0]
+
+    def _run(self, statements: tuple[str, ...]) -> tuple[list, ...]:
         conn = self._target.connect()
         try:
             cur = self._target.cursor(conn)
@@ -210,13 +237,7 @@ class CanonicalPositions:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             out = []
-            for sql in (
-                _GENERATIONS_SQL,
-                _POSITIONS_SQL,
-                _BALANCES_SQL,
-                _BALANCE_ROWS_SQL,
-                *extra,
-            ):
+            for sql in statements:
                 cur.execute(sql, (self._owner,))
                 out.append(list(cur.fetchall()))
             return tuple(out)
@@ -300,7 +321,7 @@ class CanonicalPositions:
             cash_by_gen.setdefault(str(row[0]), []).append(row)
         bound = _day(as_of)
         reference = self._clock()
-        current = bound >= reference.date().isoformat()
+        current = bound >= market_day(reference).isoformat()
         state = _Acc()
         for acct in sorted(accounts.values(), key=lambda a: a.label):
             self._account(acct, by_gen, cash_by_gen, bal_counts, bound, state)

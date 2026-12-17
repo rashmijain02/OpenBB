@@ -393,6 +393,8 @@ IMPORTER_TABLES = (
 )
 READER_TABLES = (
     "canonical_generations",
+    # configuration only, no amounts: the advisor readers' source choice (#1573)
+    "source_precedence",
     "privacy_classifications",
     "valuation_runs",
     "valuation_components",

@@ -109,11 +109,22 @@ def balances(account="a1", label=BROKERAGE, rows=None, **kw) -> G:
     )
 
 
-def store(tmp_path: Path, gens: list[G]) -> SqlTarget:
+def store(tmp_path: Path, gens: list[G], rules=()) -> SqlTarget:
+    """``rules``: source_precedence rows; ``None`` leaves the table out."""
     path = str(tmp_path / "canonical.sqlite")
     conn = sqlite3.connect(path)
     for ddl in DDL:
         conn.execute(ddl)
+    if rules is not None:
+        conn.execute(
+            "CREATE TABLE source_precedence (owner_id TEXT, account_id TEXT, "
+            "resource TEXT, preferred_source_kind TEXT, effective_from TEXT, "
+            "effective_to TEXT)"
+        )
+        for row in rules:
+            conn.execute(
+                "INSERT INTO source_precedence VALUES (?,?,?,?,?,?)", (OWNER, *row)
+            )
     for n, g in enumerate(gens):
         gid, snap = f"g{n}", f"s{n}"
         conn.execute(
@@ -168,9 +179,9 @@ class Prefer:
         return Rule(self.family)
 
 
-def reader(tmp_path, gens, precedence=None) -> ac.AdvisorCanonical:
+def reader(tmp_path, gens, precedence=None, rules=()) -> ac.AdvisorCanonical:
     source = pm_canonical.CanonicalPositions(
-        store(tmp_path, gens), OWNER, clock=lambda: NOW
+        store(tmp_path, gens, rules), OWNER, clock=lambda: NOW
     )
     return ac.AdvisorCanonical(source, precedence)
 
@@ -400,3 +411,180 @@ def test_export_preview_and_file_carry_lineage(tmp_path) -> None:
     plain = report_exports.sections(run, catalog, lambda ep, p: csv_rows)
     assert "lineage" not in plain[0]
     assert "Lineage" not in report_exports.render("md", {"title": "t"}, plain).decode()
+
+
+# -- review fixes (#1573 FIX FIRST) ---------------------------------------------------
+def _route_paths_calling(module, name: str) -> set[str]:
+    """Paths of ``@app.get`` routes whose body calls ``<x>.<name>(...)``."""
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    out = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        calls = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == name
+            for n in ast.walk(fn)
+        )
+        for dec in fn.decorator_list:
+            if (
+                calls
+                and isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr == "get"
+            ):
+                out.add(dec.args[0].value.lstrip("/"))
+    return out
+
+
+def test_every_widget_that_reads_the_advisor_views_disables_ai() -> None:
+    from portfolio_utils.import_wizard import export_routes  # noqa: PLC0415
+
+    readers = _route_paths_calling(export_routes, "sections")
+    assert readers == {"advisor/reports/preview"}  # a new one must be reviewed
+    manifest = widgets.widgets_manifest()
+    reading = [w for w, spec in manifest.items() if spec.get("endpoint") in readers]
+    assert reading == ["adv_rep_preview"]
+    for wid in reading:
+        assert manifest[wid]["disableRetrievalForCopilot"] is True, wid
+    # the other report/export widgets show ids, states and counts, no view rows
+    others = {
+        w
+        for w, spec in manifest.items()
+        if str(spec.get("endpoint", "")).startswith("advisor/reports/")
+    } - set(reading)
+    assert others == {"adv_rep_approvals", "adv_rep_list", "adv_rep_manifest"}
+
+
+def test_preview_of_canonical_rows_is_classified_text(tmp_path) -> None:
+    read = reader(tmp_path, [positions(), balances()]).read(AS_OF)
+    run = {"report_id": "r1", "view": "networth", "as_of": "2026-11-30"}
+    spec = report_exports.VIEWS["networth"]
+    catalog = {w: {"endpoint": f"e/{w}", "name": w} for w in spec.widgets}
+    meta = {**run, "report_type": "x", "inputs": 1, "unresolved": 0}
+    rows = ac.label_rows([{"label": "Net worth", "value": 1.0}], read)
+    secs = report_exports.sections(run, catalog, lambda ep, p: rows)
+    assert report_exports.preview_markdown(meta, secs).startswith(
+        ai_privacy.TEXT_MARKER
+    )
+    plain = report_exports.sections(run, catalog, lambda ep, p: [{"a": 1}])
+    assert ai_privacy.TEXT_MARKER not in report_exports.preview_markdown(meta, plain)
+
+
+def _rule(kind, start="2026-01-01 00:00:00", end=None, account="a1"):
+    return [(account, r, kind, start, end) for r in ("positions", "balances")]
+
+
+def test_stored_precedence_picks_the_owner_source(tmp_path, household) -> None:
+    read = reader(tmp_path, [positions(), balances()], rules=_rule("snaptrade")).read(
+        AS_OF
+    )
+    got = line(networth.compute(household.target, AS_OF, broker=read.broker), BROKERAGE)
+    assert (got.value, got.source) == (102500.0, "snaptrade")
+
+
+def test_rule_not_yet_in_force_is_the_csv_default(tmp_path, household) -> None:
+    rules = _rule("snaptrade", start="2026-12-15 00:00:00")
+    read = reader(tmp_path, [positions(), balances()], rules=rules).read(AS_OF)
+    got = line(networth.compute(household.target, AS_OF, broker=read.broker), BROKERAGE)
+    assert got.source == "csv_legacy" and got.excluded_sources == ("snaptrade",)
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [None, _rule("snaptrade") + _rule("csv_import", start="2026-06-01 00:00:00")],
+    ids=["unreadable", "ambiguous"],
+)
+def test_unresolved_precedence_blocks_two_families(tmp_path, household, rules) -> None:
+    read = reader(tmp_path, [positions(), balances()], rules=rules).read(AS_OF)
+    got = line(networth.compute(household.target, AS_OF, broker=read.broker), BROKERAGE)
+    assert got.value is None and got.status == networth.BLOCKED
+    assert got.blockers == ("source_precedence_unresolved",)
+
+
+def test_unreadable_precedence_with_one_family_still_values(
+    tmp_path, household
+) -> None:
+    gens = [
+        positions(kind="csv_import", valid="2026-11-29 15:00:00", ref="import:7"),
+        balances(kind="csv_import", valid="2026-11-29 15:00:05", ref="import:7"),
+    ]
+    read = reader(tmp_path, gens, rules=None).read(AS_OF)
+    got = line(networth.compute(household.target, AS_OF, broker=read.broker), BROKERAGE)
+    assert (got.value, got.source) == (102500.0, "csv_import")
+
+
+def test_pm_reader_bounds_by_the_new_york_market_day(tmp_path) -> None:
+    # 02:00 UTC Dec 1 = 21:00 ET Nov 30: inside the Nov 30 read, not excluded
+    late = "2026-12-01 02:00:00"
+    read = reader(tmp_path, [positions(valid=late), balances(valid=late)]).read(
+        date(2026, 11, 30)
+    )
+    prov = read.provenance
+    assert (prov.as_of, prov.excluded_after_as_of) == ("2026-11-30", 0)
+    assert read.cache_state != ac.NO_HISTORICAL_SNAPSHOT
+
+
+def test_reused_batch_ref_across_months_is_not_one_retrieval() -> None:
+    facts = av.SourceFacts(
+        "csv_import",
+        balances_as_of=datetime(2026, 11, 29, 15, tzinfo=timezone.utc),
+        balances=(
+            av.BalanceFact("cash", "USD", Amount(FieldState.VALUE, Decimal("1"))),
+        ),
+        holdings_as_of=datetime(2026, 10, 31, 15, tzinfo=timezone.utc),
+        holdings=(),
+        balances_batch="import:7",
+        holdings_batch="import:7",
+    )
+    assert av.MIXED_AS_OF in av.resolve([facts], AS_OF).blockers
+
+
+def test_unmapped_and_unregistered_accounts_make_the_total_partial(
+    tmp_path, household
+) -> None:
+    gens = [
+        positions(),
+        balances(),
+        positions("a9", None),
+        positions("a8", "Not in register ****0009"),
+    ]
+    read = reader(tmp_path, gens, Prefer("snaptrade")).read(AS_OF)
+    result = networth.compute(
+        household.target, AS_OF, broker=read.broker, uncovered=read.uncovered
+    )
+    assert result.status == "partial"
+    assert result.uncovered == {"unmapped": 1, "unregistered": 1}
+    cards = networth.kpi_cards(result)
+    assert cards[0]["uncovered"] == {"unmapped": 1, "unregistered": 1}
+    assert "1 unmapped" in cards[0]["delta"] and "1 unregistered" in cards[0]["delta"]
+    assert cards[0]["label"] == "Net worth (partial)"
+
+
+def _agent_privacy():
+    import importlib.util  # noqa: PLC0415
+
+    root = Path(__file__).resolve().parents[5]
+    path = root / "deploy/docker/advisor-demo/advisor_demo/privacy.py"
+    spec = importlib.util.spec_from_file_location("advisor_demo_privacy_1573", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ai_context_is_pinned_and_passes_the_agent_allowlist_only(tmp_path) -> None:
+    agent = _agent_privacy()
+    assert agent.CANONICAL_STATES == ac.AI_STATES
+    assert agent.CANONICAL_COUNTS == ac.AI_COUNT_KEYS
+    read = reader(tmp_path, [positions(), balances(), positions("a9", None)]).read(
+        AS_OF
+    )
+    ctx = ac.ai_context(read)
+    assert set(ctx) == ac.AI_CONTEXT_KEYS
+    assert set(ctx["account_counts"]) == ac.AI_COUNT_KEYS
+    assert all(type(v) is int for v in ctx["account_counts"].values())
+    assert agent.status_summary(ctx) == ctx  # exactly what the agent keeps
+    leaky = {**ctx, "net_worth": 102500.0, "account": BROKERAGE}
+    assert agent.status_summary(leaky) == ctx
+    assert not agent.carries_private(ctx)

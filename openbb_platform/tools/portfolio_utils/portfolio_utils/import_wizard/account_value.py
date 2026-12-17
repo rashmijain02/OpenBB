@@ -239,12 +239,19 @@ def _stamp(value: AsOf) -> datetime:
     return datetime.combine(value, time.min)
 
 
-def _day(value: AsOf) -> date:
-    """Return the market day of ``value`` (its date in :data:`MARKET_TZ`)."""
+def market_day(value: AsOf) -> date:
+    """Return the market day of ``value`` (its date in :data:`MARKET_TZ`).
+
+    A naive timestamp is UTC; a bare date is already a market day. Shared with
+    the PM canonical reader so both bound an as-of the same way (#1573).
+    """
     if not isinstance(value, datetime):
         return value
     aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     return aware.astimezone(MARKET_TZ).date()
+
+
+_day = market_day
 
 
 def _as_of_view(facts: SourceFacts, at: date) -> SourceFacts | None:
@@ -282,6 +289,11 @@ def _latest_per_kind(
         elif view.latest == cur.latest and view != cur:
             tied.add(kind)  # same as-of, different content: order must not decide
     return [best[k] for k in sorted(best)], tied
+
+
+def families_at(facts: Iterable[SourceFacts], at: date) -> set[str]:
+    """Return the source families with a resource dated on or before ``at``."""
+    return {f.family for f in facts if _as_of_view(f, at) is not None}
 
 
 def _choose(
@@ -360,10 +372,20 @@ def _holdings(
 
 
 def _one_retrieval(f: SourceFacts) -> bool:
-    """Return True when balances and holdings provably come from one retrieval."""
-    if f.balances_batch and f.balances_batch == f.holdings_batch:
-        return True
+    """Return True when balances and holdings provably come from one retrieval.
+
+    The same batch id is trusted only on the same market day: a reference
+    reused across dates (a recycled import name) is not one retrieval (#1573).
+    """
     b, h = f.balances_as_of, f.holdings_as_of
+    if (
+        f.balances_batch
+        and f.balances_batch == f.holdings_batch
+        and b is not None
+        and h is not None
+        and _day(b) == _day(h)
+    ):
+        return True
     return (
         isinstance(b, datetime) and isinstance(h, datetime) and _stamp(b) == _stamp(h)
     )

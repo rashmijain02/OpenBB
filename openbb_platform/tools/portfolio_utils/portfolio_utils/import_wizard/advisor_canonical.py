@@ -28,9 +28,13 @@ FR-049, US-04, SC-004):
 * :func:`ai_context` is the only AI-facing projection: status and coverage
   counts, no labels, no amounts.
 
-Precedence (``source_precedence``) is not granted to ``pdp_reader``, so the
-resolver uses its PRD 11.3 default (one family needs no choice; CSV before
-cutover) unless a caller injects a lookup.
+Precedence comes from the owner's ``source_precedence`` rows (configuration
+only; ``pdp_reader`` holds SELECT on it, emitted by ``migrate_publication``).
+No rule for an account/resource/day is the PRD 11.3 default (one family needs
+no choice; CSV before cutover). An unreadable table or two rules covering one
+day is :class:`~.networth.PrecedenceUnresolved`: with more than one source
+family present the account is blocked (``source_precedence_unresolved``),
+never silently valued from the CSV default.
 """
 
 from __future__ import annotations
@@ -48,7 +52,7 @@ from portfolio_utils.pm import canonical as pm_canonical
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from . import account_value
-from .networth import AccountSources, PrecedenceLookup
+from .networth import AccountSources, PrecedenceLookup, PrecedenceUnresolved
 
 LOG = logging.getLogger("portfolio_utils.import_wizard")
 
@@ -58,6 +62,23 @@ NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"
 #: Advisor widgets served from canonical facts when the flag is on.
 WIDGET_IDS = ("adv_ov_kpis", "adv_ov_networth", "adv_ov_coverage", "adv_acct_kpis")
 _UNVERIFIED = frozenset({"partial", "legacy_unverified"})
+#: The AI/sidebar projection (:func:`ai_context`); the advisor agent's
+#: ``privacy.status_summary`` allowlists exactly these (a test keeps them equal).
+AI_CONTEXT_KEYS = frozenset({"canonical_state", "as_of", "account_counts"})
+AI_COUNT_KEYS = frozenset({"covered", "partial", "unmapped", "unverified_generations"})
+AI_STATES = frozenset(
+    {
+        "hit",
+        "stale",
+        "miss",
+        "partial",
+        "unavailable",
+        "conflict",
+        "mixed_currency",
+        NO_HISTORICAL_SNAPSHOT,
+        "unknown",
+    }
+)
 
 # S608: fixed text, the owner id is the only %s parameter.
 _FACT_GENERATIONS_SQL = (  # noqa: S608
@@ -83,6 +104,53 @@ _FACT_HOLDINGS_SQL = (  # noqa: S608
     "WHERE g.owner_id = %s AND g.effective_marker = 1 AND g.resource = 'positions'"
 )
 _EXTRA = (_FACT_GENERATIONS_SQL, _FACT_BALANCES_SQL, _FACT_HOLDINGS_SQL)
+_PRECEDENCE_SQL = (
+    "SELECT account_id, resource, preferred_source_kind, effective_from, "
+    "effective_to FROM source_precedence WHERE owner_id = %s"
+)
+
+
+@dataclass(frozen=True)
+class _Rule:
+    preferred_source: str
+
+
+class StoredPrecedence:
+    """The owner's ``source_precedence`` rows as a precedence lookup (#1573).
+
+    ``rows`` of ``None`` means the table could not be read: every lookup then
+    raises :class:`PrecedenceUnresolved` (fail closed, never the CSV default).
+    """
+
+    def __init__(self, rows: list[tuple] | None) -> None:
+        """Keep the rows (``account_id, resource, kind, from, to``)."""
+        self._rows = rows
+
+    @property
+    def readable(self) -> bool:
+        """Return True when the table was read."""
+        return self._rows is not None
+
+    def lookup(self, account_id: str, resource: str, day: date) -> _Rule | None:
+        """Return the rule in force on ``day`` (market days), or None."""
+        if self._rows is None:
+            raise PrecedenceUnresolved("source precedence unreadable")
+        hits = []
+        for acct, res, kind, start, end in self._rows:
+            if str(acct) != account_id or str(res) != resource:
+                continue
+            begin, stop = _as_of(start), _as_of(end) if end is not None else None
+            if begin is None or account_value.market_day(begin) > day:
+                continue
+            if stop is not None and day >= account_value.market_day(stop):
+                continue
+            hits.append(str(kind))
+        if not hits:
+            return None
+        family = account_value.SOURCE_FAMILY.get(hits[0])
+        if len(hits) > 1 or family is None:
+            raise PrecedenceUnresolved("source precedence ambiguous")
+        return _Rule(family)
 
 
 @dataclass
@@ -103,6 +171,12 @@ class AdvisorRead:
         if prov.cache_state == "miss" and prov.excluded_after_as_of:
             return NO_HISTORICAL_SNAPSHOT
         return prov.cache_state
+
+    @property
+    def uncovered(self) -> dict[str, int]:
+        """Accepted accounts not handed to the resolver, by reason (counts)."""
+        found = {"unmapped": self.unmapped, "unverified": self.unverified}
+        return {k: v for k, v in found.items() if v}
 
     def lineage(self) -> dict[str, Any]:
         """Source, as-of, coverage and cache state (masked labels, no amounts)."""
@@ -186,6 +260,7 @@ class AdvisorCanonical:
         if got.provenance.cache_state in ("unavailable", "conflict") or not extra:
             return out
         gens_rows, balance_rows, holding_rows = extra
+        precedence = self._precedence or self._stored_precedence()
         gens: dict[str, _Gen] = {}
         for gid, acct, resource, kind, comp, valid, ref, label in gens_rows:
             if not label:
@@ -216,7 +291,7 @@ class AdvisorCanonical:
                     str(counted),
                 )
             )
-        out.broker = self._facts(gens, balances, holdings)
+        out.broker = self._facts(gens, balances, holdings, precedence)
         LOG.info(
             "advisor canonical: %d account(s), %d unmapped, %d unverified, %s",
             len(out.broker),
@@ -226,11 +301,21 @@ class AdvisorCanonical:
         )
         return out
 
+    def _stored_precedence(self) -> StoredPrecedence:
+        try:
+            return StoredPrecedence(list(self._source.query(_PRECEDENCE_SQL)))
+        except Exception as exc:  # pylint: disable=broad-except
+            LOG.warning(
+                "advisor canonical: precedence unreadable (%s)", type(exc).__name__
+            )
+            return StoredPrecedence(None)
+
+    @staticmethod
     def _facts(
-        self,
         gens: dict[str, _Gen],
         balances: dict[str, list[account_value.BalanceFact]],
         holdings: dict[str, list[account_value.HoldingFact]],
+        precedence: PrecedenceLookup,
     ) -> dict[str, AccountSources]:
         """One :class:`SourceFacts` per account and source kind."""
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -250,7 +335,7 @@ class AdvisorCanonical:
         for (acct, _kind), kw in sorted(grouped.items()):
             facts.setdefault(acct, []).append(account_value.SourceFacts(**kw))
         return {
-            labels[acct]: AccountSources(acct, tuple(found), self._precedence)
+            labels[acct]: AccountSources(acct, tuple(found), precedence)
             for acct, found in facts.items()
         }
 
@@ -330,8 +415,9 @@ def ai_context(read: AdvisorRead) -> dict[str, Any]:
         if c.get("completeness") in _UNVERIFIED
         or c.get("cash") in ("missing", "unresolved")
     )
+    state = read.cache_state
     return {
-        "canonical_state": read.cache_state,
+        "canonical_state": state if state in AI_STATES else "unknown",
         "as_of": read.provenance.as_of,
         "account_counts": {
             "covered": len(cov),
@@ -348,6 +434,7 @@ __all__ = [
     "WIDGET_IDS",
     "AdvisorCanonical",
     "AdvisorRead",
+    "StoredPrecedence",
     "ai_context",
     "enabled",
     "from_env",

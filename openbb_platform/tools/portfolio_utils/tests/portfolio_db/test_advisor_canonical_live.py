@@ -12,7 +12,7 @@ synthetic.
 from __future__ import annotations
 
 import dataclasses
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -119,3 +119,36 @@ def test_unresolved_sweep_flag_blocks_never_double_counts(world: World):
     w.publish(_balances(w, w.account))
     value = av.resolve(_reader(w).read(DAY).broker[LABEL].facts, DAY)
     assert value.total is None and value.blockers == (av.SWEEP_UNRESOLVED,)
+
+
+def test_source_precedence_is_readable_as_pdp_reader(world: World):
+    # the emitted pdp_reader grant covers source_precedence (#1573): the owner's
+    # rule picks the source; without the grant the read would block, not guess
+    w = world
+    _map(w, w.account, LABEL)
+    w.publish(cand(w, [_held(w.inst[0], "10", "100")]))
+    w.publish(_balances(w, w.account))
+    for resource in ("positions", "balances"):
+        _exec(
+            w.admin(),
+            "INSERT INTO source_precedence (id, owner_id, account_id, resource,"
+            " preferred_source_kind, fallback_rule, effective_from, effective_to,"
+            " policy_epoch) VALUES (UUID(), %s, %s, %s, 'snaptrade', 'none',"
+            " '2026-01-01 00:00:00', NULL, 1)",
+            (w.owner, w.account, resource),
+        )
+    read = _reader(w).read(DAY)
+    lookup = read.broker[LABEL].precedence
+    assert isinstance(lookup, ac.StoredPrecedence) and lookup.readable
+    assert lookup.lookup(w.account, "balances", DAY).preferred_source == "snaptrade"
+
+
+def test_market_day_bound_matches_the_resolver(world: World):
+    # 02:00 UTC Dec 2 is 21:00 ET Dec 1: a Dec 1 fact for both readers
+    w = world
+    _map(w, w.account, LABEL)
+    late = datetime(2026, 12, 2, 2, 0, tzinfo=timezone.utc)
+    w.publish(cand(w, [_held(w.inst[0], "1", "5")], as_of=late))
+    read = _reader(w).read(date(2026, 12, 1))
+    assert read.provenance.as_of == "2026-12-01"
+    assert read.provenance.excluded_after_as_of == 0

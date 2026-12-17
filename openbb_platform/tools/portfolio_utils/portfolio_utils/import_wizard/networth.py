@@ -63,6 +63,7 @@ EXCLUDED = "excluded"
 BLOCKED = "needs_review"  # source facts exist but cannot be valued without a guess
 PRECEDENCE_CONFLICT = "source_precedence_conflict"
 NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"  # as-of before the first snapshot
+UNREGISTERED = "unregistered"  # an approved label that is not in the register
 
 SCOPES = ("all", "cash", "taxable", "retirement")
 CASH_TYPES = frozenset({"checking", "savings", "credit_card", "cash", "money_market"})
@@ -118,6 +119,8 @@ class NetWorth:  # pylint: disable=too-many-instance-attributes
     liabilities: float | None = None
     # per sub-total: "ok", "partial", "unknown" or "unavailable"
     parts: dict[str, str] = field(default_factory=dict)
+    # accepted accounts not valued here, by reason (#1573; counts only)
+    uncovered: dict[str, int] = field(default_factory=dict)
 
     def count(self, status: str) -> int:
         """Lines counted in net worth with this status."""
@@ -132,6 +135,10 @@ class NetWorth:  # pylint: disable=too-many-instance-attributes
     def unknown(self) -> int:
         """Lines with no data yet (not zero)."""
         return self.count(UNKNOWN)
+
+
+class PrecedenceUnresolved(LookupError):
+    """The precedence in force cannot be read or is ambiguous (#1573)."""
 
 
 class PrecedenceLookup(Protocol):  # pylint: disable=too-few-public-methods
@@ -163,6 +170,7 @@ class _Sources:
     bank: dict[str, list[tuple[str, Decimal, Decimal | None]]] | None
     broker: Mapping[str, AccountSources] = field(default_factory=dict)
     fx: account_value.FxInput = field(default_factory=dict)
+    uncovered: Mapping[str, int] = field(default_factory=dict)
 
 
 def public_label(label: str) -> str:
@@ -417,14 +425,23 @@ def _resolved(  # pylint: disable=too-many-arguments,too-many-positional-argumen
     start: date | None,
 ) -> None:
     """Value a brokerage line from exactly one source (#1572)."""
-    preferred, conflict = _preferred(acct, at)
+    facts = [*acct.facts, *_legacy_facts(positions)]
+    blocker = ""
+    try:
+        preferred, conflict = _preferred(acct, at)
+    except PrecedenceUnresolved:
+        # unreadable / ambiguous precedence: one family needs no choice; with
+        # more than one, never fall back to the CSV default (#1573)
+        preferred, conflict = None, False
+        if len(account_value.families_at(facts, at)) > 1:
+            blocker = account_value.PRECEDENCE_UNRESOLVED
     if conflict:
+        blocker = PRECEDENCE_CONFLICT
+    if blocker:
         line.source, line.method, line.status = "unresolved", "unresolved", BLOCKED
-        line.blockers = (PRECEDENCE_CONFLICT,)
+        line.blockers = (blocker,)
         return
-    value = account_value.resolve(
-        [*acct.facts, *_legacy_facts(positions)], at, preferred, src.fx
-    )
+    value = account_value.resolve(facts, at, preferred, src.fx)
     line.source = value.source_kind or "unresolved"
     line.method = value.method or "unresolved"
     line.blockers, line.excluded_sources = value.blockers, value.excluded_sources
@@ -571,7 +588,18 @@ def _compute(  # pylint: disable=too-many-arguments,too-many-positional-argument
 ) -> NetWorth:
     lines, register_ok = _lines(target, at, household, src, month_start)
     kept = [x for x in lines if _in_scope(x, scope)]
-    return _summarise(NetWorth(as_of=at, scope=scope, lines=kept), register_ok)
+    result = _summarise(NetWorth(as_of=at, scope=scope, lines=kept), register_ok)
+    uncovered = {k: int(v) for k, v in src.uncovered.items() if v}
+    registered = {x.label for x in lines}
+    missing = sum(1 for label in src.broker if label not in registered)
+    if missing:
+        uncovered[UNREGISTERED] = missing
+    if uncovered:
+        # accepted accounts outside the totals: never a complete net worth
+        result.uncovered = uncovered
+        if result.status == "ok":
+            result.status = "partial"
+    return result
 
 
 def _check_scope(scope: str) -> str:
@@ -599,8 +627,10 @@ def _with_broker(
     src: _Sources,
     broker: Mapping[str, AccountSources] | None,
     fx: account_value.FxInput | None,
+    uncovered: Mapping[str, int] | None = None,
 ) -> _Sources:
     src.broker, src.fx = dict(broker or {}), dict(fx or {})
+    src.uncovered = dict(uncovered or {})
     return src
 
 
@@ -612,16 +642,19 @@ def compute(  # pylint: disable=too-many-arguments
     *,
     broker: Mapping[str, AccountSources] | None = None,
     fx: account_value.FxInput | None = None,
+    uncovered: Mapping[str, int] | None = None,
 ) -> NetWorth:
     """Net worth at ``as_of`` (stale = older than each account's cadence).
 
     ``broker`` maps a register label to its accepted source facts (#1572);
     ``fx`` gives, per non-USD currency, a rate or a dated series of rates; the
-    rate used is shown in coverage.
+    rate used is shown in coverage. ``uncovered`` counts accepted accounts the
+    caller could not hand over (e.g. ``unmapped``); with any, or a ``broker``
+    label missing from the register, the total is ``partial`` (#1573).
     """
     scope = _check_scope(scope)
     hh = _household(target, household)
-    src = _with_broker(_load_sources(target, as_of), broker, fx)
+    src = _with_broker(_load_sources(target, as_of), broker, fx, uncovered)
     result = _compute(target, as_of, hh, scope, src)
     _log([result])
     return result
@@ -647,13 +680,14 @@ def history(  # pylint: disable=too-many-arguments
     *,
     broker: Mapping[str, AccountSources] | None = None,
     fx: account_value.FxInput | None = None,
+    uncovered: Mapping[str, int] | None = None,
 ) -> list[NetWorth]:
     """Month-end net worth; a month with no data for an account is carried forward."""
     if not 1 <= months <= MAX_MONTHS:
         raise ValueError(f"months must be 1-{MAX_MONTHS}")
     scope = _check_scope(scope)
     hh = _household(target, household)
-    src = _with_broker(_load_sources(target, as_of), broker, fx)
+    src = _with_broker(_load_sources(target, as_of), broker, fx, uncovered)
     results = [
         _compute(target, end, hh, scope, src, end.replace(day=1))
         for end in month_ends(as_of, months)
@@ -706,6 +740,8 @@ def _coverage_text(result: NetWorth) -> str:
     for status in (STALE, UNKNOWN, UNAVAILABLE, BLOCKED):
         if result.count(status):
             text += f" · {result.count(status)} {status}"
+    for reason, n in sorted(result.uncovered.items()):
+        text += f" · {n} {reason}"
     return text
 
 
@@ -717,6 +753,8 @@ def kpi_cards(result: NetWorth) -> list[dict[str, Any]]:
         "scope": result.scope,
         "coverage": coverage_rows(result.lines),
     }
+    if result.uncovered:
+        meta["uncovered"] = dict(result.uncovered)
     fallback = result.status if result.net_worth is None else None
     summary = _coverage_text(result) if result.lines else "no accounts configured"
 
