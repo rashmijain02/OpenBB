@@ -28,11 +28,19 @@ written into the repo, logs or this document.
 | `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
-| `pdp_view_definer` | **locked** account, definer of compat views | none | none (views owned here) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` |
+| `pdp_view_definer` | **locked** account, definer of compat views | none | schema-wide SELECT on `openbb_portfolio`, needed only by compat views that read canonical tables (the publisher's `compat_portfolio_positions` / `compat_portfolio_basket`, #1569); **not** granted by the FS-012b migration. **Owner decision at G2** (see note below) | SELECT on `equity_grants`, `equity_vests`, `bank_transactions` (column-level) |
+| `pdp_view_creator` | role used by the view migration only | none | CREATE VIEW, SET_ANY_DEFINER (global), CREATE/SELECT/INSERT on `schema_migrations` | SELECT on the same legacy columns as the definer |
 | `pdp_migrator` | owner-run DDL migrations (FS-010/011/012a/012b) | CREATE, ALTER, INDEX, CREATE VIEW, TRIGGER, REFERENCES; SELECT, INSERT on `schema_migrations` (only role with access); (phase 2) column SELECT that its triggers read as their definer: `source_snapshot_batches (id, committed_at, completion_state, content_sha256, row_count)`; `batch_id` on `source_balance_snapshots`, `source_position_snapshots`, `source_tax_lot_snapshots`; `source_payload_observations (id, payload_id, batch_id, sync_run_id, page_locator, observed_at, created_at)` | same, plus (phase 2) column SELECT that its triggers read as their definer: `account_snapshots (id, completeness)`; `snapshot_id` on `balances`, `position_snapshots`, `open_lot_snapshots`; `approval_policies (id, owner_id, mode)`; `reconciliation_decisions (owner_id, decided_by, approval_policy_id)` | none (never DDL) |
 
 `pdp_publisher` also needs SELECT, INSERT on `instruments` and `instrument_source_aliases` (not in the original
 contract): a position that matches no instrument links to an `unsupported` instrument row. **Confirm at G2.**
+
+**`pdp_view_definer` schema-wide SELECT (Owner decision at G2).** On MySQL 8.4.13 a view whose definer holds only
+table-level SELECT grants on canonical tables fails for a role-based invoker with error 1143 (column or table access
+denied); a schema-level `GRANT SELECT ON openbb_portfolio.*` works. The compat views that read canonical tables
+therefore need that grant. It is acceptable because the account is `ACCOUNT LOCK` (no login), and no view reads
+`connector_bindings.secret_ref` or any other secret column. The FS-012b legacy views read only legacy tables and
+need no canonical grant, so this migration does not emit it. Confirm or narrow at G2.
 
 Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
 canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
