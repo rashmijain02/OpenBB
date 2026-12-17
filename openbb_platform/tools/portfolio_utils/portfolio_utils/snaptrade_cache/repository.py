@@ -303,19 +303,25 @@ def _denied_key(key: str) -> bool:
     return norm in _DENY_KEYS or norm.endswith(_DENY_SUFFIXES)
 
 
-def _param_name(raw: str) -> str:
-    """Percent-decode a parameter name (repeatedly, for double encoding)."""
+def _param_name(raw: str) -> str | None:
+    """Percent-decode a parameter name (repeatedly, for double encoding).
+
+    ``None`` when the name still decodes after ``_DECODE_PASSES`` passes: the
+    caller treats that as denied (fail closed).
+    """
     name = raw
     for _ in range(_DECODE_PASSES):
         decoded = unquote_plus(name)
         if decoded == name:
-            break
+            return _norm_key(name)
         name = decoded
-    return _norm_key(name)
+    return _norm_key(name) if unquote_plus(name) == name else None
 
 
 def _denied_param(raw: str) -> bool:
     norm = _param_name(raw)
+    if norm is None:
+        return True
     return (
         norm in _DENY_KEYS
         or norm.endswith(_DENY_SUFFIXES)
@@ -333,7 +339,8 @@ def _denied_value(value: str) -> bool:
     case, separators, leading whitespace or percent-encoding of the name.
     The text is scanned again after each percent-decoding pass (up to
     ``_DECODE_PASSES``), so a credential inside an encoded nested URL is
-    caught too. Each pass is one linear regex scan.
+    caught too. Each pass is one linear regex scan. Text that still decodes
+    after the last pass is treated as denied (fail closed).
     """
     text = value
     for _ in range(_DECODE_PASSES + 1):
@@ -346,7 +353,7 @@ def _denied_value(value: str) -> bool:
         if decoded == text:
             return False
         text = decoded
-    return False
+    return True  # still decoding after the last pass: fail closed
 
 
 def _strip(obj: Any, counter: list[int]) -> Any:

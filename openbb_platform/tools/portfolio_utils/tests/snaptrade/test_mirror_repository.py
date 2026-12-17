@@ -533,6 +533,26 @@ _SECRET_URLS = [
 ]
 
 
+def _encode_times(text: str, times: int) -> str:
+    from urllib.parse import quote
+
+    for _ in range(times):
+        text = quote(text, safe="")
+    return text
+
+
+_DEEP = _encode_times(
+    f"https://api.snaptrade.com/x?clientId=C&userSecret={URL_SECRET}", 6
+)
+_SECRET_URLS.append(_DEEP)  # encoded beyond the decode depth: fail closed
+
+
+def test_param_name_still_encoded_after_last_pass_is_denied():
+    deep_name = _encode_times("%63lientId", 6)  # %63 = "c"
+    assert repo_mod._denied_param(deep_name)
+    assert not repo_mod._denied_param(_encode_times("%70age", 2))  # "page"
+
+
 @pytest.mark.parametrize("url", _SECRET_URLS)
 def test_urls_carrying_auth_params_are_stripped(db, repo, run_id, url):
     body = _positions_body()
