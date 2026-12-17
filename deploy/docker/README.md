@@ -481,7 +481,9 @@ Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
    gate reads `policy_epochs ... FOR SHARE`; on MySQL 8.0.22+ that needs
    more than SELECT, so confirm the grant with a dry `check`/`once`.
 2. In `~/openbb-env/secrets.env` (add the lines if the file predates #1564)
-   fill `SNAPTRADE_WORKER_OWNER_ID`, `PDP_SYNC_DB_HOST/PORT/USER`,
+   fill `SNAPTRADE_WORKER_OWNER_ID`, `SNAPTRADE_WORKER_CREDENTIAL_REF` (a
+   name you choose for this key pair, e.g. `snaptrade-key-1`; it must equal
+   the binding's `secret_ref`), `PDP_SYNC_DB_HOST/PORT/USER`,
    `SNAPTRADE_CLIENT_ID`, `SNAPTRADE_CONSUMER_KEY`, `PDP_SYNC_DB_PASSWORD`
    and `SNAPTRADE_MIRROR_KEYS` (one line:
    `active=k1;k1=<base64 32 bytes>;addressing=<base64 32 bytes>`; generate
@@ -500,6 +502,16 @@ Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
    ~/openbb-env/current/deploy/docker/remote.sh up
    ~/openbb-env/current/deploy/docker/compose.sh --profile snaptrade up -d --build snaptrade-worker
    ```
+
+Reconnect after a local disconnect (#1579): the disconnect locks the
+binding's `secret_ref`, so the worker refuses the old key files
+(`credential_locked`). Rotate the key in SnapTrade, put the new pair in
+`SNAPTRADE_CLIENT_ID` / `SNAPTRADE_CONSUMER_KEY`, set a **new**
+`SNAPTRADE_WORKER_CREDENTIAL_REF` (e.g. `snaptrade-key-2`), run
+`remote.sh up`, approve consent again in the import wizard, then call
+`POST /connectors/snaptrade/reconnect` with `{"secret_ref": "snaptrade-key-2"}`.
+The same name as before is refused. The binding stays `verifying` until the
+continuity check passes; a mismatch goes to owner review.
 
 To stop: pause the binding (kill switch), then
 `compose.sh --profile snaptrade stop snaptrade-worker`, and set

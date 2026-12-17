@@ -162,7 +162,10 @@ class World:
             policy=RetryPolicy(),
         )
         self.repo = InMemoryControlRepository()
-        self.repo.add_binding(Binding(BINDING, OWNER, "snaptrade", "active"))
+        # DDL state and the worker tests' credential reference (FS-038 #1579)
+        self.repo.add_binding(
+            Binding(BINDING, OWNER, "snaptrade", "ready"), "snaptrade-key-1"
+        )
         self.repo.record_consent(
             ConsentRecord(
                 CONSENT,

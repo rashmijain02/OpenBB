@@ -9,6 +9,13 @@ session's, never one named in the request body.
 * ``POST /connectors/{provider}/consent``      record consent (owner + CSRF)
 * ``POST /connectors/{provider}/consent/revoke``
 * ``POST /connectors/{provider}/pause`` / ``/resume``
+* ``POST /connectors/{provider}/disconnect``   local disconnect (FS-038 #1579);
+  body ``{"confirm": "disconnect"}``. Local only: it never calls SnapTrade,
+  and the answer says that Fidelity access and SnapTrade data are untouched
+* ``POST /connectors/{provider}/reconnect``    to ``verifying``; optional body
+  ``{"secret_ref": "<secret-store name>"}`` (required after a disconnect)
+* ``GET  /connectors/{provider}/lifecycle``    owner-visible text for the four
+  distinct outcomes (pause, local disconnect, upstream revoke, vendor erase)
 * ``POST /connectors/{provider}/sync-jobs``    enqueue only: 202 with a job id,
   never a fetch and never financial data; a blocked gate answers 409 with the
   reason class
@@ -32,6 +39,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from portfolio_utils.portfolio_db.connector_control import (
+    LIFECYCLE_TEXT,
     PROVIDERS,
     ConnectorControl,
     ControlError,
@@ -192,6 +200,45 @@ def register(
     @app.post("/connectors/{provider}/resume")
     def resume(provider: str, request: Request) -> dict[str, Any]:
         return change(request, provider, get_control().resume)
+
+    @app.post("/connectors/{provider}/disconnect")
+    async def disconnect(provider: str, request: Request) -> dict[str, Any]:
+        owner(request)
+        body = await _body(request)
+        confirm = body.get("confirm")
+        if not isinstance(confirm, str):
+            raise HTTPException(422, {"message": "confirm the disconnect"})
+        out = change(
+            request,
+            provider,
+            lambda who, prov: get_control().disconnect(who, prov, confirm),
+        )
+        return {
+            **out,
+            "connection_state": "disconnected",
+            "upstream_revoked": False,
+            "vendor_data_erased": False,
+            "notice": LIFECYCLE_TEXT["local_disconnect"]["effect"],
+        }
+
+    @app.post("/connectors/{provider}/reconnect")
+    async def reconnect(provider: str, request: Request) -> dict[str, Any]:
+        owner(request)
+        body = await _body(request)
+        ref = body.get("secret_ref")
+        if ref is not None and not isinstance(ref, str):
+            raise HTTPException(422, {"message": "invalid secret reference"})
+        out = change(
+            request,
+            provider,
+            lambda who, prov: get_control().reconnect(who, prov, ref),
+        )
+        return {**out, "connection_state": "verifying"}
+
+    @app.get("/connectors/{provider}/lifecycle")
+    def lifecycle(provider: str) -> dict[str, Any]:
+        _provider(provider)
+        return LIFECYCLE_TEXT
 
     @app.post("/connectors/{provider}/sync-jobs", status_code=202)
     async def sync_jobs(provider: str, request: Request) -> dict[str, Any]:
