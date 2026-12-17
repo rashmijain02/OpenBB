@@ -90,6 +90,11 @@ GRANT SELECT ON openbb_fmp_cache_test.realized_lots       TO 'pdp_legacy_importe
 -- Reader: canonical SELECT, secret_ref excluded by column grant
 GRANT SELECT ON openbb_portfolio.accounts           TO 'pdp_reader';
 GRANT SELECT ON openbb_portfolio.position_snapshots TO 'pdp_reader';
+-- #1573: the advisor readers resolve one source per account by the owner's
+-- effective-dated precedence. source_precedence holds configuration only
+-- (account id, resource, preferred source kind, dates, epoch), never amounts.
+-- Emitted by migrate_publication --emit-grants=tables.
+GRANT SELECT ON openbb_portfolio.source_precedence  TO 'pdp_reader';
 GRANT SELECT (id, owner_id, provider, state, read_only_evidence_at, created_at, disconnected_at)
   ON openbb_portfolio.connector_bindings TO 'pdp_reader';
 
@@ -120,7 +125,8 @@ before it can be granted on, so phase 1 has the owner create it):
 1. `--emit-grants=roles` of `migrate_core`, `migrate_facts` and `migrate_publication` (phase 1: `CREATE ROLE`,
    migrator grants, owner-created `schema_migrations` plus its `SELECT, INSERT` grant), run by the owner.
 2. `--apply` of `migrate_core`, then `migrate_facts`, then `migrate_publication`, as `pdp_migrator` (each later
-   one aborts before any DDL if its predecessor's version row is missing).
+   one aborts before any DDL if its predecessor's version row is missing), then `migrate_policy_uniqueness --apply`
+   (after `migrate_publication`; no grants, #1618).
 3. `--emit-grants=tables` of the same three (phase 2: per-table role grants), run by the owner.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):

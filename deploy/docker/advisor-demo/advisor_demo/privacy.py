@@ -74,6 +74,25 @@ OPERATIONAL_COUNTS = frozenset(
         "published_batches",
     }
 )
+# Canonical advisor read status (#1573, ``advisor_canonical.ai_context``):
+# an enumerated state, the data date and non-financial account counts only.
+# Kept equal to the producer's constants by a test.
+CANONICAL_STATES = frozenset(
+    {
+        "hit",
+        "stale",
+        "miss",
+        "partial",
+        "unavailable",
+        "conflict",
+        "mixed_currency",
+        "no_historical_snapshot",
+        "unknown",
+    }
+)
+CANONICAL_COUNTS = frozenset(
+    {"covered", "partial", "unmapped", "unverified_generations"}
+)
 # ASCII digits only (``\d`` matches any Unicode digit); the value must also
 # parse as a real date/time (:func:`_valid_timestamp`).
 _TIMESTAMP = re.compile(
@@ -174,6 +193,13 @@ def status_summary(payload: Any) -> dict[str, Any]:
             out[key] = value
     if _enum(payload.get("error_category"), ERROR_CATEGORIES):
         out["error_category"] = payload["error_category"]
+    if _enum(payload.get("canonical_state"), CANONICAL_STATES):
+        out["canonical_state"] = payload["canonical_state"]
+        if _valid_timestamp(payload.get("as_of")):
+            out["as_of"] = payload["as_of"]
+        out.update(
+            _counts(payload.get("account_counts"), CANONICAL_COUNTS, "account_counts")
+        )
     counts = payload.get("operational_counts")
     if isinstance(counts, dict):
         kept = {
@@ -187,6 +213,18 @@ def status_summary(payload: Any) -> dict[str, Any]:
         if kept:
             out["operational_counts"] = kept
     return out
+
+
+def _counts(value: Any, allowed: frozenset[str], key: str) -> dict[str, Any]:
+    """Keep only allowed, non-negative integer counts (never a bool)."""
+    if not isinstance(value, dict):
+        return {}
+    kept = {
+        k: v
+        for k, v in value.items()
+        if k in allowed and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    }
+    return {key: kept} if kept else {}
 
 
 def screen(
