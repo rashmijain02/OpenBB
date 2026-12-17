@@ -69,7 +69,10 @@ def test_generation_list_cash_and_partial_zero_row_account(world: World, monkeyp
     w = world
     a, b, _c = w.inst
     roth = _second_account(w)
-    w.publish(cand(w, [pos(a, "10", "100"), pos(b, "1", "50")]))
+    held = {"cash_equivalent": False, "counted_in_cash": "no"}  # #1572: explicit
+    rows = [dataclasses.replace(pos(a, "10", "100"), **held)]
+    rows.append(dataclasses.replace(pos(b, "1", "50"), **held))
+    w.publish(cand(w, rows))
     w.publish(_cash(w, w.account, "25.5"))
     # A zero-row partial generation is invisible to the positions view. The
     # publisher refuses partial (FR-032; only the legacy importer writes it), so

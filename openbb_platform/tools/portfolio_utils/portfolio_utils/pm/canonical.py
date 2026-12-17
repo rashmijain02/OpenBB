@@ -29,18 +29,17 @@ Rules (PRD 12.2 PM rows, FR-036, AT-11):
   reconciled, so that account's cash coverage is ``unresolved`` (``partial``).
   This is the #1572 resolver rule (``import_wizard.account_value``): an
   ``unresolved`` position blocks unless ``cash_equivalent`` is explicitly false,
-  and the unknown flag (NULL, as the legacy import always writes it) blocks too
-  for a legacy-import generation. An
-  investment account with no ``balances`` generation has cash coverage
-  ``missing`` (``partial``), except a legacy-import account (below).
+  and an unknown flag (NULL, as the legacy import writes it) blocks too, for
+  every source. An investment account with no ``balances`` generation has
+  cash coverage ``missing`` (``partial``), except a legacy-import account (below).
 * **Legacy cash is a labelled source (#1613).** The legacy import publishes no
   ``balances`` generation: the legacy tables carry no cash balance, only sweep
   rows inside the CSV positions, and the importer role is INSERT-only so it
   cannot retire a previous generation. A ``csv_legacy`` account with no
   ``balances`` generation therefore reports cash coverage ``legacy_positions``:
   its cash is whatever sweep rows the CSV positions hold, counted once as
-  holdings (never a separate ``CASH`` row, never added twice). The legacy
-  ``legacy_unverified`` completeness still makes the read ``partial``.
+  holdings (never a separate ``CASH`` row, never added twice). The read is
+  ``partial`` regardless of the completeness label (legacy cash is unverified).
 * **Currencies are never summed together.** More than one currency across the
   read gives ``mixed_currency``: no value is summed (all values unknown) and
   the read is blocking.
@@ -84,8 +83,7 @@ _GENERATIONS_SQL = (  # noqa: S608
     "COALESCE(a.legacy_label, a.masked_label), "
     "(SELECT COUNT(*) FROM position_snapshots p WHERE p.owner_id = g.owner_id "
     "AND p.snapshot_id = g.snapshot_id "
-    "AND (p.cash_equivalent = 1 OR (p.cash_equivalent IS NULL "
-    "AND s.source_kind = 'csv_legacy')) "
+    "AND (p.cash_equivalent IS NULL OR p.cash_equivalent = 1) "
     "AND p.counted_in_cash = 'unresolved') "
     "FROM canonical_generations g JOIN account_snapshots s "
     "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
@@ -388,6 +386,7 @@ class CanonicalPositions:
                 # #1613: legacy cash is the CSV sweep rows themselves, kept as
                 # holdings above (counted once); the account stays unverified.
                 entry["cash"] = LEGACY_CASH
+                st.partial = True  # never rely on the completeness label alone
             elif not have_cash:
                 entry["cash"] = "missing"  # AT-11: cash absent, not zero
                 st.partial = True

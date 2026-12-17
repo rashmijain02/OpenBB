@@ -383,6 +383,35 @@ def test_legacy_sweep_with_unknown_flag_and_a_balance_is_unresolved(tmp_path):
     assert got.provenance.blocking
 
 
+def test_legacy_account_is_partial_even_if_labelled_complete(tmp_path, legacy):
+    """#1613: the labelled legacy cash never reads as verified, whatever the header."""
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    gens = [gen(rows=[pos(), sweep], source="csv_legacy", completeness="complete")]
+    src = _source(tmp_path, gens)
+    got = src.read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "legacy_positions"
+    assert got.provenance.cache_state == "partial" and got.provenance.blocking
+    params = {"as_of": AS_OF, "household_id": HOUSEHOLD}
+    with rollup.use_canonical(src):
+        _inputs, result = drift.compute(legacy, params)
+        proposal = rebalance.proposal(legacy, params)
+    assert result.provenance.blocking
+    assert proposal["status"] == "unknown"
+    assert proposal["cache_state"] == "partial"
+    assert [r["reason"] for r in proposal["rows"]][0]
+
+
+@pytest.mark.parametrize("source", ["snaptrade", "csv_import", "manual"])
+def test_unknown_cash_flag_with_a_balance_is_unresolved_for_any_source(
+    tmp_path, source
+):
+    """#1572: cash_equivalent NULL + unresolved blocks, whatever the source."""
+    row = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    got = _source(tmp_path, [gen(rows=[row], source=source), bal()]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "unresolved"
+    assert got.provenance.blocking
+
+
 def test_explicitly_not_cash_unresolved_row_does_not_block_a_balance(tmp_path):
     held = pos("VTI", "600.00", counted="unresolved", cash_eq=0)
     got = _source(tmp_path, [gen(rows=[held]), bal()]).read("2026-07-01")
@@ -620,7 +649,13 @@ def _api_view(gens) -> tuple[Decimal, list[dict]]:
             ):
                 total += Decimal(row["amount"])
         meta = pos_env["meta"] if pos_env["data"] is not None else bal_env["meta"]
-        if balances:
+        maybe_inside = any(  # #1572: unknown flag + unresolved may be in the balance
+            r["counted_in_cash"] == "unresolved" and r["cash_equivalent"] is not False
+            for r in pos_env["data"] or []
+        )
+        if balances and maybe_inside:
+            cash = "unresolved"
+        elif balances:
             cash = "present"
         elif meta["source"] == "csv_legacy":
             cash = "legacy_positions"
@@ -656,6 +691,11 @@ def _legacy_world():
     return [_legacy([held, sweep]), _legacy([pos("SCHD", "60.00")], account=ROTH)]
 
 
+def _unresolved_world():
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    return [gen(rows=[pos(), sweep]), bal()]
+
+
 @pytest.mark.parametrize(
     ("world", "total", "cache_state"),
     [
@@ -666,8 +706,9 @@ def _legacy_world():
         ),
         (_sweep_world, "710", "partial"),  # Roth has no balances generation
         (_legacy_world, "710", "partial"),  # legacy stays unverified
+        (_unresolved_world, "700", "partial"),  # sweep may be inside the balance
     ],
-    ids=["complete", "core-sweep-once", "legacy-only"],
+    ids=["complete", "core-sweep-once", "legacy-only", "unresolved"],
 )
 def test_readers_match_the_read_api_on_totals_and_coverage(
     tmp_path, legacy, world, total, cache_state
