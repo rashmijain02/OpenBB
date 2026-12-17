@@ -1247,8 +1247,11 @@ def get_connection(database: str | None = None, *, autocommit: bool = False):
     import pymysql
     from openbb_fmp_cached.utils.database import DatabaseConfig, safe_identifier
 
+    from portfolio_utils.db_tls import apply_opt_in_tls  # noqa: PLC0415
+
     config = DatabaseConfig()
-    params = config.connection_params
+    # TODO(#1610): owner G2 decision to require TLS by default (PORTFOLIO_DB_TLS).
+    params = apply_opt_in_tls(config.connection_params)
     if database:
         params["database"] = database
 

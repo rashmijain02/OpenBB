@@ -464,6 +464,20 @@
       "reason": "Raw lot, account, owner, cost-basis, and tax data cannot be exposed through MCP."
     },
     {
+      "id": "deny-snaptrade-connector-panel",
+      "priority": 100,
+      "paths": [
+        "/advisor/connectors/{provider}/status",
+        "/advisor/connectors/{provider}/accounts",
+        "/connectors/{provider}/accounts/{account_ref}/decision"
+      ],
+      "path_prefixes": ["/advisor/connectors/", "/connectors/", "/owner/"],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF. No MCP profile may read or call them, in any scope."
+    },
+    {
       "id": "deny-advisor-household-private",
       "priority": 90,
       "scopes": ["live-portfolio-custom"],
@@ -1067,6 +1081,17 @@
         "review_triggers": ["URL parser changed", "hostname allowlist changed", "redirect handling changed", "admitted route set changed"],
         "implementation_state": "implemented_product"
       },
+      "snaptrade-connector-panel": {
+        "owner_issues": ["#1566 FS-025 Advisor/Accounts Fidelity connection panel, Settings & Health status and account-mapping review", "#1558 FS-017 Connector control plane and owner gate", "#1559 FS-018 Source-lineage AI exclusion"],
+        "rationale": "The import-wizard backend serves the Fidelity connection panel: a status row (D5 operational fields) and the owner's SnapTrade account-mapping review, plus owner-session + CSRF connector and mapping controls. The backend is not MCP-inventoried; this rule keeps every one of its connector, owner and panel paths restricted for all profiles and scopes if it ever is.",
+        "source_evidence": [
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_panel.py",
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_routes.py",
+          "openbb_platform/extensions/mcp_server/tests/service/test_snaptrade_panel_policy.py"
+        ],
+        "review_triggers": ["connector route added", "panel route added", "privacy disposition changed", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-household-private": {
         "owner_issues": ["#1487 Advisor Workspace MOCK to real program", "#1494 AC-03 Real-account resolver and header mapping for PI account widgets", "#1497 AC-06 Advisor cash flow and upcoming obligations"],
         "rationale": "Advisor routes added by the MOCK-to-real program return household-private data: bank cash flow and obligations (#1497) and the owner/account selector helpers of the Portfolio Intelligence backend (#1494). They are token-gated Workspace routes, restricted and admitted to no MCP profile.",
@@ -1120,6 +1145,7 @@
       "deny-portfolio-non-tools": "portfolio-custom-api",
       "deny-advisor-household-private": "advisor-household-private",
       "deny-intelligence-owner-selectors": "advisor-household-private",
+      "deny-snaptrade-connector-panel": "snaptrade-connector-panel",
       "operator-ops-health-reads": "advisor-ops-health",
       "core-provider-and-compute": "fmp-routing-waves",
       "fmp-cached-gap-routes": "fmp-cached-gap-fetchers",

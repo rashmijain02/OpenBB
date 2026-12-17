@@ -24,6 +24,7 @@ from portfolio_utils import ai_privacy
 from portfolio_utils.pm.widgets import widgets_manifest_entries as pm_widget_entries
 
 from .config_widgets import widgets_manifest_entries as config_widget_entries
+from .connector_panel import PANEL_WIDGETS
 from .export_routes import EXPORT_WIDGETS
 from .fidelity_history import staged_summary as history_summary
 from .importers import DOC_TYPES, FACT_TABLES, HISTORY_TABLES, INSTITUTION_LABELS
@@ -513,6 +514,10 @@ def widgets_manifest() -> dict[str, Any]:
     # Tax year status, estimate and contributions (#1505): advisor widgets.
     year = tax_year_entries([OWNER_PARAM, ACCOUNT_PARAM, AS_OF_PARAM, HOUSEHOLD_PARAM])
     out.update({wid: dict(spec, source="import-wizard") for wid, spec in year.items()})
+    # Fidelity connection panel (#1566): status and mapping review.
+    out.update(
+        {wid: dict(spec, source="import-wizard") for wid, spec in PANEL_WIDGETS.items()}
+    )
     # Second control (#1559): private/no-model widgets disable AI retrieval.
     return ai_privacy.apply_manifest_controls(out)
 

@@ -66,7 +66,9 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
@@ -81,6 +83,24 @@ from portfolio_utils.import_wizard.masking import (
 from portfolio_utils.import_wizard.owner_config import DIMENSIONS, TAX_TYPES
 
 LOG = logging.getLogger("portfolio_utils.pm")
+
+# The canonical positions source in force (#1574, FS-033). None: the legacy CSV
+# ``Portfolio_Positions`` read, byte-for-byte as before.
+_CANONICAL: ContextVar[Any] = ContextVar("pm_canonical_source", default=None)
+_UNSET: Any = object()
+
+
+@contextmanager
+def use_canonical(source: Any) -> Iterator[None]:
+    """Serve every PM reader in the block from ``source`` (a
+    :class:`~portfolio_utils.pm.canonical.CanonicalPositions`), not the CSV table.
+    """
+    token = _CANONICAL.set(source)
+    try:
+        yield
+    finally:
+        _CANONICAL.reset(token)
+
 
 UNASSIGNED = "Unassigned"
 CASH_SYMBOL = "CASH"
@@ -212,6 +232,7 @@ class Inputs:  # pylint: disable=too-many-instance-attributes
     store_status: str = "ok"  # "unavailable" when the store could not be read
     bank_accounts_unmapped: int = 0
     notes: list[str] = field(default_factory=list)
+    provenance: Any = None  # canonical.Provenance; None: legacy CSV positions
 
 
 @dataclass
@@ -232,6 +253,12 @@ class Rollup:  # pylint: disable=too-many-instance-attributes
     out_of_scope: int = 0
     bank_accounts_unmapped: int = 0
     notes: list[str] = field(default_factory=list)
+    provenance: Any = None  # canonical.Provenance; None: legacy CSV positions
+
+    @property
+    def coverage_blocked(self) -> bool:
+        """True when canonical coverage is missing/partial: no confident output."""
+        return bool(self.provenance and self.provenance.blocking)
 
     @property
     def unmapped(self) -> list[Holding]:
@@ -259,16 +286,23 @@ class Rollup:  # pylint: disable=too-many-instance-attributes
 
     def meta(self) -> dict[str, Any]:
         """Per-row context: config version, dates and the overall status."""
-        return {
+        out = {
             "config_version": self.config_version,
             "config_as_of": self.config_as_of,
             "positions_as_of": self.positions_as_of,
             "status": self.status,
         }
+        if self.provenance is not None:
+            out |= {
+                "source": self.provenance.source,
+                "cache_state": self.provenance.cache_state,
+                "privacy_classification": ai_privacy.PRIVATE_NO_MODEL,
+            }
+        return out
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-ready document (the ``/pm/rollup`` route and the AI context)."""
-        return {
+        out = {
             "group_by": self.group_by,
             "as_of": self.as_of,
             "status": self.status,
@@ -288,6 +322,9 @@ class Rollup:  # pylint: disable=too-many-instance-attributes
             "bank_accounts_unmapped": self.bank_accounts_unmapped,
             "notes": list(self.notes),
         }
+        if self.provenance is not None:
+            out["provenance"] = self.provenance.as_dict()
+        return out
 
 
 def check_dimension(group_by: str | None) -> str:
@@ -486,12 +523,16 @@ def _bank_positions(
     return out
 
 
-def load(target: Any, *, as_of: str, household_id: str = "") -> Inputs:
+def load(
+    target: Any, *, as_of: str, household_id: str = "", canonical: Any = _UNSET
+) -> Inputs:
     """Read the configuration in force and the holdings at ``as_of``.
 
-    Never raises on data: a store failure returns ``store_status
-    "unavailable"`` with no holdings.
+    Positions come from the legacy table, or from ``canonical`` (default: the
+    source set by :func:`use_canonical`), never both. Never raises on data: a
+    store failure returns ``store_status "unavailable"`` with no holdings.
     """
+    canonical = _CANONICAL.get() if canonical is _UNSET else canonical
     inputs = Inputs(as_of=as_of)
     try:
         inputs.household = _resolve_household(target, household_id)
@@ -507,7 +548,14 @@ def load(target: Any, *, as_of: str, household_id: str = "") -> Inputs:
             inputs.review_every_days = version.get("review_every_days")
             for item in config_store.items(target, version["id"]):
                 inputs.config.setdefault(item["kind"], []).append(item["payload"])
-        inputs.positions_as_of, positions = read_positions(target, as_of)
+        if canonical is None:
+            inputs.positions_as_of, positions = read_positions(target, as_of)
+        else:
+            got = canonical.read(as_of)
+            positions, inputs.provenance = got.positions, got.provenance
+            inputs.positions_as_of = got.positions_as_of
+            if got.provenance.cache_state == "unavailable":
+                raise RuntimeError("canonical store unavailable")
     except Exception as exc:  # pylint: disable=broad-except
         LOG.warning("pm rollup store unavailable: %s", type(exc).__name__)
         inputs.store_status = "unavailable"
@@ -518,6 +566,8 @@ def load(target: Any, *, as_of: str, household_id: str = "") -> Inputs:
     # these positions inherits their classification (pm.widgets.render).
     # The table read is recorded too, so an empty household is known lineage.
     ai_privacy.observe(["positions", *(p.source for p in inputs.positions)])
+    if inputs.provenance is not None:
+        ai_privacy.observe([inputs.provenance.source, "openbb_portfolio"])
     return inputs
 
 
@@ -646,6 +696,8 @@ def _aggregate(
         if base.store_status != "ok"
         else ("unknown" if base.positions_as_of is None and not holdings else "ok")
     )
+    if base.provenance is not None and base.provenance.blocking:
+        positions_status = worst([positions_status, "unknown"])
     status = worst([config_status, positions_status] + [h.status for h in holdings])
     return Rollup(
         group_by=group_by,
@@ -661,6 +713,7 @@ def _aggregate(
         total_value=total,
         bank_accounts_unmapped=base.bank_accounts_unmapped,
         notes=list(base.notes),
+        provenance=base.provenance,
     )
 
 
@@ -682,10 +735,12 @@ def compute(
     as_of: str,
     household_id: str = "",
     account_scope: str = "all",
+    canonical: Any = _UNSET,
 ) -> Rollup:
     """Read the store and roll up on ``group_by`` (see the module docstring)."""
     dim, scope = check_dimension(group_by), check_scope(account_scope)
-    result = build(load(target, as_of=as_of, household_id=household_id), dim, scope)
+    inputs = load(target, as_of=as_of, household_id=household_id, canonical=canonical)
+    result = build(inputs, dim, scope)
     LOG.info(
         "pm rollup %s: %d groups, %d holdings, %d unassigned, %d unmapped, v%s",
         dim,
