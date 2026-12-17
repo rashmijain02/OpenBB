@@ -76,7 +76,16 @@ Re-verify at G2 (FS-006 is vendoring the snapshot concurrently; this design read
 - Immutability: rows of a committed batch and observed revisions are never updated. Repositories only INSERT;
   where a column must move (`last_observed_at`, run state), the role holds a **column-level** UPDATE grant only
   ([privileges.md](privileges.md)). FS-010/012 also add `BEFORE UPDATE` triggers that refuse changes to committed
-  evidence (defence in depth).
+  evidence (defence in depth). In `openbb_portfolio` these refuse every UPDATE on `account_snapshots`, `balances`,
+  `position_snapshots`, `open_lot_snapshots`, `activity_revisions`, `activity_source_links`, `order_observations`,
+  `execution_observations`, `lot_source_links`, `source_lineage` and `legacy_import_runs`; their bodies read no
+  column, so the definer needs no SELECT on financial data. Deferred: column-level guards on `activities`
+  (`status`, `effective_revision_id` may move) and `canonical_generations` (`effective_marker`, `superseded_at`),
+  and status lifecycles of `realized_lots`, `transfer_links` and `ingest_receipts` (not yet specified).
+- Owner scoping (FS-011/012): every `openbb_portfolio` table with an `ID` key also has `UNIQUE(owner_id, id)`, and
+  every foreign key to it is composite, `(owner_id, <parent>_id) REFERENCES parent (owner_id, id)`, so a row of one
+  owner can never reference another owner's parent. Only `owner_id -> owners(id)` is single-column. MySQL skips a
+  composite FK whose child column is NULL, which keeps optional links optional.
 
 ## 2. Source mirror: `openbb_snaptrade_cache` (PRD 13.3)
 
@@ -349,7 +358,7 @@ Disposition column: **new** = new table; **legacy-sourced** = also receives migr
 | Table | Key columns | Keys | Disposition |
 |---|---|---|---|
 | `accounts` | id ID PK, owner_id, household_id, account_kind ENUM('investment','deposit','credit','line_of_credit','annuity','mortgage','other'), institution VARCHAR(40), masked_label VARCHAR(100), base_currency CCY, lifecycle ENUM('active','closed','excluded'), legacy_label VARCHAR(100) NULL | UNIQUE(owner_id, legacy_label); UNIQUE(owner_id, masked_label) | legacy-sourced (register, Account_Owner) |
-| `account_source_links` | id, owner_id, account_id, source_kind ENUM('snaptrade','csv_legacy','csv_import','manual'), binding_id ID NULL, remote_account_id RID NULL, legacy_label VARCHAR(100) NULL, source_key VARCHAR(200) NOT NULL (namespaced), link_state ENUM('candidate','included','excluded','superseded'), decision_id ID NULL, effective_from TS, effective_to TS NULL, active_marker TINYINT NULL | UNIQUE(source_key, active_marker) | new; new SnapTrade accounts default `excluded` (FS-016) |
+| `account_source_links` | id, owner_id, account_id ID **NULL** (discovered-but-unmapped or excluded links have none; CHECK `link_state <> 'included' OR account_id IS NOT NULL`), source_kind ENUM('snaptrade','csv_legacy','csv_import','manual'), binding_id ID NULL, remote_account_id RID NULL, legacy_label VARCHAR(100) NULL, source_key VARCHAR(200) NOT NULL (namespaced), link_state ENUM('candidate','included','excluded','superseded'), decision_id ID NULL, effective_from TS, effective_to TS NULL, active_marker TINYINT NULL | UNIQUE(source_key, active_marker) | new; new SnapTrade accounts default `excluded` (FS-016) |
 | `account_classifications` | id, owner_id, account_id, tax_type VARCHAR(20), account_subtype VARCHAR(32), owner_role VARCHAR(20), is_liability TINYINT(1), in_net_worth TINYINT(1), cadence_days INT, source ENUM('owner','register_import','owner_config_import'), effective_from TS, effective_to TS NULL | UNIQUE(account_id, effective_from) | legacy-sourced (register) |
 | `account_annotations` | id, owner_id, account_id, note_kind VARCHAR(20), body TEXT, updated_at | INDEX(account_id) | new (local only, FR-019) |
 
@@ -378,6 +387,10 @@ A failed instrument match never drops a position: the position links to an `unsu
 | `balances` | id ROWID, owner_id, snapshot_id, component VARCHAR(48), currency CCY, amount MONEY NULL + state, sign_convention ENUM('asset_positive','liability_positive') | UNIQUE(snapshot_id, component, currency) | new |
 | `position_snapshots` | id ROWID, owner_id, snapshot_id, instrument_id, position_discriminator VARCHAR(64), row_kind ENUM('position','legacy_lot_row'), units UNITS NULL, price PRICE NULL, market_value MONEY NULL (reported only), cost_basis_total MONEY NULL, cost_basis_per_unit PRICE NULL, currency CCY, cash_equivalent TINYINT(1) NULL, counted_in_cash ENUM('yes','no','unresolved'), acquired_date DT NULL, term VARCHAR(10) NULL, share_source VARCHAR(50) NULL; each financial column + state | UNIQUE(snapshot_id, instrument_id, position_discriminator) | legacy-sourced (`Portfolio_Positions`) |
 
+Header rules (as in the mirror): `row_count >= 0`; `complete` needs `row_count > 0`; `complete_empty` needs
+`row_count = 0`, and a `BEFORE INSERT` trigger on `balances`, `position_snapshots` and `open_lot_snapshots` refuses a
+child row whose header is `complete_empty`.
+
 `counted_in_cash='unresolved'` (core sweep) blocks unattended net-worth publication for that account (PRD 10).
 
 ### 3.6 Events
@@ -387,7 +400,7 @@ A failed instrument match never drops a position: the position links to an `unsu
 | `activities` | id ID, owner_id, account_id, activity_class VARCHAR(32) (versioned rule; `unclassified` allowed staged), trade_date DT, trade_at TS NULL, time_precision, settle_date DT NULL, instrument_id NULL, status ENUM('staged','effective','superseded','rejected'), effective_revision_id ID NULL | INDEX(account_id, trade_date) | legacy-sourced (`account_activity`) |
 | `activity_revisions` | id ID, owner_id, activity_id, revision_no INT, valid_as_of DT, observed_at TS, original_type VARCHAR(64), units, price, amount, fee, commission, accrued_interest (MONEY/UNITS/PRICE NULL + states), fx_rate RATE NULL, currency CCY, description VARCHAR(255) NULL (private), content_sha256, supersedes_revision_id NULL, generation_id ID NULL | UNIQUE(activity_id, revision_no) | legacy-sourced |
 | `activity_source_links` | id ROWID, owner_id, activity_id, revision_id, source_kind, source_key VARCHAR(200) (`snaptrade:<binding>:<acct>:<identity_key>` or `csv_legacy:<fingerprint>`), legacy_row_id BIGINT NULL, link_state ENUM('primary','duplicate_evidence','candidate'), decision_id NULL | UNIQUE(source_key, revision_id) | legacy-sourced |
-| `transfer_links` | id, owner_id, out_activity_id, in_activity_id NULL, state ENUM('matched','unmatched','rejected'), evidence JSON (ids only), decision_id NULL | UNIQUE(out_activity_id, in_activity_id) | new |
+| `transfer_links` | id, owner_id, out_activity_id, in_activity_id NULL, in_key (generated `COALESCE(in_activity_id, '')`), state ENUM('matched','unmatched','rejected'), evidence JSON (ids only), decision_id NULL | UNIQUE(out_activity_id, in_key) (one unmatched link per outflow); CHECK(out_activity_id <> in_activity_id) | new |
 
 A correction never edits a revision: it adds revision n+1 and moves `effective_revision_id` in the same transaction
 as its receipt. As-known-at reads select the revision whose generation was effective at the requested time.
@@ -426,6 +439,9 @@ No hidden quote fallback: a missing local price leaves the component unvalued wi
 | `source_precedence` | id, owner_id, account_id, resource, preferred_source_kind, fallback_rule VARCHAR(32), effective_from TS, effective_to TS NULL, policy_epoch | UNIQUE(account_id, resource, effective_from) |
 | `reconciliation_decisions` | id ID, owner_id, candidate_ref VARCHAR(200), compared_source_kind, tolerance JSON, discrepancy_class VARCHAR(40), outcome ENUM('accepted','rejected','deferred'), decided_by ENUM('owner','auto_policy'), approval_policy_id NULL, decided_at, policy_epoch | INDEX(owner_id, candidate_ref) |
 | `approval_policies` | id, owner_id, account_id NULL, resource, mode ENUM('manual','auto_within_tolerance') default `manual` (D4), tolerance JSON, effective_from, effective_to NULL, policy_epoch | UNIQUE(owner_id, account_id, resource, effective_from) |
+
+A `BEFORE INSERT`/`BEFORE UPDATE` trigger on `reconciliation_decisions` refuses `decided_by='auto_policy'` unless
+`approval_policy_id` names an `auto_within_tolerance` policy of the same owner.
 
 ### 3.11 Publication
 
