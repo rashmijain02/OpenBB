@@ -9,7 +9,7 @@ What it never returns:
 * payloads, ciphertext, payload or content hashes (``pdp_payload_reader`` is a
   separate role and has no route here);
 * provider identifiers (remote account ids become an opaque, binding-bound
-  ``account_ref``) and the binding id itself;
+  ``account_ref``, an HMAC under a server-side key) and the binding id;
 * financial values: no balance, position, transaction, order or lot table is
   read, run counters are an allowlist of non-negative integer counts, and
   free-text error classes collapse to ``other``.
@@ -21,10 +21,10 @@ evidence, not accepted canonical facts (PRD 13.7).
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
@@ -38,7 +38,8 @@ PRIVATE_SOURCE = "openbb_snaptrade_cache"
 PROVIDER = "snaptrade"
 SENTINEL_DATE = date(1000, 1, 1)  # mirror DDL: "no window" for NOT NULL dates
 REF_PREFIX = "acct_"
-_REF_DOMAIN = b"openbb-mirror-account-ref:v1:"
+_REF_DOMAIN = b"openbb-mirror-account-ref:v2:"
+MIN_REF_KEY_BYTES = 32
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CLASS = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,63}")
@@ -68,19 +69,22 @@ class MirrorScope:
 
     owner_id: str
     binding_id: str
+    ref_key: bytes = field(repr=False)
 
 
-def account_ref(binding_id: str, remote_account_id: str) -> str | None:
+def account_ref(key: bytes, binding_id: str, remote_account_id: str) -> str | None:
     """Opaque, stable handle for a provider account (never the provider id).
 
-    ``None`` for connection-level rows (empty remote account id). A pseudonym,
-    not anonymisation: whoever knows the binding id can confirm a guessed
-    remote id, so refs stay inside this owner-only, private/no-model API.
+    HMAC-SHA-256 under the server-side ref key (``PDP_MIRROR_API_REF_KEY``),
+    so a guessed remote id cannot be confirmed without the key. ``None`` for
+    connection-level rows (empty remote account id).
     """
     if not remote_account_id:
         return None
-    digest = hashlib.sha256(
-        _REF_DOMAIN + f"{binding_id}:{remote_account_id}".encode()
+    if not isinstance(key, bytes) or len(key) < MIN_REF_KEY_BYTES:
+        raise ValueError("account ref key is missing or too short")
+    digest = hmac.new(
+        key, _REF_DOMAIN + f"{binding_id}:{remote_account_id}".encode(), "sha256"
     ).hexdigest()
     return REF_PREFIX + digest[:24]
 
@@ -128,9 +132,9 @@ def _window(value: date | None) -> str | None:
     return None if value is None or value == SENTINEL_DATE else codec.day(value)
 
 
-def _capability(row: dict[str, Any]) -> dict[str, Any]:
+def _capability(row: dict[str, Any], key: bytes) -> dict[str, Any]:
     return {
-        "account_ref": account_ref(row["binding_id"], row["remote_account_id"]),
+        "account_ref": account_ref(key, row["binding_id"], row["remote_account_id"]),
         "resource": row["resource"],
         "observed_revision": int(row["observed_revision"]),
         "support_state": row["support_state"],
@@ -141,9 +145,9 @@ def _capability(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _coverage(row: dict[str, Any]) -> dict[str, Any]:
+def _coverage(row: dict[str, Any], key: bytes) -> dict[str, Any]:
     return {
-        "account_ref": account_ref(row["binding_id"], row["remote_account_id"]),
+        "account_ref": account_ref(key, row["binding_id"], row["remote_account_id"]),
         "resource": row["resource"],
         "window_start": _window(row["window_start"]),
         "window_end": _window(row["window_end"]),
@@ -176,10 +180,10 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _receipt(row: dict[str, Any]) -> dict[str, Any]:
+def _receipt(row: dict[str, Any], key: bytes) -> dict[str, Any]:
     return {
         "id": row["id"],
-        "account_ref": account_ref(row["binding_id"], row["remote_account_id"]),
+        "account_ref": account_ref(key, row["binding_id"], row["remote_account_id"]),
         "resource": row["resource"],
         "sync_run_id": row["sync_run_id"],
         "source_as_of": codec.instant(row["source_as_of"]),
@@ -280,7 +284,11 @@ class MirrorReadService:
         with self._repo.session() as s:
             rows = s.capabilities(scope.binding_id, start, limit)
         data, page = self._page(
-            rows, limit, _capability, lambda r: [str(r["id"])], "capabilities"
+            rows,
+            limit,
+            lambda r: _capability(r, scope.ref_key),
+            lambda r: [str(r["id"])],
+            "capabilities",
         )
         return envelope(
             data,
@@ -307,7 +315,11 @@ class MirrorReadService:
         with self._repo.session() as s:
             rows = s.coverage(scope.binding_id, resource, before, limit)
         data, page = self._page(
-            rows, limit, _coverage, lambda r: [str(r["id"])], cursor_scope
+            rows,
+            limit,
+            lambda r: _coverage(r, scope.ref_key),
+            lambda r: [str(r["id"])],
+            cursor_scope,
         )
         return envelope(
             data,
@@ -374,5 +386,7 @@ class MirrorReadService:
         if row is None:
             raise NotFound()
         return envelope(
-            _receipt(row), "hit", {"resource": "receipt", "provider": PROVIDER}
+            _receipt(row, scope.ref_key),
+            "hit",
+            {"resource": "receipt", "provider": PROVIDER},
         )

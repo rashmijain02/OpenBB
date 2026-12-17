@@ -23,6 +23,8 @@ from portfolio_utils.snaptrade_cache.read_api.router import (
     API_PREFIX,
     BINDING_ENV,
     OWNER_ENV,
+    REF_KEY_ENV,
+    REF_KEY_FILE_ENV,
     TOKEN_ENV,
     TOKEN_FILE_ENV,
     create_app,
@@ -43,6 +45,7 @@ from .mirror_read_fakes import (
 )
 
 TOKEN = "synthetic-mirror-token-0001"
+REF_KEY = "synthetic-ref-key-0001-0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 BASE = f"{API_PREFIX}/broker-cache"
 PKG = Path(repo_mod.__file__).resolve().parent
@@ -59,6 +62,8 @@ def client(store, monkeypatch):
     monkeypatch.delenv(TOKEN_FILE_ENV, raising=False)
     monkeypatch.setenv(OWNER_ENV, OWNER)
     monkeypatch.setenv(BINDING_ENV, BINDING)
+    monkeypatch.setenv(REF_KEY_ENV, REF_KEY)
+    monkeypatch.delenv(REF_KEY_FILE_ENV, raising=False)
     svc = MirrorReadService(FakeMirrorRepository(store))
     with TestClient(create_app(service=svc)) as c:
         yield c
@@ -131,12 +136,44 @@ def test_token_file_wins(client, monkeypatch, tmp_path):
     assert client.get(f"{BASE}/coverage", headers=hdr).status_code == 200
 
 
-@pytest.mark.parametrize("env", [TOKEN_ENV, OWNER_ENV, BINDING_ENV])
+@pytest.mark.parametrize("env", [TOKEN_ENV, OWNER_ENV, BINDING_ENV, REF_KEY_ENV])
 def test_missing_config_fails_closed_503(client, monkeypatch, env):
     monkeypatch.delenv(env)
     resp = client.get(f"{BASE}/capabilities", headers=AUTH)
     assert resp.status_code == 503
     assert _labelled(resp)["errors"][0]["code"] == "not_configured"
+
+
+def test_missing_ref_key_fails_closed_before_any_read(client, store, monkeypatch):
+    monkeypatch.delenv(REF_KEY_ENV)
+    resp = client.get(f"{BASE}/receipts/{BATCH}", headers=AUTH)
+    assert resp.status_code == 503
+    assert _labelled(resp)["errors"][0]["code"] == "not_configured"
+    assert store.calls == []
+
+
+@pytest.mark.parametrize("value", ["short", " " * 40])
+def test_short_ref_key_fails_closed(client, monkeypatch, value):
+    monkeypatch.setenv(REF_KEY_ENV, value)
+    assert client.get(f"{BASE}/coverage", headers=AUTH).status_code == 503
+
+
+def test_unreadable_ref_key_file_fails_closed(client, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv(REF_KEY_FILE_ENV, str(tmp_path / "missing"))
+    assert client.get(f"{BASE}/coverage", headers=AUTH).status_code == 503
+
+
+def test_ref_key_file_wins_and_key_never_leaks(client, monkeypatch, tmp_path, caplog):
+    path = tmp_path / "refkey"
+    path.write_bytes(b"file-ref-key-0001-0123456789abcdef-xyz\n")
+    url = f"{BASE}/receipts/{BATCH}"
+    env_ref = client.get(url, headers=AUTH).json()["data"]["account_ref"]
+    monkeypatch.setenv(REF_KEY_FILE_ENV, str(path))
+    resp = client.get(url, headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["account_ref"] != env_ref
+    for secret in (REF_KEY, "file-ref-key-0001"):
+        assert secret not in resp.text and secret not in caplog.text
 
 
 @pytest.mark.parametrize("value", ["not-a-uuid", f"{BINDING},{BINDING}", " "])

@@ -13,8 +13,13 @@ inventories it.
 | `PDP_MIRROR_API_TOKEN_FILE` or `PDP_MIRROR_API_TOKEN` | bearer secret (file wins), compared in constant time; separate from the canonical API token |
 | `PDP_MIRROR_API_OWNER_ID` | the owner the token is bound to (D1) |
 | `PDP_MIRROR_API_BINDING_ID` | that owner's `connector_bindings.id`; every query is filtered on it |
+| `PDP_MIRROR_API_REF_KEY_FILE` or `PDP_MIRROR_API_REF_KEY` | HMAC key for `account_ref` (file wins, at least 32 bytes, never logged or returned) |
 
 Missing or malformed settings fail closed with `503 not_configured`.
+
+Open owner question for G2: the binding is trusted from configuration. `pdp_mirror_reader` has
+no grant on `openbb_portfolio.connector_bindings`, so the API cannot verify in the database that
+the binding belongs to the configured owner. Granting that access is deliberately not done here.
 
 ## Routes (GET only)
 
@@ -36,9 +41,9 @@ Pages: `limit` 1..500 (default 100), opaque scope-bound `cursor`.
 - `cache_state`: `hit`, `miss` (empty first page), `unavailable` (store unreadable, retryable
   `503`, `Retry-After: 30`). Unknown, foreign or malformed receipt ids are one `404 not found`.
 - Never returned: payloads, ciphertext, payload/content hashes, scope JSON, binding ids, provider
-  account ids (replaced by `account_ref`, a domain-separated SHA-256 of binding and remote id:
-  a stable pseudonym, not anonymisation; anyone holding the binding id can confirm a guessed
-  remote id, so refs stay inside this owner-only, no-model API),
+  account ids (replaced by `account_ref`, a domain-separated HMAC-SHA-256 of binding and remote
+  id under the server-side ref key: stable while the key is unchanged, not confirmable without
+  it; rotating the key changes every ref),
   balances, positions, transactions, orders or lots. Free-text error classes collapse to `other`.
 - No payload route exists; raw evidence needs the separate `pdp_payload_reader` role. `live`,
   `refresh`, `provider`, `payload`, `decrypt` and similar parameters are rejected with `400`.

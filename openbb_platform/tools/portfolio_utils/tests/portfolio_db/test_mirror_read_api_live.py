@@ -48,6 +48,7 @@ from .test_ddl_live_smoke import (  # fixtures are re-exported on purpose
 pytestmark = pytest.mark.integration
 
 REMOTE = "remote-acct-live-0001"
+KEY = b"synthetic-live-ref-key-0123456789abcdef"
 
 
 @dataclass
@@ -171,8 +172,8 @@ def world(applied: Schemas) -> Iterator[World]:
         yield World(
             applied,
             svc,
-            MirrorScope(owner, mine),
-            MirrorScope(owner, theirs),
+            MirrorScope(owner, mine, KEY),
+            MirrorScope(owner, theirs, KEY),
             run_old,
             batch,
             other_batch,
@@ -193,7 +194,7 @@ def test_live_capabilities_latest_revision_binding_scoped(world: World) -> None:
     assert got["positions"]["observed_revision"] == 2
     assert got["positions"]["support_state"] == "verified_supported"
     assert got["positions"]["account_ref"] == account_ref(
-        world.scope.binding_id, REMOTE
+        KEY, world.scope.binding_id, REMOTE
     )
     assert len(world.svc.capabilities(world.other)["data"]) == 1
     page = world.svc.capabilities(world.scope, limit=1)

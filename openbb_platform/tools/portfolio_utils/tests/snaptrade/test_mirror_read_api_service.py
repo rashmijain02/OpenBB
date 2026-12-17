@@ -11,6 +11,7 @@ financial values.
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -43,7 +44,9 @@ from .mirror_read_fakes import (
     seeded_store,
 )
 
-SCOPE = MirrorScope(OWNER, BINDING)
+KEY = b"synthetic-ref-key-0001-0123456789abcdef"
+OTHER_KEY = b"synthetic-ref-key-0002-0123456789abcdef"
+SCOPE = MirrorScope(OWNER, BINDING, KEY)
 
 
 @pytest.fixture
@@ -95,16 +98,46 @@ def test_capabilities_never_expose_remote_ids_or_binding(svc):
 
 
 def test_account_ref_is_opaque_stable_and_binding_bound():
-    ref = account_ref(BINDING, REMOTE_ACCOUNT)
-    assert ref == account_ref(BINDING, REMOTE_ACCOUNT)
-    assert ref != account_ref(OTHER_BINDING, REMOTE_ACCOUNT)
+    ref = account_ref(KEY, BINDING, REMOTE_ACCOUNT)
+    assert ref == account_ref(KEY, BINDING, REMOTE_ACCOUNT)  # stable, same key
+    assert ref != account_ref(KEY, OTHER_BINDING, REMOTE_ACCOUNT)
     assert ref.startswith("acct_") and REMOTE_ACCOUNT not in ref
-    assert account_ref(BINDING, "") is None
+    assert account_ref(KEY, BINDING, "") is None
+
+
+def test_account_ref_depends_on_the_key():
+    assert account_ref(KEY, BINDING, REMOTE_ACCOUNT) != account_ref(
+        OTHER_KEY, BINDING, REMOTE_ACCOUNT
+    )
+    # not the unkeyed digest: a guessed remote id cannot be confirmed
+    plain = hashlib.sha256(
+        f"openbb-mirror-account-ref:v2:{BINDING}:{REMOTE_ACCOUNT}".encode()
+    ).hexdigest()[:24]
+    assert account_ref(KEY, BINDING, REMOTE_ACCOUNT) != "acct_" + plain
+
+
+def test_service_refs_follow_the_scope_key(svc):
+    a = svc.receipt(SCOPE, BATCH)["data"]["account_ref"]
+    b = svc.receipt(MirrorScope(OWNER, BINDING, OTHER_KEY), BATCH)["data"]
+    assert a == account_ref(KEY, BINDING, REMOTE_ACCOUNT)
+    assert b["account_ref"] != a
+
+
+@pytest.mark.parametrize(
+    "key", [b"", b"short", "a-str-key-of-sufficient-length-123456"]
+)
+def test_account_ref_refuses_missing_or_short_key(key):
+    with pytest.raises(ValueError):
+        account_ref(key, BINDING, REMOTE_ACCOUNT)
+
+
+def test_scope_repr_hides_key():
+    assert KEY.decode() not in repr(SCOPE) and "ref_key" not in repr(SCOPE)
 
 
 def test_other_binding_sees_only_its_rows(store):
     svc = MirrorReadService(FakeMirrorRepository(store))
-    body = svc.capabilities(MirrorScope(OWNER, OTHER_BINDING))
+    body = svc.capabilities(MirrorScope(OWNER, OTHER_BINDING, KEY))
     assert len(body["data"]) == 1
 
 
@@ -244,7 +277,7 @@ def test_receipt_metadata_only(svc):
     assert data["completion_state"] == "complete"
     assert data["row_count"] == 7
     assert data["has_payload_set"] is True
-    assert data["account_ref"] == account_ref(BINDING, REMOTE_ACCOUNT)
+    assert data["account_ref"] == account_ref(KEY, BINDING, REMOTE_ACCOUNT)
     forbidden = {"payload_set_hmac", "content_sha256", "binding_id"}
     assert not forbidden & set(data)
     assert REMOTE_ACCOUNT not in _text(body)

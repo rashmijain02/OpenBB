@@ -13,6 +13,8 @@ inventories it and no AI tool can call it:
 * Owner scoped: the token is bound to ``PDP_MIRROR_API_OWNER_ID`` and that
   owner's connector binding ``PDP_MIRROR_API_BINDING_ID`` (D1: one owner, one
   binding). Neither is ever taken from the request.
+* Account refs are HMAC-SHA-256 under ``PDP_MIRROR_API_REF_KEY_FILE`` (file
+  wins) or ``PDP_MIRROR_API_REF_KEY`` (>= 32 bytes); missing fails closed.
 * Every response, errors included, is the envelope, carries
   ``privacy_classification=private_no_model`` and ``Cache-Control: no-store``.
 
@@ -48,7 +50,13 @@ from ...portfolio_db.read_api.errors import (
     Unavailable,
 )
 from .repository import MirrorReadRepository
-from .service import DEFAULT_LIMIT, MirrorReadService, MirrorScope, error_envelope
+from .service import (
+    DEFAULT_LIMIT,
+    MIN_REF_KEY_BYTES,
+    MirrorReadService,
+    MirrorScope,
+    error_envelope,
+)
 from .settings import MirrorReaderConfigError, MirrorReaderSettings
 
 LOG = logging.getLogger(__name__)
@@ -58,6 +66,8 @@ TOKEN_ENV = "PDP_MIRROR_API_TOKEN"  # noqa: S105  # nosec B105
 TOKEN_FILE_ENV = "PDP_MIRROR_API_TOKEN_FILE"  # noqa: S105  # nosec B105
 OWNER_ENV = "PDP_MIRROR_API_OWNER_ID"
 BINDING_ENV = "PDP_MIRROR_API_BINDING_ID"
+REF_KEY_ENV = "PDP_MIRROR_API_REF_KEY"
+REF_KEY_FILE_ENV = "PDP_MIRROR_API_REF_KEY_FILE"
 BYPASS_PARAMS = frozenset(
     {
         "live",
@@ -101,6 +111,26 @@ def configured_token() -> str:
     return os.environ.get(TOKEN_ENV, "").strip()
 
 
+def configured_ref_key() -> bytes:
+    """Return the account-ref HMAC key (file wins, read per request).
+
+    Missing or shorter than :data:`MIN_REF_KEY_BYTES` fails closed. The key is
+    never logged or returned.
+    """
+    path = os.environ.get(REF_KEY_FILE_ENV, "").strip()
+    if path:
+        try:
+            key = Path(path).read_bytes().strip()
+        except OSError:
+            LOG.warning("%s is set but the file cannot be read", REF_KEY_FILE_ENV)
+            key = b""
+    else:
+        key = os.environ.get(REF_KEY_ENV, "").strip().encode()
+    if len(key) < MIN_REF_KEY_BYTES:
+        raise NotConfigured(NOT_CONFIGURED_MESSAGE)
+    return key
+
+
 def _configured_uuid(name: str) -> str:
     value = os.environ.get(name, "").strip().lower()
     if not _UUID.fullmatch(value):
@@ -118,7 +148,9 @@ def authorize(request: Request) -> MirrorScope:
         supplied.strip().encode(), expected.encode()
     ):
         raise Unauthorized()
-    return MirrorScope(_configured_uuid(OWNER_ENV), _configured_uuid(BINDING_ENV))
+    return MirrorScope(
+        _configured_uuid(OWNER_ENV), _configured_uuid(BINDING_ENV), configured_ref_key()
+    )
 
 
 def _response(body: dict[str, Any], status: int = 200) -> JSONResponse:
