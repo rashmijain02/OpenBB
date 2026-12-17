@@ -573,8 +573,8 @@ def _register(engine, acct_id, masked):
 
 
 def _twins(engine):
-    a = _disc("twin-a", conn="conn-1", inst_ref="digest-shared")
-    b = _disc("twin-b", conn="conn-2", inst_ref="digest-shared")
+    a = _disc("twin-a", conn="conn-1", inst_ref="d" * 64)
+    b = _disc("twin-b", conn="conn-2", inst_ref="d" * 64)
     engine.discover(OWNER, [a, b], now=NOW)
     return a, b
 
@@ -704,3 +704,20 @@ def test_decide_is_atomic_on_mid_write_failure():
 def test_repository_protocol_has_transaction():
     """The persistence seam exposes a unit of work."""
     assert callable(getattr(m.MappingRepository, "transaction", None))
+
+
+@pytest.mark.parametrize(
+    "bad", ["INST-0001", "D" * 64, "d" * 63, "d" * 65, "g" * 64, "", "****1234"]
+)
+def test_institution_ref_must_be_a_hex_digest(bad):
+    """Only a lowercase HMAC-SHA-256 hex digest may be kept (never a raw ref)."""
+    with pytest.raises(m.MappingError) as info:
+        _disc("p1", inst_ref=bad)
+    assert info.value.reason == "institution_ref_invalid"
+    assert bad not in str(info.value) or not bad
+
+
+def test_institution_ref_accepts_a_digest_or_none():
+    """A lowercase hex digest or None is kept as is."""
+    assert _disc("p1", inst_ref="0f" * 32).institution_ref == "0f" * 32
+    assert _disc("p1").institution_ref is None

@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -67,6 +68,7 @@ EVIDENCE_STRENGTH: dict[str, str] = {
 }
 
 MIN_REF_KEY_BYTES = 32
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 ACTIONS = frozenset({"exclude", "include_new", "map_existing", "confirm_continuity"})
 _CATEGORY_TO_KIND = {
@@ -150,9 +152,16 @@ class DiscoveredAccount:
     currency: str | None = None
 
     def __post_init__(self) -> None:
-        """Mask again (defense in depth): at most four digits survive."""
+        """Mask again (defense in depth): at most four digits survive.
+
+        ``institution_ref`` must be a lowercase HMAC-SHA-256 hex digest (or
+        ``None``), so a raw institution reference can never be stored.
+        """
         safe = mask_label_in_place(self.masked_number) or "****"
         object.__setattr__(self, "masked_number", safe)
+        ref = self.institution_ref
+        if ref is not None and not (isinstance(ref, str) and _DIGEST.fullmatch(ref)):
+            raise MappingError("institution_ref_invalid")
 
     @property
     def source_key(self) -> str:
@@ -361,7 +370,7 @@ class MappingRepository(Protocol):
     def resolve_review_item(
         self, owner_id: str, item_id: str, decision_id: str
     ) -> None:
-        """Mark a review item resolved by a decision."""
+        """Mark an open review item resolved by a decision (only once)."""
 
     def list_review_items(self, owner_id: str) -> Sequence[ReviewItem]:
         """All review items of one owner."""
@@ -473,6 +482,8 @@ class InMemoryMappingRepository:
         """Resolve one review item."""
         for i, it in enumerate(self._items):
             if it.id == item_id and it.owner_id == owner_id:
+                if it.status != "open":
+                    raise MappingError("review_item_resolved")
                 self._items[i] = replace(
                     it, status="resolved", resolved_by_decision_id=decision_id
                 )

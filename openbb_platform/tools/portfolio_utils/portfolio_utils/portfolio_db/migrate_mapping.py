@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import sys
 
-from ._migrate import Migration, Table, run_migration
+from ._migrate import Migration, Table, run_migration, signal, trigger
 from .migrate_core import CCY, CREATED, ID, SKEY, TAIL, TS, fk
 from .migrate_facts import UUID_PK, _table, immutable_trigger
 from .migrate_publication import (
@@ -155,12 +155,16 @@ def _build_tables() -> tuple[Table, ...]:
                 "suggestions JSON NOT NULL",  # account ids + evidence outcomes only
                 f"opened_at {TS} NOT NULL",
                 "status ENUM('open','resolved') NOT NULL DEFAULT 'open'",
+                "open_marker TINYINT GENERATED ALWAYS AS "
+                "(IF(status = 'open', 1, NULL)) STORED",
                 f"related_source_key {SKEY} NULL",
                 f"predecessor_source_key {SKEY} NULL",
                 f"resolved_by_decision_id {ID} NULL",
             ],
             [
                 "INDEX idx_account_review_items_source (owner_id, source_key)",
+                "UNIQUE KEY uq_account_review_items_open "
+                "(owner_id, source_key, open_marker)",
                 _seq_key("account_review_items"),
                 fk(
                     "account_review_items",
@@ -207,7 +211,21 @@ LINK_SEQ = Table(
     "AUTO_INCREMENT, ADD UNIQUE KEY uq_account_source_links_seq (link_seq)",
     (_COLUMN_EXISTS, ("account_source_links", "link_seq")),
 )
-TRIGGERS = (immutable_trigger("account_mapping_decisions"),)
+_REVIEW_ITEM_RULE = (
+    "    IF OLD.status <> 'open' OR NEW.status <> 'resolved' "
+    "OR NEW.resolved_by_decision_id IS NULL THEN\n"
+    f"        {signal('review items only move from open to resolved, once')}\n"
+    "    END IF;"
+)
+TRIGGERS = (
+    immutable_trigger("account_mapping_decisions"),
+    trigger(
+        "trg_account_review_items_bu",
+        "account_review_items",
+        "UPDATE",
+        _REVIEW_ITEM_RULE,
+    ),
+)
 
 
 def roles_sql() -> str:
@@ -226,8 +244,10 @@ def table_grants_sql() -> str:
     trigger also refuses UPDATE). Column UPDATE only where state moves: the
     discovery refresh columns and a review item's resolution. Existing grants
     already cover ``account_source_links`` and ``reconciliation_decisions``
-    (SELECT, INSERT, UPDATE) and ``policy_epochs`` (SELECT, INSERT); LOCK TABLES
-    on the schema lets the epoch bump take its locking read on ``policy_epochs``. The reader, the sync
+    (column UPDATE on link state; decisions SELECT, INSERT) and
+    ``policy_epochs`` (SELECT, INSERT, plus the trigger-frozen column UPDATE that
+    the epoch bump's locking read needs). The migrator gets column SELECT on what
+    the review-item trigger reads. The reader, the sync
     writer, the publisher and the AI service get nothing here.
     """
     lines = [
@@ -245,11 +265,11 @@ def table_grants_sql() -> str:
         f"GRANT UPDATE (status, resolved_by_decision_id) ON "
         f"{DB}.account_review_items TO '{ROLE}';"
     )
-    # MySQL 8 refuses SELECT ... FOR UPDATE / FOR SHARE without UPDATE, DELETE or
-    # LOCK TABLES. The epoch bump around each decision (commit_change) and
-    # gate_snapshot lock the append-only policy_epochs; LOCK TABLES (schema level
-    # only) allows that locking read without allowing a rewrite.
-    lines.append(f"GRANT LOCK TABLES ON {DB}.* TO '{ROLE}';")
+    # the review-item trigger's definer reads exactly these columns
+    lines.append(
+        f"GRANT SELECT (status, resolved_by_decision_id) ON "
+        f"{DB}.account_review_items TO 'pdp_migrator';"
+    )
     return "\n".join(lines)
 
 

@@ -217,13 +217,14 @@ def test_unit_of_work_uses_one_connection_and_commits_once() -> None:
     assert conn.closed
 
 
-def test_lock_owner_is_a_locking_read_on_the_owners_discoveries() -> None:
+def test_lock_owner_is_a_locking_read_on_the_owners_bindings() -> None:
+    """Bindings exist before any discovery (FK), so the lock never misses."""
     conn = FakeConn()
     repo = repo_with(conn)
     with repo.transaction():
         repo.lock_owner(OWNER)
     ((sql, params),) = data_sql(conn)
-    assert sql.startswith("SELECT id FROM account_discoveries WHERE owner_id = %s")
+    assert sql.startswith("SELECT id FROM connector_bindings WHERE owner_id = %s")
     assert sql.endswith("FOR UPDATE")
     assert params == (OWNER,)
 
@@ -251,6 +252,7 @@ def test_failure_rolls_back_and_closes() -> None:
         (1452, "account", "reference_not_found"),
         (1062, "link", "link_conflict"),
         (1406, "account", "value_too_long"),
+        (1062, "item", "review_item_exists"),
     ],
 )
 def test_integrity_errors_become_reason_codes(errno, call, reason) -> None:
@@ -263,6 +265,10 @@ def test_integrity_errors_become_reason_codes(errno, call, reason) -> None:
         if call == "account":
             repo.add_account(
                 m.CanonicalAccount("a1", OWNER, "h1", "investment", "F", "L", "USD")
+            )
+        elif call == "item":
+            repo.add_review_item(
+                m.ReviewItem("i1", OWNER, "k", "mapping_required", (), AT)
             )
         else:
             repo.add_link(
@@ -346,3 +352,10 @@ def test_module_never_imports_the_snaptrade_adapter() -> None:
     ] + [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
     assert not [n for n in names if "snaptrade" in n and "snaptrade_cache" not in n]
     assert not [n for n in names if "fmp_cached" in n]
+
+
+def test_resolve_only_moves_an_open_item() -> None:
+    conn = FakeConn()
+    repo_with(conn).resolve_review_item(OWNER, "i1", "d1")
+    ((sql, _),) = data_sql(conn)
+    assert sql.endswith("WHERE owner_id = %s AND id = %s AND status = 'open'")

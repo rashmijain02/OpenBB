@@ -305,6 +305,22 @@ class MappingRepositoryContract:
                 world.repo.resolve_review_item(owner, item_id, d1.id)
             assert info.value.reason == "review_item_not_found"
 
+    def test_resolved_item_cannot_be_reopened_or_repointed(self, world: World):
+        rec = disc(world, "p1")
+        world.repo.add_discovery(world.owner, rec)
+        it = item(world, rec.source_key)
+        world.repo.add_review_item(it)
+        d1 = decision(world, rec.source_key, item=it.id)
+        d2 = decision(world, rec.source_key, at=T1)
+        world.repo.append_decision(d1)
+        world.repo.append_decision(d2)
+        world.repo.resolve_review_item(world.owner, it.id, d1.id)
+        with pytest.raises(m.MappingError) as info:
+            world.repo.resolve_review_item(world.owner, it.id, d2.id)
+        assert info.value.reason == "review_item_resolved"
+        got = world.repo.list_review_items(world.owner)[0]
+        assert (got.status, got.resolved_by_decision_id) == ("resolved", d1.id)
+
     # ---- unit of work ----------------------------------------------------
 
     def test_transaction_rolls_back_every_write(self, world: World):
@@ -472,3 +488,47 @@ class MappingRepositoryContract:
         links = engine(world).links(world.owner)
         assert [lk.effective_to is None for lk in links] == [False, True]
         assert engine(world).link_state(world.owner, rec.source_key) == "excluded"
+
+    def test_concurrent_first_discovery_opens_one_review_item(self, world: World):
+        """Two first passes for an owner with no discoveries yet race.
+
+        The first takes the owner lock, reads (nothing known yet) and pauses
+        before its first write; the second starts during the pause. Without a
+        lock that holds when the owner has no discovery rows, the second also
+        reads nothing, commits its item, and the first then opens a duplicate.
+        """
+        repo = world.repo
+        rec = disc(world, "p1")
+        locked = threading.Event()
+        first_thread: list[int] = []
+        errors: list[BaseException] = []
+        real_add = repo.add_discovery
+
+        def pausing_add(owner_id, found):
+            if threading.get_ident() in first_thread and not locked.is_set():
+                locked.set()  # lock held, reads done, nothing written yet
+                time.sleep(1.0)
+            real_add(owner_id, found)
+
+        repo.add_discovery = pausing_add  # type: ignore[method-assign]
+
+        def run(first: bool) -> None:
+            if first:
+                first_thread.append(threading.get_ident())
+            try:
+                engine(world).discover(world.owner, [rec], now=T0)
+            except (
+                BaseException
+            ) as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                errors.append(exc)
+
+        a = threading.Thread(target=run, args=(True,))
+        a.start()
+        assert locked.wait(10)
+        b = threading.Thread(target=run, args=(False,))
+        b.start()
+        a.join(20)
+        b.join(20)
+        assert errors == []
+        assert len(repo.list_review_items(world.owner)) == 1
+        assert len(repo.list_discoveries(world.owner)) == 1

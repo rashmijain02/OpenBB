@@ -22,9 +22,9 @@ target is resolved through :func:`._migrate.resolve_target` (only
 Unit of work: :meth:`MySqlMappingRepository.transaction` binds one connection
 (``READ COMMITTED``) to the calling thread; every call inside uses it, and it
 commits once or rolls back. :meth:`~MySqlMappingRepository.lock_owner` is the
-locking read (``SELECT ... FOR UPDATE`` on the owner's ``account_discoveries``
-rows). The engine takes it first in every decision and discovery pass, so two
-decisions on one account (or on joint twins) run one after the other and the
+locking read (``SELECT ... FOR UPDATE`` on the owner's ``connector_bindings``
+rows, which exist before any discovery). The engine takes it first in every
+decision and discovery pass, so two decisions on one account (or on joint twins) run one after the other and the
 second validates against the first's committed result. Outside a unit of work
 each call uses its own short connection.
 
@@ -235,12 +235,16 @@ class MySqlMappingRepository:
         return self._run(work)
 
     def lock_owner(self, owner_id: str) -> None:
-        """Locking read on the owner's discoveries (held until commit/rollback)."""
+        """Locking read on the owner's connector bindings (until commit/rollback).
+
+        Bindings exist before any discovery (foreign key), so the lock holds
+        even on an owner's first discovery pass.
+        """
         conn = self._current()
         if conn is None:
             raise MappingError("lock_needs_transaction")
         conn.cursor().execute(
-            "SELECT id FROM account_discoveries WHERE owner_id = %s FOR UPDATE",
+            "SELECT id FROM connector_bindings WHERE owner_id = %s FOR UPDATE",
             (owner_id,),
         )
 
@@ -474,7 +478,7 @@ class MySqlMappingRepository:
                     item.resolved_by_decision_id,
                 ),
             ),
-            {},
+            {_DUPLICATE: "review_item_exists"},
         )
 
     def resolve_review_item(
@@ -485,7 +489,8 @@ class MySqlMappingRepository:
         def work(cur: Any) -> None:
             cur.execute(
                 "UPDATE account_review_items SET status = 'resolved', "
-                "resolved_by_decision_id = %s WHERE owner_id = %s AND id = %s",
+                "resolved_by_decision_id = %s "
+                "WHERE owner_id = %s AND id = %s AND status = 'open'",
                 (decision_id, owner_id, item_id),
             )
             if cur.rowcount == 0:
@@ -496,6 +501,7 @@ class MySqlMappingRepository:
                 )
                 if cur.fetchone() is None:
                     raise MappingError("review_item_not_found")
+                raise MappingError("review_item_resolved")
 
         self._write(work, {})
 

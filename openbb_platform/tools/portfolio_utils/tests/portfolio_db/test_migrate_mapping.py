@@ -131,7 +131,10 @@ def test_grants_reuse_owner_control_and_are_least_privilege():
     joined = "\n".join(tables)
     for bad in ("DELETE", "*.*", "GRANT OPTION", "ALL PRIVILEGES", "DROP"):
         assert bad not in joined
-    assert all(st.endswith("TO 'pdp_owner_control';") for st in tables)
+    assert all(
+        st.endswith("TO 'pdp_owner_control';") or "TO 'pdp_migrator';" in st
+        for st in tables
+    )
     db = mc.DB
     assert f"GRANT INSERT ON {db}.accounts TO 'pdp_owner_control';" in tables
     for table in NEW:
@@ -148,18 +151,42 @@ def test_grants_reuse_owner_control_and_are_least_privilege():
     assert "pdp_reader" not in joined
 
 
-def test_owner_control_may_take_the_epoch_locks_it_already_uses():
-    """MySQL 8 needs UPDATE, DELETE or LOCK TABLES for SELECT ... FOR UPDATE/SHARE.
+def test_no_schema_wide_or_lock_grants():
+    """No LOCK TABLES (it would let the role write-lock facts and generations)."""
+    text = "\n".join(_grants("roles") + _grants("tables"))
+    assert "LOCK TABLES" not in text
+    assert ".* TO" not in text
 
-    The control plane's epoch bump (``commit_change``, the panel's
-    ``record_mapping_change``) and ``gate_snapshot`` lock ``policy_epochs``, on
-    which the role holds only SELECT, INSERT (append-only). LOCK TABLES is the
-    one grant that allows the locking read without allowing a rewrite.
-    """
-    tables = _grants("tables")
-    lock = [st for st in tables if "LOCK TABLES" in st]
-    assert lock == [f"GRANT LOCK TABLES ON {mc.DB}.* TO 'pdp_owner_control';"]
-    assert not [st for st in tables if "policy_epochs" in st]
+
+def test_review_items_allow_one_open_item_per_source():
+    ddl = DDL["account_review_items"]
+    assert (
+        "open_marker TINYINT GENERATED ALWAYS AS "
+        "(IF(status = 'open', 1, NULL)) STORED" in ddl
+    )
+    assert (
+        "UNIQUE KEY uq_account_review_items_open (owner_id, source_key, open_marker)"
+        in ddl
+    )
+
+
+def test_review_items_can_only_move_open_to_resolved_by_trigger():
+    trig = DDL["trg_account_review_items_bu"]
+    assert trig.startswith(
+        "CREATE TRIGGER trg_account_review_items_bu BEFORE UPDATE ON "
+        "account_review_items"
+    )
+    for clause in (
+        "OLD.status <> 'open'",
+        "NEW.status <> 'resolved'",
+        "NEW.resolved_by_decision_id IS NULL",
+    ):
+        assert clause in trig
+    # the trigger's definer (the migrator) reads exactly those columns
+    assert (
+        "GRANT SELECT (status, resolved_by_decision_id) ON "
+        "openbb_portfolio.account_review_items TO 'pdp_migrator';"
+    ) in _grants("tables")
 
 
 def test_refresh_columns_exclude_identity():

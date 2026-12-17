@@ -44,6 +44,7 @@ from .mapping_contract import (
     decision,
     disc,
     engine,
+    item,
     link,
     uid,
 )
@@ -283,3 +284,111 @@ def test_repository_refuses_a_session_on_another_database(live: Live):
     repo.database = live.s.core_db
     with pytest.raises(_migrate.TargetMismatch):
         repo.list_accounts(live.world.owner)
+
+
+def _control(live: Live) -> MySqlControlRepository:
+    def connect(_db: str):
+        conn = _connect(live.s.cfg, live.s.core_db, *live.role_user)
+        conn.autocommit(False)
+        return conn
+
+    control = MySqlControlRepository(connect=connect, database="openbb_portfolio")
+    control.database = live.s.core_db
+    return control
+
+
+def test_control_plane_runs_as_owner_control_with_emitted_grants(live: Live):
+    """#1558 commit_change (FOR UPDATE on policy_epochs) and gate_snapshot.
+
+    Covers every column the control plane updates: consent revocation, binding
+    state, a lifecycle event and the epoch row. ``record_mapping_change`` (#1566,
+    not yet on portfolio) is ``commit_change`` with ``reason_class=
+    'mapping_decision'`` and no other change, exercised first.
+    """
+    w = live.world
+    control = _control(live)
+    now = datetime.now(timezone.utc)
+    first = control.commit_change(
+        cc.PolicyChange(w.owner, "snaptrade", "mapping_decision", now)
+    )
+    consent = cc.ConsentRecord(
+        id=uid(),
+        owner_id=w.owner,
+        provider="snaptrade",
+        policy_version="v1",
+        approved_resources=("accounts",),
+        approved_at=now,
+    )
+    second = control.commit_change(
+        cc.PolicyChange(w.owner, "snaptrade", "consent", now, new_consent=consent)
+    )
+    third = control.commit_change(
+        cc.PolicyChange(
+            w.owner,
+            "snaptrade",
+            "pause",
+            now,
+            revoke_active_consent=True,
+            binding_id=w.binding,
+            binding_state="paused",
+            lifecycle=cc.LifecycleEvent(
+                w.owner, w.binding, "pause", "owner", now, "paused"
+            ),
+        )
+    )
+    assert (first, second, third) == (1, 2, 3)
+    snap = control.gate_snapshot(w.owner, "snaptrade")
+    assert snap.epoch == 3
+    assert snap.binding is not None and snap.binding.state == "paused"
+    assert snap.consent is None
+    assert control.current_epoch(w.owner) == 3
+
+
+def test_epochs_and_decisions_cannot_be_rewritten(live: Live):
+    w = live.world
+    _control(live).commit_change(
+        cc.PolicyChange(w.owner, "snaptrade", "mapping_decision", T0)
+    )
+    d = _decided(live)
+    role, admin = live.as_role(), live.admin()
+    sql = "UPDATE policy_epochs SET changed_at = NOW(6) WHERE owner_id = %s"
+    assert "append-only" in _rejected(role, sql, (w.owner,), code=1644)
+    assert "append-only" in _rejected(admin, sql, (w.owner,), code=1644)
+    for stmt in (
+        "UPDATE policy_epochs SET reason_class = 'x' WHERE owner_id = %s",
+        "DELETE FROM policy_epochs WHERE owner_id = %s",
+    ):
+        _rejected(role, stmt, (w.owner,), code=(1142, 1143))
+    _rejected(
+        role,
+        "UPDATE reconciliation_decisions SET outcome = 'rejected' WHERE id = %s",
+        (d.id,),
+        code=(1142, 1143),
+    )
+    _rejected(
+        role,
+        "UPDATE account_source_links SET source_key = 'x' WHERE decision_id = %s",
+        (d.id,),
+        code=(1142, 1143),
+    )
+
+
+def test_resolved_review_item_cannot_be_reopened_even_by_admin(live: Live):
+    d = _decided(live)
+    msg = _rejected(
+        live.admin(),
+        "UPDATE account_review_items SET status = 'open',"
+        " resolved_by_decision_id = NULL WHERE resolved_by_decision_id = %s",
+        (d.id,),
+        code=1644,
+    )
+    assert "open to resolved" in msg
+
+
+def test_duplicate_open_review_item_is_refused(live: Live):
+    w = live.world
+    rec = disc(w, "p1")
+    engine(w).discover(w.owner, [rec], now=T0)
+    with pytest.raises(m.MappingError) as info:
+        w.repo.add_review_item(item(w, rec.source_key))
+    assert info.value.reason == "review_item_exists"

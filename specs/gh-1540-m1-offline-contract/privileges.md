@@ -24,7 +24,7 @@ written into the repo, logs or this document.
 | `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT per mirror table (never `schema_migrations`, which is migrator-only); column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
 | `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (under D4 manual-first no auto rows are written). A trigger refuses an `auto_policy` row unless it names an `auto_within_tolerance` policy of the same owner. Restricting `auto_policy` rows to the publisher account by trigger is **deferred**: inside a trigger `CURRENT_USER()` is the trigger's definer, not the inserting account, so this stays a grant-level rule | none |
 | `pdp_legacy_importer` | legacy migration (FS-012b) | none | SELECT, INSERT on the tables it seeds (households, memberships, accounts, links, classifications, groupings, instruments, aliases, fact, lineage, receipts) and `legacy_import_runs` | SELECT on the named legacy tables only |
-| `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT, UPDATE on consent, epochs, bindings, lifecycle events, account links/classifications/annotations, portfolios, assignments, groupings, precedence, reconciliation decisions, approval policies; SELECT on facts needed for review; account mapping (#1611): INSERT on `accounts`, SELECT, INSERT on discoveries, rejections, mapping profiles, review items and append-only mapping decisions, column UPDATE on discovery refresh columns and review-item resolution | none |
+| `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT on consent, epochs, bindings, lifecycle events, account links, reconciliation decisions; column UPDATE only on `consent_policies (revoked_at)`, `connector_bindings (state)`, `account_source_links (effective_to, link_state, active_marker)` and the trigger-frozen `policy_epochs (changed_at)` (locking read); SELECT, INSERT, UPDATE on classifications/annotations, portfolios, assignments, groupings, precedence, approval policies; SELECT on facts needed for review; account mapping (#1611): INSERT on `accounts`, SELECT, INSERT on discoveries, rejections, mapping profiles, review items and append-only mapping decisions, column UPDATE on discovery refresh columns and review-item resolution | none |
 | `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
@@ -164,13 +164,30 @@ panel's two `record_mapping_change` epoch bumps around each decision (#1566) run
   (action, target, review item, evidence; a `BEFORE UPDATE` trigger refuses every update).
 - Phase 2 grants to `pdp_owner_control`: `INSERT` on `accounts`; `SELECT, INSERT` on the five new tables; column
   `UPDATE` only on the discovery refresh columns and on `account_review_items (status, resolved_by_decision_id)`.
-  No `DELETE`, no `UPDATE` on decisions. `pdp_reader`, `pdp_sync_writer`, `pdp_publisher` and the AI service get
-  nothing on the new tables.
-- Serialization: every decision and discovery pass first runs `SELECT id FROM account_discoveries WHERE
-  owner_id = ? FOR UPDATE` (`READ COMMITTED`) and validates under that lock, so concurrent decisions on one account
-  or on joint twins apply one after the other. The column `UPDATE` grant is enough for the locking read (verified
-  on 8.4 by `test_mapping_repo_live.py`, which runs the shared repository contract as a user holding only
-  `pdp_owner_control` with only the emitted grants).
+  A `BEFORE UPDATE` trigger lets a review item move only from `open` to `resolved`, once, with a decision (the
+  migrator gets column `SELECT (status, resolved_by_decision_id)` for it), and a generated `open_marker` with a
+  unique key allows one open item per (owner, source key). No `DELETE`, no `UPDATE` on decisions, no `LOCK
+  TABLES`, no schema-wide grant. `pdp_reader`, `pdp_sync_writer`, `pdp_publisher` and the AI service get nothing
+  on the new tables.
+- Serialization: every decision and discovery pass first runs `SELECT id FROM connector_bindings WHERE
+  owner_id = ? FOR UPDATE` (`READ COMMITTED`) and validates under that lock. Bindings exist before any discovery
+  (foreign key), so concurrent first passes and concurrent decisions on one account or on joint twins apply one
+  after the other. A column `UPDATE` grant is enough for MySQL 8's locking-read check (verified on 8.4 by
+  `test_mapping_repo_live.py`, which runs the shared repository contract and the control plane as a user holding
+  only `pdp_owner_control` with only the emitted grants).
+
+### Control-plane column grants (#1558, fixed with #1611)
+
+`SELECT ... FOR UPDATE` needs `SELECT` plus `UPDATE`, `DELETE` or `LOCK TABLES` on MySQL 8 (`FOR SHARE` needs only
+`SELECT`). `commit_change` locks `policy_epochs`, where the role had only `SELECT, INSERT`, so every epoch bump
+failed with error 1142. `migrate_core` now grants `UPDATE (changed_at)` on `policy_epochs` and adds
+`trg_policy_epochs_bu`, which refuses every update, so epochs stay append-only (`LOCK TABLES` is schema-wide and
+was rejected: it would let the role write-lock facts and generations). The role's table-level `UPDATE` is narrowed
+to the columns the code changes: `consent_policies (revoked_at)`, `connector_bindings (state)`,
+`account_source_links (effective_to, link_state, active_marker)`; `reconciliation_decisions` is `SELECT, INSERT`.
+Still table-level `UPDATE` (no caller yet, left for the owner workflows they were granted for):
+`account_classifications`, `account_annotations`, `portfolios`, `portfolio_account_assignments`,
+`portfolio_groupings`, `source_precedence`, `approval_policies`.
 - Production wiring: `mapping_mysql.mapping_engine_from_env()` returns the MySQL-backed engine when
   `PDP_PORTFOLIO_DB_USER` and `PDP_PORTFOLIO_DB_PASSWORD` are set (optional `PDP_MAPPING_HOUSEHOLD_ID`, a UUID, for
   `include_new`), and `None` otherwise, so the review stays fail-closed (503).
