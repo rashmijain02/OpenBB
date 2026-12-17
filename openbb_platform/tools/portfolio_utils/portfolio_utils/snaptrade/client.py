@@ -10,6 +10,10 @@ Request lifecycle (``call``)::
     prepare()           allowlist + parameter validation (no secrets yet)
     capability check    orders / portal_session must be enabled explicitly
     _send()
+      rederive()        rebuild via prepare (+ forced read-only portal body);
+                        the request must equal it exactly (method, path,
+                        query, body), so a hand-built PreparedRequest cannot
+                        smuggle a body or unvalidated value
       match_request()   re-derive the op from the final URL; must agree
       guards            FS-008 hooks: cost guard, rate limiter (may veto)
       sign + transport  one attempt; no retry here
@@ -53,6 +57,7 @@ from .operations import (
     get_operation,
     match_request,
     prepare,
+    rederive,
 )
 from .signing import compute_signature, encode_body
 from .transport import Transport, TransportResponse, UrllibTransport
@@ -153,6 +158,11 @@ class SnapTradeReadClient:
         return self._send(prepared)
 
     def _send(self, prepared: PreparedRequest) -> ReadResult:
+        try:
+            prepared = _canonical(prepared)
+        except OperationDenied as exc:
+            logger.warning("snaptrade request denied category=%s", exc.category)
+            raise
         client_id = self._credentials.client_id
         query = (
             ("clientId", client_id),
@@ -321,6 +331,28 @@ class SnapTradeReadClient:
             raise ResponseDecodeError("portal response has no redirect URI")
         session_id = data.get("sessionId")
         return PortalSession(url, session_id if isinstance(session_id, str) else None)
+
+
+def _canonical(request: PreparedRequest) -> PreparedRequest:
+    """Return the canonical request, or raise if ``request`` differs from it.
+
+    Last choke point before signing: re-derive the request with ``prepare``
+    (plus the forced read-only portal body) and require exact equality of
+    method, path, query and body.
+    """
+    canonical = rederive(request)
+    if canonical.op_id == "create_read_only_portal_session":
+        canonical = _force_read_only(canonical)
+    body = request.body
+    if (
+        request.op_id != canonical.op_id
+        or request.method != canonical.method
+        or request.path != canonical.path
+        or request.query != canonical.query
+        or (None if body is None else dict(body)) != canonical.body
+    ):
+        raise OperationDenied("request does not match its canonical form")
+    return canonical
 
 
 def _force_read_only(prepared: PreparedRequest) -> PreparedRequest:

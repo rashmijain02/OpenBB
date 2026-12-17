@@ -237,6 +237,64 @@ def prepare(
     return PreparedRequest(op.op_id, op.method, path, tuple(query_items), prepared_body)
 
 
+def _wire_param(validator: Validator | None, value: Any) -> Any:
+    """Map a validated wire string back to an input ``prepare`` accepts."""
+    if validator is None or not isinstance(value, str):
+        return value
+    try:
+        validator(value)
+        return value
+    except (ValueError, TypeError):
+        pass
+    if re.fullmatch(r"[1-9][0-9]{0,9}|0", value):
+        return int(value)
+    return value
+
+
+def _is_str_pairs(items: Any) -> bool:
+    return isinstance(items, tuple) and all(
+        isinstance(item, tuple)
+        and len(item) == 2
+        and all(isinstance(part, str) for part in item)
+        for item in items
+    )
+
+
+def rederive(request: Any) -> PreparedRequest:
+    """Rebuild ``request`` through :func:`prepare` from its own parameters.
+
+    The result is the canonical request for the same operation, path
+    parameters, query and body. Callers compare it with ``request`` for exact
+    equality, so a hand-built :class:`PreparedRequest` cannot carry anything
+    ``prepare`` would not have produced. Raises an ``OperationDenied``.
+    """
+    if not isinstance(request, PreparedRequest):
+        raise OperationNotAllowlisted("request was not built by prepare")
+    op = get_operation(request.op_id)
+    path = request.path if isinstance(request.path, str) else ""
+    names = op.path_params
+    pattern = re.escape(op.path)
+    for name in names:
+        pattern = pattern.replace(re.escape("{" + name + "}"), f"({_UUID})", 1)
+    match = re.fullmatch(pattern, path)
+    if request.method != op.method or match is None:
+        raise OperationNotAllowlisted("request does not match its operation")
+    if not _is_str_pairs(request.query):
+        raise InvalidRequestParameter("malformed query parameters")
+    keys = [key for key, _ in request.query]
+    if len(keys) != len(set(keys)):
+        raise InvalidRequestParameter("duplicate query parameter")
+    query = {k: _wire_param(op.query.get(k), v) for k, v in request.query}
+    body: dict[str, Any] | None = None
+    if request.body is not None:
+        if op.body is None:
+            raise InvalidRequestParameter("operation takes no request body")
+        if not isinstance(request.body, Mapping):
+            raise InvalidRequestParameter("malformed request body")
+        body = {k: _wire_param(op.body.get(k), v) for k, v in request.body.items()}
+    return prepare(op.op_id, dict(zip(names, match.groups())), query, body)
+
+
 def _classify_denial(method: str, path: str) -> None:
     if _BILLABLE_RE.search(path):
         raise BillableOperationDenied("billable operation is blocked (D8)")

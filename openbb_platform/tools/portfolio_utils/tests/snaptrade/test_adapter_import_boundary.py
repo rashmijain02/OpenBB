@@ -23,11 +23,25 @@ ADAPTER_SRC = PKG_ROOT / "snaptrade"
 FORBIDDEN_PREFIX = "portfolio_utils.snaptrade"
 
 
+REPO_ROOT = PLATFORM_ROOT.parent
+#: Extensions that serve readers, AI or HTTP; none may reach the adapter.
+READER_EXTENSIONS = (
+    "mcp_server",
+    "agents",
+    "platform_api",
+    "portfolio_intel",
+    "fmp_cached_mcp",
+)
+
+
 def _reader_roots() -> list[Path]:
+    extensions = PLATFORM_ROOT / "extensions"
     return [
         PKG_ROOT / "portfolio_db",
         PKG_ROOT / "snaptrade_cache",
         PLATFORM_ROOT / "providers",
+        *(extensions / name for name in READER_EXTENSIONS),
+        REPO_ROOT / "deploy" / "docker",
     ]
 
 
@@ -91,6 +105,34 @@ def test_reader_and_provider_packages_do_not_import_the_adapter() -> None:
 
 def test_scan_actually_covers_the_provider_tree() -> None:
     assert len(_python_files(PLATFORM_ROOT / "providers")) > 50
+
+
+def test_scan_covers_reader_extensions_and_deploy_tree() -> None:
+    roots = _reader_roots()
+    existing = [r for r in roots if r.exists()]
+    for name in READER_EXTENSIONS:
+        root = PLATFORM_ROOT / "extensions" / name
+        if root.exists():
+            assert root in existing and _python_files(root), name
+    deploy = REPO_ROOT / "deploy" / "docker"
+    assert deploy in existing and _python_files(deploy)
+
+
+def test_scan_flags_a_planted_violation_in_a_reader_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = __import__(__name__, fromlist=["x"])
+    fake_platform = tmp_path / "openbb_platform"
+    planted = fake_platform / "extensions" / "mcp_server" / "srv" / "tool.py"
+    deploy = tmp_path / "deploy" / "docker" / "gateway" / "app.py"
+    for path in (planted, deploy):
+        path.parent.mkdir(parents=True)
+        path.write_text("import portfolio_utils.snaptrade\n", encoding="utf-8")
+    monkeypatch.setattr(module, "PLATFORM_ROOT", fake_platform)
+    monkeypatch.setattr(module, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(module, "PKG_ROOT", tmp_path / "missing_pkg")
+    hits = [p for r in _reader_roots() for p in _python_files(r) if violations_in(p)]
+    assert sorted(hits) == sorted([planted, deploy])
 
 
 @pytest.mark.parametrize(
