@@ -18,7 +18,18 @@ small atomic schedule-state file. PRD 11.5 and 16:
   stale-heartbeat takeover limit, so another claimer can recover a crashed
   or hung run only after the same timeout and only through the mirror's
   ``GET_LOCK`` + locking-read claim.
-* The state file holds timestamps, dates, counts and codes only.
+* **Recent data first.** Every data run reads the trailing window (30 days,
+  or 90 on the weekly reconcile) with all resources *before* any full
+  reconcile chunk, so an old chunk can never starve recent data.
+* **Known gaps.** A full-reconcile chunk that comes back ``incomplete``
+  :data:`GAP_AFTER_ATTEMPTS` times in a row is recorded as a known gap (kept
+  in the state file, counted in health) and the cursor moves past it. A gap
+  is never counted complete: its mirror coverage rows stay ``incomplete``
+  and, being incomplete, never set the complete-through watermark.
+* **State.** The state file holds timestamps, dates, counts and codes only.
+  Dates later than now (plus :data:`CLOCK_SKEW`) are treated as absent, so a
+  tampered file cannot suppress runs. If the file cannot be written, the
+  worker keeps the state in memory (memory wins) and reports unhealthy.
 """
 
 from __future__ import annotations
@@ -37,6 +48,9 @@ logger = logging.getLogger("portfolio_utils.snaptrade.schedule")
 __all__ = [
     "BACKOFF_BASE",
     "BACKOFF_CAP",
+    "CLOCK_SKEW",
+    "GAP_AFTER_ATTEMPTS",
+    "MAX_GAPS",
     "FULL_CHUNK_DAYS",
     "FULL_EVERY",
     "FULL_HISTORY_DAYS",
@@ -68,6 +82,9 @@ STUCK_AFTER = timedelta(minutes=30)
 BACKOFF_BASE = timedelta(minutes=15)
 BACKOFF_CAP = timedelta(hours=6)
 MAX_STATUS_POLL_HOURS = 6
+GAP_AFTER_ATTEMPTS = 3
+MAX_GAPS = 50
+CLOCK_SKEW = timedelta(minutes=5)
 KINDS = ("incremental", "reconcile_90", "full")
 #: Outcomes that retry with backoff (a kill-switch stop never does).
 RETRYABLE = frozenset({"failed", "incomplete", "in_flight"})
@@ -182,7 +199,9 @@ _DATETIME_FIELDS = (
     "last_status_at",
     "retry_at",
     "in_flight_since",
+    "last_full_attempt_at",
 )
+_YEARS = range(2000, 2201)
 
 
 @dataclass(frozen=True)
@@ -196,12 +215,33 @@ class ScheduleState:  # pylint: disable=too-many-instance-attributes
     last_status_at: datetime | None = None
     retry_at: datetime | None = None
     in_flight_since: datetime | None = None
+    last_full_attempt_at: datetime | None = None
     full_cursor: date | None = None
     failures: int = 0
+    chunk_attempts: int = 0
+    gaps: tuple[tuple[date, date], ...] = ()
 
     def with_(self, **changes: Any) -> ScheduleState:
         """Return a copy with ``changes``."""
         return replace(self, **changes)
+
+    def clamped(self, now: datetime) -> tuple[ScheduleState, tuple[str, ...]]:
+        """Drop dates later than ``now`` + skew (a retry may be <= cap ahead).
+
+        Returns the clamped state and the names of the dropped fields.
+        """
+        limit = now + CLOCK_SKEW
+        changes: dict[str, Any] = {}
+        for name in _DATETIME_FIELDS:
+            value = getattr(self, name)
+            bound = limit + BACKOFF_CAP if name == "retry_at" else limit
+            if value is not None and value > bound:
+                changes[name] = None
+        if self.full_cursor is not None and self.full_cursor > limit.date():
+            changes["full_cursor"] = None
+        if not changes:
+            return self, ()
+        return replace(self, **changes), tuple(sorted(changes))
 
     def to_json(self) -> str:
         """Serialize (ISO timestamps)."""
@@ -209,6 +249,7 @@ class ScheduleState:  # pylint: disable=too-many-instance-attributes
         for name, value in data.items():
             if isinstance(value, (datetime, date)):
                 data[name] = value.isoformat()
+        data["gaps"] = [[a.isoformat(), b.isoformat()] for a, b in self.gaps]
         return json.dumps(data, sort_keys=True)
 
     @classmethod
@@ -222,18 +263,31 @@ class ScheduleState:  # pylint: disable=too-many-instance-attributes
             raw = data.get(name)
             if raw is not None:
                 parsed = datetime.fromisoformat(str(raw))
-                if parsed.tzinfo is None or not 2000 <= parsed.year <= 2200:
+                if parsed.tzinfo is None or parsed.year not in _YEARS:
                     raise ValueError("schedule state")
                 values[name] = parsed
         cursor = data.get("full_cursor")
         if cursor is not None:
             values["full_cursor"] = date.fromisoformat(str(cursor))
-            if not 2000 <= values["full_cursor"].year <= 2200:
+            if values["full_cursor"].year not in _YEARS:
                 raise ValueError("schedule state")
-        failures = data.get("failures", 0)
-        if isinstance(failures, bool) or not isinstance(failures, int):
+        for name in ("failures", "chunk_attempts"):
+            number = data.get(name, 0)
+            if isinstance(number, bool) or not isinstance(number, int):
+                raise ValueError("schedule state")
+            values[name] = max(0, min(number, 1000))
+        raw_gaps = data.get("gaps", [])
+        if not isinstance(raw_gaps, list) or len(raw_gaps) > MAX_GAPS:
             raise ValueError("schedule state")
-        values["failures"] = max(0, min(failures, 1000))
+        gaps = []
+        for pair in raw_gaps:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("schedule state")
+            start, end = (date.fromisoformat(str(x)) for x in pair)
+            if start > end or start.year not in _YEARS or end.year not in _YEARS:
+                raise ValueError("schedule state")
+            gaps.append((start, end))
+        values["gaps"] = tuple(gaps)
         return cls(**values)
 
 
@@ -258,8 +312,8 @@ class ScheduleStateFile:
             logger.warning("snaptrade schedule: state unreadable; starting fresh")
             return ScheduleState()
 
-    def save(self, state: ScheduleState) -> None:
-        """Write atomically (I/O errors are logged, never raised)."""
+    def save(self, state: ScheduleState) -> bool:
+        """Write atomically; return False (and log) when it could not."""
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -269,3 +323,5 @@ class ScheduleStateFile:
             os.replace(tmp, self.path)
         except OSError:
             logger.warning("snaptrade schedule: state not writable")
+            return False
+        return True

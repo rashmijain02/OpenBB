@@ -42,7 +42,9 @@ Rules
   chunked, resumable reconcile monthly, on the first run or on demand
   (``once --window full``); see :mod:`.schedule`. Between routine runs a
   connection/account status poll (discovery only, never holdings) runs at
-  most every six hours. Failures retry with exponential backoff and jitter;
+  most every six hours. Every run reads the trailing window first; a
+  full-reconcile chunk incomplete three times in a row is recorded as a
+  known gap (never complete) and skipped. Failures retry with exponential backoff and jitter;
   a kill-switch stop never retries. A run without progress for 30 minutes
   is stopped (watchdog) and the mirror lets another claimer take a run over
   only after the same 30 minutes. Health reports freshness (warn 36 h,
@@ -95,6 +97,8 @@ from ..snaptrade_cache.repository import (
 from .credentials import PersonalApiKey
 from .retry import ResilientReader, build_reader
 from .schedule import (
+    GAP_AFTER_ATTEMPTS,
+    MAX_GAPS,
     MAX_STATUS_POLL_HOURS,
     RETRYABLE,
     STUCK_AFTER,
@@ -191,6 +195,8 @@ HEALTH_FIELDS = frozenset(
         "failures",
         "retry_at",
         "last_status_at",
+        "known_gaps",
+        "state_persisted",
     }
 )
 #: ``health`` fails after these last outcomes (until a later run succeeds).
@@ -779,6 +785,9 @@ class HealthFile:
         # unhealthy until the next run that does not fail.
         if data.get("last_outcome") in UNHEALTHY_OUTCOMES:
             return False
+        # Schedule state that cannot be persisted is unhealthy (FS-036).
+        if data.get("state_persisted") is False:
+            return False
         return (now or _utcnow()) - updated <= limit
 
 
@@ -837,10 +846,13 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
         clock: Callable[[], datetime] | None = None,
         schedule: ScheduleStateFile | None = None,
         rng: Callable[[], float] | None = None,
+        daemon: bool = True,
     ) -> None:
         """Bind the gate, the sync callable, the health/state files and the lock.
 
         ``sync(job, window=..., watchdog=...)`` is :meth:`ShadowSync.run`.
+        ``daemon=False`` (the ``once`` command) never touches the daemon's
+        state or health files when the daemon holds the lock.
         """
         self._config = config
         self._control = control
@@ -852,11 +864,43 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             config.state_dir / "schedule.json"
         )
         self._rng = rng or random.SystemRandom().random
+        self._daemon = daemon
         self._next_run: Callable[[datetime], datetime] = lambda now: next_run_at(
             now, config.daily_at, config.timezone
         )
         self._status_base: datetime | None = None
         self._last_beat: datetime | None = None
+        #: The state this process last decided on; wins over the file, so a
+        #: failed write can never reset backoff or the full-reconcile clock.
+        self._memory: ScheduleState | None = None
+        self.state_persisted = True
+
+    # -- schedule state ------------------------------------------------------------
+
+    def _load(self, now: datetime) -> ScheduleState:
+        """Load the file under this process's memory; drop future dates."""
+        state = self._schedule.load()
+        if self._memory is not None:
+            mem = self._memory
+            # Memory wins; only success timestamps another process (``once``)
+            # may have advanced are taken from the file when newer.
+            newer = {
+                name: max(d for d in (getattr(mem, name), getattr(state, name)) if d)
+                for name in _SUCCESS_FIELDS
+                if getattr(mem, name) or getattr(state, name)
+            }
+            state = mem.with_(**newer)
+        state, dropped = state.clamped(now)
+        if dropped:
+            logger.warning(
+                "snaptrade worker: %d future date(s) in schedule state ignored",
+                len(dropped),
+            )
+        return state
+
+    def _save(self, state: ScheduleState) -> None:
+        self._memory = state
+        self.state_persisted = self._schedule.save(state)
 
     # -- one data run ------------------------------------------------------------
 
@@ -866,42 +910,88 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             raise ValueError("unknown window kind")
         if not self._lock.acquire():
             logger.info("snaptrade worker: run skipped (in_flight)")
-            return self._finish(
-                self._schedule.load(), "in_flight", "in_flight", {}, None
-            )
+            if not self._daemon:
+                return "in_flight"  # the daemon owns the state: leave it alone
+            now = self._clock()
+            return self._finish(self._load(now), "in_flight", "in_flight", {}, None)
         try:
             return self._run(window)
         finally:
             self._lock.release()
 
-    def _run(self, requested: str) -> str:
+    def _run(self, requested: str) -> str:  # pylint: disable=too-many-locals
         now = self._clock()
-        state = self._schedule.load()
+        state = self._load(now)
         kind = plan_kind(state, now, requested)
         today = now.astimezone(timezone.utc).date()
-        windows: list[tuple[date, date] | None] = [None]
-        if "transactions" in self._config.resources:
-            cursor = state.full_cursor if kind == "full" else None
-            windows = [(w.start, w.end) for w in plan_windows(kind, today, cursor)]
+        has_activity = "transactions" in self._config.resources
         self._health.write(
             state="running", reason=None, last_run_at=now.isoformat(), window=kind
         )
         counters: dict[str, int] = {}
-        outcome, reason = "complete", None
-        for index, window in enumerate(windows):
-            # Snapshots once per run; later full-reconcile chunks: activity only.
-            resources = self._config.resources if index == 0 else ("transactions",)
-            outcome, reason, got = self._one(resources, window)
-            for name, value in got.items():
-                counters[name] = counters.get(name, 0) + value
-            if outcome != "complete":
-                break
-            if kind == "full" and window is not None:
-                more = index + 1 < len(windows)
-                cursor_next = window[0] - timedelta(days=1) if more else None
-                state = state.with_(full_cursor=cursor_next)
-                self._schedule.save(state)  # resumable after a crash
+        # 1. Recent data first, every run (never starved by an old chunk).
+        trailing = "reconcile_90" if kind == "reconcile_90" else "incremental"
+        first = plan_windows(trailing, today)[0] if has_activity else None
+        outcome, reason = self._job(
+            self._config.resources,
+            None if first is None else (first.start, first.end),
+            counters,
+        )
+        if outcome == "complete":
+            done = {"last_success_at": now, "last_incremental_at": now}
+            if trailing == "reconcile_90":
+                done["last_reconcile_at"] = now
+            state = state.with_(**done)
+        # 2. Full reconcile chunks (activity only), resumable.
+        if kind == "full" and has_activity and outcome in ("complete", "incomplete"):
+            state, chunk = self._chunks(state, today, now, counters)
+            if outcome == "complete" and chunk is not None:
+                outcome, reason = chunk
         return self._finish(state, outcome, reason, counters, kind)
+
+    def _chunks(
+        self,
+        state: ScheduleState,
+        today: date,
+        now: datetime,
+        counters: dict[str, int],
+    ) -> tuple[ScheduleState, tuple[str, str | None] | None]:
+        """Fetch full-history chunks from the cursor; record repeated gaps."""
+        state = state.with_(last_full_attempt_at=now)
+        chunks = plan_windows("full", today, state.full_cursor)
+        for index, chunk in enumerate(chunks):
+            following = chunks[index + 1].end if index + 1 < len(chunks) else None
+            got, why = self._job(("transactions",), (chunk.start, chunk.end), counters)
+            if got == "complete":
+                state = state.with_(full_cursor=following, chunk_attempts=0)
+            elif got == "incomplete":
+                attempts = state.chunk_attempts + 1
+                if attempts < GAP_AFTER_ATTEMPTS:
+                    return state.with_(chunk_attempts=attempts), (got, why)
+                # Persistently incomplete: a recorded known gap, never complete.
+                gaps = (*state.gaps, (chunk.start, chunk.end))[-MAX_GAPS:]
+                state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
+                logger.warning(
+                    "snaptrade worker: full-reconcile chunk recorded as a known gap"
+                )
+            else:
+                return state, (got, why)
+            self._save(state)  # resumable after a crash
+        state = state.with_(
+            full_cursor=None, chunk_attempts=0, last_full_at=now, last_reconcile_at=now
+        )
+        return state, None
+
+    def _job(
+        self,
+        resources: tuple[str, ...],
+        window: tuple[date, date] | None,
+        counters: dict[str, int],
+    ) -> tuple[str, str | None]:
+        outcome, reason, got = self._one(resources, window)
+        for name, value in got.items():
+            counters[name] = counters.get(name, 0) + value
+        return outcome, reason
 
     def _one(
         self, resources: tuple[str, ...], window: tuple[date, date] | None
@@ -944,22 +1034,11 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
         counters: Mapping[str, int],
         kind: str | None,
     ) -> str:
-        """Advance the schedule state, write health, return the outcome."""
+        """Advance retry/backoff state, write health, return the outcome."""
+        del kind  # success timestamps were set where each window completed
         now = self._clock()
         if outcome == "complete":
-            changes: dict[str, Any] = {
-                "failures": 0,
-                "retry_at": None,
-                "in_flight_since": None,
-                "last_success_at": now,
-            }
-            if kind is not None:
-                changes["last_incremental_at"] = now
-                if kind in ("reconcile_90", "full"):
-                    changes["last_reconcile_at"] = now
-                if kind == "full":
-                    changes.update(last_full_at=now, full_cursor=None)
-            state = state.with_(**changes)
+            state = state.with_(failures=0, retry_at=None, in_flight_since=None)
         elif outcome in RETRYABLE:
             failures = state.failures + 1
             since = None
@@ -978,7 +1057,9 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             # blocked / paused / cancelled: the kill switch or consent said
             # stop. Never retry; the next scheduled slot asks the gate again.
             state = state.with_(retry_at=None, in_flight_since=None)
-        self._schedule.save(state)
+        self._save(state)
+        if not self.state_persisted:
+            reason = "state_not_persisted"
         self._health.write(
             state="blocked" if outcome == "blocked" else "idle",
             reason=reason,
@@ -988,6 +1069,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             retry_at=_iso(state.retry_at),
             last_success_at=_iso(state.last_success_at),
             freshness=freshness.classify(state.last_success_at, now),
+            known_gaps=len(state.gaps),
+            state_persisted=self.state_persisted,
         )
         logger.info(
             "snaptrade worker: run %s (%s)", _code(outcome), _code(reason) or "-"
@@ -1007,11 +1090,12 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
         finally:
             self._lock.release()
         now = self._clock()
-        state = self._schedule.load().with_(last_status_at=now)
-        self._schedule.save(state)
+        state = self._load(now).with_(last_status_at=now)
+        self._save(state)
         self._health.write(
             last_status_at=now.isoformat(),
             freshness=freshness.classify(state.last_success_at, now),
+            state_persisted=self.state_persisted,
         )
         logger.info(
             "snaptrade worker: status poll %s (%s)",
@@ -1025,7 +1109,7 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
     def _next_due(self, now: datetime) -> tuple[datetime, str]:
         """Return ``(when, kind)``: the earliest daily run, retry or status poll."""
         due, kind = self._next_run(now), "data"
-        state = self._schedule.load()
+        state = self._load(now)
         if state.retry_at is not None and state.retry_at < due:
             due = max(state.retry_at, now)
         hours = self._config.status_poll_hours
@@ -1066,6 +1150,14 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
                 break
         self._health.write(state="stopped")
         logger.info("snaptrade worker: stopped")
+
+
+_SUCCESS_FIELDS = (
+    "last_success_at",
+    "last_incremental_at",
+    "last_reconcile_at",
+    "last_full_at",
+)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -1160,10 +1252,13 @@ def main(
         sync=service.sync,
         health=health,
         lock=SingleFlight(state_dir / "worker.lock"),
+        daemon=args.command != "once",
     )
     if args.command == "once":
         outcome = worker.run_once(args.window)
-        return EXIT_OK if outcome in OK_OUTCOMES else EXIT_FAILED
+        if outcome not in OK_OUTCOMES or not worker.state_persisted:
+            return EXIT_FAILED
+        return EXIT_OK
     stop = threading.Event()
     _install_signals(stop)
     logger.info("snaptrade worker: scheduled daily")

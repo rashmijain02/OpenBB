@@ -24,6 +24,9 @@ ESCALATE_AFTER = timedelta(hours=72)
 def classify(last_success: datetime | None, now: datetime) -> str:
     """Return ``fresh``, ``warn``, ``escalate`` or ``unknown`` (never synced).
 
+    Boundaries are inclusive (``>=``): data exactly 36 hours old already
+    warns and exactly 72 hours old escalates. Consumers (e.g. the FS-025
+    panel) must import these constants and keep the same ``>=`` rule.
     A timestamp in the future is not trusted as fresh; it reads ``unknown``.
     """
     if last_success is None:

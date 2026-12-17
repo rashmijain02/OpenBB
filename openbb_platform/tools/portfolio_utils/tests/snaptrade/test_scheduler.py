@@ -42,7 +42,9 @@ from .test_connector_worker import (
 from .test_shadow_sync import (
     A101,
     NOW as SYNC_NOW,
+    OWNER as SYNC_OWNER,
     World,
+    _err,
 )
 
 # 12:00 UTC = 07:00 America/New_York (EST) on 2026-12-17.
@@ -329,19 +331,26 @@ def _state(tmp_path) -> sch.ScheduleState:
     return sch.ScheduleStateFile(tmp_path / "state" / "schedule.json").load()
 
 
-def test_first_scheduled_run_reconciles_full_history_in_chunks(tmp_path):
+def _trailing(days: int, today: date = T0.date()) -> tuple[date, date]:
+    end = today - timedelta(days=1)
+    return end - timedelta(days=days - 1), end
+
+
+def test_first_run_reads_recent_data_then_full_history_in_chunks(tmp_path):
     clock, sync = Clock(), RecordingSync()
     assert _worker(tmp_path, clock, sync).run_once() == "complete"
     chunks = sch.plan_windows("full", T0.date())
-    assert [c[1] for c in sync.calls] == [(c.start, c.end) for c in chunks]
-    assert sync.calls[0][0] == ALL  # snapshots once
+    assert sync.calls[0] == (ALL, _trailing(30))  # recent data first
+    assert [c[1] for c in sync.calls[1:]] == [(c.start, c.end) for c in chunks]
     assert {c[0] for c in sync.calls[1:]} == {("transactions",)}
     state = _state(tmp_path)
     assert state.full_cursor is None and state.last_full_at == T0
     assert state.last_reconcile_at == T0 and state.last_success_at == T0
+    assert state.last_full_attempt_at == T0 and state.gaps == ()
     health = _health(tmp_path)
     assert health["window"] == "full" and health["freshness"] == "fresh"
-    assert health["counters"]["pages"] == len(chunks)
+    assert health["counters"]["pages"] == len(chunks) + 1
+    assert health["known_gaps"] == 0 and health["state_persisted"] is True
 
 
 def test_then_daily_30_weekly_90_monthly_full(tmp_path):
@@ -361,24 +370,26 @@ def test_then_daily_30_weekly_90_monthly_full(tmp_path):
     sync.calls.clear()
     clock.advance(days=23)
     worker.run_once()
-    assert len(sync.calls) == len(sch.plan_windows("full", clock.now.date()))
+    assert len(sync.calls) == 1 + len(sch.plan_windows("full", clock.now.date()))
 
 
 def test_a_failed_chunk_saves_the_cursor_backs_off_and_resumes(tmp_path):
     clock = Clock()
-    sync = RecordingSync(["complete", "complete", "complete", "failed"])
+    sync = RecordingSync(["complete"] * 4 + ["failed"])
     worker = _worker(tmp_path, clock, sync)
     assert worker.run_once() == "failed"
     chunks = sch.plan_windows("full", T0.date())
     state = _state(tmp_path)
     assert state.full_cursor == chunks[3].end
     assert state.failures == 1 and state.retry_at == T0 + timedelta(minutes=15)
-    assert state.last_full_at is None and state.last_success_at is None
+    assert state.last_full_at is None
+    assert state.last_success_at == T0  # the recent window did complete
     sync.calls.clear()
     clock.advance(minutes=15)
     assert worker.run_once() == "complete"
-    assert sync.calls[0] == (ALL, (chunks[3].start, chunks[3].end))
-    assert len(sync.calls) == len(chunks) - 3
+    assert sync.calls[0] == (ALL, _trailing(30))
+    assert sync.calls[1] == (("transactions",), (chunks[3].start, chunks[3].end))
+    assert len(sync.calls) == 1 + len(chunks) - 3
     state = _state(tmp_path)
     assert state.full_cursor is None and state.failures == 0
     assert state.retry_at is None
@@ -391,7 +402,129 @@ def test_full_on_demand(tmp_path):
     sync.calls.clear()
     clock.advance(hours=2)
     worker.run_once("full")
-    assert len(sync.calls) == len(sch.plan_windows("full", clock.now.date()))
+    assert len(sync.calls) == 1 + len(sch.plan_windows("full", clock.now.date()))
+
+
+def test_a_persistently_incomplete_chunk_never_starves_recent_data(tmp_path):
+    clock = Clock()
+    chunks = sch.plan_windows("full", T0.date())
+
+    class OldChunkIncomplete(RecordingSync):
+        def __call__(self, job, *, window=None, watchdog=None):
+            self.outcomes = [
+                (
+                    "incomplete"
+                    if window == (chunks[2].start, chunks[2].end)
+                    else "complete"
+                )
+            ]
+            return super().__call__(job, window=window, watchdog=watchdog)
+
+    sync = OldChunkIncomplete()
+    worker = _worker(tmp_path, clock, sync)
+    for attempt in (1, 2):
+        sync.calls.clear()
+        assert worker.run_once() == "incomplete"
+        assert sync.calls[0] == (ALL, _trailing(30, clock.now.date()))
+        state = _state(tmp_path)
+        assert state.chunk_attempts == attempt and state.gaps == ()
+        assert state.full_cursor == chunks[2].end
+        assert state.last_success_at == clock.now  # recent data stays fresh
+        clock.advance(hours=1)
+    sync.calls.clear()
+    assert worker.run_once() == "complete"  # third strike: a known gap
+    assert sync.calls[0][1] == _trailing(30, clock.now.date())
+    state = _state(tmp_path)
+    assert state.gaps == ((chunks[2].start, chunks[2].end),)
+    assert state.full_cursor is None and state.chunk_attempts == 0
+    assert state.last_full_at == clock.now
+    health = _health(tmp_path)
+    assert health["known_gaps"] == 1 and health["freshness"] == "fresh"
+    # Later daily runs are plain 30-day windows again.
+    sync.calls.clear()
+    clock.advance(days=1)
+    worker.run_once()
+    assert sync.calls == [(ALL, _trailing(30, clock.now.date()))]
+
+
+def test_state_write_failure_keeps_backoff_in_memory_and_is_unhealthy(tmp_path):
+    clock = Clock()
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    cfg = w.WorkerConfig.from_env(_env(tmp_path))
+    sync = RecordingSync(["failed"] * 3)
+    worker = w.ConnectorWorker(
+        cfg,
+        control=_control(),
+        sync=sync,
+        health=w.HealthFile(cfg.state_dir / "health.json", clock=clock),
+        lock=w.SingleFlight(cfg.state_dir / "worker.lock"),
+        clock=clock,
+        schedule=sch.ScheduleStateFile(blocker / "schedule.json"),
+        rng=lambda: 1.0,
+    )
+    for expected in (15, 30, 60):
+        worker.run_once()
+        assert worker._next_due(clock.now) == (
+            clock.now + timedelta(minutes=expected),
+            "data",
+        )
+        clock.advance(minutes=expected)
+    assert worker.state_persisted is False
+    health = _health(tmp_path)
+    assert health["state_persisted"] is False
+    assert health["reason"] == "state_not_persisted"
+    assert not w.HealthFile.check(cfg.state_dir / "health.json", clock.now)
+    assert worker.run_once() == "complete"  # a full reconcile, kept in memory
+    # Still unhealthy after a successful run: the state cannot be persisted.
+    assert _health(tmp_path)["last_outcome"] == "complete"
+    assert not w.HealthFile.check(cfg.state_dir / "health.json", clock.now)
+    sync.calls.clear()
+    clock.advance(hours=1)
+    worker.run_once()
+    assert len(sync.calls) == 1  # not another full-history pass
+
+
+def test_once_never_touches_the_daemon_state_while_it_runs(tmp_path):
+    clock = Clock()
+    cfg = w.WorkerConfig.from_env(_env(tmp_path))
+    holder = w.SingleFlight(cfg.state_dir / "worker.lock")
+    assert holder.acquire()
+    try:
+        once = w.ConnectorWorker(
+            cfg,
+            control=_control(),
+            sync=RecordingSync(),
+            health=w.HealthFile(cfg.state_dir / "health.json", clock=clock),
+            lock=w.SingleFlight(cfg.state_dir / "worker.lock"),
+            clock=clock,
+            daemon=False,
+        )
+        assert once.run_once() == "in_flight"
+    finally:
+        holder.release()
+    assert not (cfg.state_dir / "schedule.json").exists()
+    assert not (cfg.state_dir / "health.json").exists()
+
+
+def test_future_dates_in_state_are_ignored_and_logged(tmp_path, caplog):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    future = T0 + timedelta(days=400)
+    sch.ScheduleStateFile(worker._schedule.path).save(
+        sch.ScheduleState(
+            last_full_at=future,
+            last_reconcile_at=future,
+            last_status_at=future,
+            retry_at=T0 + timedelta(days=30),
+        )
+    )
+    caplog.set_level("WARNING")
+    assert worker._next_due(clock.now)[1] == "status"
+    assert worker._next_due(clock.now)[0] == clock.now + timedelta(hours=6)
+    assert "future date" in caplog.text
+    worker.run_once()
+    assert len(sync.calls) == 1 + len(sch.plan_windows("full", T0.date()))
 
 
 def test_repeated_failures_back_off_exponentially_and_reset_on_success(tmp_path):
@@ -562,6 +695,8 @@ def test_main_once_accepts_a_window_kind(tmp_path, monkeypatch):
         def __init__(self, *a, **k):
             pass
 
+        state_persisted = True
+
         def run_once(self, window="auto"):
             seen.append(window)
             return "complete"
@@ -575,3 +710,39 @@ def test_main_once_accepts_a_window_kind(tmp_path, monkeypatch):
     assert seen == ["full"]
     with pytest.raises(SystemExit):
         w.main(["once", "--window", "weekly"], env=_env(tmp_path))
+
+
+def test_a_known_gap_on_the_real_sync_never_moves_the_watermark(world, tmp_path):
+    """Worker + real shadow sync: the newest chunk (ending yesterday) fails."""
+    gap = sch.plan_windows("full", SYNC_NOW.date())[0]
+    world.transport.hooks["/transactions"] = lambda q: (
+        _err(500) if q.get("startDate") == gap.start.isoformat() else None
+    )
+    clock = Clock(SYNC_NOW)
+    cfg = w.WorkerConfig(
+        enabled=True, owner_id=SYNC_OWNER, resources=ALL, state_dir=tmp_path / "st"
+    )
+    worker = w.ConnectorWorker(
+        cfg,
+        control=world.control,
+        sync=world.sync.run,
+        health=w.HealthFile(cfg.state_dir / "health.json", clock=clock),
+        lock=w.SingleFlight(cfg.state_dir / "worker.lock"),
+        clock=clock,
+        rng=lambda: 1.0,
+    )
+    for _ in range(sch.GAP_AFTER_ATTEMPTS):
+        worker.run_once()
+        clock.advance(hours=1)
+    state = sch.ScheduleStateFile(cfg.state_dir / "schedule.json").load()
+    assert state.gaps == ((gap.start, gap.end),)
+    gap_rows = [
+        r
+        for r in world.coverage("transactions")
+        if str(r["window_start"]) == gap.start.isoformat()
+    ]
+    assert len(gap_rows) == 2 * sch.GAP_AFTER_ATTEMPTS  # two accounts, 3 tries
+    assert all(r["state"] in ("incomplete", "error") for r in gap_rows)
+    assert all(r["complete_through"] is None for r in gap_rows)
+    health = json.loads((cfg.state_dir / "health.json").read_text("utf-8"))
+    assert health["known_gaps"] == 1
