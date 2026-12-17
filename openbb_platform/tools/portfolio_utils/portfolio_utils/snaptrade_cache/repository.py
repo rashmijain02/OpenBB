@@ -290,6 +290,7 @@ _URL_DENY_KEYS = frozenset(
 _URL_DENY_SUFFIXES = ("credential", "credentials")
 # A parameter name: text between a separator (or the start) and ``=``.
 _PARAM_NAME = re.compile(r"(?:^|[?&#;])([^=?&#;]*)=")
+_DECODE_PASSES = 4  # percent-decoding depth scanned for nested URLs
 _AUTH_VALUE = re.compile(r"^\s*(bearer|basic|digest|hmac)\s+\S+", re.IGNORECASE)
 
 
@@ -305,7 +306,7 @@ def _denied_key(key: str) -> bool:
 def _param_name(raw: str) -> str:
     """Percent-decode a parameter name (repeatedly, for double encoding)."""
     name = raw
-    for _ in range(4):
+    for _ in range(_DECODE_PASSES):
         decoded = unquote_plus(name)
         if decoded == name:
             break
@@ -330,13 +331,22 @@ def _denied_value(value: str) -> bool:
     checked with the same normalisation as dict keys, so ``userSecret``,
     ``client_id``, ``access_token`` and ``jsessionid`` are caught whatever the
     case, separators, leading whitespace or percent-encoding of the name.
+    The text is scanned again after each percent-decoding pass (up to
+    ``_DECODE_PASSES``), so a credential inside an encoded nested URL is
+    caught too. Each pass is one linear regex scan.
     """
-    text = value.strip()
-    if _AUTH_VALUE.match(text):
-        return True
-    if "=" not in text:
-        return False
-    return any(_denied_param(name) for name in _PARAM_NAME.findall(text))
+    text = value
+    for _ in range(_DECODE_PASSES + 1):
+        stripped = text.strip()
+        if _AUTH_VALUE.match(stripped):
+            return True
+        if any(_denied_param(name) for name in _PARAM_NAME.findall(stripped)):
+            return True
+        decoded = unquote_plus(text)
+        if decoded == text:
+            return False
+        text = decoded
+    return False
 
 
 def _strip(obj: Any, counter: list[int]) -> Any:
@@ -936,8 +946,12 @@ class MirrorRepository:
                         adapter_version,
                     ),
                 )
+                stored_addresses: list[str] = []
                 for page in prepared:
-                    payload_id, created = self._store_payload(cur, page, schema_version)
+                    payload_id, created, address = self._store_payload(
+                        cur, page, schema_version
+                    )
+                    stored_addresses.append(address)
                     new += created
                     reused += not created
                     cur.execute(
@@ -987,7 +1001,7 @@ class MirrorRepository:
                         state,
                         len(prepared),
                         len(rows),
-                        self._cipher.mac("|".join(p.content_hmac for p in prepared)),
+                        self._cipher.mac("|".join(stored_addresses)),
                         typed_content_sha256(resource, rows),
                         _now(),
                         batch_id,
@@ -1018,8 +1032,10 @@ class MirrorRepository:
 
     def _store_payload(
         self, cur: Any, page: _Prepared, schema_version: str
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, str]:
         """Reuse the live payload row for these bytes, or insert a fresh one.
+
+        Returns ``(payload_id, created, stored_address)``.
 
         An erased row (tombstone) is never linked to a new batch. Its address
         stays taken (UNIQUE), so the bytes are stored under the next
@@ -1041,7 +1057,7 @@ class MirrorRepository:
                 address = candidate
                 break
             if row[1] is None:
-                return int(row[0]), False
+                return int(row[0]), False, candidate
         if address is None:
             raise MirrorError(
                 "payload address generations exhausted by erasures", "payload_erased"
@@ -1062,7 +1078,7 @@ class MirrorRepository:
                 len(page.plaintext),
             ),
         )
-        return int(cur.lastrowid), True
+        return int(cur.lastrowid), True, address
 
     # -- rebuild (AT-29) -----------------------------------------------------------
 

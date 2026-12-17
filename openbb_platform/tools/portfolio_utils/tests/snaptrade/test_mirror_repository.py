@@ -452,6 +452,15 @@ def test_repeated_erasure_keeps_storing_fresh_payloads(db, repo, run_id):
     assert len(hmacs) == len(set(hmacs)) == 4
 
 
+def test_payload_set_hmac_uses_the_stored_addresses(db, repo, run_id):
+    _write_positions(repo, run_id)
+    _erase_all_payloads(db)
+    second = _write_positions(repo, _new_run(repo))
+    (fresh,) = db.rows("source_payloads", "erased_at IS NULL")
+    (batch,) = db.rows("source_snapshot_batches", "id = ?", (second.batch_id,))
+    assert batch["payload_set_hmac"] == repo._cipher.mac(fresh["content_hmac"])
+
+
 def test_auth_headers_portal_tokens_and_signed_urls_are_stripped(db, repo, run_id):
     body = _positions_body()
     body["redirectURI"] = f"https://app.example.invalid/c?token={CANARY_SECRETS[0]}"
@@ -513,6 +522,14 @@ _SECRET_URLS = [
     f"https://app.example.invalid/c?user_id=UID&X-Amz-Security-Token={URL_SECRET}",
     f"//app.example.invalid/c?clientId=C&userSecret={URL_SECRET}",
     f"userSecret={URL_SECRET}&clientId=C",
+    # secrets inside a percent-encoded nested URL (once and twice encoded)
+    "https://a.invalid/cb?next=https%3A%2F%2Fapi.snaptrade.com%2Fx%3FclientId"
+    f"%3DC%26userSecret%3D{URL_SECRET}",
+    "https://a.invalid/cb?page=2&next=https%3A%2F%2Fapi.snaptrade.com%2Fx%3F"
+    f"clientId%3DC%26userSecret%3D{URL_SECRET}",
+    "https%3A%2F%2Fapi.snaptrade.com%2Fx%3FclientId%3DC%26userSecret%3D"
+    f"{URL_SECRET}",
+    "https%253A%252F%252Fapi.snaptrade.com%252Fx%253FuserSecret%253D" f"{URL_SECRET}",
 ]
 
 
