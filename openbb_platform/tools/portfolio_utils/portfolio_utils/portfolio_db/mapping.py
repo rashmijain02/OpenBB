@@ -13,14 +13,21 @@ instrument identity":
   applied; the only way a remote account is included or merged is an explicit
   owner :class:`MappingDecision`, which is append-only.
 * Joint / duplicate connections (same institution reference seen through
-  different connections) resolve to one canonical account: once one side is
-  included, the other can only be mapped to that existing account.
+  different connections) resolve to one canonical account: once one twin is
+  included, every other twin may only map to that same account (or stay
+  excluded). ``include_new`` and ``map_existing`` to any other account are
+  refused, so holdings are never double counted.
 * A new remote id after a reconnect produces a ``continuity`` review item,
-  never a new canonical account; confirming it supersedes the old link.
+  never a new canonical account; confirming it keeps the predecessor's
+  account (another target is refused) and supersedes the old link.
+* Each decision runs inside one repository unit of work
+  (:meth:`MappingRepository.transaction`): it applies fully or not at all.
 
 Remote ids are aliases (``snaptrade:<binding>:<remote>``), not identity. Labels
 are masked through ``import_wizard.masking`` (all digits counted). The raw
-institution account reference is never retained: only a SHA-256 digest. Errors
+institution account reference is never retained: only an HMAC-SHA-256 digest
+under a local key supplied by a :class:`RefKeyProvider` (plan R6; no default
+key exists in code) and compared in constant time. Errors
 carry reason codes only and logs carry counts only. This module never imports
 the ``snaptrade`` adapter package (it duck-types normalized accounts).
 """
@@ -28,9 +35,11 @@ the ``snaptrade`` adapter package (it duck-types normalized accounts).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -51,6 +60,8 @@ EVIDENCE_STRENGTH: dict[str, str] = {
     "institution_ref": "strong",
     "masked_suffix": "weak",
 }
+
+MIN_REF_KEY_BYTES = 32
 
 ACTIONS = frozenset({"exclude", "include_new", "map_existing", "confirm_continuity"})
 _CATEGORY_TO_KIND = {
@@ -74,12 +85,39 @@ def _norm(text: str | None) -> str:
     return " ".join((text or "").split()).casefold()
 
 
-def ref_digest(institution: str | None, ref: str | None) -> str | None:
-    """One-way digest of an institution account reference (raw never kept)."""
+class RefKeyProvider(Protocol):
+    """Supplies the local HMAC key for institution reference digests (R6).
+
+    The key lives outside the repository and the database (owner custody,
+    plan Q5). Tests pass a synthetic key; there is no default.
+    """
+
+    def ref_hmac_key(self) -> bytes:
+        """Return the raw HMAC key (at least ``MIN_REF_KEY_BYTES`` bytes)."""
+
+
+def ref_digest(
+    institution: str | None, ref: str | None, *, key: RefKeyProvider
+) -> str | None:
+    """Keyed one-way digest of an institution account reference.
+
+    HMAC-SHA-256 under a local key: a short or masked reference cannot be
+    confirmed by guessing without the key. The raw reference is never kept.
+    """
+    raw = key.ref_hmac_key()
+    if not isinstance(raw, bytes) or len(raw) < MIN_REF_KEY_BYTES:
+        raise MappingError("ref_key_invalid")
     if not ref:
         return None
     payload = f"{_norm(institution)}\x1f{ref.strip()}".encode()
-    return hashlib.sha256(payload).hexdigest()
+    return hmac.new(raw, payload, hashlib.sha256).hexdigest()
+
+
+def _same_ref(a: str | None, b: str | None) -> bool | None:
+    """Constant-time digest comparison; ``None`` when either side is unknown."""
+    if not a or not b:
+        return None
+    return hmac.compare_digest(a.encode(), b.encode())
 
 
 def source_key(binding_id: str, provider_account_id: str) -> str:
@@ -122,12 +160,14 @@ class DiscoveredAccount:
         acct: Any,
         *,
         binding_id: str,
+        ref_key: RefKeyProvider,
         opening_date: date | None = None,
     ) -> DiscoveredAccount:
         """Build from an FS-014 ``NormalizedAccount`` (duck-typed).
 
         The provider display name is deliberately dropped (it may carry owner
-        names); the institution account reference is kept only as a digest.
+        names); the institution account reference is kept only as a keyed
+        digest under ``ref_key``.
         """
         inst = getattr(acct, "institution_name", None)
         ccy = getattr(acct, "reported_total_currency", None)
@@ -142,7 +182,7 @@ class DiscoveredAccount:
             status=getattr(acct, "status", None),
             opening_date=opening_date,
             institution_ref=ref_digest(
-                inst, getattr(acct, "institution_account_id", None)
+                inst, getattr(acct, "institution_account_id", None), key=ref_key
             ),
             currency=ccy if isinstance(ccy, str) and ccy != "XXX" else None,
         )
@@ -271,6 +311,9 @@ class MappingDecision:
 class MappingRepository(Protocol):
     """Narrow persistence seam. Decisions are append-only (no update/delete)."""
 
+    def transaction(self) -> AbstractContextManager[None]:
+        """Open a unit of work: writes inside commit together or not at all."""
+
     def add_account(self, account: CanonicalAccount) -> None:
         """Insert a canonical account."""
 
@@ -329,6 +372,30 @@ class InMemoryMappingRepository:
         self._links: list[SourceLink] = []
         self._items: list[ReviewItem] = []
         self._decisions: list[MappingDecision] = []
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Snapshot state; restore it if the block raises."""
+        state = (
+            list(self._accounts),
+            dict(self._disc),
+            list(self._rej),
+            list(self._links),
+            list(self._items),
+            list(self._decisions),
+        )
+        try:
+            yield
+        except BaseException:
+            (
+                self._accounts,
+                self._disc,
+                self._rej,
+                self._links,
+                self._items,
+                self._decisions,
+            ) = state
+            raise
 
     def add_account(self, account: CanonicalAccount) -> None:
         """Insert a canonical account (id must be new)."""
@@ -529,7 +596,9 @@ class MappingEngine:
             refs = {r.institution_ref for r in self._linked_records(owner_id, acct.id)}
             refs.discard(None)
             ref_match = (
-                (rec.institution_ref in refs) if refs and rec.institution_ref else None
+                any(_same_ref(r, rec.institution_ref) for r in refs)
+                if refs and rec.institution_ref
+                else None
             )
             ev = (
                 _evidence("institution", True),
@@ -585,7 +654,7 @@ class MappingEngine:
                 rec.institution_name
             ):
                 continue
-            if _cmp(old.institution_ref, rec.institution_ref):
+            if _same_ref(old.institution_ref, rec.institution_ref):
                 return lk
             if _cmp(old.opening_date, rec.opening_date) and _cmp(
                 _norm(old.account_type) or None, _norm(rec.account_type) or None
@@ -603,7 +672,7 @@ class MappingEngine:
         for other in pool:
             if other.source_key == rec.source_key:
                 continue
-            if other.institution_ref != rec.institution_ref:
+            if not _same_ref(other.institution_ref, rec.institution_ref):
                 continue
             if (other.binding_id, other.connection_id) != (
                 rec.binding_id,
@@ -719,14 +788,13 @@ class MappingEngine:
         new_account: CanonicalAccount | None = None
         if req.action in ("map_existing", "confirm_continuity"):
             target = self._target(owner, req.target_account_id)
-        if req.action == "confirm_continuity" and (
-            item is None or item.kind != "continuity"
-        ):
-            raise MappingError("not_a_continuity_item")
+        if req.action == "confirm_continuity":
+            self._check_continuity(owner, item, target)
         if req.action == "include_new":
-            self._refuse_known_duplicate(owner, rec, item)
             new_account = self._new_account(req, rec)
             target = new_account
+        if req.action != "exclude":
+            self._enforce_twin_target(owner, rec, item, new_account, target)
         evidence: tuple[Evidence, ...] = ()
         if item is not None and target is not None:
             for sug in item.suggestions:
@@ -745,29 +813,66 @@ class MappingEngine:
             review_item_id=item.id if item else None,
             evidence=evidence,
         )
-        if new_account is not None:
-            self._repo.add_account(new_account)
-        self._repo.append_decision(decision)
-        self._apply(owner, rec, decision, item, now)
+        with self._repo.transaction():
+            if new_account is not None:
+                self._repo.add_account(new_account)
+            self._repo.append_decision(decision)
+            self._apply(owner, rec, decision, item, now)
         logger.info("account mapping decision recorded: action=%s", req.action)
         return decision
 
-    def _refuse_known_duplicate(
-        self, owner: str, rec: DiscoveredAccount, item: ReviewItem | None
+    def _check_continuity(
+        self,
+        owner: str,
+        item: ReviewItem | None,
+        target: CanonicalAccount | None,
     ) -> None:
-        """Refuse a new account for a joint/duplicate whose twin is included."""
+        """Require continuity to keep the predecessor's account (never move it)."""
+        if item is None or item.kind != "continuity":
+            raise MappingError("not_a_continuity_item")
+        pred = (
+            self._open_link(owner, item.predecessor_source_key)
+            if item.predecessor_source_key
+            else None
+        )
+        if pred is None or pred.link_state != "included" or pred.account_id is None:
+            raise MappingError("predecessor_not_included")
+        if target is None or target.id != pred.account_id:
+            raise MappingError("continuity_target_mismatch")
+
+    def _twin_keys(
+        self, owner: str, rec: DiscoveredAccount, item: ReviewItem | None
+    ) -> set[str]:
+        """Joint/duplicate twins: related item key plus same reference digest."""
         twins: set[str] = set()
         if item is not None and item.related_source_key:
             twins.add(item.related_source_key)
         if rec.institution_ref:
             for other in self._repo.list_discoveries(owner):
-                if other.source_key != rec.source_key and (
-                    other.institution_ref == rec.institution_ref
+                if other.source_key != rec.source_key and _same_ref(
+                    other.institution_ref, rec.institution_ref
                 ):
                     twins.add(other.source_key)
-        for key in twins:
-            if self.link_state(owner, key) == "included":
+        twins.discard(rec.source_key)
+        return twins
+
+    def _enforce_twin_target(
+        self,
+        owner: str,
+        rec: DiscoveredAccount,
+        item: ReviewItem | None,
+        new_account: CanonicalAccount | None,
+        target: CanonicalAccount | None,
+    ) -> None:
+        """Pin every other twin to the canonical account of an included twin."""
+        for key in self._twin_keys(owner, rec, item):
+            link = self._open_link(owner, key)
+            if link is None or link.link_state != "included":
+                continue
+            if new_account is not None:
                 raise MappingError("duplicate_requires_existing_account")
+            if target is None or target.id != link.account_id:
+                raise MappingError("duplicate_requires_same_account")
 
     def _new_account(
         self, req: DecisionRequest, rec: DiscoveredAccount

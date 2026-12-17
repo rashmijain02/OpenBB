@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
+import hmac
 import itertools
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -26,6 +28,19 @@ ACC_101 = "00000000-0000-4000-8000-000000000101"
 ACC_102 = "00000000-0000-4000-8000-000000000102"
 ACC_103 = "00000000-0000-4000-8000-000000000103"
 ACC_104 = "00000000-0000-4000-8000-000000000104"
+
+
+class _SyntheticKey:
+    """Test-only HMAC key provider (synthetic bytes, never a real key)."""
+
+    def __init__(self, key: bytes = b"synthetic-test-key-0123456789abcdef") -> None:
+        self._key = key
+
+    def ref_hmac_key(self) -> bytes:
+        return self._key
+
+
+KEY = _SyntheticKey()
 
 
 def _ids():
@@ -58,7 +73,8 @@ def normalized():
 
 def _discover(engine, normalized, binding=B1, now=NOW, owner=OWNER):
     recs = [
-        m.DiscoveredAccount.from_normalized(a, binding_id=binding) for a in normalized
+        m.DiscoveredAccount.from_normalized(a, binding_id=binding, ref_key=KEY)
+        for a in normalized
     ]
     return engine.discover(owner, recs, now=now)
 
@@ -533,6 +549,158 @@ def test_from_normalized_masks_again():
         status: str | None = None
         institution_account_id: str | None = None
 
-    rec = m.DiscoveredAccount.from_normalized(_Fake(), binding_id=B1)
+    rec = m.DiscoveredAccount.from_normalized(_Fake(), binding_id=B1, ref_key=KEY)
     assert sum(ch.isdigit() for ch in rec.masked_number) <= 4
     assert "123456789" not in repr(rec)
+
+
+# -- review fixes: twin identity, continuity target, keyed digest, atomicity ----
+
+
+def _register(engine, acct_id, masked):
+    return engine.register_existing_account(
+        m.CanonicalAccount(
+            id=acct_id,
+            owner_id=OWNER,
+            household_id=HOUSEHOLD,
+            account_kind="investment",
+            institution=CANARY_INST,
+            account_type="Individual",
+            masked_label=f"Brokerage {masked}",
+            base_currency="USD",
+        )
+    )
+
+
+def _twins(engine):
+    a = _disc("twin-a", conn="conn-1", inst_ref="digest-shared")
+    b = _disc("twin-b", conn="conn-2", inst_ref="digest-shared")
+    engine.discover(OWNER, [a, b], now=NOW)
+    return a, b
+
+
+def test_twin_cannot_map_to_a_different_account(engine):
+    """Joint twins A->X then B->Y would double count: B->Y is refused."""
+    _register(engine, "acct-x", "****1111")
+    _register(engine, "acct-y", "****2222")
+    a, b = _twins(engine)
+    assert engine.review_item_for(OWNER, b.source_key).kind == "joint_duplicate"
+    _owner_decision(engine, a, "map_existing", "acct-x")
+    with pytest.raises(m.MappingError) as exc:
+        _owner_decision(engine, b, "map_existing", "acct-y", now=LATER)
+    assert exc.value.reason == "duplicate_requires_same_account"
+    assert engine.link_state(OWNER, b.source_key) == "excluded"
+    assert engine.included_account_ids(OWNER) == frozenset({"acct-x"})
+    assert len(engine.decisions(OWNER)) == 1
+
+
+def test_twin_may_map_to_same_account_or_stay_excluded(engine):
+    """The included twin's account (or exclusion) remains allowed."""
+    _register(engine, "acct-x", "****1111")
+    a, b = _twins(engine)
+    _owner_decision(engine, a, "map_existing", "acct-x")
+    _owner_decision(engine, b, "exclude", now=LATER)
+    _owner_decision(engine, b, "map_existing", "acct-x", now=LATER)
+    assert engine.link_state(OWNER, b.source_key) == "included"
+    assert engine.included_account_ids(OWNER) == frozenset({"acct-x"})
+
+
+def _continuity(engine):
+    old = _disc("old-remote", conn="conn-1", opening=date(2019, 5, 1))
+    engine.discover(OWNER, [old], now=NOW)
+    _owner_decision(engine, old, "include_new")
+    (acct,) = engine.accounts(OWNER)
+    new = _disc("new-remote", conn="conn-2", opening=date(2019, 5, 1))
+    engine.discover(OWNER, [new], now=LATER)
+    return old, new, acct
+
+
+def test_confirm_continuity_target_must_be_predecessor_account(engine):
+    """Continuity cannot silently move the account to another target."""
+    old, new, acct = _continuity(engine)
+    _register(engine, "acct-other", "****7777")
+    with pytest.raises(m.MappingError) as exc:
+        _owner_decision(engine, new, "confirm_continuity", "acct-other", now=LATER)
+    assert exc.value.reason == "continuity_target_mismatch"
+    assert engine.link_state(OWNER, old.source_key) == "included"
+    assert engine.link_state(OWNER, new.source_key) == "excluded"
+    assert engine.included_account_ids(OWNER) == frozenset({acct.id})
+
+
+def test_confirm_continuity_requires_included_predecessor(engine):
+    """No open included predecessor link: nothing to continue."""
+    old, new, acct = _continuity(engine)
+    _owner_decision(engine, old, "exclude", now=LATER)
+    with pytest.raises(m.MappingError) as exc:
+        _owner_decision(engine, new, "confirm_continuity", acct.id, now=LATER)
+    assert exc.value.reason == "predecessor_not_included"
+
+
+def test_ref_digest_is_keyed_hmac_not_plain_sha256():
+    """R6: the reference digest is HMAC-SHA-256 under a local key."""
+    payload = b"canary brokerage (synthetic)\x1fINST-0001"
+    got = m.ref_digest(CANARY_INST, "INST-0001", key=KEY)
+    assert got == hmac.new(KEY.ref_hmac_key(), payload, hashlib.sha256).hexdigest()
+    assert got != hashlib.sha256(payload).hexdigest()
+    other = m.ref_digest(CANARY_INST, "INST-0001", key=_SyntheticKey(b"k" * 32))
+    assert other != got
+    assert m.ref_digest(CANARY_INST, None, key=KEY) is None
+
+
+def test_ref_digest_requires_a_supplied_key():
+    """No default key in code: a key provider is mandatory and non-trivial."""
+    with pytest.raises(TypeError):
+        m.ref_digest(CANARY_INST, "INST-0001")  # pylint: disable=missing-kwoa
+    for bad in (b"", b"short"):
+        with pytest.raises(m.MappingError) as exc:
+            m.ref_digest(CANARY_INST, "INST-0001", key=_SyntheticKey(bad))
+        assert exc.value.reason == "ref_key_invalid"
+
+
+def test_ref_comparisons_use_constant_time_compare(monkeypatch, engine):
+    """Digest comparisons go through hmac.compare_digest."""
+    calls = []
+    real = m.hmac.compare_digest
+
+    def spy(a, b):
+        calls.append(1)
+        return real(a, b)
+
+    monkeypatch.setattr(m.hmac, "compare_digest", spy)
+    _twins(engine)
+    assert calls
+
+
+class _FailingRepo(m.InMemoryMappingRepository):
+    """Fails on the last write of a decision (review item resolution)."""
+
+    fail = False
+
+    def resolve_review_item(self, owner_id, item_id, decision_id):
+        if self.fail:
+            raise RuntimeError("simulated storage failure")
+        super().resolve_review_item(owner_id, item_id, decision_id)
+
+
+def test_decide_is_atomic_on_mid_write_failure():
+    """A failure mid-decide leaves no account, decision or link behind."""
+    repo = _FailingRepo()
+    eng = m.MappingEngine(
+        repo,
+        allowed_institutions=(CANARY_INST,),
+        id_factory=_ids(),
+        default_household_id=HOUSEHOLD,
+    )
+    rec = _disc("p1")
+    eng.discover(OWNER, [rec], now=NOW)
+    before = (eng.accounts(OWNER), eng.decisions(OWNER), eng.links(OWNER))
+    repo.fail = True
+    with pytest.raises(RuntimeError):
+        _owner_decision(eng, rec, "include_new")
+    assert (eng.accounts(OWNER), eng.decisions(OWNER), eng.links(OWNER)) == before
+    assert eng.review_item_for(OWNER, rec.source_key).status == "open"
+
+
+def test_repository_protocol_has_transaction():
+    """The persistence seam exposes a unit of work."""
+    assert callable(getattr(m.MappingRepository, "transaction", None))
