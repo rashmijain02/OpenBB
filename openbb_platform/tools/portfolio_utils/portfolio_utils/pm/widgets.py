@@ -38,6 +38,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timezone
 from typing import Any
 
+from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.owner_config import DIMENSIONS
 
 from . import drift, factor, goals, performance, rebalance, risk, stress
@@ -54,6 +55,10 @@ from .rollup import (
 )
 
 CATEGORY = "Portfolio Manager"
+# Sources every PM view is computed from (the legacy positions and bank
+# tables). When a private/no-model source feeds the rollup (#1559), list it
+# here: every PM widget then carries disableRetrievalForCopilot.
+PM_LINEAGE: tuple[str, ...] = ("positions", "bank")
 
 PARAMS: list[dict[str, Any]] = [
     {
@@ -650,7 +655,7 @@ def widgets_manifest_entries() -> dict[str, dict[str, Any]]:
             for wid, spec in GOAL_WIDGETS.items()
         }
     )
-    return out
+    return ai_privacy.apply_manifest_controls(out, PM_LINEAGE)
 
 
 def _as_of(value: str) -> str:
@@ -854,7 +859,17 @@ _RENDER: dict[str, Callable[[Rollup, dict[str, str]], Any]] = {
 
 
 def render(target: Any, view: str, params: dict[str, str]) -> Any:
-    """Output of one view. KeyError: unknown view; ValueError: bad params."""
+    """Output of one view. KeyError: unknown view; ValueError: bad params.
+
+    Every view is labelled with the classification of the sources it read
+    (#1559): a view over any private/no-model position is private as a whole.
+    """
+    with ai_privacy.collect_lineage() as lineage:
+        out = _render(target, view, params)
+    return ai_privacy.label(out, lineage)
+
+
+def _render(target: Any, view: str, params: dict[str, str]) -> Any:
     if view in drift.VIEWS:
         return drift.render(target, view, params)
     if view in rebalance.VIEWS:

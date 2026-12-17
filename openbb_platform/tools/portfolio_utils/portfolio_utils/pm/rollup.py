@@ -71,6 +71,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
+from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard import config_store
 from portfolio_utils.import_wizard.importers import BANK_TABLE, POSITIONS_TABLE
 from portfolio_utils.import_wizard.masking import (
@@ -513,6 +514,9 @@ def load(target: Any, *, as_of: str, household_id: str = "") -> Inputs:
         inputs.notes.append("store unavailable")
         return inputs
     inputs.positions = positions + _bank_positions(target, inputs, positions)
+    # Source lineage for the AI exclusion (#1559): every view derived from
+    # these positions inherits their classification (pm.widgets.render).
+    ai_privacy.observe(p.source for p in inputs.positions)
     return inputs
 
 

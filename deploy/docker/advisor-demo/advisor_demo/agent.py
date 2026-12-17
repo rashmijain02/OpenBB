@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Iterator
 from typing import Any
 
-from . import data, llm, prompts
+from . import data, llm, privacy, prompts
 from .registry import household_name, param_default
 from .safe_markdown import MarkdownSanitizer
 from .widgets import REGISTRY
@@ -44,7 +44,9 @@ WIDGET_DATA_FUNCTIONS = ("get_widget_data", "get_extra_widget_data")
 # Widgets the agent never requests, even when in view: the import preview shows
 # source rows from an uploaded file (it also sets disableRetrievalForCopilot).
 # The agent sees the wizard's state, history and receipts instead (#1488).
-NO_RETRIEVAL = frozenset({"import_preview", "adv_doc_evidence"})
+# Private/no-model sources (SnapTrade, canonical facts) are denied by
+# ``privacy`` before retrieval and again on the data received (#1559).
+NO_RETRIEVAL = privacy.DENIED_WIDGET_IDS
 SHARED_KEYS = (
     "household_id",
     "account_scope",
@@ -253,7 +255,7 @@ def _targets(ctx: dict[str, Any]) -> list[dict[str, Any]]:
         key = widget["uuid"] or str(widget["widget_id"])
         if key in seen or not widget.get("widget_id") or not widget.get("origin"):
             continue
-        if widget["widget_id"] in NO_RETRIEVAL:
+        if privacy.denied_before_retrieval(widget["widget_id"]):
             continue
         seen.add(key)
         out.append(widget)
@@ -441,7 +443,7 @@ def _answer(tool_message: dict[str, Any], request: dict[str, Any]) -> Iterator[s
         yield from _live_answer(tool_message, request)
         return
     view = (tool_message.get("extra_state") or {}).get("advisor_view") or {}
-    received = _received(tool_message)
+    received, _excluded = privacy.screen(_received(tool_message))
     question = view.get("question") or _last_human_text(request)
     yield _sse(
         "copilotStatusUpdate",
@@ -490,15 +492,17 @@ def _live_answer(
 ) -> Iterator[str]:
     """Stream a real model answer through the LiteLLM proxy (no fallback)."""
     view = (tool_message.get("extra_state") or {}).get("advisor_view") or {}
-    received = _received(tool_message)
+    # Server-side denial before prompt assembly (#1559): private/no-model
+    # widgets are dropped wholesale; only the D5 status allowlist remains.
+    received, excluded = privacy.screen(_received(tool_message))
     question = _last_human_text(request) or view.get("question") or ""
     cfg = llm.load_config()
-    context = llm.build_context(view, received, NO_RETRIEVAL, cfg)
+    context = llm.build_context(view, received, NO_RETRIEVAL, cfg, excluded)
     messages = llm.build_messages(context, question, request.get("messages") or [])
     by_id: dict[str, dict[str, Any]] = {}
     for widget in received:
         wid = str(widget.get("widget_id") or "")
-        if wid and wid not in NO_RETRIEVAL:
+        if wid:
             by_id.setdefault(wid, widget)
     n_mock = sum(1 for w in context["widgets"] if w["status"] == "MOCK")
     yield _sse(
