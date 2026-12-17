@@ -5,10 +5,10 @@ import dataclasses
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.balances import normalize_balances
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize.balances import normalize_balances
 
-from ..isolation import CANARY_AMOUNT
+from ..snaptrade.isolation import CANARY_AMOUNT
 
 
 def load(fixture_loader, name):

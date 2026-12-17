@@ -14,7 +14,7 @@ from portfolio_utils.portfolio_db.reconciliation import (
     SnapshotEvidence,
     build_precedence_table,
 )
-from portfolio_utils.snaptrade.normalize.types import Amount, FieldState
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 ACCT = "acct-0001"
 OTHER = "acct-0002"

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from portfolio_utils.snaptrade.normalize.types import Amount, FieldState
+from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 RECONCILER_VERSION = "portfolio-db-reconcile/1"
 

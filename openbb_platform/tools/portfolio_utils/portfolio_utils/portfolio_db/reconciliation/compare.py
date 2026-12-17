@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from portfolio_utils.snaptrade.normalize.types import CURRENCY_NOT_REPORTED, FieldState
+from portfolio_utils.snaptrade_normalize.types import CURRENCY_NOT_REPORTED, FieldState
 
 from .thresholds import UnknownCurrencyError, cash_within_minor_unit, quantity_equal
 from .types import Evidence, InstrumentRef
