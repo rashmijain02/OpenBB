@@ -45,6 +45,15 @@ Creates, all mode 600 under OPENBB_ENV_DIR:
 * ``workspace/admin-config.toml`` and ``workspace/admin-credentials.json``:
   the local Workspace admin login (read it on the Docker host; never copy it).
 
+* ``secrets/snaptrade_client_id``, ``snaptrade_consumer_key``,
+  ``snaptrade_sync_db_password`` and ``snaptrade_mirror_keys`` (#1564):
+  derived from ``secrets.env`` like the other secrets below (EMPTY until the
+  owner fills them at G3); mounted only into the snaptrade-worker service.
+  ``secrets/snaptrade_sync_db_ca`` (owner's MySQL CA for
+  ``PDP_SYNC_DB_TLS=verify``) is created EMPTY and never overwritten.
+  ``SNAPTRADE_*`` and ``PDP_SYNC_DB_*`` settings go to
+  ``snaptrade-worker.env`` (read only by that service), not ``runtime.env``.
+
 * ``runtime.env`` and ``secrets/<name>``: derived from ``secrets.env`` on
   EVERY run (the owner edits only ``secrets.env``). Secret values go to
   mode-600 files that compose mounts at ``/run/secrets/<name>``; everything
@@ -96,6 +105,28 @@ IMPORT_WIZARD_OWNER_ID=
 LITELLM_API_KEY=CHANGE_ME
 # portfolio-api custom copilot reads this name; keep it equal to the above
 COPILOT_PROXY_API_KEY=CHANGE_ME
+
+# SnapTrade connector worker (#1564). Disabled until the owner enables it at
+# G3: set SNAPTRADE_WORKER_ENABLED=true AND start the `snaptrade` compose
+# profile (remote.sh never starts it). Leave everything blank until then.
+SNAPTRADE_WORKER_ENABLED=false
+# openbb_portfolio owner UUID whose consent/binding the worker syncs
+SNAPTRADE_WORKER_OWNER_ID=
+# MySQL account holding ONLY the pdp_sync_writer role (privileges.md)
+PDP_SYNC_DB_HOST=
+PDP_SYNC_DB_PORT=3306
+PDP_SYNC_DB_USER=
+# required (encrypted), verify (also checks the server certificate against
+# secrets/snaptrade_sync_db_ca, a PEM CA you place there), or disabled
+PDP_SYNC_DB_TLS=required
+# The settings above go to snaptrade-worker.env (read ONLY by that service),
+# never to runtime.env. Secrets: written to secrets/snaptrade_* files and
+# mounted ONLY into snaptrade-worker.
+SNAPTRADE_CLIENT_ID=
+SNAPTRADE_CONSUMER_KEY=
+PDP_SYNC_DB_PASSWORD=
+# Mirror payload keys, one line: active=k1;k1=<base64 32 bytes>;addressing=<base64 32 bytes>
+SNAPTRADE_MIRROR_KEYS=
 """
 
 
@@ -106,7 +137,27 @@ SECRET_FILES = {
     "FMP_CACHED_API_KEY": "fmp_cached_api_key",
     "LITELLM_API_KEY": "litellm_api_key",
     "COPILOT_PROXY_API_KEY": "copilot_proxy_api_key",
+    # #1564: SnapTrade connector worker only (blank until the owner's G3).
+    "SNAPTRADE_CLIENT_ID": "snaptrade_client_id",
+    "SNAPTRADE_CONSUMER_KEY": "snaptrade_consumer_key",
+    "PDP_SYNC_DB_PASSWORD": "snaptrade_sync_db_password",
+    "SNAPTRADE_MIRROR_KEYS": "snaptrade_mirror_keys",
 }
+
+#: Secret files mounted only into the snaptrade-worker service (#1564).
+SNAPTRADE_WORKER_SECRETS = (
+    "snaptrade_client_id",
+    "snaptrade_consumer_key",
+    "snaptrade_sync_db_password",
+    "snaptrade_mirror_keys",
+    "snaptrade_sync_db_ca",
+)
+#: Owner-placed MySQL CA bundle for PDP_SYNC_DB_TLS=verify: created EMPTY.
+SNAPTRADE_DB_CA_FILE = "snaptrade_sync_db_ca"
+#: Non-secret worker settings: rendered to snaptrade-worker.env (read only by
+#: that service), never to runtime.env, which every other service loads.
+SNAPTRADE_WORKER_ENV_FILE = "snaptrade-worker.env"
+SNAPTRADE_WORKER_ENV_PREFIXES = ("SNAPTRADE_", "PDP_SYNC_DB_")
 
 
 # Generated (not derived from secrets.env), so render_runtime never rewrites it.
@@ -165,12 +216,21 @@ def render_runtime(env_dir: Path) -> None:
     for key, name in SECRET_FILES.items():
         # No trailing newline: the value is read verbatim.
         _replace_private(secrets_dir / name, values.get(key, ""))
-    runtime = "".join(
-        f"{key}={value}\n"
+    plain = {
+        key: value
         for key, value in values.items()
         if key not in SECRET_FILES and key not in COMPOSE_OWNED
-    )
+    }
+    worker = {
+        k: v for k, v in plain.items() if k.startswith(SNAPTRADE_WORKER_ENV_PREFIXES)
+    }
+    runtime = "".join(f"{k}={v}\n" for k, v in plain.items() if k not in worker)
     _replace_private(env_dir / "runtime.env", runtime)
+    # #1564: the connector worker's settings stay out of every other service.
+    _replace_private(
+        env_dir / SNAPTRADE_WORKER_ENV_FILE,
+        "".join(f"{k}={v}\n" for k, v in worker.items()),
+    )
 
 
 def _token(nbytes: int) -> str:
@@ -420,6 +480,8 @@ def main() -> int:
     for name in (ADVISOR_DEMO_TOKEN_FILE, SITEPING_REPORTER_TOKEN_FILE):
         if ensure_token_file(env_dir, name):
             created.append(f"secrets/{name}")
+    if ensure_owner_file(env_dir, SNAPTRADE_DB_CA_FILE):
+        created.append(f"secrets/{SNAPTRADE_DB_CA_FILE} (EMPTY: owner CA for verify)")
     if ensure_owner_file(env_dir, GITEA_FEEDBACK_TOKEN_FILE):
         created.append("secrets/gitea_feedback_token (EMPTY: owner must fill it)")
 

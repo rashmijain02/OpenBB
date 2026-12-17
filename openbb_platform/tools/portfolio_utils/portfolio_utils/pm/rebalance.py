@@ -159,6 +159,11 @@ def _targets(result: Rollup, inputs: Inputs) -> dict[str, _Target]:
 def _blocker(result: Rollup, targets: dict[str, _Target]) -> str:
     if result.status == "unavailable":
         return "cannot propose: positions cannot be read"
+    if result.coverage_blocked:
+        return (
+            "cannot propose: canonical coverage is "
+            f"{result.provenance.cache_state} (missing or partial)"
+        )
     if result.group_by == "account":
         # The bucket is the tax type: selling in one account type and buying
         # in another is not a trade, it is a contribution or a withdrawal.
