@@ -171,8 +171,11 @@ def main():
         print(f"  {str(hdate):<14s} {dow}  {hname}")
 
     # Connect to database
+    from portfolio_utils.db_tls import apply_opt_in_tls  # noqa: PLC0415
+
     config = DatabaseConfig()
-    params = config.connection_params
+    # TODO(#1610): owner G2 decision to require TLS by default (PORTFOLIO_DB_TLS).
+    params = apply_opt_in_tls(config.connection_params)
     if args.database:
         params["database"] = args.database
 

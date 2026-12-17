@@ -9,6 +9,10 @@ Configuration (environment):
 * ``IMPORT_WIZARD_PUBLISH_TARGET`` ``sandbox`` (default: SQLite in
   ``staging/``) or ``mysql`` (live; also needs
   ``IMPORT_WIZARD_MYSQL_DATABASE`` and the DB_* settings).
+* ``IMPORT_WIZARD_PM_CANONICAL``  opt-in (off by default): the PM views read the
+  effective ``openbb_portfolio`` generations instead of the CSV positions table
+  (needs ``PDP_PORTFOLIO_DB_*`` and ``PDP_READ_API_OWNER_ID``; no ``DB_*``
+  fallback; #1574).
 * ``IMPORT_WIZARD_MAX_BYTES``     upload size limit (default 10 MiB).
 * ``IMPORT_WIZARD_TOKEN_FILE`` / ``IMPORT_WIZARD_TOKEN``  bearer token. Every
   route except ``/health``, ``/widgets.json`` and ``/apps.json`` requires
@@ -34,6 +38,11 @@ Connector control (#1558): ``/owner/session`` and ``/connectors/{provider}/...``
 session (``IMPORT_WIZARD_OWNER_SECRET[_FILE]``, ``IMPORT_WIZARD_OWNER_ID``) and
 its ``X-CSRF-Token``; ``POST .../sync-jobs`` only enqueues.
 
+Fidelity connection panel (#1566): ``GET /advisor/connectors/snaptrade/status``
+and ``/accounts`` (read only) and the owner-gated
+``POST /connectors/snaptrade/accounts/{account_ref}/decision`` (see
+``connector_panel``).
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -45,7 +54,8 @@ import hmac
 import json
 import logging
 import os
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
@@ -55,7 +65,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from portfolio_utils.pm import canonical as pm_canonical
 from portfolio_utils.pm.rebalance import ConfigError as PMConfigError
+from portfolio_utils.pm.rollup import use_canonical
 from portfolio_utils.pm.widgets import render as pm_render
 from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 
@@ -71,6 +83,11 @@ from . import (
 )
 from .cli_api import register as register_cli_api
 from .config_widgets import readout
+from .connector_panel import (
+    PanelSources,
+    default_sources,
+    register as register_panel,
+)
 from .connector_routes import (
     build_control,
     register as register_connectors,
@@ -80,6 +97,10 @@ from .export_routes import register as register_exports
 from .importers import FACT_TABLES
 from .intake_routes import register as register_intake
 from .masking import mask_label
+from .owner_console import (
+    CONSOLE_PATHS,
+    register as register_owner_console,
+)
 from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
@@ -99,7 +120,9 @@ LOG = logging.getLogger("portfolio_utils.import_wizard")
 
 TOKEN_ENV = "IMPORT_WIZARD_TOKEN"  # noqa: S105  # nosec B105 - env var name
 TOKEN_FILE_ENV = "IMPORT_WIZARD_TOKEN_FILE"  # noqa: S105  # nosec B105
-OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"})
+# The owner console shell (#1612) is constant bytes with no data: a browser
+# navigation cannot send a bearer, and every data route it calls stays gated.
+OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"}) | CONSOLE_PATHS
 
 
 def configured_token() -> str:
@@ -127,13 +150,30 @@ def build_target(root: Path) -> SqlTarget:
     return sandbox_target(path)
 
 
+def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
+    """:func:`pm_render` over the opt-in canonical generations (#1574).
+
+    Off by default (``IMPORT_WIZARD_PM_CANONICAL``): the CSV path is then
+    untouched. On, but missing ``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID``:
+    503 (names only), never a silent fallback to the CSV table.
+    """
+    try:
+        source = pm_canonical.from_env()
+    except pm_canonical.CanonicalConfigError as exc:
+        raise HTTPException(503, {"message": str(exc)}) from exc
+    if source is None:
+        return pm_render(target, view, params)
+    with use_canonical(source):
+        return pm_render(target, view, params)
+
+
 def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
     """Goals, funding and projections (#1504, AC-13); projections, not advice."""
 
     def goal_view(view: str, request: Request) -> Any:
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, view, params)
+            return pm_render_source(get_wizard().target, view, params)
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
@@ -154,9 +194,12 @@ def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
 
 
 def create_app(
-    wizard: Wizard | None = None, control: ConnectorControl | None = None
+    wizard: Wizard | None = None,
+    control: ConnectorControl | None = None,
+    panel: PanelSources | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
-    """Build the app (tests pass their own wizard and connector control)."""
+    """Build the app (tests pass their own wizard, control, panel and clock)."""
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -173,7 +216,7 @@ def create_app(
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
-    state: dict[str, Any] = {"wizard": wizard, "control": control}
+    state: dict[str, Any] = {"wizard": wizard, "control": control, "panel": panel}
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -441,7 +484,7 @@ def create_app(
         """Bucket rollup views (#1500, AC-09) over positions and owner config."""
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, view, params)
+            return pm_render_source(get_wizard().target, view, params)
         except KeyError as exc:
             raise HTTPException(404, {"message": "unknown view"}) from exc
         except PMConfigError as exc:
@@ -455,7 +498,7 @@ def create_app(
         """Household asset-class mix vs the owner's targets (#1501, AC-10)."""
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, "target_drift", params)
+            return pm_render_source(get_wizard().target, "target_drift", params)
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
@@ -598,7 +641,18 @@ def create_app(
             state["control"] = build_control()
         return state["control"]
 
-    register_connectors(app, get_control, owner_auth.OwnerSessions(), configured_token)
+    sessions = owner_auth.OwnerSessions()
+    register_connectors(app, get_control, sessions, configured_token)
+
+    # Fidelity connection panel (#1566): read-only status and mapping review;
+    # mapping decisions need the same owner session + CSRF.
+    def get_panel() -> PanelSources:
+        if state["panel"] is None:
+            state["panel"] = default_sources(get_control)
+        return state["panel"]
+
+    register_panel(app, get_panel, sessions, configured_token, clock)
+    register_owner_console(app)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

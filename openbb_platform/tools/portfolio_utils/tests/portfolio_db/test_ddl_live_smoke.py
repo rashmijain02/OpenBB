@@ -893,6 +893,20 @@ def test_auto_policy_decision_needs_auto_policy_of_same_owner(
     _rejected(conn, *_decision_sql(db, own, "auto_policy", None), code=1644)
     _rejected(conn, *_decision_sql(db, own, "auto_policy", manual), code=1644)
     _exec(conn, *_decision_sql(db, own, "auto_policy", auto))
+    # #1606: a held auto row needs no policy; a source cancellation needs the
+    # separate auto_source_cancellation mode; other rejections still need one
+    cancel = _policy(conn, db, own, "auto_source_cancellation")
+
+    def _auto(outcome, klass, pol):
+        sql, args = _decision_sql(db, own, "auto_policy", pol)
+        sql = sql.replace("'none','accepted'", "%s,%s")
+        return sql, (args[0], args[1], klass, outcome, *args[2:])
+
+    _exec(conn, *_auto("deferred", "approval_required", None))
+    _rejected(conn, *_auto("rejected", "not_selected", None), code=1644)
+    _rejected(conn, *_auto("rejected", "cancelled_at_source", auto), code=1644)
+    _exec(conn, *_auto("rejected", "cancelled_at_source", cancel))
+    _rejected(conn, *_auto("accepted", "none", cancel), code=1644)
     _rejected(
         conn,
         f"UPDATE `{db}`.reconciliation_decisions SET approval_policy_id=%s"

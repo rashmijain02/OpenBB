@@ -27,6 +27,8 @@ import os
 import sys
 from typing import Any
 
+from ..db_tls import opt_in_tls_kwargs
+
 BANK_TRANSACTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS bank_transactions (
     id                 BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -57,14 +59,18 @@ CREATE TABLE IF NOT EXISTS bank_transactions (
 def _connect(database: str) -> Any:
     import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
+    host = os.environ.get("DB_HOST", "127.0.0.1")
+    # TODO(#1610): owner G2 decision to require TLS by default here; today TLS
+    # is opt-in through PORTFOLIO_DB_TLS (unset keeps PyMySQL's PREFERRED mode).
     return pymysql.connect(
-        host=os.environ.get("DB_HOST", "127.0.0.1"),
+        host=host,
         port=int(os.environ.get("DB_PORT", "3306")),
         user=os.environ.get("DB_USER", ""),
         password=os.environ.get("DB_PASSWORD", ""),
         database=database,
         charset="utf8mb4",
         connect_timeout=10,
+        **opt_in_tls_kwargs(host),
     )
 
 

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -23,7 +24,7 @@ from openbb_import_client.client import (
     ValidationError,
 )
 
-from .tools import ImportTools, LocalReason
+from .tools import ENV_CONNECTOR_STATUS, ImportTools, LocalReason
 
 LOG = logging.getLogger("openbb_import_mcp")
 
@@ -69,8 +70,15 @@ def _guard(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     return wrapper
 
 
-def build_server(tools: ImportTools | None = None) -> FastMCP:
-    """Register the seven import tools on a FastMCP server."""
+def build_server(
+    tools: ImportTools | None = None, env: Mapping[str, str] | None = None
+) -> FastMCP:
+    """Register the seven import tools (plus one opt-in) on a FastMCP server.
+
+    ``import_connector_status`` is registered only when
+    ``OPENBB_IMPORT_MCP_CONNECTOR_STATUS=1`` (off by default, #1562).
+    """
+    env = os.environ if env is None else env
     impl = tools or ImportTools()
     server = FastMCP("openbb-import", instructions=INSTRUCTIONS, log_level="WARNING")
 
@@ -115,6 +123,14 @@ def build_server(tools: ImportTools | None = None) -> FastMCP:
     def import_receipts() -> dict[str, Any]:
         """Receipts of accepted uploads (counts and hash prefixes)."""
         return impl.receipts()
+
+    if env.get(ENV_CONNECTOR_STATUS, "") == "1":
+
+        @server.tool()
+        @_guard
+        def import_connector_status() -> dict[str, Any]:
+            """Broker connector status: operational fields only, no financial data."""
+            return impl.connector_status()
 
     return server
 
