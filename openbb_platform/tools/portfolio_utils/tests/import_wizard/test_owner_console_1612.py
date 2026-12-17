@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 
 import pytest
+from fastapi.testclient import TestClient
 from portfolio_utils.import_wizard import (
     connector_panel as cp,
     owner_auth,
@@ -68,6 +69,14 @@ def test_strict_csp_and_hardening_headers(h: Harness, path) -> None:
     assert res.headers["cache-control"] == "no-store"
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["referrer-policy"] == "no-referrer"
+    assert res.headers["cross-origin-opener-policy"] == "same-origin"
+    assert res.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+def test_secret_fields_opt_out_of_password_manager_storage(h: Harness) -> None:
+    html = h.client.get(oc.CONSOLE_PATH).text
+    assert html.count('autocomplete="new-password"') == 2
+    assert 'type="password" autocomplete="off"' not in html
 
 
 def test_page_has_no_inline_script_handlers_or_external_urls(h: Harness) -> None:
@@ -199,3 +208,33 @@ def test_listed_labels_are_masked_and_carry_no_canaries(h: Harness) -> None:
         "coverage",
         "decision_status",
     }
+
+
+def _browser(h: Harness) -> TestClient:
+    """Return a client on https with a real cookie jar, like a browser."""
+    return TestClient(h.client.app, base_url="https://testserver")
+
+
+def _real_login_and_decide(h: Harness):
+    client = _browser(h)
+    login = client.post("/owner/session", json={"secret": OWNER_SECRET}, headers=AUTH)
+    assert login.status_code == 200
+    ref = client.get(cp.ACCOUNTS_PATH, headers=AUTH).json()[0]["account_ref"]
+    return client.post(
+        cp.DECISION_PATH.format(account_ref=ref),
+        json={"action": "include_new", "household_id": "hh-1"},
+        headers={**AUTH, owner_auth.CSRF_HEADER: login.json()["csrf_token"]},
+    )
+
+
+def test_real_login_cookie_reaches_the_decision_route(h: Harness, monkeypatch) -> None:
+    monkeypatch.setenv(owner_auth.COOKIE_PATH_ENV, "/")
+    assert _real_login_and_decide(h).status_code == 200
+
+
+def test_default_cookie_path_is_gateway_scoped_direct_port_is_refused(
+    h: Harness, monkeypatch
+) -> None:
+    """Default /import cookie path: direct (unprefixed) calls get no cookie."""
+    monkeypatch.delenv(owner_auth.COOKIE_PATH_ENV, raising=False)
+    assert _real_login_and_decide(h).status_code == 403

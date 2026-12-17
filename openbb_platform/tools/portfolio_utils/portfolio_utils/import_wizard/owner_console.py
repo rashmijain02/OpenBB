@@ -22,6 +22,23 @@ Scripts and styles are separate same-origin files, so the CSP needs no
 ``unsafe-inline``. Rendering uses ``textContent`` only. The widget token and
 owner secret are typed into password fields and never stored (no cookie,
 ``localStorage`` or URL). Not exposed to AI or MCP (``capability_policy.json``).
+
+Residual risks (documented, not removed):
+
+* The console shares an origin with the Workspace frontend, AI-rendered content
+  and SitePing behind the gateway (``/import/owner/console``). COOP/CORP
+  ``same-origin``, the CSP and ``X-Frame-Options`` stop other windows framing
+  or holding the console, but a script already running on that origin is
+  same-origin by definition. A dedicated owner origin (own host or port, with
+  its own cookie) is the stronger option.
+* Phishing: a look-alike page can ask for the owner secret. Open the console
+  only from a bookmark.
+* Browsers ignore ``autocomplete="off"`` on password fields. The inputs use
+  ``new-password``, but a password manager may still offer to save them; decline.
+* The session cookie path defaults to ``/import`` (gateway mount). Served
+  directly (for example on port 6140) the browser does not send that cookie to
+  ``/connectors/...`` and decisions return 403; set
+  ``IMPORT_WIZARD_OWNER_COOKIE_PATH=/`` for a direct loopback deployment.
 """
 
 from __future__ import annotations
@@ -45,6 +62,10 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    # Other windows on this origin (Workspace frontend, SitePing) must not
+    # keep a handle to the console window or embed its assets.
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
 
 PAGE = """<!doctype html>
@@ -65,9 +86,9 @@ accounts stay excluded until you accept them.</p>
 <h2 id="login-h">Owner sign in</h2>
 <form id="login-form" autocomplete="off">
 <label for="token">Widget token</label>
-<input id="token" type="password" autocomplete="off" required>
+<input id="token" type="password" autocomplete="new-password" required>
 <label for="secret">Owner secret</label>
-<input id="secret" type="password" autocomplete="off" required>
+<input id="secret" type="password" autocomplete="new-password" required>
 <button type="submit">Sign in</button>
 </form>
 </section>
