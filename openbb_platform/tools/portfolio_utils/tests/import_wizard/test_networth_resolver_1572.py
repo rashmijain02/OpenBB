@@ -13,7 +13,7 @@ from __future__ import annotations
 import ast
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -42,6 +42,8 @@ def _offline(request):
 
 D = Decimal
 DAY = date(2026, 11, 28)
+# one SnapTrade batch: balances and positions retrieved at the same instant
+TS = datetime(2026, 11, 28, 21, 0, tzinfo=timezone.utc)
 
 
 def amt(value: str | None, state: FieldState = FieldState.VALUE) -> Amount:
@@ -64,7 +66,7 @@ def hold(  # pylint: disable=too-many-arguments
     return av.HoldingFact(iid, ccy, amt(value, state), cash_eq, counted)
 
 
-def api(balances=None, holdings=None, verified=False, b_day=DAY, h_day=DAY):
+def api(balances=None, holdings=None, verified=False, b_day=TS, h_day=TS):
     return av.SourceFacts(
         "snaptrade",
         balances_as_of=b_day if balances is not None else None,
@@ -304,10 +306,10 @@ def test_preferred_source_missing_is_unknown_not_the_other_source() -> None:
     assert out.excluded_sources == ("snaptrade",)
 
 
-def test_two_sources_of_one_family_are_ambiguous() -> None:
+def test_one_family_two_kinds_same_date_is_not_ambiguous() -> None:
     facts = [csv("1.00"), csv("2.00", kind="csv_import")]
     out = av.resolve(facts, AS_OF)
-    assert out.total is None and out.blockers == ("ambiguous_source",)
+    assert (out.total, out.source_kind, out.blockers) == (D("2.00"), "csv_import", ())
 
 
 def test_latest_generation_on_or_before_as_of_per_source() -> None:
@@ -449,3 +451,129 @@ def test_before_the_first_snapshot_is_unknown_not_needs_review(household) -> Non
         for x in networth.compute(household.target, early, broker=broker).lines
     }[ROTH]
     assert (line.value, line.status, line.blockers) == (None, "unknown", ("no_facts",))
+
+
+# -- review fixes (#1572 FIX FIRST) -------------------------------------------------
+def test_sweep_with_unknown_cash_equivalent_flag_blocks_not_double_counts() -> None:
+    # SnapTrade may report cash_equivalent=None; counted_in_cash defaults unresolved
+    spaxx = av.HoldingFact("SPAXX", "USD", amt("2500.00"), None)
+    out = av.resolve([api([bal("cash", "2500.00")], [STOCKS, spaxx])], AS_OF)
+    assert out.total is None and "sweep_unresolved" in out.blockers
+    assert not out.publishable
+
+
+def test_margin_loan_reported_positive_without_sign_convention_still_reduces() -> None:
+    loan = bal("margin.loan_balances", "3000.00")  # mirror rows: asset_positive
+    out = av.resolve([api([bal("cash", "100.00"), loan], [STOCKS])], AS_OF)
+    assert out.total == D("97100.00")
+
+
+CAD = api([bal("cash", "100.00", "CAD")], [])
+
+
+@pytest.mark.parametrize(
+    "rate,code",
+    [
+        (av.FxRate("EUR", D("0.7"), "synthetic-fx", DAY), "fx_missing"),
+        (av.FxRate("CAD", D("NaN"), "synthetic-fx", DAY), "fx_invalid"),
+        (av.FxRate("CAD", D("Infinity"), "synthetic-fx", DAY), "fx_invalid"),
+        (av.FxRate("CAD", D("-1"), "synthetic-fx", DAY), "fx_invalid"),
+        (av.FxRate("CAD", D("0"), "synthetic-fx", DAY), "fx_invalid"),
+        (av.FxRate("CAD", D("0.7"), "  ", DAY), "fx_invalid"),
+        (av.FxRate("CAD", D("0.7"), "synthetic-fx", date(2026, 12, 1)), "fx_stale"),
+        (av.FxRate("CAD", D("0.7"), "synthetic-fx", date(2026, 10, 1)), "fx_stale"),
+    ],
+    ids=["wrong-ccy", "nan", "inf", "negative", "zero", "no-source", "future", "old"],
+)
+def test_fx_rate_is_validated(rate, code) -> None:
+    out = av.resolve([CAD], AS_OF, fx={"CAD": rate})
+    assert out.total is None and out.blockers == (code,) and out.fx == ()
+
+
+def test_fx_window_is_a_named_constant() -> None:
+    edge = date.fromordinal(DAY.toordinal() - av.FX_MAX_AGE_DAYS)
+    ok = av.FxRate("CAD", D("0.5"), "synthetic-fx", edge)
+    assert av.resolve([CAD], AS_OF, fx={"CAD": ok}).total == D("50.000")
+
+
+def test_fx_series_picks_the_rate_for_each_valuation_date() -> None:
+    rates = (
+        av.FxRate("CAD", D("0.5"), "synthetic-fx", date(2026, 10, 30)),
+        av.FxRate("CAD", D("0.8"), "synthetic-fx", date(2026, 11, 27)),
+    )
+    old = api(
+        [bal("cash", "100.00", "CAD")],
+        [],
+        b_day=datetime(2026, 10, 31, 12),
+        h_day=datetime(2026, 10, 31, 12),
+    )
+    assert av.resolve([old], date(2026, 10, 31), fx={"CAD": rates}).total == D("50.000")
+    assert av.resolve([CAD], AS_OF, fx={"CAD": rates}).total == D("80.000")
+
+
+def test_history_refuses_a_rate_that_does_not_fit_the_month_end(household) -> None:
+    facts = (
+        api(
+            [bal("net_value", "100.00", "CAD")],
+            None,
+            True,
+            b_day=datetime(2026, 10, 31, 12),
+        ),
+        api([bal("net_value", "100.00", "CAD")], None, True),
+    )
+    broker = {BROKERAGE: sources(*facts, family="snaptrade")}
+    only_nov = {"CAD": av.FxRate("CAD", D("0.8"), "synthetic-fx", DAY)}
+    months = networth.history(
+        household.target, AS_OF, months=2, broker=broker, fx=only_nov
+    )
+    lines = [{x.label: x for x in m.lines}[BROKERAGE] for m in months]
+    assert lines[0].value is None and lines[0].blockers == ("fx_stale",)
+    assert lines[1].value == 80.0
+
+
+def test_reviewed_csv_import_wins_over_stale_legacy_rows() -> None:
+    legacy = csv("1.00", date(2026, 8, 31))
+    reviewed = csv("2.00", date(2026, 11, 27), kind="csv_import")
+    out = av.resolve([legacy, reviewed], AS_OF)
+    assert (out.total, out.source_kind) == (D("2.00"), "csv_import")
+    assert out.excluded_sources == ("csv_legacy",)
+    same_day = csv("3.00", date(2026, 11, 27))
+    out = av.resolve([same_day, reviewed], AS_OF)  # same date: reviewed ranks first
+    assert (out.total, out.source_kind) == (D("2.00"), "csv_import")
+
+
+def test_reviewed_csv_import_resolves_through_networth(household) -> None:
+    reviewed = csv("170000.00", date(2026, 11, 29), kind="csv_import")
+    broker = {BROKERAGE: sources(reviewed, family="csv")}
+    line = {
+        x.label: x
+        for x in networth.compute(household.target, AS_OF, broker=broker).lines
+    }[BROKERAGE]
+    assert (line.value, line.source, line.blockers) == (170000.0, "csv_import", ())
+
+
+def test_same_kind_same_date_tie_is_ambiguous_whatever_the_order() -> None:
+    a, b = csv("1.00"), csv("2.00")
+    for order in ([a, b], [b, a]):
+        out = av.resolve(order, AS_OF)
+        assert out.total is None and out.blockers == ("ambiguous_source",)
+    assert av.resolve([a, csv("1.00")], AS_OF).total == D("1.00")  # same content
+
+
+def test_components_need_one_batch_not_just_one_date() -> None:
+    later = datetime(2026, 11, 28, 22, 0, tzinfo=timezone.utc)
+    out = av.resolve([api([bal("cash", "1.00")], [STOCKS], h_day=later)], AS_OF)
+    assert out.total is None and "mixed_as_of" in out.blockers
+    dated = api([bal("cash", "1.00")], [STOCKS], b_day=DAY, h_day=DAY)
+    out = av.resolve([dated], AS_OF)
+    assert out.total is None and "mixed_as_of" in out.blockers
+    batched = av.SourceFacts(
+        "csv_import",
+        balances_as_of=DAY,
+        balances=(bal("cash", "1.00"),),
+        holdings_as_of=DAY,
+        holdings=(STOCKS,),
+        balances_batch="batch-1",
+        holdings_batch="batch-1",
+    )
+    assert av.resolve([batched], AS_OF).total == D("100001.00")

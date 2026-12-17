@@ -161,7 +161,7 @@ class _Sources:
     positions: dict[str, list[tuple[str, Decimal]]] | None
     bank: dict[str, list[tuple[str, Decimal, Decimal | None]]] | None
     broker: Mapping[str, AccountSources] = field(default_factory=dict)
-    fx: Mapping[str, account_value.FxRate] = field(default_factory=dict)
+    fx: account_value.FxInput = field(default_factory=dict)
 
 
 def public_label(label: str) -> str:
@@ -589,7 +589,7 @@ def _log(results: list[NetWorth]) -> None:
 def _with_broker(
     src: _Sources,
     broker: Mapping[str, AccountSources] | None,
-    fx: Mapping[str, account_value.FxRate] | None,
+    fx: account_value.FxInput | None,
 ) -> _Sources:
     src.broker, src.fx = dict(broker or {}), dict(fx or {})
     return src
@@ -602,12 +602,13 @@ def compute(  # pylint: disable=too-many-arguments
     scope: str = "all",
     *,
     broker: Mapping[str, AccountSources] | None = None,
-    fx: Mapping[str, account_value.FxRate] | None = None,
+    fx: account_value.FxInput | None = None,
 ) -> NetWorth:
     """Net worth at ``as_of`` (stale = older than each account's cadence).
 
     ``broker`` maps a register label to its accepted source facts (#1572);
-    ``fx`` gives the displayed rate per non-USD currency.
+    ``fx`` gives, per non-USD currency, a rate or a dated series of rates; the
+    rate used is shown in coverage.
     """
     scope = _check_scope(scope)
     hh = _household(target, household)
@@ -636,7 +637,7 @@ def history(  # pylint: disable=too-many-arguments
     scope: str = "all",
     *,
     broker: Mapping[str, AccountSources] | None = None,
-    fx: Mapping[str, account_value.FxRate] | None = None,
+    fx: account_value.FxInput | None = None,
 ) -> list[NetWorth]:
     """Month-end net worth; a month with no data for an account is carried forward."""
     if not 1 <= months <= MAX_MONTHS:
