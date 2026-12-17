@@ -97,18 +97,23 @@ def test_token_gate(client, headers):
     assert body["data"] is None and body["errors"][0]["code"] == "unauthorized"
 
 
-def test_token_compared_in_constant_time():
+def test_token_compared_in_constant_time(client, monkeypatch):
     from portfolio_utils.snaptrade_cache.read_api import router
 
-    tree = ast.parse(Path(router.__file__).read_text(encoding="utf-8"))
-    calls = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "compare_digest"
-    ]
-    assert calls, "bearer token must use hmac.compare_digest"
+    seen = []
+    real = router.hmac.compare_digest
+
+    def spy(a, b):
+        seen.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(router.hmac, "compare_digest", spy)
+    assert client.get(f"{BASE}/coverage", headers=AUTH).status_code == 200
+    assert seen == [(TOKEN.encode(), TOKEN.encode())]
+    seen.clear()
+    hdr = {"Authorization": "Bearer wrong-token"}
+    assert client.get(f"{BASE}/coverage", headers=hdr).status_code == 401
+    assert seen == [(b"wrong-token", TOKEN.encode())]
 
 
 def test_canonical_token_does_not_open_mirror(client, monkeypatch):
@@ -162,7 +167,19 @@ def test_receipt_not_found_never_reveals_existence(client, rid):
     ],
 )
 def test_no_payload_or_financial_routes(client, path):
-    assert client.get(f"{BASE}/{path}", headers=AUTH).status_code == 404
+    resp = client.get(f"{BASE}/{path}", headers=AUTH)
+    assert resp.status_code == 404
+    assert _labelled(resp)["errors"][0]["code"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    "path", ["receipts/", "receipts/a/b", "receipts/a%2Fb", "nope", "../../x"]
+)
+def test_framework_errors_are_enveloped_without_auth_detail(client, path):
+    resp = client.get(f"{BASE}/{path}")
+    assert resp.status_code == 404
+    body = _labelled(resp)
+    assert body["data"] is None and "detail" not in body
 
 
 @pytest.mark.parametrize(
@@ -205,6 +222,7 @@ def test_only_get_is_routed(client):
     for method in ("post", "put", "delete", "patch"):
         resp = getattr(client, method)(f"{BASE}/coverage", headers=AUTH)
         assert resp.status_code == 405
+        assert _labelled(resp)["errors"][0]["code"] == "method_not_allowed"
 
 
 def test_no_docs_or_openapi_exposed(client):
@@ -228,7 +246,7 @@ _FORBIDDEN_TABLES = (
 _FORBIDDEN_COLUMNS = (
     "ciphertext",
     "content_hmac",
-    "payload_set_hmac,",
+    "payload_set_hmac",
     "content_sha256",
     "scope",
     "request_params",

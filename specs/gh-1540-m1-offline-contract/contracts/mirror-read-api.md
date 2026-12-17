@@ -36,7 +36,9 @@ Pages: `limit` 1..500 (default 100), opaque scope-bound `cursor`.
 - `cache_state`: `hit`, `miss` (empty first page), `unavailable` (store unreadable, retryable
   `503`, `Retry-After: 30`). Unknown, foreign or malformed receipt ids are one `404 not found`.
 - Never returned: payloads, ciphertext, payload/content hashes, scope JSON, binding ids, provider
-  account ids (replaced by `account_ref`, a domain-separated SHA-256 of binding and remote id),
+  account ids (replaced by `account_ref`, a domain-separated SHA-256 of binding and remote id:
+  a stable pseudonym, not anonymisation; anyone holding the binding id can confirm a guessed
+  remote id, so refs stay inside this owner-only, no-model API),
   balances, positions, transactions, orders or lots. Free-text error classes collapse to `other`.
 - No payload route exists; raw evidence needs the separate `pdp_payload_reader` role. `live`,
   `refresh`, `provider`, `payload`, `decrypt` and similar parameters are rejected with `400`.

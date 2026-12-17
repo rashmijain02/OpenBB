@@ -73,7 +73,9 @@ class MirrorScope:
 def account_ref(binding_id: str, remote_account_id: str) -> str | None:
     """Opaque, stable handle for a provider account (never the provider id).
 
-    ``None`` for connection-level rows (empty remote account id).
+    ``None`` for connection-level rows (empty remote account id). A pseudonym,
+    not anonymisation: whoever knows the binding id can confirm a guessed
+    remote id, so refs stay inside this owner-only, private/no-model API.
     """
     if not remote_account_id:
         return None

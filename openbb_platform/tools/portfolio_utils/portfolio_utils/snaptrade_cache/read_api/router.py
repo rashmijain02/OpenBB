@@ -35,11 +35,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ...portfolio_db.read_api.errors import (
     InvalidRequest,
     NotConfigured,
+    NotFound,
     ReadApiError,
     Unauthorized,
     Unavailable,
@@ -76,6 +79,14 @@ _HEADERS = {
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+class MethodNotAllowed(ReadApiError):
+    """Only ``GET`` is routed."""
+
+    status = 405
+    code = "method_not_allowed"
+    default_message = "method not allowed"
 
 
 def configured_token() -> str:
@@ -218,4 +229,20 @@ def create_app(service: MirrorReadService | None = None) -> FastAPI:
         return cached[0]
 
     app.include_router(build_router(get_service), prefix=API_PREFIX)
+
+    # Framework-generated errors (unknown route, wrong method, bad path) are
+    # enveloped and labelled too; the body carries no request detail.
+    async def http_error(_request: Request, exc: Exception) -> JSONResponse:
+        status = getattr(exc, "status_code", 500)
+        if status == 404:
+            return _error(NotFound())
+        if status == 405:
+            return _error(MethodNotAllowed())
+        return _error(ReadApiError() if status >= 500 else InvalidRequest())
+
+    async def validation_error(_request: Request, _exc: Exception) -> JSONResponse:
+        return _error(InvalidRequest())
+
+    app.add_exception_handler(StarletteHTTPException, http_error)
+    app.add_exception_handler(RequestValidationError, validation_error)
     return app

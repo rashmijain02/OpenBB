@@ -133,7 +133,9 @@ def world(applied: Schemas) -> Iterator[World]:
         _exec(admin, stmt)
     mine, theirs = _uid(), _uid()
     run_old = _run(admin, db, mine, "complete", "2026-12-16 08:00:00")
-    _run(admin, db, mine, "failed", "2026-12-17 08:00:00")
+    # 1 microsecond apart: the keyset cursor must keep microseconds
+    _run(admin, db, mine, "failed", "2026-12-17 08:00:00.654321")
+    _run(admin, db, mine, "queued", "2026-12-17 08:00:00.654320")
     run_other = _run(admin, db, theirs, "complete", "2026-12-17 09:00:00")
     batch = _batch(admin, db, mine, run_old)
     other_batch = _batch(admin, db, theirs, run_other)
@@ -217,15 +219,21 @@ def test_live_coverage_and_filter(world: World) -> None:
 
 def test_live_sync_status_and_receipt(world: World) -> None:
     body = world.svc.sync_status(world.scope)
-    assert [r["state"] for r in body["data"]] == ["failed", "complete"]
-    assert body["meta"]["summary"]["state_counts"] == {"complete": 1, "failed": 1}
+    assert [r["state"] for r in body["data"]] == ["failed", "queued", "complete"]
+    assert body["data"][0]["queued_at"] == "2026-12-17T08:00:00.654321Z"
+    counts = body["meta"]["summary"]["state_counts"]
+    assert counts == {"complete": 1, "failed": 1, "queued": 1}
     assert body["meta"]["summary"]["last_success_at"] == "2026-12-16T08:00:00Z"
-    assert body["data"][1]["counters"] == {"pages": 3}
-    page = world.svc.sync_status(world.scope, limit=1)
-    rest = world.svc.sync_status(
-        world.scope, cursor=page["pagination"]["next_cursor"], limit=1
-    )
-    assert rest["data"][0]["id"] == world.run_ok
+    assert body["data"][2]["counters"] == {"pages": 3}
+    paged, cursor = [], None
+    for _ in range(4):
+        page = world.svc.sync_status(world.scope, cursor=cursor, limit=1)
+        paged += [r["id"] for r in page["data"]]
+        cursor = page["pagination"]["next_cursor"]
+        if cursor is None:
+            break
+    assert paged == [r["id"] for r in body["data"]]
+    assert paged[-1] == world.run_ok
     text = json.dumps(body)
     assert REMOTE not in text and world.scope.binding_id not in text
 
