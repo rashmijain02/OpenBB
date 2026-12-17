@@ -131,3 +131,23 @@ def test_pymysql_cannot_reach_a_server(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(SocketBlockedError):
         pymysql.connect(**kwargs)
+
+
+def test_asyncio_connect_is_blocked() -> None:
+    async def _run() -> None:
+        await asyncio.open_connection("127.0.0.1", 9)
+
+    with pytest.raises(SocketBlockedError):
+        asyncio.run(_run())
+
+    async def _sock_connect() -> None:
+        loop = asyncio.get_running_loop()
+        sock = socket.socket()
+        sock.setblocking(False)
+        try:
+            await loop.sock_connect(sock, ("127.0.0.1", 9))
+        finally:
+            sock.close()
+
+    with pytest.raises(SocketBlockedError):
+        asyncio.run(_sock_connect())
