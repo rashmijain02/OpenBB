@@ -10,6 +10,7 @@ no-change receipts and run closing, offline against the SQLite fake.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -431,3 +432,64 @@ def test_complete_refuses_a_run_taken_over_as_abandoned(repo, db):
     assert err.value.error_class == "run_state"
     (row,) = db.rows("source_sync_runs", "id = ?", (run,))
     assert (row["state"], row["error_class"]) == ("failed", "abandoned")
+
+
+@pytest.mark.parametrize("errno", [1213, 1205])
+def test_claim_that_loses_a_lock_race_is_in_flight(repo, db, errno):
+    from .mirror_fakedb import FakeOperationalError
+
+    db.fail_on = "INSERT INTO source_sync_runs"
+    db.fail_exc = FakeOperationalError(errno, "lock conflict")
+    with pytest.raises(SyncRunInFlight):
+        _claim(repo)
+    assert db.rows("source_sync_runs") == []
+    assert db.rollbacks == 1
+
+
+def test_claim_other_driver_errors_stay_write_errors(repo, db):
+    from .mirror_fakedb import FakeOperationalError
+
+    db.fail_on = "INSERT INTO source_sync_runs"
+    db.fail_exc = FakeOperationalError(2006, "server has gone away")
+    with pytest.raises(MirrorWriteError):
+        _claim(repo)
+
+
+def test_emitted_writer_grants_cover_exactly_what_sync_updates():
+    from portfolio_utils.snaptrade_cache import migrate_source_mirror as mm
+
+    text = "\n".join(mm.grant_statements("tables"))
+    runs = re.search(
+        r"GRANT UPDATE \(([^)]*)\) ON \S+\.source_sync_runs TO 'pdp_sync_writer'",
+        text,
+    )
+    assert runs is not None
+    granted = {c.strip() for c in runs.group(1).split(",")}
+    # Columns the FS-024 run lifecycle writes (claim takeover, heartbeat, close,
+    # complete): all granted, and nothing that rewrites run identity or scope.
+    assert {
+        "state",
+        "counters",
+        "error_class",
+        "heartbeat_at",
+        "finished_at",
+    } <= granted
+    assert not granted & {
+        "id",
+        "binding_id",
+        "consent_policy_id",
+        "policy_epoch",
+        "scope",
+    }
+    for table in (
+        "source_sync_runs",
+        "source_fetch_coverage",
+        "source_payloads",
+        "source_payload_observations",
+        "source_snapshot_batches",
+    ):
+        assert (
+            f"GRANT SELECT, INSERT ON {mm.TARGET_DATABASE}.{table} TO 'pdp_sync_writer';"
+            in text
+        )
+    assert "DELETE" not in text

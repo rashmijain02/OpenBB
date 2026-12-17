@@ -554,3 +554,19 @@ def test_account_list_that_does_not_normalize_fails_closed(world):
     (cov,) = world.coverage("accounts", sync_mod.BINDING_SCOPE)
     assert (cov["state"], cov["error_class"]) == ("error", "malformed_page")
     assert not [p for p in world.transport.paths() if p.startswith("/accounts/")]
+
+
+def test_worker_that_loses_the_claim_race_reports_in_flight_once(world):
+    from .mirror_fakedb import FakeOperationalError
+
+    world.db.fail_on = "FOR UPDATE"
+    world.db.fail_exc = FakeOperationalError(1213, "Deadlock found")
+    report = world.sync.run(world.job())
+    assert (report.outcome, report.reason, report.run_id) == (
+        "in_flight",
+        "in_flight",
+        None,
+    )
+    assert world.transport.calls == []
+    claims = [s for s, _ in world.db.statements if "FOR UPDATE" in s]
+    assert len(claims) == 1  # no retry storm

@@ -732,6 +732,17 @@ def to_utc(value: Any) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+#: MySQL errors that mean "another transaction holds the lock": deadlock
+#: (1213) and lock-wait timeout (1205).
+LOCK_CONFLICT_ERRNOS = frozenset({1205, 1213})
+
+
+def _lock_conflict(exc: BaseException) -> bool:
+    """Return True for a driver error carrying a lock-conflict errno."""
+    args = getattr(exc, "args", ())
+    return bool(args) and isinstance(args[0], int) and args[0] in LOCK_CONFLICT_ERRNOS
+
+
 def counters_json(counters: Mapping[str, int]) -> str:
     """Serialize run counters: short keys and non-negative integer counts only."""
     out: dict[str, int] = {}
@@ -926,34 +937,46 @@ class MirrorRepository:
             raise ValueError("stale_after_seconds must be at least 60")
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
         with self._transaction() as cur:
-            cur.execute(
-                "SELECT id, heartbeat_at FROM source_sync_runs "
-                "WHERE binding_id = %s AND state IN (%s, %s) FOR UPDATE",
-                (binding_id, *ACTIVE_RUN_STATES),
-            )
-            active = cur.fetchall()
-            for _run, beat in active:
-                seen = to_utc(beat)
-                if seen is None or seen > cutoff:
-                    raise SyncRunInFlight(
-                        "another sync run is active for this binding", "in_flight"
-                    )
-            now = _now()
-            for run, _beat in active:
+            try:
                 cur.execute(
-                    "UPDATE source_sync_runs SET state = %s, error_class = %s, "
-                    "finished_at = %s, heartbeat_at = %s "
-                    "WHERE id = %s AND state IN (%s, %s)",
-                    ("failed", "abandoned", now, now, run, *ACTIVE_RUN_STATES),
+                    "SELECT id, heartbeat_at FROM source_sync_runs "
+                    "WHERE binding_id = %s AND state IN (%s, %s) FOR UPDATE",
+                    (binding_id, *ACTIVE_RUN_STATES),
                 )
-            run_id, paused = self._insert_run(
-                cur,
-                binding_id=binding_id,
-                consent_policy_id=consent_policy_id,
-                policy_epoch=policy_epoch,
-                requested_by=requested_by,
-                scope=scope,
-            )
+                active = cur.fetchall()
+                for _run, beat in active:
+                    seen = to_utc(beat)
+                    if seen is None or seen > cutoff:
+                        raise SyncRunInFlight(
+                            "another sync run is active for this binding", "in_flight"
+                        )
+                now = _now()
+                for run, _beat in active:
+                    cur.execute(
+                        "UPDATE source_sync_runs SET state = %s, error_class = %s, "
+                        "finished_at = %s, heartbeat_at = %s "
+                        "WHERE id = %s AND state IN (%s, %s)",
+                        ("failed", "abandoned", now, now, run, *ACTIVE_RUN_STATES),
+                    )
+                run_id, paused = self._insert_run(
+                    cur,
+                    binding_id=binding_id,
+                    consent_policy_id=consent_policy_id,
+                    policy_epoch=policy_epoch,
+                    requested_by=requested_by,
+                    scope=scope,
+                )
+            except MirrorError:
+                raise
+            except Exception as exc:  # pylint: disable=broad-except
+                if not _lock_conflict(exc):
+                    raise
+                # Lost the claim race (deadlock / lock wait): another worker
+                # holds the binding. Rolled back; never retried here.
+                logger.info("mirror claim lost a lock race")
+                raise SyncRunInFlight(
+                    "another sync run is claiming this binding", "in_flight"
+                ) from None
         if active:
             logger.warning("mirror took over %d abandoned sync run(s)", len(active))
         self._raise_if_paused(run_id, paused)

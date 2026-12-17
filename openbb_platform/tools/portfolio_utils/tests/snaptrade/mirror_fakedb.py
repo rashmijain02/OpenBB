@@ -106,7 +106,7 @@ class _FakeCursor:
         db.statements.append((sql, params))
         db.events.append(("execute", sql))
         if db.fail_on and db.fail_on in sql:
-            raise FakeOperationalError("injected failure")
+            raise db.fail_exc or FakeOperationalError("injected failure")
         head = " ".join(sql.split()).upper()
         if head.startswith("SELECT DATABASE()"):
             self._result = [(db.database,)]
@@ -184,6 +184,8 @@ class FakeMirrorDB:
         self.database = database
         self.schema_bytes = schema_bytes
         self.fail_on: str | None = None
+        # Raised instead of the default when ``fail_on`` matches (e.g. errno 1213).
+        self.fail_exc: Exception | None = None
         self.connections = 0
         self.open_connections = 0
         self.commits = 0

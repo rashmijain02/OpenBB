@@ -15,6 +15,7 @@ and no-change receipts, and a kill-switch stop that commits no partial batch.
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -67,8 +68,16 @@ def _pymysql_guard_lifted():
         cls.__init__ = guarded  # type: ignore[method-assign]
 
 
+SYNC_USER = "fs024_sync_writer"
+
+
 @pytest.fixture(scope="module")
 def connect(_pymysql_guard_lifted):
+    """Admin connections (setup and assertions only) plus the writer user.
+
+    The sync itself runs as ``SYNC_USER``, which holds ONLY the
+    ``pdp_sync_writer`` role exactly as ``grant_statements()`` emits it.
+    """
     cfg = _settings()
     admin = pymysql.connect(**cfg, charset="utf8mb4", autocommit=True)
     cur = admin.cursor()
@@ -77,16 +86,40 @@ def connect(_pymysql_guard_lifted):
     cur.execute(f"USE {DB}")
     for stmt in mm.statements():
         cur.execute(stmt.sql)
+    for stmt in mm.grant_statements("all"):
+        cur.execute(stmt)
+    password = secrets.token_hex(16)
+    cur.execute(f"DROP USER IF EXISTS '{SYNC_USER}'@'%'")
+    cur.execute(f"CREATE USER '{SYNC_USER}'@'%%' IDENTIFIED BY %s", (password,))
+    cur.execute(f"GRANT 'pdp_sync_writer' TO '{SYNC_USER}'@'%'")
+    cur.execute(f"SET DEFAULT ROLE 'pdp_sync_writer' TO '{SYNC_USER}'@'%'")
+    writer_cfg = {**cfg, "user": SYNC_USER, "password": password}
 
-    def _connect():
+    def _admin():
         return pymysql.connect(**cfg, database=DB, charset="utf8mb4", autocommit=False)
 
-    yield _connect
+    def _writer():
+        return pymysql.connect(
+            **writer_cfg, database=DB, charset="utf8mb4", autocommit=False
+        )
+
+    _admin.writer = _writer  # type: ignore[attr-defined]
+    yield _admin
+    cur.execute(f"DROP USER IF EXISTS '{SYNC_USER}'@'%'")
     cur.execute(f"DROP DATABASE IF EXISTS {DB}")
     admin.close()
 
 
-def _query(connect, sql, params=()):
+def test_writer_user_holds_only_the_sync_writer_role(connect):
+    rows = _query(connect, f"SHOW GRANTS FOR '{SYNC_USER}'@'%'")
+    text = " ".join(r[0] for r in rows)
+    assert "`pdp_sync_writer`" in text
+    for other in ("pdp_publisher", "pdp_migrator", "pdp_owner_control"):
+        assert other not in text
+    assert "ALL PRIVILEGES" not in text
+
+
+def _query(connect, sql, params=None):
     conn = connect()
     try:
         cur = conn.cursor()
@@ -99,7 +132,7 @@ def _query(connect, sql, params=()):
 @pytest.fixture
 def world(tmp_path: Path, connect) -> World:
     w = World(tmp_path)
-    w.mirror = MirrorRepository(connect, Keys(), StoragePolicy(10**12))
+    w.mirror = MirrorRepository(connect.writer, Keys(), StoragePolicy(10**12))
     w.sync = ShadowSync(
         w.reader,
         w.mirror,
@@ -113,7 +146,7 @@ def world(tmp_path: Path, connect) -> World:
 
 
 def test_concurrent_claims_admit_exactly_one_run(connect):
-    repo = MirrorRepository(connect, Keys(), StoragePolicy(10**12))
+    repo = MirrorRepository(connect.writer, Keys(), StoragePolicy(10**12))
     binding = "44444444-4444-4444-8444-444444444444"
     barrier = threading.Barrier(4)
     won: list[str] = []
@@ -131,7 +164,7 @@ def test_concurrent_claims_admit_exactly_one_run(connect):
                     scope={},
                 )
             )
-        except MirrorError as exc:  # in_flight, or a lost deadlock (rolled back)
+        except MirrorError as exc:  # live run seen, or a lost lock race
             lost.append(exc.error_class or "")
 
     threads = [threading.Thread(target=claim) for _ in range(4)]
@@ -140,6 +173,7 @@ def test_concurrent_claims_admit_exactly_one_run(connect):
     for t in threads:
         t.join()
     assert len(won) == 1 and len(lost) == 3
+    assert set(lost) == {"in_flight"}  # a lost deadlock is in_flight, not failed
     rows = _query(
         connect,
         "SELECT state FROM source_sync_runs WHERE binding_id = %s",
@@ -191,3 +225,26 @@ def test_kill_switch_between_pages_on_real_ddl(world, connect):
         (report.run_id,),
     )
     assert open_batches == ((0,),)
+
+
+def test_writer_role_is_least_privilege_but_can_claim(connect):
+    conn = connect.writer()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT CURRENT_ROLE()")
+        assert "pdp_sync_writer" in cur.fetchone()[0]
+        # The claim's locking read works with the emitted column-level UPDATE.
+        cur.execute(
+            "SELECT id FROM source_sync_runs WHERE binding_id = %s "
+            "AND state IN ('fetching', 'validating') FOR UPDATE",
+            ("55555555-5555-4555-8555-555555555555",),
+        )
+        conn.rollback()
+        # Columns outside the grant stay read-only for the writer.
+        with pytest.raises(pymysql.err.OperationalError) as err:
+            cur.execute("UPDATE source_sync_runs SET binding_id = 'x' WHERE 1 = 0")
+        assert err.value.args[0] in (1142, 1143)
+        with pytest.raises(pymysql.err.OperationalError):
+            cur.execute("DELETE FROM source_sync_runs WHERE 1 = 0")
+    finally:
+        conn.close()
