@@ -29,8 +29,10 @@ from decimal import Decimal
 import pymysql
 import pytest
 from portfolio_utils.portfolio_db.publish import activities as ap
+from portfolio_utils.portfolio_db.reconciliation import reconcile_activities
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
+from .reconcile_helpers import act, table
 from .test_ddl_live_smoke import _exec, _offline, _uid, applied, schemas, smoke
 from .test_snapshot_publisher_live import World, world
 
@@ -96,7 +98,16 @@ def cand(w: World, rows, ref="batch:live", epoch=1) -> ap.ActivityCandidate:
     )
 
 
-def approve(w: World, c: ap.ActivityCandidate, outcome="accepted") -> dict:
+def approve(  # pylint: disable=too-many-arguments
+    w: World,
+    c: ap.ActivityCandidate,
+    *,
+    outcome: str,
+    klass: str = "none",
+    decided_by: str = "owner",
+    policy: str | None = None,
+) -> dict:
+    """Insert one decision per row (explicit outcome); return the approval map."""
     out = {}
     for r in c.rows:
         did = _uid()
@@ -104,9 +115,18 @@ def approve(w: World, c: ap.ActivityCandidate, outcome="accepted") -> dict:
             w.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
             " compared_source_kind, discrepancy_class, outcome, decided_by,"
-            " decided_at, policy_epoch) VALUES"
-            " (%s,%s,%s,'snaptrade','none',%s,'owner',NOW(6),%s)",
-            (did, w.owner, c.revision_ref(r), outcome, c.policy_epoch),
+            " approval_policy_id, decided_at, policy_epoch) VALUES"
+            " (%s,%s,%s,'snaptrade',%s,%s,%s,%s,NOW(6),%s)",
+            (
+                did,
+                w.owner,
+                c.revision_ref(r),
+                klass,
+                outcome,
+                decided_by,
+                policy,
+                c.policy_epoch,
+            ),
         )
         out[r.lineage_key] = did
     return out
@@ -115,7 +135,9 @@ def approve(w: World, c: ap.ActivityCandidate, outcome="accepted") -> dict:
 def publish(w: World, c: ap.ActivityCandidate, approvals=None, **kw):
     conn = w.publisher()
     try:
-        approvals = approve(w, c) if approvals is None else approvals
+        approvals = (
+            approve(w, c, outcome="accepted") if approvals is None else approvals
+        )
         return ap.publish_activities(
             conn, c, approvals=approvals, database=w.s.core_db, **kw
         )
@@ -204,7 +226,7 @@ def test_create_correct_cancel_reinstate_with_one_effective_revision(world: Worl
 def test_held_decision_is_never_published(world: World):
     w = world
     c = cand(w, [row(w), row(w, KEY_B)])
-    approvals = approve(w, c)
+    approvals = approve(w, c, outcome="accepted")
     held = approve(w, cand(w, [c.rows[1]]), outcome="deferred")
     approvals[KEY_B] = held[KEY_B]
     with pytest.raises(ap.PublishRefused) as info:
@@ -219,7 +241,7 @@ def test_crash_at_each_stage_rolls_back_on_innodb(world: World, stage: str):
     r1 = row(w)
     publish(w, cand(w, [r1]))
     c = cand(w, [fix(r1, amount=val("-1")), row(w, KEY_B)], "batch:2")
-    approvals = approve(w, c)
+    approvals = approve(w, c, outcome="accepted")
     before = counts(w)
 
     def fault(at: str) -> None:
@@ -244,7 +266,7 @@ def test_concurrent_publishers_of_one_batch_publish_once(world: World, first: bo
     if not first:
         publish(w, cand(w, [row(w, "snaptrade:bind1:acct1:cccc")], "batch:0"))
     c = cand(w, [row(w)])
-    approvals = approve(w, c)
+    approvals = approve(w, c, outcome="accepted")
     other: list[object] = []
 
     def run_other() -> None:
@@ -280,7 +302,9 @@ def test_concurrent_corrections_of_one_lineage_apply_once(world: World):
     publish(w, cand(w, [r1]))
     ca = cand(w, [fix(r1, amount=val("-1"))], "batch:a")
     cb = cand(w, [fix(r1, amount=val("-2"))], "batch:b")
-    appr_a, appr_b = approve(w, ca), approve(w, cb)
+    appr_a, appr_b = approve(w, ca, outcome="accepted"), approve(
+        w, cb, outcome="accepted"
+    )
     other: list[object] = []
 
     def run_other() -> None:
@@ -327,3 +351,48 @@ def test_publisher_role_cannot_rewrite_or_delete_evidence(world: World):
         assert info.value.args[0] in (1142, 1143, 1644), sql
     conn.rollback()
     conn.close()
+
+
+def test_fs027_cancellation_decision_publishes_end_to_end(world: World):
+    """The engine's own decision for a source cancellation, persisted as is."""
+    w = world
+    ev = act("snaptrade", "id1", status="cancelled")
+    (d,) = reconcile_activities([ev], table()).decisions
+    assert (d.db_outcome, d.discrepancy_class) == ("rejected", "cancelled_at_source")
+    policy = _uid()
+    _exec(
+        w.admin(),
+        "INSERT INTO approval_policies (id, owner_id, resource, mode,"
+        " effective_from, policy_epoch) VALUES"
+        " (%s,%s,'activities','auto_within_tolerance',NOW(6),1)",
+        (policy, w.owner),
+    )
+    r1 = row(w)
+    publish(w, cand(w, [r1]))
+    cancel = fix(r1, lifecycle="cancelled")
+    c = cand(w, [cancel], "batch:2")
+    approvals = approve(
+        w,
+        c,
+        outcome=d.db_outcome,
+        klass=d.discrepancy_class,
+        decided_by=d.decided_by,
+        policy=policy,
+    )
+    # the same decision never approves an active correction
+    active = cand(w, [fix(r1, amount=val("-1"))], "batch:3")
+    wrong = approve(
+        w,
+        active,
+        outcome=d.db_outcome,
+        klass=d.discrepancy_class,
+        decided_by=d.decided_by,
+        policy=policy,
+    )
+    with pytest.raises(ap.PublishRefused) as info:
+        publish(w, active, approvals=wrong)
+    assert info.value.code == "approval_not_accepted"
+    res = publish(w, c, approvals=approvals)
+    assert res.counts["cancelled"] == 1
+    act_row, revs = lineage(w)
+    assert act_row[1] == "rejected" and act_row[2] == revs[1][0] and len(revs) == 2

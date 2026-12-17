@@ -30,8 +30,10 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   rows. Every row needs an ``accepted`` ``reconciliation_decisions`` row naming
   exactly :meth:`ActivityCandidate.revision_ref` (content + lineage + predecessor),
   so an approval of one revision cannot publish a different correction, and a
-  ``deferred`` (held) or ``rejected`` decision refuses the whole batch. The
-  publisher never writes decisions.
+  ``deferred`` (held) or ``rejected`` decision refuses the whole batch. The one
+  exception is FS-027's record of a source cancellation (``rejected`` with
+  ``discrepancy_class='cancelled_at_source'``): it approves a ``cancelled``
+  revision only, never an active one. The publisher never writes decisions.
 * **Exactly once**: ``UNIQUE(owner_id, target, candidate_sha256)`` on receipts
   (target ``activities``). The batch identity covers owner, account, source,
   adapter and normalizer versions and every row's revision ref, not
@@ -85,7 +87,7 @@ from portfolio_utils.snaptrade_normalize.types import (
     FieldState,
 )
 
-from ..reconciliation.types import canon_amount, sha256_json
+from ..reconciliation.types import CLASS_CANCELLED, canon_amount, sha256_json
 from . import snapshots as _snap
 
 logger = logging.getLogger(__name__)
@@ -146,7 +148,12 @@ SQL_ISOLATION = _snap.SQL_ISOLATION
 SESSION_SQL = _snap.SESSION_SQL
 SQL_LOCK_CHAIN = _snap.SQL_LOCK_CHAIN
 SQL_EPOCHS = _snap.SQL_EPOCHS
-SQL_APPROVAL = _snap.SQL_APPROVAL
+# discrepancy_class too: FS-027 records a source cancellation as a rejected,
+# ``cancelled_at_source`` decision, which publishes a cancellation revision.
+SQL_APPROVAL = (
+    "SELECT outcome, candidate_ref, policy_epoch, discrepancy_class "
+    "FROM reconciliation_decisions WHERE owner_id = %s AND id = %s FOR SHARE"
+)
 SQL_REPLAY_GENERATION = _snap.SQL_REPLAY_GENERATION
 SQL_SUPERSEDE = _snap.SQL_SUPERSEDE
 SQL_RECEIPT = (
@@ -532,9 +539,16 @@ def _check_approval(
     found = cur.fetchone()
     if found is None:
         raise PublishRefused("approval_missing")
-    outcome, candidate_ref, decision_epoch = found
-    if outcome != "accepted":
-        raise PublishRefused("approval_not_accepted")  # held or rejected
+    outcome, candidate_ref, decision_epoch, discrepancy_class = found
+    cancels = r.lifecycle == LIFECYCLE_CANCELLED
+    if outcome == "accepted":
+        if discrepancy_class == CLASS_CANCELLED and not cancels:
+            raise PublishRefused("approval_not_accepted")
+    elif not (
+        outcome == "rejected" and discrepancy_class == CLASS_CANCELLED and cancels
+    ):
+        # held (deferred), owner_rejected, or a rejection of an active revision
+        raise PublishRefused("approval_not_accepted")
     if candidate_ref != c.revision_ref(r):
         raise PublishRefused("approval_mismatch")
     if int(decision_epoch) != epoch:

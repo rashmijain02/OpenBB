@@ -28,7 +28,9 @@ class DuplicateKey(Exception):
 @dataclass
 class State:
     epochs: dict[str, list[int]] = field(default_factory=dict)
-    decisions: dict[tuple[str, str], tuple[str, str, int]] = field(default_factory=dict)
+    decisions: dict[tuple[str, str], tuple[str, str, int, str]] = field(
+        default_factory=dict
+    )
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     generations: dict[str, dict[str, Any]] = field(default_factory=dict)
     activities: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -266,10 +268,23 @@ class FakeConn:
     def seed_epoch(self, owner: str, epoch: int) -> None:
         self.committed.epochs.setdefault(owner, []).append(epoch)
 
-    def seed_decision(
-        self, owner: str, decision: str, ref: str, epoch: int, outcome="accepted"
+    def seed_decision(  # pylint: disable=too-many-arguments
+        self,
+        owner: str,
+        decision: str,
+        ref: str,
+        epoch: int,
+        *,
+        outcome: str,
+        discrepancy_class: str = "none",
     ) -> None:
-        self.committed.decisions[(owner, decision)] = (outcome, ref, epoch)
+        """Seed a decision; the outcome is always explicit (no silent accept)."""
+        self.committed.decisions[(owner, decision)] = (
+            outcome,
+            ref,
+            epoch,
+            discrepancy_class,
+        )
 
     def counts(self) -> dict[str, int]:
         s = self.committed

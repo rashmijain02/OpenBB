@@ -24,9 +24,11 @@ from portfolio_utils.portfolio_db.publish import (
     activities as ap,
     snapshots as sp,
 )
+from portfolio_utils.portfolio_db.reconciliation import reconcile_activities
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from .activity_fakes import DuplicateKey, FakeConn
+from .reconcile_helpers import act, table
 
 OWNER = "0000000a-0000-4000-8000-000000000001"
 ACCOUNT = "0000000b-0000-4000-8000-000000000002"
@@ -36,6 +38,7 @@ T0 = datetime(2026, 12, 1, 20, 0, tzinfo=timezone.utc)
 CANARY = Decimal("987654.32109876")  # must never reach logs or exceptions
 KEY_A = "snaptrade:bind1:acct1:aaaa"
 KEY_B = "snaptrade:bind1:acct1:bbbb"
+API_SOURCE = "snaptrade"
 
 
 def val(x) -> Amount:
@@ -82,12 +85,21 @@ def cand(rows=None, epoch=1, **kw) -> ap.ActivityCandidate:
     return ap.ActivityCandidate(**base)
 
 
-def approve(conn: FakeConn, c: ap.ActivityCandidate, epoch=1, outcome="accepted"):
-    """Seed one decision per row; return the approval map."""
+def approve(
+    conn: FakeConn, c: ap.ActivityCandidate, *, outcome: str, epoch=1, klass="none"
+):
+    """Seed one decision per row (explicit outcome); return the approval map."""
     out = {}
     for r in c.rows:
         did = str(uuid.uuid4())
-        conn.seed_decision(OWNER, did, c.revision_ref(r), epoch, outcome)
+        conn.seed_decision(
+            OWNER,
+            did,
+            c.revision_ref(r),
+            epoch,
+            outcome=outcome,
+            discrepancy_class=klass,
+        )
         out[r.lineage_key] = did
     return out
 
@@ -101,7 +113,7 @@ def conn() -> FakeConn:
 
 def publish(conn, c, **kw):
     if "approvals" not in kw:
-        kw["approvals"] = approve(conn, c)
+        kw["approvals"] = approve(conn, c, outcome="accepted")
     return ap.publish_activities(conn, c, **kw)
 
 
@@ -206,7 +218,7 @@ def test_refusals_happen_before_any_sql(conn, change, code):
 
 def test_missing_approval_for_a_row_is_refused_before_any_sql(conn):
     c = cand([row(KEY_A), row(KEY_B)])
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     del approvals[KEY_B]
     with pytest.raises(ap.PublishRefused) as info:
         ap.publish_activities(conn, c, approvals=approvals)
@@ -224,7 +236,7 @@ def test_publisher_errors_share_the_snapshot_hierarchy():
 
 def test_first_publish_creates_one_effective_revision_per_activity(conn):
     c = cand([row(KEY_A), row(KEY_B, amount="250", activity_class="dividend")])
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     res = ap.publish_activities(conn, c, approvals=approvals)
     assert res.outcome == ap.OUTCOME_PUBLISHED
     assert res.counts == {
@@ -438,9 +450,9 @@ def test_effective_pointer_moved_under_us_fails_and_rolls_back(conn):
 @pytest.mark.parametrize("outcome", ["deferred", "rejected"])
 def test_held_or_rejected_rows_are_never_published(conn, outcome):
     c = cand([row(KEY_A), row(KEY_B)])
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     held = approvals[KEY_B]
-    conn.seed_decision(OWNER, held, c.revision_ref(c.rows[1]), 1, outcome)
+    conn.seed_decision(OWNER, held, c.revision_ref(c.rows[1]), 1, outcome=outcome)
     with pytest.raises(ap.PublishRefused) as info:
         ap.publish_activities(conn, c, approvals=approvals)
     assert info.value.code == "approval_not_accepted"
@@ -450,7 +462,7 @@ def test_held_or_rejected_rows_are_never_published(conn, outcome):
 def test_approval_of_the_old_revision_cannot_publish_a_correction(conn):
     r1 = row()
     c1 = cand([r1])
-    old = approve(conn, c1)
+    old = approve(conn, c1, outcome="accepted")
     ap.publish_activities(conn, c1, approvals=old)
     r2 = correction(r1, amount=val("-1"))
     with pytest.raises(ap.PublishRefused) as info:
@@ -467,7 +479,7 @@ def test_unknown_decision_id_is_refused(conn):
 
 def test_policy_epoch_changed_is_refused_inside_the_transaction(conn):
     c = cand()
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     conn.seed_epoch(OWNER, 2)  # pause / revoke after approval
     with pytest.raises(ap.PublishRefused) as info:
         ap.publish_activities(conn, c, approvals=approvals)
@@ -478,7 +490,7 @@ def test_policy_epoch_changed_is_refused_inside_the_transaction(conn):
 def test_stale_candidate_epoch_with_fresh_approval_is_refused(conn):
     conn.seed_epoch(OWNER, 2)
     c = cand(epoch=1)
-    approvals = approve(conn, c, epoch=2)
+    approvals = approve(conn, c, outcome="accepted", epoch=2)
     with pytest.raises(ap.PublishRefused) as info:
         ap.publish_activities(conn, c, approvals=approvals)
     assert info.value.code == "policy_epoch_changed"
@@ -488,7 +500,7 @@ def test_stale_candidate_epoch_with_fresh_approval_is_refused(conn):
 def test_stale_approval_epoch_is_refused(conn):
     conn.seed_epoch(OWNER, 2)
     c = cand(epoch=2)
-    approvals = approve(conn, c, epoch=1)
+    approvals = approve(conn, c, outcome="accepted", epoch=1)
     with pytest.raises(ap.PublishRefused) as info:
         ap.publish_activities(conn, c, approvals=approvals)
     assert info.value.code == "policy_epoch_changed"
@@ -506,7 +518,7 @@ def test_no_policy_epoch_is_refused():
 
 def test_replay_ten_times_publishes_once(conn):
     c = cand([row(KEY_A), row(KEY_B)])
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     first = ap.publish_activities(conn, c, approvals=approvals)
     for _ in range(10):
         again = ap.publish_activities(conn, c, approvals=approvals)
@@ -519,7 +531,7 @@ def test_replay_ten_times_publishes_once(conn):
 
 def test_replay_after_epoch_change_still_reports_published(conn):
     c = cand()
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     ap.publish_activities(conn, c, approvals=approvals)
     conn.seed_epoch(OWNER, 2)
     again = ap.publish_activities(conn, c, approvals=approvals)
@@ -535,7 +547,7 @@ def test_crash_at_any_stage_leaves_nothing_and_retry_is_exactly_once(conn, stage
         source_ref="b2",
         valid_as_of=T0 + timedelta(days=1),
     )
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     before = conn.counts()
     seen: list[str] = []
 
@@ -562,7 +574,7 @@ def test_crash_at_any_stage_leaves_nothing_and_retry_is_exactly_once(conn, stage
 
 def test_lost_commit_ack_is_rolled_back_and_retry_succeeds(conn):
     c = cand()
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     conn.fail_commit = True
     with pytest.raises(ConnectionError):
         ap.publish_activities(conn, c, approvals=approvals)
@@ -576,7 +588,7 @@ def test_lost_commit_ack_is_rolled_back_and_retry_succeeds(conn):
 def test_concurrent_duplicate_receipt_resolves_to_replay(conn):
     """A racing worker committed the same candidate between our read and insert."""
     c = cand()
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     other = FakeConn()
     other.committed = conn.committed
     fired = []
@@ -600,7 +612,7 @@ def test_concurrent_duplicate_receipt_resolves_to_replay(conn):
 def test_duplicate_key_without_receipt_retries(conn):
     """A different batch won the first generation row: retry, not failure."""
     c = cand()
-    approvals = approve(conn, c)
+    approvals = approve(conn, c, outcome="accepted")
     calls = []
 
     def clash() -> None:
@@ -708,3 +720,92 @@ def test_checkpoint_as_of_never_moves_backwards(conn):
     assert gens[newer.generation_id]["valid_as_of"] == datetime(2026, 12, 3, 20, 0)
     assert gens[older.generation_id]["effective_marker"] == 1
     assert gens[older.generation_id]["valid_as_of"] == datetime(2026, 12, 3, 20, 0)
+
+
+# ---- FS-027 cancellation decisions ---------------------------------------------------
+
+
+def _engine_cancellation():
+    """Return the real FS-027 decision for a source-cancelled API activity."""
+    a = act(API_SOURCE, "id1", status="cancelled")
+    res = reconcile_activities([a], table())
+    (d,) = [x for x in res.decisions if a.evidence_id in x.candidate_ref]
+    assert (d.db_outcome, d.discrepancy_class, d.decided_by) == (
+        "rejected",
+        "cancelled_at_source",
+        "auto_policy",
+    )
+    return d
+
+
+def _seed_engine(conn, c, r, d) -> dict:
+    did = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER,
+        did,
+        c.revision_ref(r),
+        1,
+        outcome=d.db_outcome,
+        discrepancy_class=d.discrepancy_class,
+    )
+    return {r.lineage_key: did}
+
+
+def test_fs027_cancellation_decision_publishes_the_cancellation(conn):
+    r1 = row()
+    publish(conn, cand([r1]))
+    cancel = correction(r1, lifecycle="cancelled")
+    c = cand([cancel], source_ref="b2")
+    res = ap.publish_activities(
+        conn, c, approvals=_seed_engine(conn, c, cancel, _engine_cancellation())
+    )
+    assert res.counts["cancelled"] == 1
+    a = activity(conn)
+    assert a["status"] == "rejected"
+    assert a["effective_revision_id"] == revisions(conn, a["id"])[1]["id"]
+
+
+def test_fs027_cancellation_decision_never_approves_an_active_revision(conn):
+    r1 = row()
+    publish(conn, cand([r1]))
+    active = correction(r1, amount=val("-1"))
+    c = cand([active], source_ref="b2")
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(
+            conn, c, approvals=_seed_engine(conn, c, active, _engine_cancellation())
+        )
+    assert info.value.code == "approval_not_accepted"
+    assert len(conn.committed.revisions) == 1
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "outcome", "klass"),
+    [
+        ("cancelled", "rejected", "owner_rejected"),
+        ("cancelled", "rejected", "none"),
+        ("cancelled", "deferred", "cancelled_at_source"),
+        ("active", "rejected", "cancelled_at_source"),
+        ("active", "accepted", "cancelled_at_source"),
+    ],
+)
+def test_other_rejections_and_mismatched_cancellations_are_refused(
+    conn, lifecycle, outcome, klass
+):
+    r1 = row()
+    publish(conn, cand([r1]))
+    r2 = correction(r1, lifecycle=lifecycle, amount=val("-1"))
+    c = cand([r2], source_ref="b2")
+    approvals = approve(conn, c, outcome=outcome, klass=klass)
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "approval_not_accepted"
+    assert len(conn.committed.revisions) == 1
+
+
+def test_owner_accepted_cancellation_still_publishes(conn):
+    r1 = row()
+    publish(conn, cand([r1]))
+    cancel = correction(r1, lifecycle="cancelled")
+    c = cand([cancel], source_ref="b2")
+    approvals = approve(conn, c, outcome="accepted")
+    assert ap.publish_activities(conn, c, approvals=approvals).counts["cancelled"] == 1
