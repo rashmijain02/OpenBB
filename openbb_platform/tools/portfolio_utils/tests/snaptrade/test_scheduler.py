@@ -34,6 +34,7 @@ from portfolio_utils.snaptrade.sync import SyncReport
 from .test_connector_worker import (
     BINDING,
     CONSENT,
+    CRED_REF,
     OWNER,
     _env,
     _health,
@@ -281,9 +282,10 @@ def test_no_progress_stop_keeps_completed_batches_and_closes_the_run(world):
 # -- worker scheduling ------------------------------------------------------------------
 
 
-def _control(state: str = "active", resources=ALL) -> ConnectorControl:
+def _control(state: str = "ready", resources=ALL) -> ConnectorControl:
     repo = InMemoryControlRepository()
-    repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state))
+    # the worker runs only for its configured credential reference (#1579)
+    repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state), CRED_REF)
     repo.record_consent(
         ConsentRecord(
             id=CONSENT,
@@ -722,7 +724,11 @@ def test_a_known_gap_on_the_real_sync_never_moves_the_watermark(world, tmp_path)
     )
     clock = Clock(SYNC_NOW)
     cfg = w.WorkerConfig(
-        enabled=True, owner_id=SYNC_OWNER, resources=ALL, state_dir=tmp_path / "st"
+        enabled=True,
+        owner_id=SYNC_OWNER,
+        resources=ALL,
+        state_dir=tmp_path / "st",
+        credential_ref=CRED_REF,  # matches the shadow-sync binding (#1579)
     )
     worker = w.ConnectorWorker(
         cfg,

@@ -63,6 +63,9 @@ EXPORT_WIDGETS: dict[str, dict[str, Any]] = {
         "one-time step.",
         "type": "markdown",
         "endpoint": "advisor/reports/preview",
+        # It shows rows read now from the advisor views, values included; with
+        # a canonical source on they are private/no-model (#1573, D5).
+        "disableRetrievalForCopilot": True,
         "gridData": {"w": 24, "h": 10},
         "refetchInterval": 60000,
         "category": "Advisor",

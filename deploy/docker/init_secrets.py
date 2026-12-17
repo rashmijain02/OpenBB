@@ -112,6 +112,10 @@ COPILOT_PROXY_API_KEY=CHANGE_ME
 SNAPTRADE_WORKER_ENABLED=false
 # openbb_portfolio owner UUID whose consent/binding the worker syncs
 SNAPTRADE_WORKER_OWNER_ID=
+# Name of the mounted SnapTrade key pair (owner-chosen, e.g. snaptrade-key-1;
+# never derived from the key). Must equal the binding's secret_ref; change it
+# when you rotate the key files on a reconnect (#1579).
+SNAPTRADE_WORKER_CREDENTIAL_REF=
 # MySQL account holding ONLY the pdp_sync_writer role (privileges.md)
 PDP_SYNC_DB_HOST=
 PDP_SYNC_DB_PORT=3306

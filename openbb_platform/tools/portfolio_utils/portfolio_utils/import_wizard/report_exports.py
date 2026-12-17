@@ -12,6 +12,10 @@
   and carries no account number or name.
 * **Download**: only an approved, unexpired export whose file still matches
   its hash. Each download is logged by export id and hash only.
+* **Lineage** (#1573, FR-049): a section whose rows carry a source,
+  as-of, cache state or the ``private_no_model`` classification (the opt-in
+  canonical advisor readers) keeps them as ``lineage``; the preview shows it
+  before approval and the file carries it. Sections without one are unchanged.
 * **Retention**: :func:`prune` deletes export files older than 30 days
   (``prune_exports`` is the command; ``remote.sh prune-exports`` runs it daily).
 
@@ -34,6 +38,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from portfolio_utils import ai_privacy
 
 from .masking import mask_label
 from .migrate_report_exports import DOWNLOAD_TABLE, EXPORT_TABLE
@@ -175,6 +181,9 @@ def sections(
         fields: list[str] = []
         for row in rows:
             fields += [k for k in row if k not in fields]
+        found = _lineage(rows)
+        if found:
+            sec["lineage"] = found
         sec.update(
             status=INCLUDED if rows else MISSING,
             fields=[str(mask_value(str(f))) for f in fields],
@@ -185,6 +194,36 @@ def sections(
             row_count=len(rows),
         )
     return out
+
+
+_LINEAGE_KEYS = ("source", "as_of", "cache_state")
+
+
+def _lineage(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Source, as-of, cache state and classification of canonical rows (#1573).
+
+    Only rows stamped ``private_no_model`` (the canonical advisor readers)
+    carry lineage: CSV-only rows that happen to have a ``source`` or ``as_of``
+    field leave the section, preview and file exactly as before.
+    """
+    if not any(
+        r.get(ai_privacy.CLASSIFICATION_KEY) == ai_privacy.PRIVATE_NO_MODEL
+        for r in rows
+    ):
+        return {}
+    out: dict[str, str] = {}
+    for key in _LINEAGE_KEYS:
+        values = sorted(
+            {str(mask_value(r[key])) for r in rows if r.get(key) not in (None, "")}
+        )
+        if values:
+            out[key] = ", ".join(values)
+    out[ai_privacy.CLASSIFICATION_KEY] = ai_privacy.PRIVATE_NO_MODEL
+    return out
+
+
+def _lineage_text(sec: dict[str, Any]) -> str:
+    return " · ".join(f"{k}: {v}" for k, v in sec.get("lineage", {}).items())
 
 
 # -- report runs ----------------------------------------------------------------------
@@ -257,6 +296,8 @@ def preview_markdown(run: dict[str, Any], secs: list[dict[str, Any]]) -> str:
         if sec["status"] != INCLUDED:
             continue
         lines += ["", f"##### {_cell(sec['name'])}"]
+        if sec.get("lineage"):
+            lines.append("Lineage: " + _cell(_lineage_text(sec)))
         lines.append("Fields: " + _cell(", ".join(sec["fields"])))
         lines += ["", "| " + " | ".join(_cell(f) for f in sec["fields"]) + " |"]
         lines.append("|" + "---|" * len(sec["fields"]))
@@ -267,6 +308,10 @@ def preview_markdown(run: dict[str, Any], secs: list[dict[str, Any]]) -> str:
         more = sec["row_count"] - min(len(sec["rows"]), PREVIEW_ROWS)
         if more > 0:
             lines.append(f"\n_{more} more rows in the export._")
+    if any(sec.get("lineage") for sec in secs):
+        # a section read from a private/no-model source: the whole preview is
+        # classified (#1573; the agent drops text carrying the marker)
+        lines.insert(0, ai_privacy.TEXT_MARKER)
     return "\n".join(lines)
 
 
@@ -309,6 +354,10 @@ def render(fmt: str, meta: dict[str, str], secs: list[dict[str, Any]]) -> bytes:
             out.writerow(["_export", "", key, _csv_text(value)])
         for sec in secs:
             out.writerow([sec["widget_id"], "", "_status", sec["status"]])
+            for key, value in sec.get("lineage", {}).items():
+                out.writerow(
+                    [sec["widget_id"], "", f"_lineage.{key}", _csv_text(value)]
+                )
             for i, row in enumerate(sec["rows"]):
                 for field in sec["fields"]:
                     out.writerow(
@@ -319,6 +368,8 @@ def render(fmt: str, meta: dict[str, str], secs: list[dict[str, Any]]) -> bytes:
     lines += [f"- **{k}:** {_cell(v)}" for k, v in meta.items() if k != "title"]
     for sec in secs:
         lines += ["", f"## {_cell(sec['name'])}", "", f"Status: {sec['status']}"]
+        if sec.get("lineage"):
+            lines.append("Lineage: " + _cell(_lineage_text(sec)))
         if sec["status"] != INCLUDED:
             continue
         lines += ["", "| " + " | ".join(_cell(f) for f in sec["fields"]) + " |"]

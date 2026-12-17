@@ -450,7 +450,12 @@ def test_before_the_first_snapshot_is_unknown_not_needs_review(household) -> Non
         x.label: x
         for x in networth.compute(household.target, early, broker=broker).lines
     }[ROTH]
-    assert (line.value, line.status, line.blockers) == (None, "unknown", ("no_facts",))
+    # #1573: the before-the-first-snapshot case is named, not a generic no_facts
+    assert (line.value, line.status, line.blockers) == (
+        None,
+        "unknown",
+        ("no_historical_snapshot",),
+    )
 
 
 # -- review fixes (#1572 FIX FIRST) -------------------------------------------------
