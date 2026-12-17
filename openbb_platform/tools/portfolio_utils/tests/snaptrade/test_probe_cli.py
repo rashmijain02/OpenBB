@@ -519,12 +519,20 @@ def test_output_and_logs_carry_no_ids_names_values_or_secrets(live_output):
     assert leaked == []
 
 
-def test_label_text_with_digits_is_withheld():
-    assert probe.safe_text("Fidelity") == "Fidelity"
-    assert probe.safe_text("ROTH IRA") == "ROTH IRA"
-    assert probe.safe_text("Joint 1234") == "withheld"
-    assert probe.safe_text("a|b") == "withheld"
-    assert probe.safe_text(None) == "unknown"
+def test_broker_strings_map_only_to_fixed_allowlists():
+    assert probe.account_type("ROTH IRA") == "roth_ira"
+    assert probe.account_type("Traditional IRA") == "traditional_ira"
+    assert probe.account_type(" individual ") == "individual"
+    assert probe.account_type("401k") == "workplace_plan"  # no digits rendered
+    assert probe.account_type("INVESTMENT") == "investment"
+    # Exact tokens only, never substrings: a name around a type is "other".
+    assert probe.account_type("Jane Q Doe Rollover IRA") == "other"
+    assert probe.account_type("Joint 1234") == "other"
+    assert probe.account_type("a|b") == "other"
+    assert probe.account_type(None) == "unknown"
+    assert probe.account_status("OPEN") == "open"
+    assert probe.account_status("closed") == "closed"
+    assert probe.account_status("Jane Doe") == "other"
     assert probe.account_label(0) == "A"
     assert probe.account_label(25) == "Z"
     assert probe.account_label(26) == "AA"
@@ -605,3 +613,26 @@ def test_bad_arguments_are_never_echoed(capsys):
         captured = capsys.readouterr()
         assert CANARY_CONSUMER_KEY not in captured.out + captured.err
         assert "values not shown" in captured.err
+
+
+NAME_CANARIES = ("Jane", "Doe", "Fidelity", "Investments", "Rollover")
+
+
+def test_names_in_any_broker_string_field_never_reach_the_output(caplog):
+    accounts = load_fixture("accounts/accounts_list.json")
+    for account in accounts:
+        for key, value in list(account.items()):
+            if isinstance(value, str) and key not in {"id", "brokerage_authorization"}:
+                account[key] = "Jane Q Doe Rollover IRA"
+        account["institution_name"] = "Fidelity Investments"
+        account["status"] = "Jane Doe"
+        account["account_category"] = "Jane Doe Rollover IRA"
+        account["meta"] = {"owner": "Jane Doe"}
+    transport = RoutingTransport(overrides={"/accounts": ok_json(accounts)})
+    caplog.set_level(logging.DEBUG)
+    code, out, err, _ = run(["--live", *CONSENT], stdin=CONFIRM, transport=transport)
+    assert code == 0
+    everything = "\n".join((out, err, caplog.text))
+    for name in NAME_CANARIES:
+        assert name not in everything, name
+    assert "| A | other | other | other |" in out

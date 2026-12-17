@@ -23,8 +23,10 @@ Safety properties:
   limiter run before every request is signed. Orders need ``--include-orders``.
   The portal-session operation is never enabled.
 * The output is a capability matrix safe to paste into a GitHub issue:
-  accounts are letters (``A``, ``B``...), free text with digits is withheld,
-  and no id, number, name, symbol, amount or date is printed. Digits appear
+  accounts are letters (``A``, ``B``...). No broker free text is printed:
+  account type, category and status map to fixed allowlisted tokens (exact
+  match after normalising; anything else is ``other``) and the institution
+  name is not shown. No id, number, name, symbol, amount or date is printed. Digits appear
   only as counts, ages in hours and history depth in whole months.
 * Nothing is written: no database, no file. Errors print a category or an
   exception class name, never a message.
@@ -42,8 +44,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
-
-from portfolio_utils.import_wizard.masking import digit_count
 
 from .credentials import PersonalApiKey
 from .envelope import Freshness, IncompleteReason, ReadEnvelope, connection_disabled
@@ -88,7 +88,6 @@ EXIT_REFUSED = 2
 EXIT_NO_CREDENTIALS = 3
 
 _CONSENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{2,63}")
-_SAFE_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z &()'.,/-]{0,47}")
 _CATEGORY_RE = re.compile(r"[a-z][a-z_]{0,39}")
 _MAX_SECRET_BYTES = 64 * 1024
 _PAGE_SIZE = 100
@@ -102,16 +101,52 @@ class CredentialError(Exception):
 # -- small, safe renderers ------------------------------------------------
 
 
-def safe_text(value: Any) -> str:
-    """Return ``value`` if it is short plain text without digits, else a marker."""
-    if value is None:
-        return "unknown"
+#: Normalised broker account-type / category token -> rendered label. Exact
+#: matches only; rendered labels are code-generated and carry no digits.
+_ACCOUNT_TYPES: Mapping[str, str] = {
+    "individual": "individual",
+    "joint": "joint",
+    "ira": "ira",
+    "traditional_ira": "traditional_ira",
+    "roth_ira": "roth_ira",
+    "rollover_ira": "rollover_ira",
+    "sep_ira": "sep_ira",
+    "simple_ira": "simple_ira",
+    "401k": "workplace_plan",
+    "403b": "workplace_plan",
+    "457b": "workplace_plan",
+    "hsa": "hsa",  # codespell:ignore hsa
+    "trust": "trust",
+    "custodial": "custodial",
+    "margin": "margin",
+    "cash": "cash",
+    "investment": "investment",
+    "retirement": "retirement",
+    "brokerage": "brokerage",
+}
+_STATUSES = frozenset({"open", "closed"})
+
+
+def _token(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
+        return None
+    return re.sub(r"[\s-]+", "_", value.strip().lower())
+
+
+def account_type(value: Any) -> str:
+    """Map a broker account type/category to an allowlisted label or ``other``."""
+    token = _token(value)
+    if token is None:
         return "unknown"
-    text = value.strip()
-    if digit_count(text) or not _SAFE_TEXT_RE.fullmatch(text):
-        return "withheld"
-    return text
+    return _ACCOUNT_TYPES.get(token, "other")
+
+
+def account_status(value: Any) -> str:
+    """Map a broker account status to ``open``, ``closed`` or ``other``."""
+    token = _token(value)
+    if token is None:
+        return "unknown"
+    return token if token in _STATUSES else "other"
 
 
 def _category(value: Any) -> str:
@@ -384,10 +419,9 @@ def run_probe(
         rows.append(
             {
                 "account": label,
-                "institution": safe_text(account.get("institution_name")),
-                "kind": safe_text(account.get("raw_type")),
-                "category": safe_text(account.get("account_category")),
-                "status": safe_text(account.get("status")),
+                "kind": account_type(account.get("raw_type")),
+                "category": account_type(account.get("account_category")),
+                "status": account_status(account.get("status")),
                 "connection": conn_labels[auth],
                 "paper": "yes" if account.get("is_paper") is True else "no",
             }
@@ -437,8 +471,8 @@ def render(result: ProbeResult, *, include_orders: bool) -> str:
         "",
         "### Accounts",
         "",
-        "| account | institution | kind | category | status | connection | paper |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| account | kind | category | status | connection | paper |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for row in result.accounts:
         lines.append("| " + " | ".join(row.values()) + " |")
