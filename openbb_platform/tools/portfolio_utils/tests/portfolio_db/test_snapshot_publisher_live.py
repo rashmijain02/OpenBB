@@ -116,25 +116,52 @@ class World:
 @pytest.fixture
 def world(applied: Schemas) -> Iterator[World]:
     admin = applied.admin(applied.core_db)
-    # compat views: applied by the admin account (migrator lacks column SELECTs)
-    scratch = dataclasses.replace(migrate_compat.MIGRATION, database=applied.core_db)
+    tag = applied.tag
+    definer = f"'{tag}_pdp_view_definer'@'localhost'"
+
+    def scoped(phase: str) -> list[str]:
+        lines: list[str] = []
+        assert migrate_compat.run([f"--emit-grants={phase}"], out=lines.append) == 0
+        return _scoped("\n".join(lines), tag, "openbb_portfolio", applied.core_db)
+
+    # Owner sequence: phase 1 (locked definer, creator role, column grants) as
+    # admin; --apply as a short-lived user holding only pdp_view_creator; phase 2.
+    for stmt in scoped("roles"):
+        _exec(admin, stmt)
+    creator = _user_for(admin, applied.cfg, tag, "view_creator")
+    applied.users.append(creator[0])
+    views = tuple(
+        _migrate.Table(
+            t.name,
+            t.ddl.replace("'pdp_view_definer'", f"'{tag}_pdp_view_definer'"),
+            t.guard,
+        )
+        for t in migrate_compat.MIGRATION.tables
+    )
+    scratch = dataclasses.replace(
+        migrate_compat.MIGRATION, database=applied.core_db, tables=views
+    )
 
     def connect(_db: str):
-        conn = _connect(applied.cfg, applied.core_db)
+        conn = _connect(applied.cfg, applied.core_db, *creator)
         conn.autocommit(False)
         return conn
 
-    assert (
-        _migrate.run_migration(
-            scratch, ["--apply", "--yes"], connect=connect, out=lambda _s: None
+    for _ in range(2):  # the second run is a no-op (guards, version row)
+        assert (
+            _migrate.run_migration(
+                scratch, ["--apply", "--yes"], connect=connect, out=lambda _s: None
+            )
+            == 0
         )
-        == 0
-    )
-    lines: list[str] = []
-    migrate_compat.run(["--emit-grants=tables"], out=lines.append)
-    for stmt in _scoped(
-        "\n".join(lines), applied.tag, "openbb_portfolio", applied.core_db
-    ):
+    definers = _exec(
+        admin,
+        "SELECT DISTINCT DEFINER, SECURITY_TYPE FROM information_schema.VIEWS"
+        " WHERE TABLE_SCHEMA=%s",
+        (applied.core_db,),
+    ).fetchall()
+    assert definers == ((f"{tag}_pdp_view_definer@localhost", "DEFINER"),)
+    for stmt in scoped("tables"):
         _exec(admin, stmt)
     owner = _owner(admin, applied.core_db, f"o{applied.tag}")
     hh = _household(admin, applied.core_db, owner, "h1")
@@ -158,8 +185,12 @@ def world(applied: Schemas) -> Iterator[World]:
     pub = _user_for(admin, applied.cfg, applied.tag, "publisher")
     reader = _user_for(admin, applied.cfg, applied.tag, "reader")
     applied.users += [pub[0], reader[0]]
-    yield World(applied, owner, account, inst, pub, reader)
-    admin.close()
+    try:
+        yield World(applied, owner, account, inst, pub, reader)
+    finally:
+        _exec(admin, f"DROP USER IF EXISTS {definer}")
+        _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")
+        admin.close()
 
 
 def pos(inst: str, units: str, mv: str, basis=NULL, disc="") -> sp.PositionRow:
@@ -392,4 +423,24 @@ def test_publisher_role_cannot_rewrite_or_delete_evidence(world: World):
             _exec(conn, sql)
         assert info.value.args[0] in (1142, 1143, 1644), sql
     conn.rollback()
+    conn.close()
+
+
+def test_views_run_as_locked_definer_for_a_view_only_principal(world: World):
+    """A user with SELECT on the two views only (no base tables) reads them."""
+    w = world
+    w.publish(cand(w, [pos(w.inst[0], "4", "40")]))
+    admin = w.admin()
+    name, password = f"{w.s.tag}_u_viewonly", _uid().replace("-", "")
+    _exec(admin, f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'")
+    w.s.users.append(name)
+    for view in ("compat_portfolio_positions", "compat_portfolio_basket"):
+        _exec(admin, f"GRANT SELECT ON `{w.s.core_db}`.{view} TO '{name}'@'%'")
+    conn = _connect(w.s.cfg, w.s.core_db, name, password)
+    for view in ("compat_portfolio_positions", "compat_portfolio_basket"):
+        rows = _exec(conn, f"SELECT symbol FROM {view} WHERE owner_id=%s", (w.owner,))
+        assert [r[0] for r in rows.fetchall()] == ["AAA"]
+    with pytest.raises(pymysql.MySQLError) as info:
+        _exec(conn, "SELECT units FROM position_snapshots")
+    assert info.value.args[0] in (1142, 1143)
     conn.close()

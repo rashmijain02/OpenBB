@@ -13,7 +13,7 @@ the canonical publisher's chosen generation, and nothing else:
   discriminator; never the float-rounded legacy ``position_key()``). A
   ``complete_empty`` generation contributes no rows, so old holdings disappear.
 * ``compat_portfolio_basket``: per owner, instrument and currency totals computed
-  **from that view** (so both always show the same generation). A total is NULL
+  from the **identical query** (so both always show the same generation). A total is NULL
   when any contributing value is not ``value`` (no NULL-as-zero sums); currencies
   are never summed together; ``mixed_as_of`` flags totals that span different
   account as-of times (PRD 11.1).
@@ -21,18 +21,27 @@ the canonical publisher's chosen generation, and nothing else:
 Nothing is rounded or cast: ``total_gain_loss`` is an exact DECIMAL subtraction,
 and the legacy percentage columns (``pct_gain_loss``, ``pct_return``,
 ``portfolio_weight_pct``) are not projected because they need a rounding division;
-readers derive them. ``SQL SECURITY INVOKER``: a reader needs its own SELECT on
-the base tables (``pdp_reader`` has it), and ``CREATE VIEW`` itself needs the
-creator to hold SELECT on the referenced columns, which ``pdp_migrator``
-deliberately lacks. **G2 question**: apply this module as the owner account (or
-grant a locked definer the column SELECTs). DRY RUN by default; ``--apply``
-opt-in; refuses the live FMP schemas and the mirror as targets.
+readers derive them (owner question).
+
+Ownership and security (lead decision for #1569, shared pattern of #1553): both
+views are ``SQL SECURITY DEFINER`` with the locked ``pdp_view_definer`` account as
+definer, created by a short-lived owner-run account holding ``pdp_view_creator``
+(CREATE VIEW + SET_ANY_DEFINER; set up by
+``migrate_compat_views.definer_setup_lines``, reused here, not duplicated).
+MySQL requires the creator to hold SELECT on what a view reads, so phase 1 grants
+it the exact columns the views read. The locked definer (cannot log in) gets
+schema-level SELECT on ``openbb_portfolio``: with only table/column grants MySQL
+8.4 rejects a joining DEFINER view (1143/1356) for readers whose view grant comes
+through a role. Readers get SELECT on the views only.
+Each view is guarded (``information_schema``), so a re-run never needs DROP.
+DRY RUN by default; ``--apply`` opt-in; refuses the live FMP schemas and the
+mirror as targets.
 
 Owner commands (after ``portfolio_publication``)::
 
     python -m portfolio_utils.portfolio_db.migrate_compat                  # dry run
     python -m portfolio_utils.portfolio_db.migrate_compat --emit-grants=roles
-    python -m portfolio_utils.portfolio_db.migrate_compat --apply
+    python -m portfolio_utils.portfolio_db.migrate_compat --apply   # as the creator
     python -m portfolio_utils.portfolio_db.migrate_compat --emit-grants=tables
 """
 
@@ -45,6 +54,13 @@ from __future__ import annotations
 import sys
 
 from ._migrate import Migration, Table, run_migration
+from .migrate_compat_views import (
+    CREATOR_ROLE,
+    DEFINER,
+    definer_setup_lines,
+    view_guard,
+    view_head,
+)
 from .migrate_publication import (
     MIGRATION_NAME as PUBLICATION_NAME,
     MIGRATION_VERSION as PUBLICATION_VERSION,
@@ -57,8 +73,7 @@ DB = "openbb_portfolio"
 POSITIONS_VIEW = "compat_portfolio_positions"
 BASKET_VIEW = "compat_portfolio_basket"
 
-_POSITIONS_SQL = f"""CREATE OR REPLACE SQL SECURITY INVOKER VIEW {POSITIONS_VIEW} AS
-SELECT
+_POSITIONS_SELECT = """SELECT
     g.owner_id AS owner_id,
     g.account_id AS account_id,
     g.id AS generation_id,
@@ -98,6 +113,7 @@ JOIN position_snapshots p ON p.owner_id = g.owner_id AND p.snapshot_id = g.snaps
 JOIN accounts a ON a.owner_id = g.owner_id AND a.id = g.account_id
 JOIN instruments i ON i.owner_id = p.owner_id AND i.id = p.instrument_id
 WHERE g.resource = 'positions' AND g.effective_marker = 1"""
+_POSITIONS_SQL = f"{view_head(POSITIONS_VIEW)}\n{_POSITIONS_SELECT}"
 
 
 def _total(value: str, state: str, name: str) -> str:
@@ -107,7 +123,7 @@ def _total(value: str, state: str, name: str) -> str:
 
 _BASKET_SQL = "\n".join(
     [
-        f"CREATE OR REPLACE SQL SECURITY INVOKER VIEW {BASKET_VIEW} AS",
+        view_head(BASKET_VIEW),
         "SELECT",
         "    owner_id,",
         "    instrument_id,",
@@ -124,23 +140,89 @@ _BASKET_SQL = "\n".join(
         _total("current_value", "current_value_state", "total_current_value") + ",",
         "    CASE WHEN SUM(total_gain_loss IS NULL) = 0 THEN SUM(total_gain_loss) END"
         " AS total_gain_loss",
-        f"FROM {POSITIONS_VIEW}",
+        # the identical positions query (not the view): same generation by
+        # construction, and the creator/definer need no grant on a view that
+        # does not exist yet when phase 1 runs
+        f"FROM (\n{_POSITIONS_SELECT}\n) AS cp",
         "GROUP BY owner_id, instrument_id, currency",
     ]
 )
 
-VIEWS = (Table(POSITIONS_VIEW, _POSITIONS_SQL), Table(BASKET_VIEW, _BASKET_SQL))
+VIEWS = (
+    Table(POSITIONS_VIEW, _POSITIONS_SQL, view_guard(POSITIONS_VIEW)),
+    Table(BASKET_VIEW, _BASKET_SQL, view_guard(BASKET_VIEW)),
+)
 VIEW_NAMES = tuple(v.name for v in VIEWS)
 
 
+# Exactly the base columns the positions view reads (creator and definer).
+VIEW_READS: dict[str, tuple[str, ...]] = {
+    "canonical_generations": (
+        "id",
+        "owner_id",
+        "account_id",
+        "resource",
+        "generation_no",
+        "snapshot_id",
+        "effective_marker",
+    ),
+    "account_snapshots": (
+        "id",
+        "owner_id",
+        "source_kind",
+        "completeness",
+        "valid_as_of",
+        "observed_at",
+    ),
+    "position_snapshots": (
+        "owner_id",
+        "snapshot_id",
+        "instrument_id",
+        "position_discriminator",
+        "row_kind",
+        "units",
+        "units_state",
+        "price",
+        "price_state",
+        "market_value",
+        "market_value_state",
+        "cost_basis_total",
+        "cost_basis_total_state",
+        "cost_basis_per_unit",
+        "cost_basis_per_unit_state",
+        "currency",
+        "counted_in_cash",
+        "acquired_date",
+        "term",
+        "share_source",
+    ),
+    "accounts": ("id", "owner_id", "legacy_label", "masked_label"),
+    "instruments": ("id", "owner_id", "primary_symbol", "description"),
+}
+
+
 def roles_sql() -> str:
-    """Phase 1 text: the roles this module grants to (created by core already)."""
-    return (
+    """Phase 1 text (owner, before ``--apply``): definer setup and read grants."""
+    lines = [
         "-- openbb_portfolio compat views (FS-028). Text only; owner applies after "
-        "G2.\n"
+        "G2.",
         "CREATE ROLE IF NOT EXISTS 'pdp_publisher', 'pdp_owner_control', "
-        "'pdp_reader';"
-    )
+        "'pdp_reader';",
+        *definer_setup_lines(),
+        "-- CREATE VIEW needs the creator to hold SELECT on what the view reads.",
+        "-- Revoke the creator role after --apply.",
+    ]
+    for table, cols in VIEW_READS.items():
+        lines.append(
+            f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO '{CREATOR_ROLE}';"
+        )
+    lines += [
+        "-- The locked definer needs schema-level SELECT: on MySQL 8.4 a DEFINER",
+        "-- view joining tables fails (1143/1356) for readers whose view grant",
+        "-- comes through a role when the definer holds only table/column grants.",
+        f"GRANT SELECT ON {DB}.* TO {DEFINER};",
+    ]
+    return "\n".join(lines)
 
 
 def table_grants_sql() -> str:

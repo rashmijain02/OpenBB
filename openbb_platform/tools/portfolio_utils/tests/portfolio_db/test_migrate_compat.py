@@ -24,8 +24,72 @@ def test_two_views_in_dependency_order():
         "compat_portfolio_positions",
         "compat_portfolio_basket",
     ]
-    for ddl in DDL.values():
-        assert ddl.startswith("CREATE OR REPLACE SQL SECURITY INVOKER VIEW ")
+    for name, ddl in DDL.items():
+        assert ddl.startswith(
+            "CREATE DEFINER = 'pdp_view_definer'@'localhost' SQL SECURITY DEFINER "
+            f"VIEW {name} AS"
+        )
+        assert "OR REPLACE" not in ddl  # creator holds no DROP
+
+
+def test_views_are_guarded_so_reapply_needs_no_drop():
+    for table in mc.MIGRATION.tables:
+        assert table.guard is not None
+        sql, params = table.guard
+        assert "information_schema.VIEWS" in sql and params == (table.name,)
+
+
+def test_definer_setup_is_reused_from_compat_views_module():
+    from portfolio_utils.portfolio_db import (  # pylint: disable=import-outside-toplevel
+        migrate_compat_views as cv,
+    )
+
+    roles = mc.roles_sql()
+    for line in cv.definer_setup_lines():
+        assert line in roles
+    assert roles.count("CREATE USER") == 1  # not duplicated
+
+
+def test_creator_gets_view_columns_and_locked_definer_schema_select():
+    from portfolio_utils.portfolio_db import (  # pylint: disable=import-outside-toplevel
+        migrate_compat_views as cv,
+    )
+
+    shared = set(cv.definer_setup_lines())
+    roles = mc.roles_sql()
+    ddl = DDL["compat_portfolio_positions"]
+    definer = [
+        ln
+        for ln in roles.splitlines()
+        if ln.endswith("TO 'pdp_view_definer'@'localhost';") and ln not in shared
+    ]
+    # Schema-level SELECT only (role-invoker join views fail otherwise on 8.4).
+    assert definer == [
+        "GRANT SELECT ON openbb_portfolio.* TO 'pdp_view_definer'@'localhost';"
+    ]
+    for principal in ("'pdp_view_creator'",):
+        grants = [
+            ln
+            for ln in roles.splitlines()
+            if ln.endswith(f"TO {principal};") and ln not in shared
+        ]
+        assert grants
+        for ln in grants:
+            assert ln.startswith("GRANT SELECT"), ln
+        tables = {
+            re.search(r" ON openbb_portfolio\.(\w+) ", ln).group(1) for ln in grants
+        }
+        assert tables == set(mc.VIEW_READS)
+    for table, cols in mc.VIEW_READS.items():
+        alias = {
+            "canonical_generations": "g",
+            "account_snapshots": "s",
+            "position_snapshots": "p",
+            "accounts": "a",
+            "instruments": "i",
+        }[table]
+        for col in cols:
+            assert f"{alias}.{col}" in ddl, (table, col)
 
 
 def test_requires_publication_and_targets_portfolio_only():
@@ -86,7 +150,8 @@ def test_states_are_exposed_next_to_values():
 
 def test_basket_reads_the_positions_view_and_keeps_unknowns_unknown():
     ddl = DDL["compat_portfolio_basket"]
-    assert "FROM compat_portfolio_positions" in ddl
+    # aggregates the identical positions query (same generation by construction)
+    assert f"FROM (\n{mc._POSITIONS_SELECT}\n) AS cp" in ddl
     assert "GROUP BY owner_id, instrument_id, currency" in ddl  # no cross-currency sum
     for col in ("total_quantity", "total_cost_basis", "total_current_value"):
         expr = re.search(rf"CASE WHEN ([^\n]*?) END AS {col}\b", ddl)
@@ -100,7 +165,9 @@ def test_grants_reader_on_views_and_publisher_on_policy_epochs():
     for view in ("compat_portfolio_positions", "compat_portfolio_basket"):
         assert f"GRANT SELECT ON openbb_portfolio.{view} TO 'pdp_reader';" in text
     full = mc.grants_sql()
-    assert "DELETE" not in full and "GRANT OPTION" not in full and "*.*" not in full
+    assert "DELETE" not in full and "GRANT OPTION" not in full
+    star = [ln for ln in full.splitlines() if "*.*" in ln and not ln.startswith("--")]
+    assert star == ["GRANT SET_ANY_DEFINER ON *.* TO 'pdp_view_creator';"]
     assert "openbb_fmp_cache" not in full and "pdp_sync_writer" not in full
 
 
