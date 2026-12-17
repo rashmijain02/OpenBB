@@ -1,0 +1,5 @@
+{
+  "detail": "Request was throttled. Expected available in 30 seconds (synthetic).",
+  "status_code": 429,
+  "code": "throttled"
+}

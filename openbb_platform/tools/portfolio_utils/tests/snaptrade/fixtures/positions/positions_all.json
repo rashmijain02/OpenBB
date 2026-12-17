@@ -1,0 +1,195 @@
+{
+  "results": [
+    {
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "units": "10.000000001",
+      "price": "98765.4321",
+      "cost_basis": "987654.321",
+      "currency": "USD",
+      "cash_equivalent": false,
+      "tax_lots": [
+        {
+          "original_purchase_date": "2021-05-03T00:00:00Z",
+          "quantity": "6.000000001",
+          "purchased_price": "90000.00",
+          "cost_basis": "540000.00",
+          "current_value": "592592.5926",
+          "position_type": "LONG",
+          "lot_id": "CANARY-LOT-0001"
+        },
+        {
+          "original_purchase_date": null,
+          "quantity": "4",
+          "purchased_price": null,
+          "cost_basis": "447654.321",
+          "current_value": null,
+          "position_type": "LONG",
+          "lot_id": null
+        }
+      ]
+    },
+    {
+      "instrument": {
+        "kind": "etf",
+        "id": "00000000-0000-4000-8000-000000000302",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC ETF (same ticker, different instrument)",
+        "currency": "USD",
+        "exchange": "CANARY-ARCX",
+        "figi_instrument": {
+          "figi_code": "BBG000CANARY",
+          "figi_share_class": null
+        }
+      },
+      "units": "2.5",
+      "price": "50.10",
+      "cost_basis": "120.00",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "mutualfund",
+        "id": "00000000-0000-4000-8000-000000000303",
+        "symbol": "CNRYM",
+        "raw_symbol": "CNRYM",
+        "description": "CANARY SYNTHETIC MUTUAL FUND",
+        "currency": "USD",
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": "0",
+      "price": "12.3456",
+      "cost_basis": "0",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "other",
+        "id": "00000000-0000-4000-8000-000000000306",
+        "symbol": "CNRYWPF",
+        "raw_symbol": "CNRY-WORKPLACE-FUND",
+        "description": "CANARY WORKPLACE COLLECTIVE TRUST (unsupported instrument)",
+        "currency": null,
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": null,
+      "price": null,
+      "cost_basis": null,
+      "currency": null,
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "bond",
+        "id": "00000000-0000-4000-8000-000000000305",
+        "symbol": "CNRYBOND",
+        "raw_symbol": "CNRYBOND",
+        "description": "CANARY 4.25% 2030",
+        "currency": "USD",
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": "-5",
+      "price": null,
+      "cost_basis": "-4800.00",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "option",
+        "id": "00000000-0000-4000-8000-000000000307",
+        "symbol": "CNRYX 270115C00100000",
+        "option_type": "CALL",
+        "strike_price": "100",
+        "expiration_date": "2027-01-15",
+        "multiplier": "100",
+        "description": "CANARY CALL",
+        "underlying": {
+          "kind": "stock",
+          "id": "00000000-0000-4000-8000-000000000301",
+          "symbol": "CNRYX",
+          "raw_symbol": "CNRYX",
+          "description": "CANARY SYNTHETIC CORP",
+          "currency": "USD",
+          "exchange": "CANARY-XNYS",
+          "figi_instrument": null
+        }
+      },
+      "units": "3",
+      "price": "1.25",
+      "cost_basis": "300.00",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "units": "1500.25",
+      "price": "1",
+      "cost_basis": "1500.25",
+      "currency": "USD",
+      "cash_equivalent": true
+    },
+    {
+      "instrument": {
+        "kind": "cash",
+        "code": "CAD"
+      },
+      "units": "200.00",
+      "price": "1",
+      "cost_basis": "200.00",
+      "currency": "CAD",
+      "cash_equivalent": true
+    },
+    {
+      "instrument": {
+        "kind": "mutualfund",
+        "id": "00000000-0000-4000-8000-000000000304",
+        "symbol": "CNRYCORE",
+        "raw_symbol": "CNRYCORE",
+        "description": "CANARY SYNTHETIC CORE SWEEP FUND",
+        "currency": "USD",
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": "250.10",
+      "price": "1.00",
+      "cost_basis": "250.10",
+      "currency": "USD",
+      "cash_equivalent": true
+    },
+    {
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "currency": "USD",
+      "cash_equivalent": false
+    }
+  ],
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}

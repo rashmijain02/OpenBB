@@ -1,0 +1,34 @@
+{
+  "data": [
+    {
+      "transaction_id": "CANARY-TX-0001",
+      "type": "BUY",
+      "date": "2026-03-06T00:00:00Z",
+      "description": "CANARY BUY CNRYX",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-987654.321",
+      "price": "98765.4321",
+      "units": "10",
+      "fee": "0",
+      "fx_rate": null
+    }
+  ],
+  "pagination": {
+    "offset": 0,
+    "limit": 4,
+    "total": 1
+  }
+}
