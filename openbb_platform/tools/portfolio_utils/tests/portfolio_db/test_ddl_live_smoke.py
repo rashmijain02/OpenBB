@@ -401,8 +401,10 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=%s",
         (applied.core_db,),
     )
-    assert core_triggers == len(migrate_facts.TRIGGERS) + len(
-        migrate_publication.TRIGGERS
+    assert core_triggers == (
+        len(migrate_core.TRIGGERS)
+        + len(migrate_facts.TRIGGERS)
+        + len(migrate_publication.TRIGGERS)
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(
@@ -891,6 +893,20 @@ def test_auto_policy_decision_needs_auto_policy_of_same_owner(
     _rejected(conn, *_decision_sql(db, own, "auto_policy", None), code=1644)
     _rejected(conn, *_decision_sql(db, own, "auto_policy", manual), code=1644)
     _exec(conn, *_decision_sql(db, own, "auto_policy", auto))
+    # #1606: a held auto row needs no policy; a source cancellation needs the
+    # separate auto_source_cancellation mode; other rejections still need one
+    cancel = _policy(conn, db, own, "auto_source_cancellation")
+
+    def _auto(outcome, klass, pol):
+        sql, args = _decision_sql(db, own, "auto_policy", pol)
+        sql = sql.replace("'none','accepted'", "%s,%s")
+        return sql, (args[0], args[1], klass, outcome, *args[2:])
+
+    _exec(conn, *_auto("deferred", "approval_required", None))
+    _rejected(conn, *_auto("rejected", "not_selected", None), code=1644)
+    _rejected(conn, *_auto("rejected", "cancelled_at_source", auto), code=1644)
+    _exec(conn, *_auto("rejected", "cancelled_at_source", cancel))
+    _rejected(conn, *_auto("accepted", "none", cancel), code=1644)
     _rejected(
         conn,
         f"UPDATE `{db}`.reconciliation_decisions SET approval_policy_id=%s"

@@ -11,7 +11,9 @@ isolated sandbox. Nothing here touches MySQL or any broker.
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -20,7 +22,9 @@ from portfolio_utils.import_wizard.publish import SqlTarget, sandbox_target
 from portfolio_utils.pm import canonical, drift, rebalance, rollup
 from portfolio_utils.pm.asset_class import CLASSES
 from portfolio_utils.pm.widgets import render
+from portfolio_utils.portfolio_db.read_api.service import ReadService
 
+from ..portfolio_db import read_api_fakes as fakes
 from .test_drift import StubFunds
 from .test_rollup import AS_OF, HOUSEHOLD, add_positions, publish  # noqa: F401
 
@@ -46,7 +50,13 @@ ROTH = "Roth IRA (****0003)"
 
 
 def pos(
-    symbol="VTI", value="600.00", *, state="value", ccy="USD", counted="no", cash_eq=0
+    symbol="VTI",
+    value="600.00",
+    *,
+    state="value",
+    ccy="USD",
+    counted="no",
+    cash_eq: int | None = 0,
 ):
     return {
         "symbol": symbol,
@@ -71,6 +81,7 @@ def gen(
     effective=1,
     count=None,
     cash=None,
+    source="snaptrade",
 ):
     """One generation: ``rows`` (positions) or ``cash`` [(ccy, amount, state, sign)]."""
     rows = [pos()] if rows is None and resource == "positions" else (rows or [])
@@ -86,6 +97,7 @@ def gen(
         "effective": effective,
         "count": count,
         "cash": cash or [],
+        "source": source,
     }
 
 
@@ -107,7 +119,7 @@ def _store(tmp_path: Path, gens) -> SqlTarget:
             (
                 snap,
                 OWNER,
-                "snaptrade",
+                g["source"],
                 g["completeness"],
                 count,
                 g["day"],
@@ -338,6 +350,75 @@ def test_unresolved_cash_equivalent_is_flagged_for_the_sweep_resolver(tmp_path):
     assert got.provenance.cache_state == "partial"
 
 
+def _legacy(rows, **kw):
+    """Build a legacy-import positions generation (unverified, flags unresolved)."""
+    return gen(rows=rows, source="csv_legacy", completeness="legacy_unverified", **kw)
+
+
+def test_legacy_only_account_labels_its_cash_source_not_missing(tmp_path):
+    """#1613: legacy cash lives in the CSV rows; it is labelled, never 'missing'."""
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    held = pos("VTI", "600.00", counted="unresolved", cash_eq=None)
+    got = _source(tmp_path, [_legacy([held, sweep])]).read("2026-07-01")
+    cov = got.provenance.coverage[0]
+    assert cov["cash"] == "legacy_positions"
+    assert cov["completeness"] == "legacy_unverified"
+    assert got.provenance.source == "csv_legacy"
+    # the sweep is one holding row, counted once; no separate CASH row exists
+    assert vals(got) == {(BROKERAGE, "SPAXX"): 50.0, (BROKERAGE, "VTI"): 600.0}
+    # legacy stays unverified (owner G2 review): the read is still loud
+    assert got.provenance.cache_state == "partial" and got.provenance.blocking
+
+
+def test_non_legacy_account_without_balances_is_still_missing(tmp_path):
+    got = _source(tmp_path, [gen(source="csv_import")]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "missing"
+
+
+def test_legacy_sweep_with_unknown_flag_and_a_balance_is_unresolved(tmp_path):
+    """#1572 rule: an unknown cash_equivalent flag blocks; never double counted."""
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    got = _source(tmp_path, [_legacy([sweep]), bal()]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "unresolved"
+    assert got.provenance.blocking
+
+
+def test_legacy_account_is_partial_even_if_labelled_complete(tmp_path, legacy):
+    """#1613: the labelled legacy cash never reads as verified, whatever the header."""
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    gens = [gen(rows=[pos(), sweep], source="csv_legacy", completeness="complete")]
+    src = _source(tmp_path, gens)
+    got = src.read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "legacy_positions"
+    assert got.provenance.cache_state == "partial" and got.provenance.blocking
+    params = {"as_of": AS_OF, "household_id": HOUSEHOLD}
+    with rollup.use_canonical(src):
+        _inputs, result = drift.compute(legacy, params)
+        proposal = rebalance.proposal(legacy, params)
+    assert result.provenance.blocking
+    assert proposal["status"] == "unknown"
+    assert proposal["cache_state"] == "partial"
+    assert [r["reason"] for r in proposal["rows"]][0]
+
+
+@pytest.mark.parametrize("source", ["snaptrade", "csv_import", "manual"])
+def test_unknown_cash_flag_with_a_balance_is_unresolved_for_any_source(
+    tmp_path, source
+):
+    """#1572: cash_equivalent NULL + unresolved blocks, whatever the source."""
+    row = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    got = _source(tmp_path, [gen(rows=[row], source=source), bal()]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "unresolved"
+    assert got.provenance.blocking
+
+
+def test_explicitly_not_cash_unresolved_row_does_not_block_a_balance(tmp_path):
+    held = pos("VTI", "600.00", counted="unresolved", cash_eq=0)
+    got = _source(tmp_path, [gen(rows=[held]), bal()]).read("2026-07-01")
+    assert got.provenance.coverage[0]["cash"] == "present"
+    assert got.provenance.cache_state == "hit"
+
+
 def test_non_asset_sign_or_unknown_cash_is_unknown(tmp_path):
     got = _source(tmp_path, [gen(), bal(rows=cash(sign="liability_positive"))]).read(
         "2026-07-01"
@@ -492,6 +573,166 @@ def test_three_readers_agree_on_totals_and_coverage(tmp_path, legacy):
         pm_doc["provenance"]["cache_state"]
         == result.provenance.cache_state
         == report.provenance.cache_state
+    )
+
+
+def _api_id(label: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, label))
+
+
+def _api_service(gens) -> ReadService:
+    """Build the #1560 read service over the same synthetic generations."""
+    store = fakes.FakeStore()
+    accounts: dict[str, dict] = {}
+    for n, g in enumerate(gens, start=1):
+        acct, kind = g["account"], g["resource"]
+        accounts.setdefault(
+            acct,
+            fakes.account_row(_api_id(acct), masked_label=rollup.mask_label(acct)),
+        )
+        rows = g["rows"] if kind == "positions" else g["cash"]
+        header = fakes.generation(
+            n,
+            generation_no=g["no"],
+            completeness=g["completeness"],
+            source_kind=g["source"],
+            row_count=len(rows),
+            valid_as_of=datetime.fromisoformat(g["day"]),
+            retrieved_at=datetime.fromisoformat(g["observed"]),
+        )
+        store.generations[(OWNER, _api_id(acct), kind)] = header
+        if kind == "positions":
+            store.positions[(OWNER, header["snapshot_id"])] = [
+                fakes.position(
+                    i,
+                    primary_symbol=r["symbol"],
+                    market_value=Decimal(r["value"]),
+                    market_value_state=r["state"],
+                    currency=r["ccy"],
+                    cash_equivalent=r["cash_eq"],
+                    counted_in_cash=r["counted"],
+                )
+                for i, r in enumerate(rows, start=1)
+            ]
+        else:
+            store.balances[(OWNER, header["snapshot_id"])] = [
+                {
+                    "component": "cash",
+                    "currency": ccy,
+                    "amount": Decimal(amount),
+                    "amount_state": state,
+                    "sign_convention": sign,
+                }
+                for ccy, amount, state, sign in rows
+            ]
+    store.accounts[OWNER] = list(accounts.values())
+    return ReadService(fakes.FakeRepository(store), clock=lambda: NOW)
+
+
+def _api_view(gens) -> tuple[Decimal, list[dict]]:
+    """Total and per-account coverage as a client of ``/api/v1/portfolio`` sees it."""
+    svc = _api_service(gens)
+    total, coverage = Decimal(0), []
+    for acct in sorted({g["account"] for g in gens}, key=rollup.mask_label):
+        pos_env = svc.read_resource(OWNER, _api_id(acct), "positions", limit=500)
+        bal_env = svc.read_resource(OWNER, _api_id(acct), "balances", limit=500)
+        balances = bal_env["data"] or []
+        swept = bool(balances)  # a counted_in_cash='yes' row is inside the balance
+        for row in pos_env["data"] or []:
+            if row["market_value_state"] == "value" and not (
+                swept and row["counted_in_cash"] == "yes"
+            ):
+                total += Decimal(row["market_value"])
+        for row in balances:
+            if row["amount_state"] == "value" and row["sign_convention"] == (
+                "asset_positive"
+            ):
+                total += Decimal(row["amount"])
+        meta = pos_env["meta"] if pos_env["data"] is not None else bal_env["meta"]
+        maybe_inside = any(  # #1572: unknown flag + unresolved may be in the balance
+            r["counted_in_cash"] == "unresolved" and r["cash_equivalent"] is not False
+            for r in pos_env["data"] or []
+        )
+        if balances and maybe_inside:
+            cash = "unresolved"
+        elif balances:
+            cash = "present"
+        elif meta["source"] == "csv_legacy":
+            cash = "legacy_positions"
+        else:
+            cash = "missing"
+        coverage.append(
+            {
+                "account": rollup.mask_label(acct),
+                "completeness": meta["coverage"]["completeness"],
+                "cash": cash,
+            }
+        )
+    return total, coverage
+
+
+def _reader_views(tmp_path, legacy_target, gens):
+    params = {"as_of": AS_OF, "household_id": HOUSEHOLD}
+    with rollup.use_canonical(_source(tmp_path, gens)):
+        pm_doc = render(legacy_target, "rollup", params)
+        _inputs, result = drift.compute(legacy_target, params)
+        report = rollup.compute(legacy_target, as_of=AS_OF)
+    return pm_doc, result, report
+
+
+def _sweep_world():
+    sweep = pos("SPAXX", "50.00", counted="yes", cash_eq=1)
+    return [gen(rows=[pos(), sweep]), bal(), gen(ROTH, rows=[pos("SCHD", "60.00")])]
+
+
+def _legacy_world():
+    held = pos("VTI", "600.00", counted="unresolved", cash_eq=None)
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    return [_legacy([held, sweep]), _legacy([pos("SCHD", "60.00")], account=ROTH)]
+
+
+def _unresolved_world():
+    sweep = pos("SPAXX", "50.00", counted="unresolved", cash_eq=None)
+    return [gen(rows=[pos(), sweep]), bal()]
+
+
+@pytest.mark.parametrize(
+    ("world", "total", "cache_state"),
+    [
+        (
+            lambda: household(gen(ROTH, rows=[pos("SCHD", "60.00")]), bal(ROTH)),
+            "1100",
+            "hit",
+        ),
+        (_sweep_world, "710", "partial"),  # Roth has no balances generation
+        (_legacy_world, "710", "partial"),  # legacy stays unverified
+        (_unresolved_world, "700", "partial"),  # sweep may be inside the balance
+    ],
+    ids=["complete", "core-sweep-once", "legacy-only", "unresolved"],
+)
+def test_readers_match_the_read_api_on_totals_and_coverage(
+    tmp_path, legacy, world, total, cache_state
+):
+    """AT-30 (#1613): advisor, PM and reporting readers equal ``/api/v1/portfolio``."""
+    gens = world()
+    pm_doc, advisor, report = _reader_views(tmp_path, legacy, gens)
+    api_total, api_coverage = _api_view(gens)
+    assert api_total == Decimal(total)
+    assert Decimal(str(pm_doc["total_value"])) == api_total
+    assert Decimal(str(advisor.total_value)) == api_total
+    assert Decimal(str(report.total_value)) == api_total
+    for doc_cov in (
+        pm_doc["provenance"]["coverage"],
+        advisor.provenance.as_dict()["coverage"],
+        report.as_dict()["provenance"]["coverage"],
+    ):
+        mine = [{k: c[k] for k in ("account", "completeness", "cash")} for c in doc_cov]
+        assert mine == api_coverage
+    assert (
+        pm_doc["provenance"]["cache_state"]
+        == advisor.provenance.cache_state
+        == report.provenance.cache_state
+        == cache_state
     )
 
 

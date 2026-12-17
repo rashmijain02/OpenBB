@@ -248,8 +248,8 @@ def test_currency_is_char3_never_defaulted():
 
 def test_enums_follow_design():
     assert (
-        "'manual','auto_within_tolerance') NOT NULL DEFAULT 'manual'"
-        in DDL["approval_policies"]
+        "'manual','auto_within_tolerance','auto_source_cancellation') NOT NULL "
+        "DEFAULT 'manual'" in DDL["approval_policies"]
     )
     assert "'accepted','rejected','deferred'" in DDL["reconciliation_decisions"]
     assert "'owner','auto_policy'" in DDL["reconciliation_decisions"]
@@ -432,6 +432,8 @@ def test_publisher_grants():
     assert [ln for ln in pub if "UPDATE" in ln and "(effective_marker" not in ln] == []
     assert not [ln for ln in pub if "INSERT" in ln and "source_precedence" in ln]
     assert not [ln for ln in pub if "INSERT" in ln and "approval_policies" in ln]
+    # the publisher never writes decisions; pdp_reconciler does (#1606)
+    assert not [ln for ln in pub if "INSERT" in ln and "decisions" in ln]
 
 
 def test_importer_owner_reader_grants():
@@ -439,11 +441,17 @@ def test_importer_owner_reader_grants():
     assert any("legacy_import_runs" in ln for ln in imp)
     assert not any("UPDATE" in ln or "decisions" in ln for ln in imp)
     own = [ln for ln in _grants() if "'pdp_owner_control'" in ln]
-    for t in mp.DECISION_TABLES:
+    for t in ("source_precedence", "approval_policies"):
         assert (
             f"GRANT SELECT, INSERT, UPDATE ON openbb_portfolio.{t} TO 'pdp_owner_control';"
             in own
         )
+    # decisions are append-only for the owner role (#1611): no UPDATE at all
+    decision_grants = [ln for ln in own if ".reconciliation_decisions " in ln]
+    assert decision_grants == [
+        "GRANT SELECT, INSERT ON openbb_portfolio.reconciliation_decisions "
+        "TO 'pdp_owner_control';"
+    ]
     assert (
         "GRANT SELECT ON openbb_portfolio.ingest_receipts TO 'pdp_owner_control';"
         in own
@@ -484,7 +492,14 @@ def test_auto_policy_decisions_need_an_auto_policy_of_the_same_owner():
         assert "NEW.decided_by = 'auto_policy'" in ddl
         assert "p.owner_id = NEW.owner_id" in ddl
         assert "p.id = NEW.approval_policy_id" in ddl
-        assert "p.mode = 'auto_within_tolerance'" in ddl
+        # held rows need no policy; a source cancellation needs its own opt-in
+        # mode; every other auto row needs auto_within_tolerance (#1606)
+        assert "NEW.outcome <> 'deferred'" in ddl
+        assert (
+            "p.mode = (CASE WHEN NEW.outcome = 'rejected' AND NEW.discrepancy_class "
+            "= 'cancelled_at_source' THEN 'auto_source_cancellation' ELSE "
+            "'auto_within_tolerance' END)"
+        ) in ddl
         assert "SIGNAL SQLSTATE '45000'" in ddl
 
 
@@ -509,8 +524,9 @@ def test_migrator_selects_only_columns_the_auto_policy_trigger_reads():
         [
             "GRANT SELECT (id, owner_id, mode) ON openbb_portfolio.approval_policies "
             "TO 'pdp_migrator';",
-            "GRANT SELECT (owner_id, decided_by, approval_policy_id) ON "
-            "openbb_portfolio.reconciliation_decisions TO 'pdp_migrator';",
+            "GRANT SELECT (owner_id, decided_by, approval_policy_id, outcome, "
+            "discrepancy_class) ON openbb_portfolio.reconciliation_decisions "
+            "TO 'pdp_migrator';",
         ]
     )
 

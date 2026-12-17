@@ -26,10 +26,20 @@ Rules (PRD 12.2 PM rows, FR-036, AT-11):
   folded in as one ``CASH`` row per account. A position row with
   ``counted_in_cash = 'yes'`` is already inside that balance and is left out
   of the sum. A cash-equivalent position still ``unresolved`` cannot be
-  reconciled without the core-sweep resolver, so that account's cash coverage
-  is ``unresolved`` (``partial``). TODO(#1572): replace this conservative rule
-  with the shared resolver. An investment account with no ``balances``
-  generation has cash coverage ``missing`` (``partial``).
+  reconciled, so that account's cash coverage is ``unresolved`` (``partial``).
+  This is the #1572 resolver rule (``import_wizard.account_value``): an
+  ``unresolved`` position blocks unless ``cash_equivalent`` is explicitly false,
+  and an unknown flag (NULL, as the legacy import writes it) blocks too, for
+  every source. An investment account with no ``balances`` generation has
+  cash coverage ``missing`` (``partial``), except a legacy-import account (below).
+* **Legacy cash is a labelled source (#1613).** The legacy import publishes no
+  ``balances`` generation: the legacy tables carry no cash balance, only sweep
+  rows inside the CSV positions, and the importer role is INSERT-only so it
+  cannot retire a previous generation. A ``csv_legacy`` account with no
+  ``balances`` generation therefore reports cash coverage ``legacy_positions``:
+  its cash is whatever sweep rows the CSV positions hold, counted once as
+  holdings (never a separate ``CASH`` row, never added twice). The read is
+  ``partial`` regardless of the completeness label (legacy cash is unverified).
 * **Currencies are never summed together.** More than one currency across the
   read gives ``mixed_currency``: no value is summed (all values unknown) and
   the read is blocking.
@@ -61,6 +71,8 @@ PRIVATE_SOURCE = "openbb_portfolio"
 ENABLE_ENV = "IMPORT_WIZARD_PM_CANONICAL"
 OWNER_ENV = "PDP_READ_API_OWNER_ID"  # shared with the read API
 CASH_SYMBOL = "CASH"
+LEGACY_SOURCE = "csv_legacy"
+LEGACY_CASH = "legacy_positions"  # cash coverage label of a legacy-import account
 _BLOCKING = frozenset({"miss", "partial", "unavailable", "conflict", "mixed_currency"})
 _PARTIAL = ("partial", "legacy_unverified")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -71,7 +83,8 @@ _GENERATIONS_SQL = (  # noqa: S608
     "s.completeness, s.row_count, s.valid_as_of, s.observed_at, "
     "COALESCE(a.legacy_label, a.masked_label), "
     "(SELECT COUNT(*) FROM position_snapshots p WHERE p.owner_id = g.owner_id "
-    "AND p.snapshot_id = g.snapshot_id AND p.cash_equivalent = 1 "
+    "AND p.snapshot_id = g.snapshot_id "
+    "AND (p.cash_equivalent IS NULL OR p.cash_equivalent = 1) "
     "AND p.counted_in_cash = 'unresolved') "
     "FROM canonical_generations g JOIN account_snapshots s "
     "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
@@ -400,11 +413,16 @@ class CanonicalPositions:
             st.currencies.update(str(r[4] or "XXX") for r in kept)
             st.positions += self._rows(label, pos.day, kept)
             if pos.cash_unresolved and sweep_in_cash:
-                # TODO(#1572): use the shared core-sweep resolver. Until then a
-                # cash-equivalent position that may be inside the cash balance
-                # makes the cash coverage unresolved (loud, never double counted).
+                # #1572 resolver rule: a position that may be inside the cash
+                # balance and is not explicitly non-cash makes the cash coverage
+                # unresolved (loud, never double counted).
                 entry["cash"] = "unresolved"
                 st.partial = True
+            elif not have_cash and pos.source == LEGACY_SOURCE:
+                # #1613: legacy cash is the CSV sweep rows themselves, kept as
+                # holdings above (counted once); the account stays unverified.
+                entry["cash"] = LEGACY_CASH
+                st.partial = True  # never rely on the completeness label alone
             elif not have_cash:
                 entry["cash"] = "missing"  # AT-11: cash absent, not zero
                 st.partial = True

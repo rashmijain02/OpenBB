@@ -49,7 +49,9 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   default ``private_no_model`` class commit together or not at all. Publishers of
   one account serialize on that chain head (``FOR UPDATE``).
 * **Policy epoch and approvals re-checked inside the transaction** with locking
-  reads (``FOR SHARE``), exactly like the snapshot publisher (FS-028).
+  reads (``FOR SHARE``), exactly like the snapshot publisher (FS-028). Any hold or
+  rejection naming the same ref refuses the batch (``approval_overridden``, #1606),
+  so an owner decision recorded after the approval wins.
 * Runs as ``pdp_publisher`` with the grants the migrations already emit:
   SELECT/INSERT on facts, lineage, receipts and generations; column UPDATE
   ``(status, effective_revision_id)`` on ``activities`` and
@@ -154,6 +156,7 @@ SQL_APPROVAL = (
     "SELECT outcome, candidate_ref, policy_epoch, discrepancy_class "
     "FROM reconciliation_decisions WHERE owner_id = %s AND id = %s FOR SHARE"
 )
+SQL_REF_DECISIONS = _snap.SQL_REF_DECISIONS
 SQL_REPLAY_GENERATION = _snap.SQL_REPLAY_GENERATION
 SQL_SUPERSEDE = _snap.SQL_SUPERSEDE
 SQL_RECEIPT = (
@@ -553,6 +556,17 @@ def _check_approval(
         raise PublishRefused("approval_mismatch")
     if int(decision_epoch) != epoch:
         raise PublishRefused("policy_epoch_changed")
+    # Any hold or rejection naming the same ref wins over the approval (#1606),
+    # including one recorded after it. Automatic rows give way to the owner's own
+    # acceptance and, for a cancelled revision, the engine's source-cancellation
+    # record is tolerated; an owner hold or rejection always wins.
+    cur.execute(SQL_REF_DECISIONS, (c.owner_id, candidate_ref))
+
+    def cancel_record(row: tuple) -> bool:
+        return cancels and row[1] == "rejected" and row[3] == CLASS_CANCELLED
+
+    if _snap.blocking_decisions(cur.fetchall(), ref, cancel_record):
+        raise PublishRefused("approval_overridden")
 
 
 def _stored_header(a: tuple) -> tuple:
