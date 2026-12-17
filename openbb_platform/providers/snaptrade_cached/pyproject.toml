@@ -1,0 +1,34 @@
+[tool.poetry]
+name = "openbb-snaptrade-cached"
+version = "0.1.0"
+description = "DB-only OpenBB provider over the local canonical portfolio database (Fidelity via SnapTrade); never calls upstream."
+authors = ["OpenBB Portfolio Team"]
+license = "AGPL-3.0-only"
+readme = "README.md"
+packages = [{ include = "openbb_snaptrade_cached" }]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<3.14"
+openbb-core = "^1.6.10"
+# Canonical read service (FS-019), ai_privacy (FS-018). Installed from
+# openbb_platform/tools/portfolio_utils; never the SnapTrade worker adapter.
+openbb-portfolio-utils = { path = "../../tools/portfolio_utils", develop = true }
+pymysql = ">=1.1.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+# Provider only. No "openbb_core_extension" router is registered: nothing is
+# routed, served over HTTP or inventoried by the MCP server by default (#1562).
+[tool.poetry.plugins."openbb_provider_extension"]
+snaptrade_cached = "openbb_snaptrade_cached:snaptrade_cached_provider"
+
+# Neither this provider nor portfolio_utils is installed in the portfolio venv;
+# tests/conftest.py also adds both paths when the repo-root pytest.ini applies.
+[tool.pytest.ini_options]
+pythonpath = [".", "../../tools/portfolio_utils"]
+testpaths = ["tests"]
+markers = [
+    "integration: opt-in live test (throwaway MySQL or real service; skipped by default)",
+]

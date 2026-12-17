@@ -240,6 +240,13 @@ REAL: dict[str, Real] = {
     "adv_ov_coverage": Real(IMPORT, 12, 5, (ACCOUNT, SNAPSHOT)),
     "adv_acct_recon": Real(IMPORT, 22, 8, (ACCOUNT, SNAPSHOT)),
     "adv_acct_refresh_log": Real(IMPORT, 18, 8, (ACCOUNT,)),
+    # Fidelity connection panel (#1566), same backend: status, freshness and
+    # coverage (D5 status fields only) on Accounts and Settings & Health, and
+    # the owner's account-mapping review on Accounts. Private/no-model:
+    # retrieval is disabled and the agent denies them (privacy.py). Mapping
+    # decisions need the owner session + CSRF, never a widget form.
+    "snaptrade_status": Real(IMPORT, 40, 6),
+    "snaptrade_accounts": Real(IMPORT, 40, 10),
     # Net worth and balance register (#1496): header params by their shared names.
     "adv_ov_kpis": Real(IMPORT, 28, 5, NETWORTH_PARAMS),
     "adv_ov_networth": Real(IMPORT, 20, 10, NETWORTH_PARAMS),
@@ -475,6 +482,8 @@ ADVISOR = App(
                 "adv_acct_recon",
                 "adv_acct_refresh_log",
                 "portfolio_snapshots",
+                "snaptrade_status",
+                "snaptrade_accounts",
             ],
         ),
         (
@@ -550,6 +559,7 @@ ADVISOR = App(
                 "adv_set_access",
                 "adv_set_models",
                 "adv_set_backup",
+                "snaptrade_status",
             ],
         ),
         (

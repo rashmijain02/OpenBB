@@ -38,6 +38,7 @@ result, logged, or included in an error.
 | `import_accept(upload_id)` | **yes**: the only state-changing tool | upload id, SHA-256, `state: accepted` |
 | `import_templates` | no | template kinds, labels and file names |
 | `import_receipts` | no | accepted-upload receipts (counts and hash prefixes) |
+| `import_connector_status` | no | **off by default**; registered only with `OPENBB_IMPORT_MCP_CONNECTOR_STATUS=1`. Broker connector status, operational allowlist only (no financial data, #1562) |
 
 `import_accept` refuses an upload unless `import_preview_summary` was run for
 it in this server session and reported `ready_to_accept: true`, and the file

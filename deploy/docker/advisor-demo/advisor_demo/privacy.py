@@ -154,8 +154,12 @@ def status_summary(payload: Any) -> dict[str, Any]:
     """Project a status payload onto the D5 allowlist; drop anything else.
 
     Each kept value is validated (enumerated strings, real booleans, ISO
-    timestamps, non-negative integer counts), so no free text survives.
+    timestamps, non-negative integer counts), so no free text survives. A
+    table widget's single status row (``snaptrade_status``, #1566) is
+    projected the same way; any other list yields nothing.
     """
+    if isinstance(payload, list) and len(payload) == 1:
+        payload = payload[0]
     if not isinstance(payload, dict):
         return {}
     out: dict[str, Any] = {}

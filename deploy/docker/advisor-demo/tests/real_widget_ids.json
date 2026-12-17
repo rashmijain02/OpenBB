@@ -545,6 +545,8 @@
   "pm_rk_mc",
   "pm_rk_stress",
   "pm_tx_kpis",
-  "pm_tx_tlh"
+  "pm_tx_tlh",
+  "snaptrade_accounts",
+  "snaptrade_status"
  ]
 }
