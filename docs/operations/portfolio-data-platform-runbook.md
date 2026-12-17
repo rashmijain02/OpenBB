@@ -1,0 +1,310 @@
+# Portfolio data platform: operator runbook
+
+Operator procedures for the SnapTrade/Fidelity connector and the canonical
+`openbb_portfolio` store (issue #1585, program `portfolio-data-platform`).
+Covers migration order, immediate rollback, recovery, the metrics allowlist,
+credential rotation/revocation and the rollback drill.
+
+All data in examples is synthetic. Replace `<...>` placeholders; never paste
+real secrets, account numbers or balances into tickets, logs or shell history.
+
+Related docs:
+
+- [`deploy/docker/README.md`](../../deploy/docker/README.md): worker isolation,
+  G3 owner steps, local erasure.
+- [`specs/gh-1540-m1-offline-contract/privileges.md`](../../specs/gh-1540-m1-offline-contract/privileges.md):
+  roles and grants.
+
+## 1. Principles
+
+- Every `migrate_*` module is a dry run unless `--apply`; grants are printed
+  text only (`--emit-grants`), never executed by the module. The owner applies
+  them as an admin account.
+- Disabling the connector never deletes CSV evidence or accepted history
+  (NFR-005). Rollback means "stop new connector data", not "remove data".
+- Operational disablement does not revoke upstream authority. Rotate or revoke
+  credentials separately (section 5).
+- Run the Python commands from `openbb_platform/tools/portfolio_utils` with the
+  project interpreter, e.g. `python -m portfolio_utils.portfolio_db.<module>`.
+
+## 2. Migration apply order
+
+Settings: `PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD` for `openbb_portfolio`
+migrations (a `pdp_migrator` user), `PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME`
+for the mirror (`openbb_snaptrade_cache`). TLS is mandatory
+(`<PREFIX>TLS=required|verify|disabled`; `disabled` only for a loopback host).
+Targets other than the module's own schema are refused.
+
+Standard sequence per migration. The `openbb_portfolio` modules get their flags
+from the shared helper `portfolio_utils/portfolio_db/_migrate.py`; the two mirror
+modules in `portfolio_utils/snaptrade_cache/` have their own argparse with the
+same `--database`, `--apply`, `--yes` and `--emit-grants[=roles|tables]` flags:
+
+```bash
+python -m portfolio_utils.portfolio_db.<module>                       # dry run: DDL only
+python -m portfolio_utils.portfolio_db.<module> --emit-grants=roles   # phase 1, owner applies as admin
+python -m portfolio_utils.portfolio_db.<module> --apply               # asks to type the schema name (or --yes)
+python -m portfolio_utils.portfolio_db.<module> --emit-grants=tables  # phase 2, owner applies as admin
+```
+
+Order and the special cases:
+
+| Step | Module | Notes |
+|---|---|---|
+| 1 | `migrate_core`, `migrate_facts`, `migrate_publication` | Base canonical schema. Core and facts before publication. |
+| 2 | `migrate_policy_uniqueness` | Only after `migrate_publication`. `--apply` only; no grants. |
+| 3 | `migrate_owner_decisions` | Run `--emit-grants=roles`, then `--apply`, then apply `--emit-grants=tables` **immediately**. Until the table grants land, every reconciliation-decision INSERT fails with error 1143. |
+| 4 | `migrate_connector_guards` | After `migrate_core`. Apply it and its phase-2 grants **before** deploying publisher code; otherwise every connector publish fails closed (1143). |
+| 5a | `python -m portfolio_utils.snaptrade_cache.migrate_source_mirror` (mirror schema, `PDP_MIRROR_DB_*`) | Must be applied before 5c: the mirror erasure migration refuses to run unless `source_mirror_001` is recorded. |
+| 5b | `migrate_erasure` (canonical) | Owner runs after a backup. Requires `migrate_publication`. |
+| 5c | `python -m portfolio_utils.snaptrade_cache.migrate_mirror_erasure` (mirror, `PDP_MIRROR_DB_*`) | Owner runs after a backup. Both 5b and 5c are required before erasure can be enabled. |
+| 6 | `migrate_auto_publish` | **Pending #1578** (not on this branch yet). Expected shape: `--emit-grants=roles` before `--apply`, then `--emit-grants=tables`. Do not run until the PR merges and the module exists. |
+
+Other modules: `migrate_mapping` and `migrate_compat` require
+`migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
+`--legacy-schema <name>`. Details are in each module docstring.
+
+Check what is recorded: `schema_migrations` in each schema holds
+`(name, version)` rows; a re-run of `--apply` skips a recorded migration.
+
+Erasure prerequisites on the Docker host (once, before `compose up` of the
+import wizard and the worker):
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure   # or $OPENBB_ERASURE_DIR
+deploy/docker/compose.sh run --rm --user 1000:1000 \
+    import-wizard python -m portfolio_utils.portfolio_db.erasure_ledger --create
+```
+
+`PDP_ERASURE_LEDGER` (`/erasure/erasure.ledger` in the compose file) must name
+an absolute path. The wizard has it read-write, the worker read-only. Keep a
+copy of the ledger outside the database backups. Set `PDP_ERASER_DB_*` (a user
+holding only `pdp_eraser`) **only during an erasure window** and unset it
+afterwards; without `PDP_ERASER_DB_USER` erasure answers 503.
+
+## 3. Immediate rollback (PRD section 21, steps 1-6)
+
+Controls are owner-only HTTP routes on the import wizard. Every route except
+`/health`, `/widgets.json` and `/apps.json` needs the widget bearer token
+(`Authorization: Bearer <IMPORT_WIZARD_TOKEN>`, from `IMPORT_WIZARD_TOKEN_FILE`);
+the control routes also need an owner session cookie and the `X-CSRF-Token`
+header (kept in `hdr` below). Keep both secrets in files, never in command arguments (they would show
+in the process list):
+
+```bash
+W=<import-wizard-base-url>     # https://..., or http://localhost... (see below)
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat <widget-token-file>)" > hdr   # printf is a shell builtin
+jq -n --rawfile s <owner-secret-file> '{secret: ($s | sub("\\s+$"; ""))}' \
+  | curl -s -c jar -H @hdr -H 'Content-Type: application/json' \
+         -X POST "$W/owner/session" --data-binary @-            # returns csrf_token
+CSRF=<csrf_token from the response>
+printf 'X-CSRF-Token: %s\n' "$CSRF" >> hdr     # CSRF header goes in the header file too
+```
+
+The owner cookie carries the `Secure` flag by default
+(`IMPORT_WIZARD_OWNER_COOKIE_SECURE`, `0` only for a plain-HTTP loopback
+deployment), and curl drops Secure cookies over plain `http://`. So `W` must be
+the HTTPS URL or a localhost URL. The cookie path defaults to `/import`
+(`IMPORT_WIZARD_OWNER_COOKIE_PATH`), so `W` must include the prefix the wizard
+is served under. All later `curl` calls below add `-H @hdr`.
+
+**Step 1: disable scheduling and increment the policy epoch.**
+
+```bash
+curl -s -b jar -H @hdr -X POST "$W/connectors/snaptrade/pause"
+# stop the scheduler itself
+deploy/docker/compose.sh --profile snaptrade stop snaptrade-worker
+# then set SNAPTRADE_WORKER_ENABLED=false in secrets.env and run remote.sh up
+```
+
+Pause is a control change: it always increments the owner's policy epoch and
+returns `policy_epoch`. Use `POST /connectors/snaptrade/disconnect` with body
+`{"confirm": "disconnect"}` instead when the binding must not resume (it also
+revokes local consent and locks the credential reference, see section 5; the
+lifecycle text shown to the owner is at `GET /connectors/snaptrade/lifecycle`).
+
+**Step 2: fence pending publications and stop the worker.** The epoch bump in
+step 1 does this: a batch fetched earlier is refused as `policy_epoch_changed`,
+a current-epoch batch is refused as `connector_paused` or
+`connector_disconnected`. The worker never interrupts a resource mid-batch and
+has a 120 s stop grace period. Confirm with
+`curl -s -b jar -H @hdr "$W/connectors/snaptrade/status"` (`blocked: true`, `blocked_reason`) and
+`compose.sh --profile snaptrade run --rm snaptrade-worker health` (exit 0
+healthy, otherwise non-zero).
+
+**Step 3: revert active source pointers to the prior approved source.**
+No operator command implements an owner-approved pointer revert today (see
+section 8, gap G-1, filed as #1640: owner-approved rollback of source pointers to
+the last non-SnapTrade generation). Procedure until it exists: leave the effective generation
+as is (history is intact and labelled by source), keep read paths on stale or
+disconnected labels, and record the owner's decision on the issue. The only
+shipped path that restores the previous non-SnapTrade generation as effective
+is the owner-confirmed local erasure (section 4), which is destructive for
+SnapTrade-derived rows and is not a routine rollback.
+
+**Step 4: keep historical receipts and source versions.** Nothing to run.
+Do not run erasure, `DELETE` or any prune on `openbb_portfolio` or
+`openbb_snaptrade_cache` (retention guard in
+`portfolio_utils/snaptrade_cache/retention.py` refuses brokerage schemas).
+CSV-derived rows (`csv_import`, `csv_legacy`, `manual`) cannot be deleted even
+by `pdp_eraser` (delete-guard triggers).
+
+**Step 5: continue read-only local analytics.** The canonical reader and
+widgets keep serving stored data; verify with the drill (section 6).
+
+**Step 6: rotate or revoke credentials if compromise is suspected.** See
+section 5. Pause or disconnect alone does not revoke the SnapTrade key.
+
+End the session when done: `curl -s -b jar -H @hdr -X POST "$W/owner/session/end"`, then delete `jar` and `hdr`.
+
+## 4. Recovery
+
+Resume only after confirming account identity, read-only permissions, scope,
+source dates and the last committed receipt/checkpoint.
+
+1. Check the erasure fence (after any database restore, before enabling jobs):
+
+   ```bash
+   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # fence: open|closed
+   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply  # dry run
+   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply --apply
+   ```
+
+   While the ledger names a tombstone the database lacks, the worker fetches
+   nothing and publishers refuse (`restore_fence_closed`). `--reapply --apply`
+   needs `PDP_ERASER_DB_*` (eraser) and `PDP_PORTFOLIO_DB_*` (a
+   `pdp_owner_control` user); unset the eraser settings afterwards. Refusal
+   codes: `ledger_missing`, `ledger_corrupt`, `ledger_unconfigured`,
+   `ledger_exists`, `erasure_pending`. A restored secret must not resurrect
+   revoked access: an erased binding or secret-reference name is refused
+   forever.
+2. Local check of settings and secrets, no network:
+   `compose.sh --profile snaptrade run --rm snaptrade-worker check`.
+3. Resume the control plane: `POST /connectors/snaptrade/resume` works only
+   from state `paused` and moves the binding to `ready`, or to
+   `consent_required` when consent was revoked meanwhile (approve it again).
+   After a disconnect use `POST
+   /connectors/snaptrade/reconnect` with a **new** `secret_ref`; the binding is
+   `verifying` until the continuity check passes, and a mismatch goes to owner
+   review (`mapping_required`). Re-approve consent in the wizard first.
+4. Re-enable the worker (`SNAPTRADE_WORKER_ENABLED=true`, `remote.sh up`,
+   `compose.sh --profile snaptrade up -d snaptrade-worker`). Let a normal run
+   re-fetch the overlapping window; never edit watermarks or schedule state to
+   hide a failed run.
+5. Review and publish through the normal owner review path; nothing publishes
+   automatically while the auto-publish policy (#1578) is absent.
+
+## 5. Credential rotation and revocation
+
+Never print, log or commit any of these values.
+
+SnapTrade API key pair (client id and consumer key):
+
+1. Local disconnect first (`POST /connectors/snaptrade/disconnect`,
+   `{"confirm": "disconnect"}`; what it does and does not do is listed at
+   `GET /connectors/snaptrade/lifecycle`) so the old reference is locked
+   (`locked:<ref>`) and old key files are refused (`credential_locked`). It is
+   local only and does not revoke anything at SnapTrade.
+2. Then rotate or delete the key in the SnapTrade dashboard (official control);
+   a local pause or disconnect does not revoke it. If SnapTrade-side erasure is
+   wanted, the owner follows SnapTrade's own deletion process; it can affect
+   other apps sharing the Personal connections.
+3. Put the new pair in `SNAPTRADE_CLIENT_ID` and `SNAPTRADE_CONSUMER_KEY` in
+   `secrets.env`, choose a **new** `SNAPTRADE_WORKER_CREDENTIAL_REF` (the same
+   name as before is refused), run `remote.sh up` to re-render the secret
+   files, approve consent again, then reconnect with the new `secret_ref`.
+4. `SNAPTRADE_MIRROR_KEYS` (payload encryption keys) are not upstream
+   credentials; rotate by adding a new key id and making it `active`, and keep
+   the old key until old payloads are no longer needed (losing it makes stored
+   payloads unreadable). Back the line up with the other secrets.
+
+Database roles (`pdp_sync_writer`, `pdp_publisher`, `pdp_owner_control`,
+`pdp_owner_reviewer`, `pdp_eraser`, `pdp_migrator`, `pdp_reader`, ...):
+
+1. Create the replacement MySQL account holding only the same role, with
+   `REQUIRE SSL`; change the `PDP_*_DB_USER/PASSWORD` settings (worker:
+   `PDP_SYNC_DB_*` and the `snaptrade_sync_db_password` secret file) and
+   restart the affected service.
+2. `DROP USER` (or `ALTER USER ... ACCOUNT LOCK` first) for the old account;
+   `KILL` its open connections.
+3. `pdp_eraser` credentials exist only during an erasure window; remove them
+   afterwards. The owner secret for the wizard (`IMPORT_WIZARD_OWNER_SECRET_FILE`)
+   is rotated by replacing the file and restarting the wizard; open sessions
+   die with the process.
+4. If a backup holding an old credential was restored, treat that credential as
+   compromised and rotate it.
+
+## 6. Rollback drill (SC-014, AT-25)
+
+Automated, on a throwaway database only:
+
+```bash
+scripts/pdp_rollback_drill.sh <python-executable>
+```
+
+It starts `mysql:8.4` with `--rm` bound to `127.0.0.1:34063` (never 3306,
+never a shared host), runs
+`openbb_platform/tools/portfolio_utils/tests/portfolio_db/test_rollback_drill_live.py`
+(marker `integration`, skipped unless `PDP_DDL_SMOKE_DSN` is set), then stops
+the container (only if the script started it; the name is unique per run) and
+deletes the temporary password file. The script exports the isolation variables
+(temp `HOME`, dead `DB_*`/`MYSQL_*`) itself.
+
+What it proves with synthetic data: CSV and SnapTrade position snapshots and
+activities are published; the connector is paused then disconnected through the
+real control plane; stale-epoch, paused and disconnected SnapTrade batches
+(snapshots and activities) are refused; every column of every row in the
+snapshot, position, generation, receipt, lineage and activity tables is
+unchanged (full-row comparison), as are the rows of the legacy compat view; new
+CSV snapshot and CSV activity publishes still succeed and the earlier rows are
+still present. It makes no SnapTrade or brokerage call.
+
+Scope limit: this is partial SC-014/AT-25 coverage. Balances, BofA flows and the
+legacy compat tables are not exercised (gap G-5).
+
+## 7. Allowed and forbidden operational metrics
+
+Allowed (counts, durations, categories, ages, states):
+
+- connection state and blocked-reason class; policy epoch number
+- counts of approved and excluded accounts
+- run duration, pages fetched, counters in the worker health file
+- generic error categories and reason codes (for example `credential_locked`)
+- reconciliation exception counts
+- age of provider and publication timestamps; freshness state
+- queue depth (`queued_jobs`), job state
+- evidence bytes and budget counters
+- HTTP status codes and latencies
+
+The shipped surfaces already follow this: `GET /connectors/<provider>/status`
+returns only the fixed `STATUS_FIELDS` set in
+`portfolio_utils/portfolio_db/connector_control.py` (provider, read-only flag,
+configured flag, connection state, blocked flag and reason, epoch, queued jobs,
+last retrieval and last publication timestamps); the
+worker health file has a fixed field set (state, reason, timestamps, counters,
+failures, freshness).
+
+Forbidden in any log, metric, label, trace, ticket or dashboard:
+
+- account numbers, account names or labels (use masked or hashed refs only)
+- symbols held, per-account symbols, instrument identifiers per account
+- balances, position quantities, market values, cost basis, transaction
+  descriptions or amounts
+- raw URLs containing identifiers or secrets, raw provider bodies, request or
+  response signatures, API keys, consumer keys, owner secrets, CSRF tokens
+- owner ids, binding ids or secret-reference names (use counts or hashes)
+- personal names, emails, absolute filesystem paths with a username
+
+If a metric needs a dimension, use a closed enum (state, resource kind,
+reason class), never a free-text or id-valued label.
+
+## 8. Known gaps (no implementation yet)
+
+| Id | Item | Status |
+|---|---|---|
+| G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | No CLI or route in the code. Source pointer changes happen only through publication and erasure. Filed as #1640. |
+| G-2 | `migrate_auto_publish` and the auto-publish kill switch | Pending #1578 (open PR). |
+| G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Not implemented; pause, resume and disconnect are wizard HTTP routes only. |
+| G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
+| G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Not covered by the drill; extend `test_rollback_drill_live.py`. |
