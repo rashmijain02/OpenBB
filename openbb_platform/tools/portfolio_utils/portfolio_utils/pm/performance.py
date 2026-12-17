@@ -82,6 +82,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Protocol
 
+from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.importers import ACTIVITY_TABLE, POSITIONS_TABLE
 from portfolio_utils.import_wizard.masking import mask_label
 
@@ -433,6 +434,7 @@ def _valuation_dates(
         "WHERE snapshot_date <= %s",
         (f"{as_of.isoformat()} 23:59:59",),
     )
+    ai_privacy.observe(["positions"])  # source lineage (#1559)
     own: dict[str, set[date]] = {}
     for account, raw in rows:
         if (d := _day(raw)) is not None:
@@ -635,6 +637,8 @@ def _run(  # pylint: disable=too-many-locals
     try:
         run.dates, run.late, snaps = _valuation_dates(target, start, as_of)
         snapshots = [read_positions(target, day.isoformat()) for day in run.dates]
+        # Every dated snapshot's rows carry their own source (#1559).
+        ai_privacy.observe(p.source for _, rows in snapshots for p in rows)
     except Exception as exc:  # pylint: disable=broad-except
         LOG.warning("pm returns store unavailable: %s", type(exc).__name__)
         run.status, run.dates = "unavailable", []
@@ -687,6 +691,7 @@ def _run(  # pylint: disable=too-many-locals
             "WHERE trade_date <= %s GROUP BY account_name",
             (run.dates[-1].isoformat(),),
         )
+        ai_privacy.observe(["activity"])  # source lineage (#1559)
         spans = {str(a): d for a, raw in span_rows if (d := _day(raw)) is not None}
     except Exception as exc:  # pylint: disable=broad-except
         LOG.warning("pm returns activity unavailable: %s", type(exc).__name__)
