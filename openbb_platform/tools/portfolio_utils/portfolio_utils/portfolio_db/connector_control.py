@@ -428,6 +428,27 @@ class ConnectorControl:
         state = "ready" if consent is not None else "consent_required"
         return self._lifecycle(binding, "resume", state, "resumed")
 
+    def require_binding(self, owner_id: str, provider: str) -> None:
+        """Raise :class:`ControlError` unless the owner has this connector."""
+        self._owned_binding(owner_id, provider)
+
+    def record_mapping_change(self, owner_id: str, provider: str) -> int:
+        """Bump the policy epoch after an owner account-mapping decision (#1566).
+
+        A batch fetched or approved under the previous mapping carries the old
+        epoch, so the snapshot publisher (#1569) refuses it
+        (``policy_epoch_changed``). No binding or consent state changes.
+        """
+        binding = self._owned_binding(owner_id, provider)
+        return self._commit(
+            PolicyChange(
+                owner_id=binding.owner_id,
+                provider=binding.provider,
+                reason_class="mapping_decision",
+                at=_utc(self.clock()),
+            )
+        )
+
     # -- status (D5 allowlist) ----------------------------------------------
     def status(self, owner_id: str, provider: str) -> dict[str, Any]:
         """Return operational status only (PRD 15.3 item 5 allowlist)."""
