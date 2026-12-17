@@ -174,3 +174,34 @@ def test_only_get_is_routed(client):
 def test_no_docs_or_openapi_exposed(client):
     for path in ("/docs", "/openapi.json", "/redoc"):
         assert client.get(path).status_code == 404
+
+
+def test_as_of_at_date_limit_is_enveloped_400(client):
+    res = client.get(
+        f"{BASE}/accounts/{ACCOUNT}/positions",
+        params={"as_of": "0001-01-01T00:00:00+05:00"},
+        headers=AUTH,
+    )
+    assert res.status_code == 400
+    assert res.json()["errors"][0]["code"] == "invalid_request"
+
+
+def test_unexpected_error_is_enveloped_500_without_details(client, caplog):
+    def boom(*_a, **_k):
+        raise KeyError("CANARY-987654.321")
+
+    from .read_api_fakes import FakeSession  # pylint: disable=import-outside-toplevel
+
+    original = FakeSession.accounts
+    FakeSession.accounts = boom
+    try:
+        res = client.get(f"{BASE}/accounts", headers=AUTH)
+    finally:
+        FakeSession.accounts = original
+    assert res.status_code == 500
+    body = res.json()
+    assert body["errors"][0]["code"] == "internal"
+    assert body["privacy_classification"] == "private_no_model"
+    assert "no-store" in res.headers["cache-control"]
+    assert "CANARY" not in res.text and "CANARY" not in caplog.text
+    assert "KeyError" in caplog.text

@@ -144,6 +144,10 @@ def build_router(get_service: Callable[[], ReadService]) -> APIRouter:
             return _response(call(get_service(), owner))
         except ReadApiError as exc:
             return _error(exc)
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+            # Never a bare 500: keep the envelope, privacy label and no-store.
+            LOG.error("portfolio read API internal error (%s)", type(exc).__name__)
+            return _error(ReadApiError())
 
     @router.get("/accounts")
     def accounts(request: Request) -> JSONResponse:

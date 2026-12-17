@@ -404,3 +404,15 @@ def test_excluded_account_is_not_found_by_id(store, svc):
         svc.get_account(OWNER, ACCOUNT)
     with pytest.raises(errors.NotFound):
         svc.read_resource(OWNER, ACCOUNT, "positions")
+
+
+@pytest.mark.parametrize(
+    "edge",
+    [
+        datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5))),
+        datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-5))),
+    ],
+)
+def test_as_of_at_date_limits_is_invalid_request_not_overflow(svc, edge):
+    with pytest.raises(errors.InvalidRequest):
+        svc.read_resource(OWNER, ACCOUNT, "positions", as_of=edge)

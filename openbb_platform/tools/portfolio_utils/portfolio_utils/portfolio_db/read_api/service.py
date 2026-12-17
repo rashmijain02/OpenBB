@@ -352,8 +352,10 @@ class ReadService:
             return None
         try:
             return codec.to_utc_naive(as_of)
-        except ValueError:
-            raise InvalidRequest("as_of must be timezone-qualified") from None
+        except (ValueError, OverflowError):
+            raise InvalidRequest(
+                "as_of must be a timezone-qualified, representable instant"
+            ) from None
 
     def _read_generation(  # pylint: disable=too-many-arguments,too-many-locals
         self, s, target, gen, paging, window, meta
