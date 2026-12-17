@@ -171,6 +171,10 @@ class _Sources:
     broker: Mapping[str, AccountSources] = field(default_factory=dict)
     fx: account_value.FxInput = field(default_factory=dict)
     uncovered: Mapping[str, int] = field(default_factory=dict)
+    # legacy-import (csv_legacy, legacy_unverified) generations per register
+    # label, already counted in ``uncovered["unverified"]``: relieved where the
+    # register values the line (#1624)
+    register_backed: Mapping[str, int] = field(default_factory=dict)
 
 
 def public_label(label: str) -> str:
@@ -590,6 +594,15 @@ def _compute(  # pylint: disable=too-many-arguments,too-many-positional-argument
     kept = [x for x in lines if _in_scope(x, scope)]
     result = _summarise(NetWorth(as_of=at, scope=scope, lines=kept), register_ok)
     uncovered = {k: int(v) for k, v in src.uncovered.items() if v}
+    valued = {x.label for x in lines if x.value is not None}
+    # #1624: a legacy-import generation (already inside ``unverified``) mirrors
+    # the CSV the register values; it stops being a gap only where that
+    # register line has a value at this date
+    relieved = sum(int(n) for k, n in src.register_backed.items() if k in valued)
+    left = uncovered.get("unverified", 0) - relieved
+    uncovered.pop("unverified", None)
+    if left > 0:
+        uncovered["unverified"] = left
     registered = {x.label for x in lines}
     missing = sum(1 for label in src.broker if label not in registered)
     if missing:
@@ -628,9 +641,11 @@ def _with_broker(
     broker: Mapping[str, AccountSources] | None,
     fx: account_value.FxInput | None,
     uncovered: Mapping[str, int] | None = None,
+    register_backed: Mapping[str, int] | None = None,
 ) -> _Sources:
     src.broker, src.fx = dict(broker or {}), dict(fx or {})
     src.uncovered = dict(uncovered or {})
+    src.register_backed = dict(register_backed or {})
     return src
 
 
@@ -643,6 +658,7 @@ def compute(  # pylint: disable=too-many-arguments
     broker: Mapping[str, AccountSources] | None = None,
     fx: account_value.FxInput | None = None,
     uncovered: Mapping[str, int] | None = None,
+    register_backed: Mapping[str, int] | None = None,
 ) -> NetWorth:
     """Net worth at ``as_of`` (stale = older than each account's cadence).
 
@@ -651,10 +667,15 @@ def compute(  # pylint: disable=too-many-arguments
     rate used is shown in coverage. ``uncovered`` counts accepted accounts the
     caller could not hand over (e.g. ``unmapped``); with any, or a ``broker``
     label missing from the register, the total is ``partial`` (#1573).
+    ``register_backed`` counts legacy-import generations per register label that
+    ``uncovered["unverified"]`` already includes: each is relieved where the
+    register values that line at the date, never otherwise (#1624).
     """
     scope = _check_scope(scope)
     hh = _household(target, household)
-    src = _with_broker(_load_sources(target, as_of), broker, fx, uncovered)
+    src = _with_broker(
+        _load_sources(target, as_of), broker, fx, uncovered, register_backed
+    )
     result = _compute(target, as_of, hh, scope, src)
     _log([result])
     return result
@@ -681,13 +702,16 @@ def history(  # pylint: disable=too-many-arguments
     broker: Mapping[str, AccountSources] | None = None,
     fx: account_value.FxInput | None = None,
     uncovered: Mapping[str, int] | None = None,
+    register_backed: Mapping[str, int] | None = None,
 ) -> list[NetWorth]:
     """Month-end net worth; a month with no data for an account is carried forward."""
     if not 1 <= months <= MAX_MONTHS:
         raise ValueError(f"months must be 1-{MAX_MONTHS}")
     scope = _check_scope(scope)
     hh = _household(target, household)
-    src = _with_broker(_load_sources(target, as_of), broker, fx, uncovered)
+    src = _with_broker(
+        _load_sources(target, as_of), broker, fx, uncovered, register_backed
+    )
     results = [
         _compute(target, end, hh, scope, src, end.replace(day=1))
         for end in month_ends(as_of, months)

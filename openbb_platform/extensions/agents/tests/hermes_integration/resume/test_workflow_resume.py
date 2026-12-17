@@ -27,6 +27,20 @@ from openbb_agents.hermes_integration.workflow_runner import (
 
 AGENTS = Path(__file__).resolve().parents[3]
 MCP_SERVER = AGENTS.parent / "mcp_server"
+# the in-tree openbb_portfolio: the MCP Portfolio composition imports modules a
+# stale editable install may lack (#1624 ``canonical``)
+PORTFOLIO = AGENTS.parent / "portfolio"
+
+
+def _pythonpath() -> str:
+    """In-tree packages first, then the inherited PYTHONPATH (if any)."""
+    parts = [str(AGENTS), str(MCP_SERVER), str(PORTFOLIO)]
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        parts.append(inherited)
+    return os.pathsep.join(parts)
+
+
 DOCUMENT = (
     AGENTS
     / "openbb_agents"
@@ -242,7 +256,7 @@ def _env(tmp_path, fault=True):
         HOME=str(home),
         USERPROFILE=str(home),
         OPENBB_STORY_RUN_STORE=str(tmp_path / "runs.sqlite"),
-        PYTHONPATH=os.pathsep.join([str(AGENTS), str(MCP_SERVER)]),
+        PYTHONPATH=_pythonpath(),
     )
     if fault:
         env["OPENBB_HFP_FAULT_INJECTION"] = "1"
