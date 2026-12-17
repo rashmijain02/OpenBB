@@ -247,6 +247,10 @@ REAL: dict[str, Real] = {
     # decisions need the owner session + CSRF, never a widget form.
     "snaptrade_status": Real(IMPORT, 40, 6),
     "snaptrade_accounts": Real(IMPORT, 40, 10),
+    # API sync batch review (#1571), Documents & Review: staged SnapTrade
+    # batches apart from uploaded files; private/no-model like the panel, and
+    # approve/hold/reject need the owner session + CSRF, never a widget form.
+    "snaptrade_sync_batches": Real(IMPORT, 40, 10),
     # Net worth and balance register (#1496): header params by their shared names.
     "adv_ov_kpis": Real(IMPORT, 28, 5, NETWORTH_PARAMS),
     "adv_ov_networth": Real(IMPORT, 20, 10, NETWORTH_PARAMS),
@@ -492,6 +496,7 @@ ADVISOR = App(
             [
                 CTX_BAR,
                 *IMPORT_WIDGETS,
+                "snaptrade_sync_batches",
                 "adv_doc_review",
                 "adv_doc_evidence",
                 *INTAKE_WIDGETS,
