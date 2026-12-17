@@ -23,7 +23,9 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   class name and errno only).
 * :func:`default_connect` ``(database, env_prefix="PDP_PORTFOLIO_DB_")`` reads
   ``<prefix>HOST/PORT/USER/PASSWORD`` only (no ``DB_*``/``MYSQL_*`` fallback);
-  :class:`MissingSettings` if USER or PASSWORD is unset.
+  :class:`MissingSettings` if USER or PASSWORD is unset. TLS is mandatory:
+  ``<prefix>TLS`` is ``required`` (default), ``verify`` (with ``<prefix>TLS_CA``)
+  or ``disabled`` (loopback host only); see :mod:`portfolio_utils.db_tls` (#1610).
 * :class:`Migration` takes an optional ``table_grants`` callable: ``grants`` is
   phase 1 (roles, migrator), ``table_grants`` phase 2 (per-table, after ``--apply``).
 
@@ -47,6 +49,8 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
+
+from ..db_tls import DbTlsError, tls_kwargs_from_env
 
 PORTFOLIO_DATABASE = "openbb_portfolio"
 MIRROR_DATABASE = "openbb_snaptrade_cache"
@@ -164,14 +168,20 @@ def default_connect(database: str, env_prefix: str = DEFAULT_ENV_PREFIX) -> Any:
     ]
     if missing:
         raise MissingSettings("missing settings: " + ", ".join(missing))
+    host = env.get(f"{env_prefix}HOST", "127.0.0.1")
+    try:
+        tls = tls_kwargs_from_env(env_prefix, host, env)
+    except DbTlsError as exc:
+        raise MissingSettings(f"{env_prefix}TLS: {exc.code}") from None
     return pymysql.connect(
-        host=env.get(f"{env_prefix}HOST", "127.0.0.1"),
+        host=host,
         port=int(env.get(f"{env_prefix}PORT", "3306")),
         user=user,
         password=password,
         database=database,
         charset="utf8mb4",
         connect_timeout=10,
+        **tls,
     )
 
 

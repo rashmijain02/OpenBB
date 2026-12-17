@@ -15,8 +15,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ...db_tls import DbTlsError, tls_kwargs
+
 ENV_PREFIX = "PDP_MIRROR_DB_"
 SETTING_NAMES = ("HOST", "PORT", "USER", "PASSWORD", "NAME")
+#: Optional: ``<prefix>TLS`` (``required`` default, ``verify``, ``disabled`` on
+#: loopback only) and ``<prefix>TLS_CA`` (CA bundle for ``verify``); #1610.
+TLS_SETTING = "TLS"
+TLS_CA_SETTING = "TLS_CA"
 MIRROR_DATABASE = "openbb_snaptrade_cache"
 _TEST_SCHEMA = re.compile(r"pdp_(?:test|smoke_m)_[a-z0-9_]{1,48}")
 CONNECT_TIMEOUT_S = 5
@@ -41,6 +47,8 @@ class MirrorReaderSettings:
     user: str
     password: str = field(repr=False)
     database: str
+    tls: str = "required"
+    tls_ca: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> MirrorReaderSettings:
@@ -61,8 +69,20 @@ class MirrorReaderSettings:
                 f"{ENV_PREFIX}NAME must be {MIRROR_DATABASE!r} "
                 "(the FMP cache and canonical schemas are refused)"
             )
+        tls = (env.get(ENV_PREFIX + TLS_SETTING) or "required").strip().lower()
+        tls_ca = (env.get(ENV_PREFIX + TLS_CA_SETTING) or "").strip() or None
+        try:
+            tls_kwargs(tls, values["HOST"], tls_ca)
+        except DbTlsError as exc:
+            raise MirrorReaderConfigError(f"{ENV_PREFIX}TLS: {exc.code}") from None
         return cls(
-            values["HOST"], port, values["USER"], values["PASSWORD"], values["NAME"]
+            values["HOST"],
+            port,
+            values["USER"],
+            values["PASSWORD"],
+            values["NAME"],
+            tls,
+            tls_ca,
         )
 
     def connect(self) -> Any:
@@ -80,4 +100,5 @@ class MirrorReaderSettings:
             connect_timeout=CONNECT_TIMEOUT_S,
             read_timeout=READ_TIMEOUT_S,
             write_timeout=READ_TIMEOUT_S,
+            **tls_kwargs(self.tls, self.host, self.tls_ca),
         )
