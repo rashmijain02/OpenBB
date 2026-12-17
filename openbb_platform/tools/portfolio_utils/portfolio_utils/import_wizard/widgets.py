@@ -20,6 +20,7 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from portfolio_utils import ai_privacy
 from portfolio_utils.pm.widgets import widgets_manifest_entries as pm_widget_entries
 
 from .config_widgets import widgets_manifest_entries as config_widget_entries
@@ -512,7 +513,8 @@ def widgets_manifest() -> dict[str, Any]:
     # Tax year status, estimate and contributions (#1505): advisor widgets.
     year = tax_year_entries([OWNER_PARAM, ACCOUNT_PARAM, AS_OF_PARAM, HOUSEHOLD_PARAM])
     out.update({wid: dict(spec, source="import-wizard") for wid, spec in year.items()})
-    return out
+    # Second control (#1559): private/no-model widgets disable AI retrieval.
+    return ai_privacy.apply_manifest_controls(out)
 
 
 def apps_manifest() -> list[dict[str, Any]]:
