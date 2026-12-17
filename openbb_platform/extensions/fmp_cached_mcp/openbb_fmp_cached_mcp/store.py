@@ -162,6 +162,10 @@ class MySqlDatabase:
         except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
             raise classify_db_error(exc) from None
 
+    def refuse_brokerage_target(self) -> None:
+        """Refuse a prune when the pool targets a brokerage schema (#1554)."""
+        self._db.refuse_brokerage_database("fmp_cached_mcp prune")
+
     def executemany(self, sql: str, rows: list[tuple]) -> int:
         """Run one statement for many parameter rows."""
         try:
@@ -407,6 +411,9 @@ class Store:
 
     def prune_ephemeral(self) -> dict[str, int]:
         """Delete expired ephemeral rows. Persistent tables are never touched."""
+        guard = getattr(self.db, "refuse_brokerage_target", None)
+        if guard is not None:  # MySQL: never prune a brokerage schema (PRD 15.4)
+            guard()
         deleted = self.db.execute(
             f"DELETE FROM {EPHEMERAL_TABLE} WHERE expires_at < %s",  # noqa: S608
             (_fmt(self.now()),),
