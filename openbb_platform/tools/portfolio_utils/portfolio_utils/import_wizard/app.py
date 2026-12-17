@@ -9,6 +9,10 @@ Configuration (environment):
 * ``IMPORT_WIZARD_PUBLISH_TARGET`` ``sandbox`` (default: SQLite in
   ``staging/``) or ``mysql`` (live; also needs
   ``IMPORT_WIZARD_MYSQL_DATABASE`` and the DB_* settings).
+* ``IMPORT_WIZARD_PM_CANONICAL``  opt-in (off by default): the PM views read the
+  effective ``openbb_portfolio`` generations instead of the CSV positions table
+  (needs ``PDP_PORTFOLIO_DB_*`` and ``PDP_READ_API_OWNER_ID``; no ``DB_*``
+  fallback; #1574).
 * ``IMPORT_WIZARD_MAX_BYTES``     upload size limit (default 10 MiB).
 * ``IMPORT_WIZARD_TOKEN_FILE`` / ``IMPORT_WIZARD_TOKEN``  bearer token. Every
   route except ``/health``, ``/widgets.json`` and ``/apps.json`` requires
@@ -55,7 +59,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from portfolio_utils.pm import canonical as pm_canonical
 from portfolio_utils.pm.rebalance import ConfigError as PMConfigError
+from portfolio_utils.pm.rollup import use_canonical
 from portfolio_utils.pm.widgets import render as pm_render
 from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 
@@ -127,13 +133,30 @@ def build_target(root: Path) -> SqlTarget:
     return sandbox_target(path)
 
 
+def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
+    """:func:`pm_render` over the opt-in canonical generations (#1574).
+
+    Off by default (``IMPORT_WIZARD_PM_CANONICAL``): the CSV path is then
+    untouched. On, but missing ``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID``:
+    503 (names only), never a silent fallback to the CSV table.
+    """
+    try:
+        source = pm_canonical.from_env()
+    except pm_canonical.CanonicalConfigError as exc:
+        raise HTTPException(503, {"message": str(exc)}) from exc
+    if source is None:
+        return pm_render(target, view, params)
+    with use_canonical(source):
+        return pm_render(target, view, params)
+
+
 def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
     """Goals, funding and projections (#1504, AC-13); projections, not advice."""
 
     def goal_view(view: str, request: Request) -> Any:
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, view, params)
+            return pm_render_source(get_wizard().target, view, params)
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
@@ -441,7 +464,7 @@ def create_app(
         """Bucket rollup views (#1500, AC-09) over positions and owner config."""
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, view, params)
+            return pm_render_source(get_wizard().target, view, params)
         except KeyError as exc:
             raise HTTPException(404, {"message": "unknown view"}) from exc
         except PMConfigError as exc:
@@ -455,7 +478,7 @@ def create_app(
         """Household asset-class mix vs the owner's targets (#1501, AC-10)."""
         params = {k: v for k, v in request.query_params.items() if isinstance(v, str)}
         try:
-            return pm_render(get_wizard().target, "target_drift", params)
+            return pm_render_source(get_wizard().target, "target_drift", params)
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
