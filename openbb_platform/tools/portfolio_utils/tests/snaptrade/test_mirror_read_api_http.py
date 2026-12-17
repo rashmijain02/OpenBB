@@ -63,6 +63,8 @@ def client(store, monkeypatch):
     monkeypatch.setenv(OWNER_ENV, OWNER)
     monkeypatch.setenv(BINDING_ENV, BINDING)
     monkeypatch.setenv(REF_KEY_ENV, REF_KEY)
+    monkeypatch.delenv("PDP_READ_API_TOKEN", raising=False)
+    monkeypatch.delenv("PDP_READ_API_TOKEN_FILE", raising=False)
     monkeypatch.delenv(REF_KEY_FILE_ENV, raising=False)
     svc = MirrorReadService(FakeMirrorRepository(store))
     with TestClient(create_app(service=svc)) as c:
@@ -125,6 +127,42 @@ def test_canonical_token_does_not_open_mirror(client, monkeypatch):
     monkeypatch.setenv("PDP_READ_API_TOKEN", "canonical-token")
     hdr = {"Authorization": "Bearer canonical-token"}
     assert client.get(f"{BASE}/capabilities", headers=hdr).status_code == 401
+
+
+@pytest.mark.parametrize("via_file", [False, True])
+def test_shared_canonical_token_refuses_to_serve(
+    client, store, monkeypatch, tmp_path, caplog, via_file
+):
+    if via_file:
+        path = tmp_path / "canonical-token"
+        path.write_text(f"{TOKEN}\n", encoding="utf-8")
+        monkeypatch.setenv("PDP_READ_API_TOKEN_FILE", str(path))
+    else:
+        monkeypatch.setenv("PDP_READ_API_TOKEN", TOKEN)
+    resp = client.get(f"{BASE}/coverage", headers=AUTH)
+    assert resp.status_code == 503
+    assert _labelled(resp)["errors"][0]["code"] == "not_configured"
+    assert store.calls == []
+    assert "SharedTokenError" in caplog.text
+    assert TOKEN not in caplog.text and TOKEN not in resp.text
+
+
+def test_shared_token_check_is_constant_time(client, monkeypatch):
+    from portfolio_utils.snaptrade_cache.read_api import router
+
+    seen = []
+    real = router.hmac.compare_digest
+    monkeypatch.setattr(
+        router.hmac, "compare_digest", lambda a, b: seen.append((a, b)) or real(a, b)
+    )
+    monkeypatch.setenv("PDP_READ_API_TOKEN", "a-different-canonical-token")
+    assert client.get(f"{BASE}/coverage", headers=AUTH).status_code == 200
+    assert (TOKEN.encode(), b"a-different-canonical-token") in seen
+
+
+def test_distinct_canonical_token_still_serves(client, monkeypatch):
+    monkeypatch.setenv("PDP_READ_API_TOKEN", "a-different-canonical-token")
+    assert client.get(f"{BASE}/coverage", headers=AUTH).status_code == 200
 
 
 def test_token_file_wins(client, monkeypatch, tmp_path):

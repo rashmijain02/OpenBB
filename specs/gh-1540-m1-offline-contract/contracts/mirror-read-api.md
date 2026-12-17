@@ -10,7 +10,7 @@ inventories it.
 | Setting | Meaning |
 |---|---|
 | `PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME` | `pdp_mirror_reader` login; all required, no `DB_*`/`MYSQL_*`/`PDP_PORTFOLIO_DB_*` fallback; `NAME` must be `openbb_snaptrade_cache` |
-| `PDP_MIRROR_API_TOKEN_FILE` or `PDP_MIRROR_API_TOKEN` | bearer secret (file wins), compared in constant time; separate from the canonical API token |
+| `PDP_MIRROR_API_TOKEN_FILE` or `PDP_MIRROR_API_TOKEN` | bearer secret (file wins), compared in constant time; must differ from the canonical `PDP_READ_API_TOKEN[_FILE]` or the API refuses to serve (503) |
 | `PDP_MIRROR_API_OWNER_ID` | the owner the token is bound to (D1) |
 | `PDP_MIRROR_API_BINDING_ID` | that owner's `connector_bindings.id`; every query is filtered on it |
 | `PDP_MIRROR_API_REF_KEY_FILE` or `PDP_MIRROR_API_REF_KEY` | HMAC key for `account_ref` (file wins, at least 32 bytes, never logged or returned) |
@@ -20,6 +20,10 @@ Missing or malformed settings fail closed with `503 not_configured`.
 Open owner question for G2: the binding is trusted from configuration. `pdp_mirror_reader` has
 no grant on `openbb_portfolio.connector_bindings`, so the API cannot verify in the database that
 the binding belongs to the configured owner. Granting that access is deliberately not done here.
+
+Open owner question for G2: the FS-010 grants give `pdp_mirror_reader` SELECT on every typed mirror
+table and all of `source_sync_runs` (including `scope`), broader than this API reads; narrowing them
+is left to G2.
 
 ## Routes (GET only)
 

@@ -9,7 +9,8 @@ inventories it and no AI tool can call it:
   ``provider``/``payload``/``decrypt`` style parameter is rejected.
 * Token gated with its own secret: ``Authorization: Bearer`` must match
   ``PDP_MIRROR_API_TOKEN_FILE`` (file wins) or ``PDP_MIRROR_API_TOKEN``,
-  compared in constant time; unset fails closed with 503.
+  compared in constant time; unset, or equal to the canonical API's
+  ``PDP_READ_API_TOKEN[_FILE]``, fails closed with 503.
 * Owner scoped: the token is bound to ``PDP_MIRROR_API_OWNER_ID`` and that
   owner's connector binding ``PDP_MIRROR_API_BINDING_ID`` (D1: one owner, one
   binding). Neither is ever taken from the request.
@@ -49,6 +50,7 @@ from ...portfolio_db.read_api.errors import (
     Unauthorized,
     Unavailable,
 )
+from ...portfolio_db.read_api.router import configured_token as canonical_token
 from .repository import MirrorReadRepository
 from .service import (
     DEFAULT_LIMIT,
@@ -89,6 +91,10 @@ _HEADERS = {
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+class SharedTokenError(NotConfigured):
+    """The mirror token equals the canonical read API token (config error)."""
 
 
 class MethodNotAllowed(ReadApiError):
@@ -143,6 +149,11 @@ def authorize(request: Request) -> MirrorScope:
     expected = configured_token()
     if not expected:
         raise NotConfigured(NOT_CONFIGURED_MESSAGE)
+    shared = canonical_token()  # PDP_READ_API_TOKEN[_FILE] of the #1560 API
+    if shared and hmac.compare_digest(expected.encode(), shared.encode()):
+        # Separate principals: a canonical-API token must never open the mirror.
+        LOG.error("mirror read API refused to serve (%s)", SharedTokenError.__name__)
+        raise SharedTokenError(NOT_CONFIGURED_MESSAGE)
     scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(
         supplied.strip().encode(), expected.encode()
