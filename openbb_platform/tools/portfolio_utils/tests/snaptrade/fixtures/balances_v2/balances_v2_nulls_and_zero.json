@@ -1,0 +1,19 @@
+{
+  "account_id": "00000000-0000-4000-8000-000000000102",
+  "cash_or_margin": "unknown",
+  "net_value": {
+    "amount": "0",
+    "currency": "USD"
+  },
+  "cash": [
+    {
+      "currency": "USD",
+      "amount": "0"
+    }
+  ],
+  "buying_power": null,
+  "margin": null,
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}

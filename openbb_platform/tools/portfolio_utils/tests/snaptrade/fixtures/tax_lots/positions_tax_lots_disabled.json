@@ -1,0 +1,24 @@
+{
+  "results": [
+    {
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "units": "10.000000001",
+      "price": "98765.4321",
+      "cost_basis": "987654.321",
+      "currency": "USD",
+      "cash_equivalent": false
+    }
+  ],
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}

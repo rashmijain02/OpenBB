@@ -1,0 +1,5 @@
+{
+  "detail": "SYNTHETIC brokerage request failed.",
+  "status_code": 503,
+  "code": "SYNTH-1002"
+}

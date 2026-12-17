@@ -1,0 +1,109 @@
+{
+  "data": [
+    {
+      "transaction_id": "CANARY-TX-0001",
+      "type": "BUY",
+      "date": "2026-03-06T00:00:00Z",
+      "description": "CANARY BUY CNRYX",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-987654.321",
+      "price": "98765.4321",
+      "units": "10",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0002",
+      "type": "BUY",
+      "date": "2026-03-08T00:00:00Z",
+      "description": "CANARY BUY with fee in amount AND fee field",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-1004.95",
+      "price": "100.00",
+      "units": "10",
+      "fee": "4.95",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0003",
+      "type": "SELL",
+      "date": "2026-03-09T00:00:00Z",
+      "description": "CANARY SELL CNRYX",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "500.00",
+      "price": "100.00",
+      "units": "-5",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0004",
+      "type": "DIVIDEND",
+      "date": "2026-06-15T00:00:00Z",
+      "description": "CANARY DIVIDEND",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "12.34",
+      "price": null,
+      "units": "0",
+      "fee": "0",
+      "fx_rate": null
+    }
+  ],
+  "pagination": {
+    "offset": 0,
+    "limit": 4,
+    "total": 11
+  }
+}

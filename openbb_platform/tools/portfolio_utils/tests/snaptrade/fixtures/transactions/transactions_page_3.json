@@ -1,0 +1,94 @@
+{
+  "data": [
+    {
+      "transaction_id": "CANARY-TX-0009",
+      "type": "SPLIT",
+      "date": "2026-09-01T00:00:00Z",
+      "description": "CANARY 2-FOR-1 SPLIT",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "0",
+      "price": null,
+      "units": "15",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0010",
+      "type": "OPTION_EXPIRATION",
+      "date": "2026-10-16T00:00:00Z",
+      "description": "CANARY OPTION EXPIRED WORTHLESS",
+      "instrument": {
+        "kind": "option",
+        "id": "00000000-0000-4000-8000-000000000307",
+        "symbol": "CNRYX 270115C00100000",
+        "option_type": "CALL",
+        "strike_price": "100",
+        "expiration_date": "2027-01-15",
+        "multiplier": "100",
+        "description": "CANARY CALL",
+        "underlying": {
+          "kind": "stock",
+          "id": "00000000-0000-4000-8000-000000000301",
+          "symbol": "CNRYX",
+          "raw_symbol": "CNRYX",
+          "description": "CANARY SYNTHETIC CORP",
+          "currency": "USD",
+          "exchange": "CANARY-XNYS",
+          "figi_instrument": null
+        }
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "0",
+      "price": null,
+      "units": "-3",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0011",
+      "type": "BUY",
+      "date": "2026-11-02T00:00:00Z",
+      "description": "CANARY CAD BUY (multi-currency)",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "CAD"
+      },
+      "amount": "-1350.00",
+      "price": "135.00",
+      "units": "10",
+      "fee": "0",
+      "fx_rate": "1.350000"
+    }
+  ],
+  "pagination": {
+    "offset": 8,
+    "limit": 4,
+    "total": 11
+  }
+}
