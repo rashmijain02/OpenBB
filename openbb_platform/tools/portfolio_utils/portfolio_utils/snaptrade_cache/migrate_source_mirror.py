@@ -654,6 +654,17 @@ def _guard_triggers(table: _Table) -> list[Statement]:
             )
         )
         out.append(_delete_blocker(name))
+        if name == "source_payload_observations":
+            out.append(
+                _trigger(
+                    name,
+                    "bi",
+                    "INSERT",
+                    f"    IF {_committed_batch('NEW')} THEN\n"
+                    f"        {_signal(name + ': rows of a committed batch are frozen')}\n"
+                    "    END IF;",
+                )
+            )
     elif table.guard == "payload":
         cond = _immutable_compare(table, frozenset({"ciphertext", "erased_at"}))
         out.append(
@@ -664,8 +675,9 @@ def _guard_triggers(table: _Table) -> list[Statement]:
                 f"    IF NOT ({cond})\n"
                 "       OR (NOT (OLD.ciphertext <=> NEW.ciphertext) "
                 "AND NEW.erased_at IS NULL)\n"
-                "       OR (OLD.erased_at IS NOT NULL "
-                "AND NOT (OLD.erased_at <=> NEW.erased_at)) THEN\n"
+                "       OR (NEW.erased_at IS NOT NULL "
+                "AND LENGTH(NEW.ciphertext) <> 0)\n"
+                "       OR OLD.erased_at IS NOT NULL THEN\n"
                 f"        {_signal(name + ' payload may only change by erasure')}\n"
                 "    END IF;",
             )
@@ -690,6 +702,16 @@ def _guard_triggers(table: _Table) -> list[Statement]:
                 )
             )
     elif table.guard == "batch":
+        out.append(
+            _trigger(
+                name,
+                "bi",
+                "INSERT",
+                "    IF NEW.committed_at IS NOT NULL THEN\n"
+                f"        {_signal('a batch cannot be inserted already committed')}\n"
+                "    END IF;",
+            )
+        )
         out.append(
             _trigger(
                 name,
@@ -768,7 +790,11 @@ def grant_statements() -> list[str]:
     quoted = ", ".join(f"'{r}'" for r in roles)
     out = [f"CREATE ROLE IF NOT EXISTS {quoted};"]
     out += [
-        f"GRANT SELECT, INSERT ON {s}.* TO 'pdp_sync_writer';",
+        # per-table: schema_migrations is migrator-only (no schema-wide grant)
+        *(
+            f"GRANT SELECT, INSERT ON {s}.{t.name} TO 'pdp_sync_writer';"
+            for t in TABLES
+        ),
         "GRANT UPDATE (state, attempts, counters, error_class, started_at, "
         f"heartbeat_at, finished_at) ON {s}.source_sync_runs TO 'pdp_sync_writer';",
         "GRANT UPDATE (completion_state, page_count, row_count, payload_set_hmac, "
