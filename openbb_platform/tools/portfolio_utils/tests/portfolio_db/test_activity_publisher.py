@@ -687,6 +687,7 @@ def test_no_financial_values_in_logs_reprs_or_errors(conn, caplog):
         with pytest.raises(ap.PublishRefused) as info:
             publish(conn, cand([correction(r, trade_date=date(2020, 1, 1))]))
     text += caplog.text + str(info.value) + repr(res)
+    assert "2026, 11, 30" not in repr(r) and INST not in repr(r)
     for secret in (str(CANARY), "SECRET-DESC", KEY_A, "aaaa"):
         assert secret not in text
     assert "published" in caplog.text
@@ -698,3 +699,12 @@ def test_no_float_or_round_in_publisher_source():
     attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     assert not {"float", "round"} & names
     assert not {"quantize", "to_integral_value"} & attrs
+
+
+def test_checkpoint_as_of_never_moves_backwards(conn):
+    newer = publish(conn, cand([row(KEY_A)], valid_as_of=T0 + timedelta(days=2)))
+    older = publish(conn, cand([row(KEY_B)], source_ref="b2"))
+    gens = conn.committed.generations
+    assert gens[newer.generation_id]["valid_as_of"] == datetime(2026, 12, 3, 20, 0)
+    assert gens[older.generation_id]["effective_marker"] == 1
+    assert gens[older.generation_id]["valid_as_of"] == datetime(2026, 12, 3, 20, 0)

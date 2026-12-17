@@ -42,7 +42,8 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   is retried.
 * **One logical commit (FR-035)**: receipt, publication checkpoint
   (``canonical_generations`` row for resource ``activities``, pointer flipped
-  like a snapshot chain), revisions, links, pointer moves, lineage and the
+  like a snapshot chain; its ``valid_as_of`` never moves backwards and is a
+  publication checkpoint, not a completeness watermark), revisions, links, pointer moves, lineage and the
   default ``private_no_model`` class commit together or not at all. Publishers of
   one account serialize on that chain head (``FOR UPDATE``).
 * **Policy epoch and approvals re-checked inside the transaction** with locking
@@ -251,7 +252,7 @@ _ABSENT = Amount(FieldState.ABSENT)
 
 @dataclass(frozen=True)
 class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
-    """One approved activity revision (values, key and text hidden from repr).
+    """One approved activity revision (values, dates, key and text hidden from repr).
 
     ``supersedes_content_sha256`` is ``None`` for the first revision of a lineage
     and the :attr:`content_sha256` of the corrected revision otherwise.
@@ -261,14 +262,14 @@ class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
 
     lineage_key: str = field(repr=False)
     activity_class: str
-    trade_date: date
+    trade_date: date = field(repr=False)
     original_type: str = field(repr=False)
     currency: str
     valid_as_of: datetime
-    trade_at: datetime | None = None
+    trade_at: datetime | None = field(default=None, repr=False)
     time_precision: str = "date"
-    settle_date: date | None = None
-    instrument_id: str | None = None
+    settle_date: date | None = field(default=None, repr=False)
+    instrument_id: str | None = field(default=None, repr=False)
     units: Amount = _ABSENT
     price: Amount = _ABSENT
     amount: Amount = _ABSENT
@@ -744,6 +745,11 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
         fault("superseded")
     generation_id = str(uuid.uuid4())
     generation_no = int(head[1]) + 1 if head is not None else 1
+    # the checkpoint's as-of never moves backwards (FR-032): an older batch
+    # published late keeps the effective checkpoint's as-of
+    as_of = _db_ts(c.valid_as_of)
+    if head is not None and head[2] == 1 and head[3] > as_of:
+        as_of = head[3]
     cur.execute(
         SQL_INSERT_GENERATION,
         (
@@ -754,7 +760,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
             generation_no,
             None,
             receipt_id,
-            _db_ts(c.valid_as_of),
+            as_of,
             stamp,
             1,
         ),
