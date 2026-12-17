@@ -134,14 +134,27 @@ def table_checksum(conn, schema: str) -> dict[str, tuple]:
     return out
 
 
-def run(applied: Schemas, legacy_name: str, legacy_conn_, owner: str) -> li.Report:
+KEY = b"live-test-account-key-0123456789ab"
+
+
+def run(
+    applied: Schemas,
+    legacy_name: str,
+    legacy_conn_,
+    owner: str,
+    reader_cls=li.LegacyReader,
+) -> li.Report:
     del legacy_conn_  # the importer gets its own session; it turns READ ONLY on
     writer = _connect(applied.cfg, applied.core_db)
     writer.autocommit(False)
     reader_conn = _connect(applied.cfg, legacy_name)
+    reader_conn.autocommit(False)  # as the CLI does: REPEATABLE READ snapshot
     try:
         return li.run_import(
-            li.LegacyReader(reader_conn, legacy_name), writer, owner_label=owner
+            reader_cls(reader_conn, legacy_name),
+            writer,
+            owner_label=owner,
+            account_key=KEY,
         )
     finally:
         writer.close()
@@ -308,31 +321,7 @@ def test_compat_views_read_legacy_and_effective_generation(
         )
     try:
         assert _count(admin, "SELECT COUNT(*) FROM legacy_equity_grants") == 1
-        # no effective generation yet: nothing is visible
-        assert _count(admin, "SELECT COUNT(*) FROM compat_portfolio_positions") == 0
-        snap, acct = _exec(
-            admin,
-            "SELECT id, account_id FROM account_snapshots WHERE resource='positions'",
-        ).fetchone()
-        receipt = _exec(admin, "SELECT id FROM ingest_receipts LIMIT 1").fetchone()[0]
-        _exec(
-            admin,
-            "INSERT INTO canonical_generations (id, owner_id, account_id, resource,"
-            " generation_no, snapshot_id, receipt_id, valid_as_of, published_at,"
-            " effective_marker) VALUES (%s,%s,%s,'positions',1,%s,%s,%s,%s,1)",
-            (str(uuid.uuid4()), owner_id, acct, snap, receipt, SNAP, SNAP),
-        )
-        rows = _exec(
-            admin,
-            "SELECT symbol, quantity, current_value, total_gain_loss, pct_gain_loss,"
-            " basket_name FROM compat_portfolio_positions ORDER BY id",
-        ).fetchall()
-        assert len(rows) == 3
-        aaa = [r for r in rows if r[0] == "AAA"][0]
-        assert aaa[1] == D("10.5") and aaa[3] == D("1000.1234") - D("946.2957")
-        assert aaa[4] is None and aaa[5] == ""
-        bbb = [r for r in rows if r[0] == "BBB"][0]
-        assert bbb[3] is None or bbb[3] == 0  # reported zero value and zero cost
+        assert _count(admin, "SELECT COUNT(*) FROM legacy_bank_transactions") == 0
     finally:
         for name in reversed(mv.view_names()):
             _exec(admin, f"DROP VIEW IF EXISTS {name}")
@@ -387,7 +376,10 @@ def test_importer_and_view_creator_work_with_only_the_emitted_grants(
             wconn.autocommit(False)
             try:
                 return li.run_import(
-                    li.LegacyReader(lconn, legacy_name), wconn, owner_label="synthetic"
+                    li.LegacyReader(lconn, legacy_name),
+                    wconn,
+                    owner_label="synthetic",
+                    account_key=KEY,
                 )
             finally:
                 lconn.close()
@@ -437,10 +429,190 @@ def test_importer_and_view_creator_work_with_only_the_emitted_grants(
         # reader holds a view SELECT only; the locked definer supplies the rest
         rconn = _connect(applied.cfg, applied.core_db, *reader)
         assert _count(rconn, "SELECT COUNT(*) FROM legacy_equity_grants") == 1
-        assert _count(rconn, "SELECT COUNT(*) FROM compat_portfolio_positions") == 0
+        assert _count(rconn, "SELECT COUNT(*) FROM legacy_bank_transactions") == 0
         with pytest.raises(pymysql.MySQLError):
             _exec(rconn, f"SELECT 1 FROM `{legacy_name}`.equity_grants")
         rconn.close()
     finally:
         _exec(admin, "DROP USER IF EXISTS 'pdp_view_definer'@'localhost'")
         _exec(admin, f"DROP ROLE IF EXISTS '{tag}_pdp_view_creator'")
+
+
+# ---- review fixes: identity, two owners, SC-008 ------------------------------------
+
+LABEL_X = "Individual - TOD (X12345678)"  # masks to "Account (****5678)"
+LABEL_A = "A99995678"  # sorts before LABEL_X, masks to the SAME display label
+PROV_COLS = (
+    "source_file_sha256, source_line, import_receipt_id, importer, importer_version"
+)
+
+
+def make_owner(admin, label: str) -> str:
+    owner_id = str(uuid.uuid4())
+    _exec(
+        admin,
+        "INSERT INTO owners (id, owner_id, label) VALUES (%s,%s,%s)",
+        (owner_id, owner_id, label),
+    )
+    return owner_id
+
+
+def add_position(conn, label: str, symbol: str) -> None:
+    _exec(
+        conn,
+        "INSERT INTO Portfolio_Positions (snapshot_date, account_name, symbol,"
+        " quantity, current_value) VALUES (%s,%s,%s,'2.0000','20.0000')",
+        (SNAP, label, symbol),
+    )
+    conn.commit()
+
+
+def add_activity(conn, label: str, fingerprint: str) -> None:
+    _exec(
+        conn,
+        "INSERT INTO account_activity (institution, account_name, account_type,"
+        " trade_date, action, action_text, symbol, amount, fingerprint,"
+        f" {PROV_COLS}) VALUES ('fidelity',%s,'taxable','2025-07-01','dividend',"
+        "'DIVIDEND','AAA','1.00',%s,%s,%s,%s,%s,%s)",
+        (label, fingerprint, *PROV),
+    )
+    conn.commit()
+
+
+def test_masked_label_collision_never_redirects_rows(applied: Schemas, legacy) -> None:
+    legacy_name, lconn = legacy
+    admin = applied.admin(applied.core_db)
+    owner_id = make_owner(admin, "synthetic")
+    run(applied, legacy_name, lconn, "synthetic")
+    x_id = _exec(
+        admin, "SELECT id FROM accounts WHERE masked_label = 'Account (****5678)'"
+    ).fetchone()[0]
+    assert counts(applied, "accounts") == 1
+
+    # run 2: a new raw reference that sorts first and masks identically, plus a
+    # new activity for the original account
+    add_position(lconn, LABEL_A, "CCC")
+    add_activity(lconn, LABEL_X, "7" * 64)
+    second = run(applied, legacy_name, lconn, "synthetic")
+
+    assert not any("label_collision" in k for t in second.tables.values() for k in t)
+    assert second.written["account_activity"]["inserted"] == 1
+    assert counts(applied, "accounts") == 2
+    labels = [r[0] for r in _exec(admin, "SELECT masked_label FROM accounts")]
+    assert "Account (****5678)" in labels and len(set(labels)) == 2
+    assert all(len(re.findall(r"\d", x)) <= 4 for x in labels)
+    # X still owns its original id, and the new X activity landed on X, not on A
+    assert (
+        _exec(
+            admin, "SELECT id FROM accounts WHERE masked_label = 'Account (****5678)'"
+        ).fetchone()[0]
+        == x_id
+    )
+    on_x = _count(
+        admin, "SELECT COUNT(*) FROM activities WHERE account_id = %s", (x_id,)
+    )
+    assert on_x == 2  # the original buy and the new dividend
+    a_rows = _count(
+        admin,
+        "SELECT COUNT(*) FROM account_snapshots WHERE account_id <> %s",
+        (x_id,),
+    )
+    assert a_rows == 1  # A's own position snapshot
+    keys = [r[0] for r in _exec(admin, "SELECT source_key FROM account_source_links")]
+    assert all(k.startswith(f"csv_legacy:{owner_id}:") for k in keys)
+    assert not any("5678" in k for k in keys)  # no label digits in any key
+
+
+def test_two_owners_with_colliding_masked_labels_both_import(
+    applied: Schemas, legacy
+) -> None:
+    legacy_name, lconn = legacy
+    admin = applied.admin(applied.core_db)
+    owner_a = make_owner(admin, "owner-a")
+    owner_b = make_owner(admin, "owner-b")
+    first = run(applied, legacy_name, lconn, "owner-a")
+    second = run(applied, legacy_name, lconn, "owner-b")  # was error 1062
+    assert first.written["open_lots"]["inserted"] == 1
+    assert second.written["open_lots"]["inserted"] == 1
+    assert second.written["realized_lots"]["inserted"] == 1
+    for owner in (owner_a, owner_b):
+        assert (
+            _count(admin, "SELECT COUNT(*) FROM accounts WHERE owner_id=%s", (owner,))
+            == 1
+        )
+        assert (
+            _count(
+                admin,
+                "SELECT COUNT(*) FROM lot_source_links WHERE owner_id=%s",
+                (owner,),
+            )
+            == 2  # one open, one realized
+        )
+    # each owner's account has its own identity key
+    keys = {r[0] for r in _exec(admin, "SELECT source_key FROM account_source_links")}
+    assert len(keys) == 2
+    # re-running either owner is still a no-op
+    again = run(applied, legacy_name, lconn, "owner-b")
+    assert all(v == {"skipped_unchanged": 1} for v in again.written.values())
+
+
+class RacingReader(li.LegacyReader):
+    """Insert a legacy row between the read-time and the after-import checksum."""
+
+    def __init__(self, conn, schema, cfg=None):
+        super().__init__(conn, schema)
+        self._reads = 0
+        self._cfg = cfg
+
+    def rows(self, table):  # noqa: D102
+        if table == "open_lots":
+            self._reads += 1
+            if self._reads == 2:
+                other = _connect(self._cfg, self.schema)
+                _exec(
+                    other,
+                    "INSERT INTO open_lots (institution, snapshot_date, account_name,"
+                    " account_type, symbol, date_acquired, quantity, term, fingerprint,"
+                    f" {PROV_COLS}) VALUES ('fidelity','2026-01-05',%s,'taxable','AAA',"
+                    "'2022-02-02','1','LT',%s,%s,%s,%s,%s,%s)",
+                    (LABEL_X, "6" * 64, *PROV),
+                )
+                other.commit()
+                other.close()
+        return super().rows(table)
+
+
+def test_source_changed_during_import_is_rejected_not_accepted(
+    applied: Schemas, legacy
+) -> None:
+    legacy_name, lconn = legacy
+    admin = applied.admin(applied.core_db)
+    make_owner(admin, "synthetic")
+
+    def racing(conn, schema):
+        return RacingReader(conn, schema, applied.cfg)
+
+    report = run(applied, legacy_name, lconn, "synthetic", reader_cls=racing)
+    assert report.source_changed
+    assert report.written["open_lots"] == {"source_changed_during_import": 1}
+    assert report.written["Portfolio_Positions"]["inserted"] == 3  # others accepted
+    assert counts(applied, "open_lot_snapshots") == 0  # rolled back
+    runs = {r[0] for r in _exec(admin, "SELECT legacy_table FROM legacy_import_runs")}
+    assert "open_lots" not in runs and "Portfolio_Positions" in runs
+    status = _exec(
+        admin,
+        "SELECT status, record_counts FROM ingest_receipts WHERE target = %s",
+        ("legacy_import:open_lots",),
+    ).fetchall()
+    assert [r[0] for r in status] == ["rejected"]
+    assert "source_changed_during_import" in str(status[0][1])
+    ok = _exec(
+        admin,
+        "SELECT record_counts FROM ingest_receipts WHERE target = %s",
+        ("legacy_import:account_activity",),
+    ).fetchone()[0]
+    assert "source_checksum_before" in str(ok) and "source_checksum_after" in str(ok)
+
+    # a quiet re-run accepts the table (with the row the race added)
+    again = run(applied, legacy_name, lconn, "synthetic")
+    assert not again.source_changed and again.written["open_lots"]["inserted"] == 2

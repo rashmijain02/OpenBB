@@ -9,13 +9,9 @@ created in the legacy schema (data-model 4.1 item 3).
   writable copy. Explicit column lists (never ``SELECT *``); provenance columns
   (source file hash, line, receipt id, importer) are not exposed. The legacy
   tables are single-tenant, so these views carry no ``owner_id``.
-* ``compat_portfolio_positions``: the legacy ``Portfolio_Positions`` column shape
-  over the EFFECTIVE canonical position generation (``canonical_generations`` with
-  ``effective_marker = 1``). Owner-scoped (``owner_id`` is the first column; every
-  read must filter on it). Values the canonical model does not carry stay NULL, never
-  an invented ``0``: ``total_gain_loss`` is derived only when both the market value
-  and the total cost are reported; ``pct_gain_loss`` is NULL; ``basket_name`` is
-  empty; the stock-plan dates are NULL.
+* ``compat_portfolio_positions`` and ``compat_portfolio_basket`` are NOT created
+  here: the publisher (#1569) owns them. This module's ``pdp_view_creator`` role and
+  locked ``pdp_view_definer`` account are the shared pattern it reuses.
 
 The legacy schema name is a parameter (``--legacy-schema``, validated as a plain
 identifier, required) used only in view bodies. Owner commands::
@@ -38,23 +34,16 @@ import re
 import sys
 
 from ._migrate import Migration, Table, run_migration
-from .migrate_core import DB
-from .migrate_publication import (
-    MIGRATION_NAME as PUBLICATION_NAME,
-    MIGRATION_VERSION as PUBLICATION_VERSION,
+from .migrate_core import (
+    DB,
+    MIGRATION_NAME as CORE_NAME,
+    MIGRATION_VERSION as CORE_VERSION,
 )
 
 MIGRATION_NAME = "portfolio_compat_views"
 MIGRATION_VERSION = "1"
 DEFINER = "'pdp_view_definer'@'localhost'"
 CREATOR_ROLE = "pdp_view_creator"
-CANONICAL_SOURCES = (
-    "position_snapshots",
-    "account_snapshots",
-    "canonical_generations",
-    "accounts",
-    "instruments",
-)
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 LEGACY_VIEW_COLUMNS: dict[str, tuple[str, str, tuple[str, ...]]] = {
@@ -119,8 +108,6 @@ LEGACY_VIEW_COLUMNS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     ),
 }
 
-COMPAT_POSITIONS_VIEW = "compat_portfolio_positions"
-
 
 _VIEW_EXISTS = (
     "SELECT 1 FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() "
@@ -146,57 +133,16 @@ def legacy_view(name: str, legacy_schema: str) -> Table:
     return Table(name, ddl, _view_guard(name))
 
 
-def positions_view() -> Table:
-    """``compat_portfolio_positions``: legacy shape over effective generations."""
-    ddl = f"""{_view_head(COMPAT_POSITIONS_VIEW)}
-SELECT
-    ps.owner_id AS owner_id,
-    ps.id AS id,
-    s.valid_as_of AS snapshot_date,
-    a.legacy_label AS account_name,
-    '' AS basket_name,
-    i.primary_symbol AS symbol,
-    COALESCE(i.description, '') AS description,
-    ps.acquired_date AS acquired,
-    COALESCE(ps.term, '') AS term,
-    CASE WHEN ps.market_value_state = 'value'
-          AND ps.cost_basis_total_state = 'value'
-         THEN ps.market_value - ps.cost_basis_total END AS total_gain_loss,
-    NULL AS pct_gain_loss,
-    ps.market_value AS current_value,
-    ps.units AS quantity,
-    ps.cost_basis_per_unit AS avg_cost_basis,
-    ps.cost_basis_total AS cost_basis_total,
-    NULL AS transfer_avail_date,
-    COALESCE(ps.share_source, '') AS share_source,
-    NULL AS grant_date,
-    ps.created_at AS created_at
-FROM position_snapshots ps
-JOIN account_snapshots s
-  ON s.owner_id = ps.owner_id AND s.id = ps.snapshot_id
-JOIN canonical_generations g
-  ON g.owner_id = s.owner_id AND g.snapshot_id = s.id
- AND g.resource = 'positions' AND g.effective_marker = 1
-JOIN accounts a
-  ON a.owner_id = s.owner_id AND a.id = s.account_id
-JOIN instruments i
-  ON i.owner_id = ps.owner_id AND i.id = ps.instrument_id"""
-    return Table(COMPAT_POSITIONS_VIEW, ddl, _view_guard(COMPAT_POSITIONS_VIEW))
-
-
 def view_names() -> tuple[str, ...]:
     """Every view this migration creates, in creation order."""
-    return (*LEGACY_VIEW_COLUMNS, COMPAT_POSITIONS_VIEW)
+    return tuple(LEGACY_VIEW_COLUMNS)
 
 
 def build_migration(legacy_schema: str) -> Migration:
     """Migration for ``legacy_schema`` (a plain identifier, validated)."""
     if not _IDENT.match(legacy_schema):
         raise ValueError("invalid legacy schema name")
-    tables = (
-        *(legacy_view(n, legacy_schema) for n in LEGACY_VIEW_COLUMNS),
-        positions_view(),
-    )
+    tables = tuple(legacy_view(n, legacy_schema) for n in LEGACY_VIEW_COLUMNS)
 
     def roles_sql() -> str:
         lines = [
@@ -226,16 +172,6 @@ def build_migration(legacy_schema: str) -> Migration:
                     f"GRANT SELECT ({collist}) ON `{legacy_schema}`.{table} "
                     f"TO {principal};"
                 )
-            if principal != DEFINER:
-                for table in CANONICAL_SOURCES:
-                    lines.append(f"GRANT SELECT ON {DB}.{table} TO {principal};")
-        lines += [
-            "-- Definer: table-level SELECT on the canonical tables was NOT honoured when a",
-            "-- role-based reader selects compat_portfolio_positions (MySQL 8.4.13, live",
-            "-- test: error 1143 for the definer), a schema-level grant is. The account is",
-            "-- locked (no login) and no view body reads connector_bindings.secret_ref.",
-            f"GRANT SELECT ON {DB}.* TO {DEFINER};",
-        ]
         return "\n".join(lines)
 
     def table_grants_sql() -> str:
@@ -249,7 +185,7 @@ def build_migration(legacy_schema: str) -> Migration:
         tables=tables,
         grants=roles_sql,
         table_grants=table_grants_sql,
-        requires=((PUBLICATION_NAME, PUBLICATION_VERSION),),
+        requires=((CORE_NAME, CORE_VERSION),),
     )
 
 

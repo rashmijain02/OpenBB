@@ -23,8 +23,19 @@ Rules honoured:
 * A currency the legacy table does not carry is ``XXX`` (never ``USD``).
 * Account labels are masked through ``import_wizard.masking.mask_label`` (at most
   four numerals): the canonical database never holds a longer account number.
-  Two distinct raw labels that mask to the same text are NOT merged: the later one
-  is rejected (``label_collision``).
+  The masked label is display only. Account IDENTITY is an HMAC-SHA-256 digest of
+  the raw reference under an owner-held key (``PDP_LEGACY_ACCOUNT_KEY_FILE``, at
+  least 32 bytes, never printed): links, lot keys and snapshot hashes use the
+  digest, so two raw references with the same masked label stay two accounts
+  (the display gets a letter suffix) and a collision never redirects rows.
+  Source keys of accounts and lots are owner-qualified
+  (``csv_legacy:<owner_id>:<digest|fingerprint>``), so a second owner can import
+  the same legacy data despite the global unique keys.
+* SC-008: each source table is checksummed at read time and again after its rows
+  are written, before the commit; both digests are in the receipt. A difference
+  rolls the table back, records a ``rejected`` receipt
+  (``source_changed_during_import``), prints a counts-only warning and exits 3;
+  it is never auto-accepted.
 * Idempotent and re-runnable: a table whose ``(name, max id, checksum)`` is already in
   ``legacy_import_runs`` is skipped; otherwise every row is looked up by its
   ``csv_legacy`` source key (or snapshot candidate hash) and inserted only when
@@ -51,7 +62,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import os
 import re
 import sys
 import uuid
@@ -294,7 +307,9 @@ class LegacyReader:
         cur = self._run(
             f"SELECT {collist} FROM `{self.schema}`.`{table}` ORDER BY `id`"  # noqa: S608
         )
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
+        result = [dict(zip(cols, r)) for r in cur.fetchall()]
+        self._conn.commit()  # end the snapshot so a later re-read sees new commits
+        return result
 
 
 def table_fingerprint(rows: list[dict[str, Any]]) -> tuple[int, int, str]:
@@ -337,7 +352,8 @@ def _group(
     rows: list[dict[str, Any]],
     keys: list[str],
 ) -> None:
-    candidate = sha(resource, raw_label, valid_as_of.isoformat(), *sorted(keys))
+    # account-free base hash; plan() binds it to the account identity digest
+    candidate = sha(resource, valid_as_of.isoformat(), *sorted(keys))
     prepared.groups.append(
         {
             "raw_label": raw_label,
@@ -560,45 +576,35 @@ PREPARERS: dict[str, Callable[[list[dict[str, Any]]], Prepared]] = {
 }
 
 
-def build_label_map(prepared: list[Prepared]) -> tuple[dict[str, str], set[str]]:
-    """Map every raw label to its masked canonical label; flag collisions.
+ACCOUNT_KEY_ENV = "PDP_LEGACY_ACCOUNT_KEY_FILE"
+MIN_KEY_BYTES = 32
 
-    Returns ``(raw -> canonical, rejected_raw_labels)``. Raw labels are processed
-    in sorted order, so the first one to claim a masked label wins on every run.
+
+class AccountRefs:
+    """Stable account identity: HMAC-SHA-256 of the raw legacy account reference.
+
+    The key is caller-supplied (owner secret store), never defaulted and never
+    printed. The raw reference is never stored or logged; only this digest (and
+    the masked display label) leave the process. A display-label collision can
+    therefore never redirect rows to another account.
     """
-    raws: set[str] = set()
-    for item in prepared:
-        raws.update(g["raw_label"] for g in item.groups)
-        raws.update(r["raw_label"] for r in item.records)
-    owner_of: dict[str, str] = {}
-    mapping: dict[str, str] = {}
-    rejected: set[str] = set()
-    for raw in sorted(raws):
-        canon = mask_label(raw)
-        if canon in owner_of and owner_of[canon] != raw:
-            rejected.add(raw)
-            continue
-        owner_of[canon] = raw
-        mapping[raw] = canon
-    return mapping, rejected
 
+    def __init__(self, key: bytes) -> None:
+        """Validate the key material (at least 32 bytes)."""
+        if not isinstance(key, bytes) or len(key) < MIN_KEY_BYTES:
+            raise ValueError("account key must be at least 32 bytes")
+        self._key = key
+        self._memo: dict[str, str] = {}
 
-def _drop_rejected(item: Prepared, rejected: set[str]) -> None:
-    """Remove rows of colliding labels, counting them as ``label_collision``."""
-    kept_groups = []
-    for grp in item.groups:
-        if grp["raw_label"] in rejected:
-            item.rejects["label_collision"] += len(grp["rows"])
-        else:
-            kept_groups.append(grp)
-    item.groups = kept_groups
-    kept = []
-    for rec in item.records:
-        if rec["raw_label"] in rejected:
-            item.rejects["label_collision"] += 1
-        else:
-            kept.append(rec)
-    item.records = kept
+    def digest(self, raw: str) -> str:
+        """Lower-case hex digest of ``raw`` (domain separated)."""
+        found = self._memo.get(raw)
+        if found is None:
+            found = hmac.new(
+                self._key, b"legacy_account\x1f" + raw.encode("utf-8"), "sha256"
+            ).hexdigest()
+            self._memo[raw] = found
+        return found
 
 
 # ------------------------------------------------------------------------- report
@@ -611,12 +617,18 @@ class Report:
     apply: bool
     tables: dict[str, dict[str, int]] = field(default_factory=dict)
     written: dict[str, dict[str, int]] = field(default_factory=dict)
+    source_changed: bool = False
 
     def lines(self) -> list[str]:
         """Render the report as ``name: key=value ...`` lines (no row data)."""
         out = [f"mode: {'apply' if self.apply else 'dry run (counts only)'}"]
         for table, counts in self.tables.items():
             out.append(f"{table}: " + " ".join(f"{k}={v}" for k, v in counts.items()))
+        if self.source_changed:
+            out.append(
+                "warning: source_changed_during_import (a legacy table changed while "
+                "it was imported; that table was NOT accepted, re-run when it is quiet)"
+            )
         for table, counts in self.written.items():
             out.append(
                 f"written {table}: " + " ".join(f"{k}={v}" for k, v in counts.items())
@@ -687,37 +699,50 @@ class Writer:
             )
         self.household_id = found
 
-    def account(self, canonical: str, institution: str) -> str:
-        """Find or create the account for a masked label plus its source link."""
-        if canonical in self.accounts:
-            return self.accounts[canonical]
-        key = f"{SOURCE_KIND}:{canonical}"
+    def _unique_display(self, base: str, acct: str) -> str:
+        """Display label that no other account of the owner uses (never redirects)."""
+        cand = base
+        for width in range(2, 18, 2):
+            taken = self.one(
+                "SELECT 1 FROM accounts WHERE owner_id = %s AND "
+                "(masked_label = %s OR legacy_label = %s)",
+                (self.owner_id, cand, cand),
+            )
+            if taken is None:
+                return cand
+            letters = "".join(
+                chr(97 + int(acct[i : i + 2], 16) % 26) for i in range(0, width, 2)
+            )
+            cand = f"{base} ({letters})"
+        raise RuntimeError("cannot derive a unique account display label")
+
+    def account(self, acct: str, display: str, institution: str) -> str:
+        """Find or create the account behind identity digest ``acct`` (+ its link)."""
+        if acct in self.accounts:
+            return self.accounts[acct]
+        key = f"{SOURCE_KIND}:{self.owner_id}:{acct}"
         found = self.one(
             "SELECT account_id FROM account_source_links WHERE source_key = %s "
             "AND active_marker = 1 AND owner_id = %s",
             (key, self.owner_id),
         )
         if found is None:
-            found = self.one(
-                "SELECT id FROM accounts WHERE owner_id = %s AND legacy_label = %s",
-                (self.owner_id, canonical),
+            label = self._unique_display(display[:90], acct)
+            found = str(uuid.uuid4())
+            self.insert(
+                "accounts",
+                {
+                    "id": found,
+                    "owner_id": self.owner_id,
+                    "household_id": self.household_id,
+                    "account_kind": "investment",
+                    "institution": (institution or DEFAULT_INSTITUTION)[:40],
+                    "masked_label": label,
+                    "base_currency": NO_CURRENCY,
+                    "lifecycle": "active",
+                    "legacy_label": label,
+                },
             )
-            if found is None:
-                found = str(uuid.uuid4())
-                self.insert(
-                    "accounts",
-                    {
-                        "id": found,
-                        "owner_id": self.owner_id,
-                        "household_id": self.household_id,
-                        "account_kind": "investment",
-                        "institution": (institution or DEFAULT_INSTITUTION)[:40],
-                        "masked_label": canonical,
-                        "base_currency": NO_CURRENCY,
-                        "lifecycle": "active",
-                        "legacy_label": canonical,
-                    },
-                )
             self.insert(
                 "account_source_links",
                 {
@@ -725,14 +750,14 @@ class Writer:
                     "owner_id": self.owner_id,
                     "account_id": found,
                     "source_kind": SOURCE_KIND,
-                    "legacy_label": canonical,
+                    "legacy_label": label,
                     "source_key": key,
                     "link_state": "included",
                     "effective_from": self.now,
                     "active_marker": 1,
                 },
             )
-        self.accounts[canonical] = found
+        self.accounts[acct] = found
         return found
 
     def instrument(self, symbol: str) -> str:
@@ -778,7 +803,7 @@ class Writer:
         """Insert snapshot headers and their rows; returns rows newly inserted."""
         new_rows = 0
         for grp in groups:
-            account_id = self.accounts[grp["canonical"]]
+            account_id = self.accounts[grp["acct"]]
             found = self.one(
                 "SELECT id FROM account_snapshots WHERE owner_id = %s AND account_id = %s "
                 "AND resource = %s AND source_kind = %s AND candidate_sha256 = %s",
@@ -808,7 +833,7 @@ class Writer:
                     "candidate_sha256": grp["candidate_sha256"],
                     "source_ref": (
                         f"legacy:{table}:{grp['valid_as_of'].date().isoformat()}:"
-                        f"{grp['canonical']}"
+                        f"{grp['acct'][:16]}"
                     ),
                     "adapter_version": f"legacy_import/{IMPORT_VERSION}",
                 },
@@ -850,7 +875,7 @@ class Writer:
         )
 
     def _open_lot(self, snapshot_id: str, rec: dict[str, Any]) -> None:
-        key = f"{SOURCE_KIND}:{rec['lot_key']}"
+        key = f"{SOURCE_KIND}:{self.owner_id}:{rec['lot_key']}"
         values = {
             "owner_id": self.owner_id,
             "snapshot_id": snapshot_id,
@@ -907,7 +932,7 @@ class Writer:
                 {
                     "id": activity_id,
                     "owner_id": self.owner_id,
-                    "account_id": self.accounts[rec["canonical"]],
+                    "account_id": self.accounts[rec["acct"]],
                     "activity_class": rec["activity_class"],
                     "trade_date": rec["trade_date"],
                     "time_precision": "date",
@@ -969,14 +994,14 @@ class Writer:
         existing = {r[0] for r in self.cur.fetchall()}
         new_rows = 0
         for rec in records:
-            key = f"{SOURCE_KIND}:{rec['fingerprint']}"
+            key = f"{SOURCE_KIND}:{self.owner_id}:{rec['fingerprint']}"
             if key in existing:
                 continue
             lot_id = str(uuid.uuid4())
             values: dict[str, Any] = {
                 "id": lot_id,
                 "owner_id": self.owner_id,
-                "account_id": self.accounts[rec["canonical"]],
+                "account_id": self.accounts[rec["acct"]],
                 "instrument_id": self.instrument(rec["symbol"]),
                 "quantity": rec["quantity"],
                 "date_acquired": rec["date_acquired"],
@@ -1007,15 +1032,50 @@ class Writer:
         return new_rows
 
     # -- receipts ------------------------------------------------------------
+    def _run_checksum(self, checksum: str) -> str:
+        """Owner-qualified ledger digest: the run key is global, owners must not clash."""
+        return sha(self.owner_id, checksum)
+
     def already_imported(self, table: str, max_id: int, checksum: str) -> bool:
         """Return True when this exact legacy table state was imported before."""
         return (
             self.one(
                 "SELECT 1 FROM legacy_import_runs WHERE owner_id = %s AND "
                 "legacy_table = %s AND max_legacy_id = %s AND checksum = %s",
-                (self.owner_id, table, max_id, checksum),
+                (self.owner_id, table, max_id, self._run_checksum(checksum)),
             )
             is not None
+        )
+
+    def record_source_changed(
+        self,
+        table: str,
+        before: tuple[int, int, str],
+        after: tuple[int, int, str],
+    ) -> None:
+        """Record a rejected receipt (counts and digests only); never a run row."""
+        self.insert(
+            "ingest_receipts",
+            {
+                "id": str(uuid.uuid4()),
+                "owner_id": self.owner_id,
+                "candidate_sha256": sha(before[2], after[2], "source_changed"),
+                "source_kind": SOURCE_KIND,
+                "target": f"legacy_import:{table}",
+                "policy_epoch": 0,
+                "record_counts": json.dumps(
+                    {
+                        "source_changed_during_import": 1,
+                        "rows_before": before[0],
+                        "rows_after": after[0],
+                        "source_checksum_before": before[2],
+                        "source_checksum_after": after[2],
+                    },
+                    sort_keys=True,
+                ),
+                "status": "rejected",
+                "committed_at": self.now,
+            },
         )
 
     def record_run(
@@ -1050,7 +1110,7 @@ class Writer:
                 "legacy_table": table,
                 "max_legacy_id": fingerprint[1],
                 "row_count": fingerprint[0],
-                "checksum": fingerprint[2],
+                "checksum": self._run_checksum(fingerprint[2]),
                 "receipt_id": receipt_id,
                 "imported_at": self.now,
             },
@@ -1083,38 +1143,41 @@ class Writer:
 
 
 def plan(
-    reader: LegacyReader,
+    reader: LegacyReader, refs: AccountRefs
 ) -> tuple[list[Prepared], dict[str, tuple[int, int, str]], dict[str, str]]:
-    """Read and map every legacy table (SELECT only); returns the label map too."""
+    """Read and map every legacy table (SELECT only), binding rows to identities.
+
+    Returns ``(prepared, table fingerprints, identity digest -> display label)``.
+    """
     prepared: list[Prepared] = []
     prints: dict[str, tuple[int, int, str]] = {}
     for table in LEGACY_TABLES:
         rows = reader.rows(table)
         prints[table] = table_fingerprint(rows)
         prepared.append(PREPARERS[table](rows))
-    mapping, rejected = build_label_map(prepared)
+    displays: dict[str, str] = {}
     for item in prepared:
-        _drop_rejected(item, rejected)
         for grp in item.groups:
-            grp["canonical"] = mapping[grp["raw_label"]]
+            acct = grp["acct"] = refs.digest(grp["raw_label"])
+            displays.setdefault(acct, mask_label(grp["raw_label"]))
+            grp["candidate_sha256"] = sha(grp["candidate_sha256"], acct)
         for rec in item.records:
-            rec["canonical"] = mapping[rec["raw_label"]]
-    return prepared, prints, mapping
+            acct = rec["acct"] = refs.digest(rec["raw_label"])
+            displays.setdefault(acct, mask_label(rec["raw_label"]))
+    return prepared, prints, displays
 
 
 def _institutions(prepared: list[Prepared]) -> dict[str, str]:
-    """First non-empty institution per canonical label (positions have none)."""
+    """First non-empty institution per account identity (positions have none)."""
     found: dict[str, str] = {}
     for item in prepared:
-        pool = [r for g in item.groups for r in g["rows"]]
         for grp in item.groups:
             for rec in grp["rows"]:
                 if rec.get("institution"):
-                    found.setdefault(grp["canonical"], rec["institution"])
-        del pool
+                    found.setdefault(grp["acct"], rec["institution"])
         for rec in item.records:
             if rec.get("institution"):
-                found.setdefault(rec["canonical"], rec["institution"])
+                found.setdefault(rec["acct"], rec["institution"])
     return found
 
 
@@ -1133,16 +1196,16 @@ def run_import(
     writer_conn: Any | None,
     *,
     owner_label: str,
+    account_key: bytes,
     household_slug: str = HOUSEHOLD_SLUG_DEFAULT,
 ) -> Report:
     """Dry run when ``writer_conn`` is None, otherwise apply on that connection."""
-    prepared, prints, _ = plan(reader)
+    prepared, prints, displays = plan(reader, AccountRefs(account_key))
     report = Report(apply=writer_conn is not None)
     for item in prepared:
         counts = _table_counts(item, prints[item.table])
         counts["accounts_used"] = len(
-            {g["canonical"] for g in item.groups}
-            | {r["canonical"] for r in item.records}
+            {g["acct"] for g in item.groups} | {r["acct"] for r in item.records}
         )
         report.tables[item.table] = counts
     if writer_conn is None:
@@ -1157,18 +1220,32 @@ def run_import(
             if writer.already_imported(item.table, fingerprint[1], fingerprint[2]):
                 report.written[item.table] = {"skipped_unchanged": 1}
                 continue
-            for canonical in sorted(
-                {g["canonical"] for g in item.groups}
-                | {r["canonical"] for r in item.records}
+            for acct in sorted(
+                {g["acct"] for g in item.groups} | {r["acct"] for r in item.records}
             ):
-                writer.account(canonical, institutions.get(canonical, ""))
+                writer.account(acct, displays[acct], institutions.get(acct, ""))
             if item.table in ("Portfolio_Positions", "open_lots"):
                 new = writer.snapshot_groups(item.groups, item.table)
             elif item.table == "account_activity":
                 new = writer.activities(item.records)
             else:
                 new = writer.realized_lots(item.records)
-            counts = {**report.tables[item.table], "inserted": new}
+            # SC-008: checksum the source again before anything is committed. The
+            # receipt is immutable, so both digests must be known before it is written.
+            after = table_fingerprint(reader.rows(item.table))
+            if after != fingerprint:
+                writer_conn.rollback()
+                writer.record_source_changed(item.table, fingerprint, after)
+                writer_conn.commit()
+                report.source_changed = True
+                report.written[item.table] = {"source_changed_during_import": 1}
+                continue
+            counts = {
+                **report.tables[item.table],
+                "inserted": new,
+                "source_checksum_before": fingerprint[2],
+                "source_checksum_after": after[2],
+            }
             writer.record_run(reader.schema, item.table, fingerprint, counts)
             writer_conn.commit()
             report.written[item.table] = {
@@ -1219,6 +1296,23 @@ def grants_sql(legacy_schema: str) -> str:
     return "\n".join(lines)
 
 
+def _load_account_key(apply: bool) -> bytes | None:
+    """Key from the file named by ``PDP_LEGACY_ACCOUNT_KEY_FILE`` (never printed).
+
+    A dry run without a key uses an ephemeral one (counts do not depend on it);
+    ``--apply`` needs the stable owner-held key, so it is refused without one.
+    """
+    path = os.environ.get(ACCOUNT_KEY_ENV)
+    if not path:
+        return None if apply else os.urandom(MIN_KEY_BYTES)
+    try:
+        with open(path, "rb") as handle:
+            key = handle.read().strip()
+    except OSError:
+        return None
+    return key if len(key) >= MIN_KEY_BYTES else None
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -1226,8 +1320,9 @@ def main(
     target_connect: Callable[[str], Any] = default_connect,
     out: Callable[[str], Any] = print,
     confirm: Callable[[str], str] = input,
+    account_key: bytes | None = None,
 ) -> int:
-    """CLI. Exit codes: 0 ok, 2 refused/aborted, 1 failure (class and errno only)."""
+    """CLI. Exit codes: 0 ok, 2 refused/aborted, 3 source changed, 1 failure."""
     parser = argparse.ArgumentParser(description="legacy import (dry run by default)")
     parser.add_argument("--legacy-schema", required=True)
     parser.add_argument("--owner-label")
@@ -1262,6 +1357,12 @@ def main(
     if args.apply and not args.yes and typed != target:
         out("aborted: database name did not match")
         return 2
+    key = account_key
+    if key is None:
+        key = _load_account_key(args.apply)
+    if key is None:
+        out(f"refused: {ACCOUNT_KEY_ENV} (a file with at least 32 bytes) is required")
+        return 2
     connect_legacy = legacy_connect or (
         lambda _db: default_connect(None, LEGACY_ENV_PREFIX)  # type: ignore[arg-type]
     )
@@ -1280,6 +1381,7 @@ def main(
             reader,
             writer_conn,
             owner_label=args.owner_label,
+            account_key=key,
             household_slug=args.household_slug,
         )
     except (MissingSettings, TargetMismatch, MissingOwner) as exc:
@@ -1294,7 +1396,7 @@ def main(
                 conn.close()
     for line in report.lines():
         out(line)
-    return 0
+    return 3 if report.source_changed else 0
 
 
 if __name__ == "__main__":
