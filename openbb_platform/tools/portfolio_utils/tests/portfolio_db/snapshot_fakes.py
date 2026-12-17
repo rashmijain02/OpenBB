@@ -144,6 +144,13 @@ class Cursor:
             owner, decision = params
             row = s.decisions.get((owner, decision))
             self._rows = [row] if row else []
+        elif sql == sp.SQL_REF_DECISIONS:
+            owner, ref = params
+            self._rows = sorted(
+                (did, d[0], self.conn.decided_by.get(did, "owner"), "none")
+                for (o, did), d in s.decisions.items()
+                if o == owner and d[1] == ref
+            )
         elif sql == sp.SQL_INSERT_SNAPSHOT:
             cols = sp.SNAPSHOT_COLUMNS
             rec = dict(zip(cols, params))
@@ -211,6 +218,7 @@ class FakeConn:
         self.in_txn = False
         self.log: list[str] = []
         self.fence_now = None
+        self.decided_by: dict[str, str] = {}
         self.autocommitted: list[str] = []
         self.commits = 0
         self.rollbacks = 0
@@ -243,10 +251,17 @@ class FakeConn:
     def seed_epoch(self, owner: str, epoch: int) -> None:
         self.committed.epochs.setdefault(owner, []).append(epoch)
 
-    def seed_decision(
-        self, owner: str, decision: str, ref: str, epoch: int, outcome="accepted"
+    def seed_decision(  # pylint: disable=too-many-arguments
+        self,
+        owner: str,
+        decision: str,
+        ref: str,
+        epoch: int,
+        outcome="accepted",
+        decided_by="owner",
     ) -> None:
         self.committed.decisions[(owner, decision)] = (outcome, ref, epoch)
+        self.decided_by[decision] = decided_by
 
     def effective(self, account: str, resource: str) -> list[dict[str, Any]]:
         return [

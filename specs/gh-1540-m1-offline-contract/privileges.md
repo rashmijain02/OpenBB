@@ -22,9 +22,10 @@ written into the repo, logs or this document.
 | Role | Process | `openbb_snaptrade_cache` | `openbb_portfolio` | Legacy schema |
 |---|---|---|---|---|
 | `pdp_sync_writer` | connector worker (FS-024 sync, FS-013 repository) | SELECT, INSERT per mirror table (never `schema_migrations`, which is migrator-only); column UPDATE on run/coverage/batch state and `last_observed_at` | SELECT on `consent_policies`, `policy_epochs`, `connector_bindings`, `account_source_links` (scope check before fetch) | none |
-| `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on owner-decision tables, except INSERT on `reconciliation_decisions` for `decided_by='auto_policy'` rows (under D4 manual-first no auto rows are written). A trigger refuses an `auto_policy` row unless it names an `auto_within_tolerance` policy of the same owner. Restricting `auto_policy` rows to the publisher account by trigger is **deferred**: inside a trigger `CURRENT_USER()` is the trigger's definer, not the inserting account, so this stays a grant-level rule | none |
+| `pdp_publisher` | normalizer + reconciliation + publisher (FS-014/015 run inside it; FS-027..029) | SELECT on typed mirror tables, `source_fetch_coverage`, `source_capabilities`, `source_snapshot_batches`; **no** `source_payloads` | SELECT, INSERT on fact, lineage, receipt and generation tables; column UPDATE on `canonical_generations` (`effective_marker`, `superseded_at`) and `activities` (`status`, `effective_revision_id`); SELECT only on decision tables (no INSERT on `reconciliation_decisions` since #1606: `pdp_reconciler` writes them). Inside the publish transaction a locking read refuses the batch when any hold or rejection names the same `candidate_ref`, so an owner decision recorded after the approval wins (the one tolerated non-accepted row is the engine's `rejected` + `cancelled_at_source` record for a cancelled revision; an owner rejection always wins) | none |
 | `pdp_legacy_importer` | legacy migration (FS-012b) | none | SELECT, INSERT on the tables it seeds (households, memberships, accounts, links, classifications, groupings, instruments, aliases, fact, lineage, receipts) and `legacy_import_runs` | SELECT on the named legacy tables only |
-| `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT, UPDATE on consent, epochs, bindings, lifecycle events, account links/classifications/annotations, portfolios, assignments, groupings, precedence, reconciliation decisions, approval policies; SELECT on facts needed for review | none |
+| `pdp_reconciler` | FS-027 decision persister (#1606): writes engine decisions under the publishers' `revision_ref` | none | SELECT, INSERT on `reconciliation_decisions` (writes `decided_by='auto_policy'` rows only, never owner rows; no UPDATE or DELETE, so persisted owner, held and rejected rows are never rewritten); SELECT on `approval_policies` and `policy_epochs`. Emitted by `migrate_publication` and `migrate_compat` `--emit-grants`. Refs are derived from the publisher candidate and checked against the engine (lineage, revision, account, content). A trigger refuses a non-deferred `auto_policy` row unless it names a policy of the same owner in the right mode: `auto_source_cancellation` for a source cancellation, `auto_within_tolerance` otherwise; held (`deferred`) rows need none. Restricting `auto_policy` rows to this account by trigger is **deferred** (`CURRENT_USER()` in a trigger is its definer), so it stays a grant-level rule | none |
+| `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT on consent, epochs, bindings, lifecycle events, account links, reconciliation decisions; column UPDATE only on `consent_policies (revoked_at)`, `connector_bindings (state)`, `account_source_links (effective_to, link_state, active_marker)` and the trigger-frozen `policy_epochs (changed_at)` (locking read); SELECT, INSERT, UPDATE on classifications/annotations, portfolios, assignments, groupings, precedence, approval policies; SELECT on facts needed for review; account mapping (#1611): INSERT on `accounts`, SELECT, INSERT on discoveries, rejections, mapping profiles, review items and append-only mapping decisions, column UPDATE on discovery refresh columns and review-item resolution | none |
 | `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
@@ -45,6 +46,8 @@ need no canonical grant, so this migration does not emit it. Confirm or narrow a
 Separation required by PRD 13 "Service placement": the reader has no upstream secret; the sync writer cannot touch
 canonical facts or owner approvals; the publisher cannot place orders (no code path exists) and cannot read raw
 payloads.
+
+**Source cancellations (owner G2 item, #1606).** A source cancellation is not a tolerance match. Under D4 (manual first) the decision persister does not auto-approve it: it reports `owner_pending` until the owner records an `accepted` decision on the cancelled revision, which the activity publisher accepts. Automatic publication of cancellations needs a separate `approval_policies` row with `mode='auto_source_cancellation'`. It is off by default, and whether to add one is an owner decision at G2.
 
 ## 3. Sample statements (text only, illustrative, not exhaustive)
 
@@ -145,6 +148,52 @@ Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 
 Bare `--emit-grants` prints both phases under `-- phase 1/2` and `-- phase 2/2` headers in that order. The migrator
 connects with `PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD` only.
+
+### Account mapping (#1611)
+
+`migrate_mapping` (after `migrate_publication`; same three steps) persists the FS-016 mapping engine. It **reuses
+`pdp_owner_control`** rather than adding a role: the mapping review and its decisions run in the import-wizard
+control-plane process, which already holds that role for links, decisions and epochs (one user per process). The
+same `PDP_PORTFOLIO_DB_USER/PASSWORD` account therefore serves the control plane and the mapping repository, and the
+panel's two `record_mapping_change` epoch bumps around each decision (#1566) run on it too.
+
+- Tables reused: `accounts` (`include_new` inserts), `account_source_links` (link state; closed, never deleted;
+  new guarded column `link_seq` for history order), `reconciliation_decisions` (one row per decision,
+  `discrepancy_class = 'account_mapping'`, `decided_by = 'owner'`, `policy_epoch` = the owner's epoch at decision
+  time; links keep their existing `decision_id` FK to it), `policy_epochs` (read).
+- Tables added, all with `owner_id` and owner-scoped `(owner_id, id)` foreign keys: `account_discoveries`
+  (masked; the institution reference only as its HMAC-SHA-256 digest), `account_discovery_rejections`,
+  `account_mapping_profiles` (account type, opening date), `account_review_items`, `account_mapping_decisions`
+  (action, target, review item, evidence; a `BEFORE UPDATE` trigger refuses every update).
+- Phase 2 grants to `pdp_owner_control`: `INSERT` on `accounts`; `SELECT, INSERT` on the five new tables; column
+  `UPDATE` only on the discovery refresh columns and on `account_review_items (status, resolved_by_decision_id)`.
+  A `BEFORE UPDATE` trigger lets a review item move only from `open` to `resolved`, once, with a decision (the
+  migrator gets column `SELECT (status, resolved_by_decision_id)` for it), and a generated `open_marker` with a
+  unique key allows one open item per (owner, source key). No `DELETE`, no `UPDATE` on decisions, no `LOCK
+  TABLES`, no schema-wide grant. `pdp_reader`, `pdp_sync_writer`, `pdp_publisher` and the AI service get nothing
+  on the new tables.
+- Serialization: every decision and discovery pass first runs `SELECT id FROM connector_bindings WHERE
+  owner_id = ? FOR UPDATE` (`READ COMMITTED`) and validates under that lock. Bindings exist before any discovery
+  (foreign key), so concurrent first passes and concurrent decisions on one account or on joint twins apply one
+  after the other. A column `UPDATE` grant is enough for MySQL 8's locking-read check (verified on 8.4 by
+  `test_mapping_repo_live.py`, which runs the shared repository contract and the control plane as a user holding
+  only `pdp_owner_control` with only the emitted grants).
+
+### Control-plane column grants (#1558, fixed with #1611)
+
+`SELECT ... FOR UPDATE` needs `SELECT` plus `UPDATE`, `DELETE` or `LOCK TABLES` on MySQL 8 (`FOR SHARE` needs only
+`SELECT`). `commit_change` locks `policy_epochs`, where the role had only `SELECT, INSERT`, so every epoch bump
+failed with error 1142. `migrate_core` now grants `UPDATE (changed_at)` on `policy_epochs` and adds
+`trg_policy_epochs_bu`, which refuses every update, so epochs stay append-only (`LOCK TABLES` is schema-wide and
+was rejected: it would let the role write-lock facts and generations). The role's table-level `UPDATE` is narrowed
+to the columns the code changes: `consent_policies (revoked_at)`, `connector_bindings (state)`,
+`account_source_links (effective_to, link_state, active_marker)`; `reconciliation_decisions` is `SELECT, INSERT`.
+Still table-level `UPDATE` (no caller yet, left for the owner workflows they were granted for):
+`account_classifications`, `account_annotations`, `portfolios`, `portfolio_account_assignments`,
+`portfolio_groupings`, `source_precedence`, `approval_policies`.
+- Production wiring: `mapping_mysql.mapping_engine_from_env()` returns the MySQL-backed engine when
+  `PDP_PORTFOLIO_DB_USER` and `PDP_PORTFOLIO_DB_PASSWORD` are set (optional `PDP_MAPPING_HOUSEHOLD_ID`, a UUID, for
+  `include_new`), and `None` otherwise, so the review stays fail-closed (503).
 
 FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--apply` opt-in) with a test that
 parses it and asserts: no `DELETE`, no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except

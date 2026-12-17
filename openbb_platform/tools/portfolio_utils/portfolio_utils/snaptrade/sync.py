@@ -46,6 +46,12 @@ Rules
 * **No change.** A complete snapshot whose provider ``as_of`` is not newer
   than the newest complete batch's is recorded as a no-change receipt
   pointing at that batch; no new generation is written.
+* **Windows and watchdog (FS-036).** The scheduler may pass an activity
+  ``window`` (inclusive dates); the complete-through watermark is set only
+  for a window ending at the trailing edge (yesterday), so an older full
+  reconcile chunk never moves it. A ``watchdog`` is asked before every fetch
+  and told of progress after every successful heartbeat; a no-progress stop
+  closes the run ``failed``/``stuck`` and keeps every committed batch.
 * Logs carry counts and codes only: no account ids, values or secrets.
 """
 
@@ -88,6 +94,7 @@ __all__ = [
     "ShadowSync",
     "SyncConfig",
     "SyncReport",
+    "Watchdog",
 ]
 
 ADAPTER_VERSION = "fs-024/1"
@@ -99,8 +106,23 @@ _SNAPSHOTS = (
     ("balances", "get_balances", "balances_v2"),
 )
 _STOP_STATE = MappingProxyType(
-    {"paused": "paused", "storage_threshold": "paused", "mirror_unavailable": "failed"}
+    {
+        "paused": "paused",
+        "storage_threshold": "paused",
+        "mirror_unavailable": "failed",
+        "stuck": "failed",
+    }
 )
+
+
+class Watchdog(Protocol):
+    """No-progress detector (see :class:`.schedule.Watchdog`)."""
+
+    def progress(self) -> None:
+        """Record progress."""
+
+    def stop_reason(self) -> str | None:
+        """Return a reason code when the run must stop."""
 
 
 class AccountScope(Protocol):
@@ -284,9 +306,17 @@ def _reason_of(envelope: ReadEnvelope) -> str:
 class _Run:  # pylint: disable=too-few-public-methods
     """Mutable bookkeeping for one run."""
 
-    def __init__(self, job: JobRequest, run_id: str) -> None:
+    def __init__(
+        self,
+        job: JobRequest,
+        run_id: str,
+        window: tuple[date, date] | None = None,
+        watchdog: Watchdog | None = None,
+    ) -> None:
         self.job = job
         self.run_id = run_id
+        self.window = window
+        self.watchdog = watchdog
         self.counters: dict[str, int] = {
             "accounts_in_scope": 0,
             "accounts_unmapped": 0,
@@ -362,7 +392,11 @@ class ShadowSync:
         return lambda: self._stop_reason(run.job)
 
     def _check(self, run: _Run) -> None:
-        """Kill switch + epoch, then the heartbeat (proves MySQL is writable)."""
+        """Watchdog, kill switch + epoch, then the heartbeat (MySQL writable)."""
+        if run.watchdog is not None:
+            stuck = run.watchdog.stop_reason()
+            if stuck is not None:
+                raise _Stop(stuck)
         reason = self._stop_reason(run.job)
         if reason is not None:
             raise _Stop(reason)
@@ -372,18 +406,37 @@ class ShadowSync:
             raise _Stop(
                 "run_state" if exc.error_class == "run_state" else "mirror_unavailable"
             ) from None
+        if run.watchdog is not None:
+            run.watchdog.progress()
 
     # -- entry point ---------------------------------------------------------
 
-    def run(self, job: JobRequest) -> SyncReport:
-        """Execute one job; returns a report with codes and counts only."""
+    def run(
+        self,
+        job: JobRequest,
+        *,
+        window: tuple[date, date] | None = None,
+        watchdog: Watchdog | None = None,
+    ) -> SyncReport:
+        """Execute one job; returns a report with codes and counts only.
+
+        ``window`` (inclusive start/end dates) replaces the default trailing
+        ``lookback_days`` transaction window; ``watchdog`` stops a run that
+        makes no progress (FS-036).
+        """
         if job.provider != PROVIDER:
             raise ValueError("unsupported provider")
+        if window is not None:
+            start, end = window
+            if not isinstance(start, date) or not isinstance(end, date):
+                raise ValueError("window must be two dates")
+            if start > end:
+                raise ValueError("window start is after its end")
         if not self._locks.acquire(job.binding_id):
             logger.info("shadow sync skipped: in_flight")
             return SyncReport(job.job_id, None, "in_flight", "in_flight", {})
         try:
-            return self._run(job)
+            return self._run(job, window, watchdog)
         finally:
             self._locks.release(job.binding_id)
 
@@ -412,11 +465,16 @@ class ShadowSync:
         logger.info("shadow sync not started: %s", reason)
         return SyncReport(job.job_id, None, outcome, reason, {})
 
-    def _run(self, job: JobRequest) -> SyncReport:
+    def _run(
+        self,
+        job: JobRequest,
+        window: tuple[date, date] | None = None,
+        watchdog: Watchdog | None = None,
+    ) -> SyncReport:
         claimed = self._claim(job)
         if isinstance(claimed, SyncReport):
             return claimed
-        run = _Run(job, claimed)
+        run = _Run(job, claimed, window, watchdog)
         try:
             self._sync(run)
         except CommitVetoed as veto:
@@ -694,8 +752,12 @@ class ShadowSync:
     ) -> None:
         self._check(run)
         requested = self._now()
-        window_end = requested.date() - timedelta(days=1)
-        window_start = window_end - timedelta(days=self._config.lookback_days - 1)
+        trailing_edge = requested.date() - timedelta(days=1)
+        if run.window is not None:
+            window_start, window_end = run.window
+        else:
+            window_end = trailing_edge
+            window_start = window_end - timedelta(days=self._config.lookback_days - 1)
         capture = _PageCapture(self._reader, between=lambda: self._check(run))
         envelope = fetch_transactions(
             capture,
@@ -716,7 +778,12 @@ class ShadowSync:
             state = "verified_empty" if not envelope.records else "complete"
             # The watermark needs a complete page set AND a provider history
             # known to be fully loaded; otherwise complete-through stays unknown.
-            through = window_end if initial_flag is True else None
+            # An older chunk (full reconcile) never moves the watermark.
+            through = (
+                window_end
+                if initial_flag is True and window_end == trailing_edge
+                else None
+            )
         else:
             state = "incomplete" if pages else "error"
             reason = _reason_of(envelope)

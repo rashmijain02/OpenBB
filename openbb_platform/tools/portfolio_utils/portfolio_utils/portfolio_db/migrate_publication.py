@@ -19,10 +19,12 @@ is safe; the triggers are guarded the same way. All FKs are owner-scoped
 ``(owner_id, <parent>_id) -> (owner_id, id)``.
 ``activities.effective_revision_id`` stays FK-less (circular with revisions).
 
-Triggers: ``reconciliation_decisions`` refuses an ``auto_policy`` row unless it
-names an ``auto_within_tolerance`` approval policy of the same owner; lineage and
+Triggers: ``reconciliation_decisions`` refuses a non-deferred ``auto_policy`` row
+unless it names an approval policy of the same owner in the right mode
+(``auto_source_cancellation`` for a source cancellation, else
+``auto_within_tolerance``; #1606); lineage and
 legacy-import evidence refuse UPDATE. A trigger cannot tell which account inserts
-(``CURRENT_USER()`` in a trigger is its definer), so "only the publisher writes
+(``CURRENT_USER()`` in a trigger is its definer), so "only ``pdp_reconciler`` writes
 ``auto_policy`` rows" stays a grant-level rule (deferred, see privileges.md).
 
 Owner commands (PDP_PORTFOLIO_DB_* set for the migrator; core and facts first)::
@@ -89,8 +91,10 @@ def _build_tables() -> tuple[Table, ...]:
                 f"account_id {ID} NULL",
                 _scope("account_id"),
                 "resource VARCHAR(32) NOT NULL",
-                "mode ENUM('manual','auto_within_tolerance') NOT NULL "
-                "DEFAULT 'manual'",
+                # auto_source_cancellation (#1606): a separate, explicit opt-in
+                # for publishing source cancellations; off unless the owner adds it
+                "mode ENUM('manual','auto_within_tolerance',"
+                "'auto_source_cancellation') NOT NULL DEFAULT 'manual'",
                 "tolerance JSON NULL",
                 f"effective_from {TS} NOT NULL",
                 f"effective_to {TS} NULL",
@@ -342,12 +346,16 @@ def _fk_alters() -> tuple[Table, ...]:
 
 
 def _auto_policy_body() -> str:
-    # fixed DDL text, no external input
+    # fixed DDL text, no external input. A held (deferred) auto row needs no
+    # policy; a source cancellation needs the auto_source_cancellation mode;
+    # every other auto row (accepted or rejected) needs auto_within_tolerance.
     return (
-        "    IF NEW.decided_by = 'auto_policy' AND NOT EXISTS (\n"  # noqa: S608
+        "    IF NEW.decided_by = 'auto_policy' AND NEW.outcome <> 'deferred' "  # noqa: S608
+        "AND NOT EXISTS (\n"
         "        SELECT 1 FROM approval_policies p WHERE p.owner_id = NEW.owner_id\n"
-        "        AND p.id = NEW.approval_policy_id "
-        "AND p.mode = 'auto_within_tolerance') THEN\n"
+        "        AND p.id = NEW.approval_policy_id AND p.mode = (CASE WHEN "
+        "NEW.outcome = 'rejected' AND NEW.discrepancy_class = 'cancelled_at_source' "
+        "THEN 'auto_source_cancellation' ELSE 'auto_within_tolerance' END)) THEN\n"
         f"        {signal('auto_policy decision needs an auto approval policy')}\n"
         "    END IF;"
     )
@@ -406,7 +414,8 @@ def roles_sql() -> str:
         "-- openbb_portfolio publication grants (FS-012b). Text only; owner applies "
         "after G2.\n"
         "CREATE ROLE IF NOT EXISTS 'pdp_migrator', 'pdp_publisher', "
-        "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader';"
+        "'pdp_legacy_importer', 'pdp_owner_control', 'pdp_reader', "
+        "'pdp_reconciler';"
     )
 
 
@@ -415,9 +424,8 @@ def table_grants_sql() -> str:
 
     No DELETE, no GRANT OPTION, no ``*.*``. The publisher appends receipts,
     generations, lineage and valuation rows and may move only the two columns that
-    retire a generation; it reads (never writes) owner decisions, except the
-    ``auto_policy`` decision insert (a trigger requires an auto approval policy of
-    the same owner; manual first, so none are written under D4). The sync writer,
+    retire a generation; it reads (never writes) decisions: ``pdp_reconciler``
+    (#1606) is the only automated decision writer, append-only. The sync writer,
     FMP cache and AI service get nothing.
     """
     lines = [
@@ -426,7 +434,8 @@ def table_grants_sql() -> str:
         # the auto-policy trigger's definer reads exactly these columns
         f"GRANT SELECT (id, owner_id, mode) ON {DB}.approval_policies "
         "TO 'pdp_migrator';",
-        f"GRANT SELECT (owner_id, decided_by, approval_policy_id) ON "
+        f"GRANT SELECT (owner_id, decided_by, approval_policy_id, outcome, "
+        "discrepancy_class) ON "
         f"{DB}.reconciliation_decisions TO 'pdp_migrator';",
     ]
     for table in PUBLISHER_WRITES:
@@ -437,13 +446,22 @@ def table_grants_sql() -> str:
     )
     for table in DECISION_TABLES:
         lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_publisher';")
-    lines.append(f"GRANT INSERT ON {DB}.reconciliation_decisions TO 'pdp_publisher';")
+    # FS-027 decision persister (#1606): append-only decisions, no UPDATE/DELETE,
+    # so a persisted owner, held or rejected row is never rewritten.
+    lines.append(
+        f"GRANT SELECT, INSERT ON {DB}.reconciliation_decisions TO 'pdp_reconciler';"
+    )
+    lines.append(f"GRANT SELECT ON {DB}.approval_policies TO 'pdp_reconciler';")
     for table in IMPORTER_TABLES:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_legacy_importer';")
     for table in DECISION_TABLES:
-        lines.append(
-            f"GRANT SELECT, INSERT, UPDATE ON {DB}.{table} TO 'pdp_owner_control';"
+        # decisions are append-only for the owner role (no caller updates one)
+        privs = (
+            "SELECT, INSERT"
+            if table == "reconciliation_decisions"
+            else ("SELECT, INSERT, UPDATE")
         )
+        lines.append(f"GRANT {privs} ON {DB}.{table} TO 'pdp_owner_control';")
     for table in NEW_TABLE_NAMES:
         if table not in DECISION_TABLES:
             lines.append(f"GRANT SELECT ON {DB}.{table} TO 'pdp_owner_control';")

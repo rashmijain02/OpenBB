@@ -207,7 +207,7 @@ def roles_sql() -> str:
         "-- openbb_portfolio compat views (FS-028). Text only; owner applies after "
         "G2.",
         "CREATE ROLE IF NOT EXISTS 'pdp_publisher', 'pdp_owner_control', "
-        "'pdp_reader';",
+        "'pdp_reader', 'pdp_reconciler';",
         *definer_setup_lines(),
         "-- CREATE VIEW needs the creator to hold SELECT on what the view reads.",
         "-- Revoke the creator role after --apply.",
@@ -237,6 +237,8 @@ def table_grants_sql() -> str:
     lines = [
         "-- openbb_portfolio compat/publisher grants (FS-028). Run AFTER --apply.",
         f"GRANT SELECT ON {DB}.policy_epochs TO 'pdp_publisher';",
+        # the decision persister re-checks the epoch too (#1606)
+        f"GRANT SELECT ON {DB}.policy_epochs TO 'pdp_reconciler';",
         "-- FS-038 connector fence: binding state and consent, read FOR SHARE.",
         f"GRANT SELECT (id, owner_id, provider, state) ON {DB}.connector_bindings "
         "TO 'pdp_publisher';",

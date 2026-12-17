@@ -555,7 +555,7 @@ def test_next_run_is_strictly_in_the_future():
 
 # --- worker run: kill switch, single flight, health ------------------------------
 def _control(
-    state: str = "active", revoked: bool = False, ref: str = CRED_REF
+    state: str = "ready", revoked: bool = False, ref: str = CRED_REF
 ) -> ConnectorControl:
     repo = InMemoryControlRepository()
     repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state), ref)
@@ -578,7 +578,8 @@ class FakeSync:
         self.jobs = []
         self.outcome, self.reason, self.error = outcome, reason, error
 
-    def __call__(self, job):
+    def __call__(self, job, *, window=None, watchdog=None):
+        del window, watchdog  # FS-036 scheduling: see test_scheduler.py
         self.jobs.append(job)
         if self.error:
             raise self.error
@@ -606,7 +607,7 @@ def _worker(tmp_path, control=None, sync=None, lock=None):
 
 def test_run_once_queues_a_schedule_job_and_records_health(tmp_path):
     sync = FakeSync()
-    outcome = _worker(tmp_path, sync=sync).run_once()
+    outcome = _worker(tmp_path, sync=sync).run_once("incremental")
     assert outcome == "complete"
     (job,) = sync.jobs
     assert job.requested_by == "schedule" and job.owner_id == OWNER
@@ -798,7 +799,7 @@ def test_worker_refuses_a_locked_or_rotated_credential(tmp_path, ref, reason):
 def test_worker_runs_when_the_credential_matches(tmp_path):
     sync = FakeSync()
     assert _worker(tmp_path, sync=sync).run_once() == "complete"
-    assert len(sync.jobs) == 1
+    assert sync.jobs  # the scheduler (#1577) may run several resource jobs
 
 
 @pytest.mark.parametrize("bad", ["", "locked:x", "a b", "x" * 65])

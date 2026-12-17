@@ -45,15 +45,6 @@ pytestmark = pytest.mark.integration
 
 
 def control_for(w: World) -> cc.ConnectorControl:
-    # Pending #1611 (mapping repository; owner-control epoch grant fix): the
-    # emitted grants give pdp_owner_control only SELECT/INSERT on policy_epochs,
-    # so commit_change's FOR UPDATE fails with 1142. Grant the throwaway role the
-    # same UPDATE (changed_at) that #1611 adds. Never LOCK TABLES.
-    _exec(
-        w.admin(),
-        f"GRANT UPDATE (changed_at) ON `{w.s.core_db}`.policy_epochs"
-        f" TO '{w.s.tag}_pdp_owner_control'",
-    )
     user = _user_for(w.admin(), w.s.cfg, w.s.tag, "owner_control")
     w.s.users.append(user[0])
 

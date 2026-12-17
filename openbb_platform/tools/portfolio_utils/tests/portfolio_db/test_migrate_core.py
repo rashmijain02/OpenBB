@@ -316,9 +316,9 @@ def test_grant_phases_split_and_bare_prints_both(capsys):
 
 
 EXACT_OWNER_CONTROL = {
-    "consent_policies": "SELECT, INSERT, UPDATE",
-    "connector_bindings": "SELECT, INSERT, UPDATE",
-    "account_source_links": "SELECT, INSERT, UPDATE",
+    "consent_policies": "SELECT, INSERT",
+    "connector_bindings": "SELECT, INSERT",
+    "account_source_links": "SELECT, INSERT",
     "account_classifications": "SELECT, INSERT, UPDATE",
     "account_annotations": "SELECT, INSERT, UPDATE",
     "portfolios": "SELECT, INSERT, UPDATE",
@@ -335,7 +335,7 @@ def test_owner_control_matches_privileges_contract_exactly():
         m = re.match(
             r"GRANT (.+) ON openbb_portfolio\.(\w+) TO 'pdp_owner_control';", ln
         )
-        if m:
+        if m and not m.group(1).startswith("UPDATE ("):
             got[m.group(2)] = m.group(1)
     for table in (
         "owners",
@@ -349,6 +349,40 @@ def test_owner_control_matches_privileges_contract_exactly():
         assert got[table] == "SELECT", table
     for table, privs in EXACT_OWNER_CONTROL.items():
         assert got[table] == privs, table
+
+
+# Columns the control plane / mapping repository actually update (#1558, #1611).
+EXACT_OWNER_CONTROL_COLUMNS = {
+    "consent_policies": "revoked_at",
+    "connector_bindings": "state, secret_ref, disconnected_at",
+    "account_source_links": "effective_to, link_state, active_marker",
+    # only so SELECT ... FOR UPDATE is allowed; a trigger refuses every update
+    "policy_epochs": "changed_at",
+}
+
+
+def test_owner_control_column_updates_are_exact():
+    got = {}
+    for ln in _grant_lines():
+        m = re.match(
+            r"GRANT UPDATE \((.+)\) ON openbb_portfolio\.(\w+) TO 'pdp_owner_control';",
+            ln,
+        )
+        if m:
+            got[m.group(2)] = m.group(1)
+    assert got == EXACT_OWNER_CONTROL_COLUMNS
+
+
+def test_policy_epochs_refuse_every_update_by_trigger():
+    names = [t.name for t in mc.MIGRATION.tables]
+    assert names == [*mc.TABLE_NAMES, *(t.name for t in mc.TRIGGERS)]
+    (trig,) = mc.TRIGGERS
+    assert trig.ddl.startswith(
+        "CREATE TRIGGER trg_policy_epochs_bu BEFORE UPDATE ON policy_epochs"
+    )
+    assert "SIGNAL SQLSTATE '45000'" in trig.ddl
+    assert "OLD." not in trig.ddl and "NEW." not in trig.ddl  # definer reads nothing
+    assert trig.guard is not None
 
 
 def test_active_marker_is_checked_to_one_or_null():
@@ -381,10 +415,15 @@ def test_reader_cannot_read_secret_ref():
 
 
 def test_append_only_tables_have_no_update_for_owner_control():
-    for table in ("policy_epochs", "connector_lifecycle_events"):
-        for ln in _grant_lines():
-            if f"openbb_portfolio.{table} " in ln:
-                assert "UPDATE" not in ln
+    for ln in _grant_lines():
+        if "openbb_portfolio.connector_lifecycle_events " in ln:
+            assert "UPDATE" not in ln
+        if "openbb_portfolio.policy_epochs " in ln and "UPDATE" in ln:
+            # the locking-read column grant only; the trigger refuses updates
+            assert ln == (
+                "GRANT UPDATE (changed_at) ON openbb_portfolio.policy_epochs "
+                "TO 'pdp_owner_control';"
+            )
 
 
 def test_module_never_imports_fmp_cached():
