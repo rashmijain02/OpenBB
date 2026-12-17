@@ -29,7 +29,8 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
   reads (``FOR SHARE`` under REPEATABLE READ, so a concurrent pause that inserts a
   new epoch waits until this commit or rollback). The candidate's epoch and the
   approving decision's epoch must both equal the current epoch, and the decision
-  must be ``accepted`` and name this exact ``candidate_ref``.
+  must be ``accepted`` and name this exact ``candidate_ref``; any hold or rejection
+  naming the same ref refuses it (``approval_overridden``, #1606).
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs``.
@@ -120,6 +121,12 @@ SQL_EPOCHS = "SELECT epoch FROM policy_epochs WHERE owner_id = %s FOR SHARE"
 SQL_APPROVAL = (
     "SELECT outcome, candidate_ref, policy_epoch FROM reconciliation_decisions "
     "WHERE owner_id = %s AND id = %s FOR SHARE"
+)
+# Every decision naming the same ref (#1606): an owner rejection or any hold or
+# rejection recorded after the approval wins over it. Locking read, same txn.
+SQL_REF_DECISIONS = (
+    "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
+    "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
 )
 SQL_SNAPSHOT_OBSERVED = (
     "SELECT observed_at FROM account_snapshots WHERE owner_id = %s AND id = %s"
@@ -612,6 +619,28 @@ def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> Non
         raise PublishRefused("approval_mismatch")
     if int(decision_epoch) != epoch:
         raise PublishRefused("policy_epoch_changed")
+    cur.execute(SQL_REF_DECISIONS, (c.owner_id, c.candidate_ref))
+    if blocking_decisions(cur.fetchall(), ref):
+        raise PublishRefused("approval_overridden")
+
+
+def blocking_decisions(rows: Any, approval_id: str, tolerated: Any = None) -> list:
+    """Holds/rejections naming the approved ref that win over the approval (#1606).
+
+    An owner hold or rejection always wins. An automatic hold or rejection wins
+    too, unless the approval is the owner's own acceptance (only the owner
+    releases a hold). ``tolerated(row)`` exempts specific automatic rows.
+    """
+    rows = [tuple(r) for r in rows]
+    by_owner = any(r[0] == approval_id and r[2] == "owner" for r in rows)
+    out = []
+    for r in rows:
+        if r[1] == "accepted":
+            continue
+        if r[2] != "owner" and (by_owner or (tolerated and tolerated(r))):
+            continue
+        out.append(r)
+    return out
 
 
 def _position_params(owner: str, snapshot_id: str, row: PositionRow) -> tuple:

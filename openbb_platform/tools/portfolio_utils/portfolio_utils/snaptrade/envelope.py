@@ -27,6 +27,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..portfolio_db.freshness import WARN_AFTER
 from .ratelimit import RateLimitState
 
 __all__ = [
@@ -42,8 +43,8 @@ __all__ = [
     "resource_key",
 ]
 
-#: PRD 16: warn after 36 hours without a newer provider sync.
-DEFAULT_MAX_AGE_SECONDS = 36 * 3600
+#: PRD 16: warn after 36 hours without a newer provider sync (shared constant).
+DEFAULT_MAX_AGE_SECONDS = int(WARN_AFTER.total_seconds())
 #: Source timestamps further than this in the future are not trusted.
 _FUTURE_TOLERANCE_SECONDS = 300
 

@@ -117,7 +117,14 @@ class Cursor:
         elif sql == ap.SQL_APPROVAL:
             owner, decision = params
             row = s.decisions.get((owner, decision))
-            self._rows = [row] if row else []
+            self._rows = [row[:4]] if row else []
+        elif sql == ap.SQL_REF_DECISIONS:
+            owner, ref = params
+            self._rows = sorted(
+                (did, d[0], d[4] if len(d) > 4 else "owner", d[3])
+                for (o, did), d in s.decisions.items()
+                if o == owner and d[1] == ref
+            )
         elif sql == ap.SQL_LINEAGE_LINKS:
             owner, source_kind, key = params
             self._rows = [
@@ -277,13 +284,18 @@ class FakeConn:
         *,
         outcome: str,
         discrepancy_class: str = "none",
+        decided_by: str | None = None,
     ) -> None:
         """Seed a decision; the outcome is always explicit (no silent accept)."""
+        if decided_by is None:  # FS-027 records source cancellations itself
+            cancel = discrepancy_class == "cancelled_at_source"
+            decided_by = "auto_policy" if cancel else "owner"
         self.committed.decisions[(owner, decision)] = (
             outcome,
             ref,
             epoch,
             discrepancy_class,
+            decided_by,
         )
 
     def counts(self) -> dict[str, int]:

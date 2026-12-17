@@ -364,7 +364,8 @@ def test_fs027_cancellation_decision_publishes_end_to_end(world: World):
         w.admin(),
         "INSERT INTO approval_policies (id, owner_id, resource, mode,"
         " effective_from, policy_epoch) VALUES"
-        " (%s,%s,'activities','auto_within_tolerance',NOW(6),1)",
+        # a source cancellation needs its own opt-in mode (#1606)
+        " (%s,%s,'activities','auto_source_cancellation',NOW(6),1)",
         (policy, w.owner),
     )
     r1 = row(w)
