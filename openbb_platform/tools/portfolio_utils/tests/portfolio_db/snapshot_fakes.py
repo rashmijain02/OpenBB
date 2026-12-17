@@ -1,0 +1,244 @@
+"""In-memory stand-in for the ``openbb_portfolio`` tables the snapshot publisher touches.
+
+It dispatches on the publisher's named SQL constants (never on free SQL text), keeps
+committed and in-transaction state apart, and restores on rollback, so unit tests
+can check atomicity, supersession and replay offline. The live test
+(``test_snapshot_publisher_live.py``) checks the same flows on MySQL 8.4.
+"""
+
+# ruff: noqa: D101, D102, D103, D107
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from portfolio_utils.portfolio_db.publish import snapshots as sp
+
+
+class DuplicateKey(Exception):
+    """Mimics ``pymysql.IntegrityError`` (errno 1062)."""
+
+    def __init__(self) -> None:
+        super().__init__(1062, "duplicate entry")
+
+
+@dataclass
+class State:
+    epochs: dict[str, list[int]] = field(default_factory=dict)
+    decisions: dict[tuple[str, str], tuple[str, str, int]] = field(default_factory=dict)
+    snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    positions: list[dict[str, Any]] = field(default_factory=list)
+    balances: list[dict[str, Any]] = field(default_factory=list)
+    receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    generations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lineage: list[dict[str, Any]] = field(default_factory=list)
+    privacy: list[dict[str, Any]] = field(default_factory=list)
+
+
+class Cursor:
+    def __init__(self, conn: FakeConn) -> None:
+        self.conn = conn
+        self._rows: list[tuple] = []
+        self.rowcount = 0
+
+    # -- helpers -----------------------------------------------------------
+    @property
+    def s(self) -> State:
+        return self.conn.work
+
+    def fetchall(self) -> list[tuple]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple | None:
+        return self._rows[0] if self._rows else None
+
+    def executemany(self, sql: str, seq) -> None:
+        for params in seq:
+            self.execute(sql, params)
+
+    def execute(self, sql: str, params: Any = None) -> None:  # noqa: PLR0912
+        conn = self.conn
+        conn.log.append(sql)
+        if conn.in_txn is False and sql not in sp.SESSION_SQL:
+            conn.autocommitted.append(sql)
+        self._rows, self.rowcount = [], 0
+        s = self.s
+        if sql == sp.SQL_DATABASE:
+            self._rows = [(conn.database,)]
+        elif sql == sp.SQL_SQL_MODE:
+            self._rows = [(conn.sql_mode,)]
+        elif sql == sp.SQL_ISOLATION:
+            conn.isolation_set += 1
+        elif sql == sp.SQL_LOCK_CHAIN:
+            owner, account, resource = params
+            chain = [
+                g
+                for g in s.generations.values()
+                if (g["owner_id"], g["account_id"], g["resource"])
+                == (owner, account, resource)
+            ]
+            chain.sort(key=lambda g: g["generation_no"], reverse=True)
+            self._rows = [
+                (
+                    g["id"],
+                    g["generation_no"],
+                    g["effective_marker"],
+                    g["valid_as_of"],
+                    g["snapshot_id"],
+                )
+                for g in chain[:1]
+            ]
+        elif sql == sp.SQL_SNAPSHOT_OBSERVED:
+            owner, sid = params
+            snap = s.snapshots.get(sid)
+            if snap and snap["owner_id"] == owner:
+                self._rows = [(snap["observed_at"],)]
+        elif sql == sp.SQL_RECEIPT:
+            owner, target, sha = params
+            self._rows = [
+                (r["id"], r["status"])
+                for r in s.receipts.values()
+                if (r["owner_id"], r["target"], r["candidate_sha256"])
+                == (owner, target, sha)
+            ]
+        elif sql == sp.SQL_REPLAY_SNAPSHOT:
+            owner, account, resource, source_kind, sha = params
+            self._rows = [
+                (k, v["row_count"])
+                for k, v in s.snapshots.items()
+                if (
+                    v["owner_id"],
+                    v["account_id"],
+                    v["resource"],
+                    v["source_kind"],
+                    v["candidate_sha256"],
+                )
+                == (owner, account, resource, source_kind, sha)
+            ]
+        elif sql == sp.SQL_REPLAY_GENERATION:
+            owner, receipt = params
+            self._rows = [
+                (g["id"], g["generation_no"])
+                for g in s.generations.values()
+                if g["owner_id"] == owner and g["receipt_id"] == receipt
+            ]
+        elif sql == sp.SQL_EPOCHS:
+            self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == sp.SQL_APPROVAL:
+            owner, decision = params
+            row = s.decisions.get((owner, decision))
+            self._rows = [row] if row else []
+        elif sql == sp.SQL_INSERT_SNAPSHOT:
+            cols = sp.SNAPSHOT_COLUMNS
+            rec = dict(zip(cols, params))
+            for other in s.snapshots.values():
+                if all(
+                    other[k] == rec[k]
+                    for k in (
+                        "account_id",
+                        "resource",
+                        "source_kind",
+                        "candidate_sha256",
+                    )
+                ):
+                    raise DuplicateKey()
+            s.snapshots[rec["id"]] = rec
+        elif sql == sp.SQL_INSERT_POSITION:
+            s.positions.append(dict(zip(sp.POSITION_COLUMNS, params)))
+        elif sql == sp.SQL_INSERT_BALANCE:
+            s.balances.append(dict(zip(sp.BALANCE_COLUMNS, params)))
+        elif sql == sp.SQL_INSERT_RECEIPT:
+            rec = dict(zip(sp.RECEIPT_COLUMNS, params))
+            for other in s.receipts.values():
+                if all(
+                    other[k] == rec[k]
+                    for k in ("owner_id", "target", "candidate_sha256")
+                ):
+                    raise DuplicateKey()
+            json.loads(rec["record_counts"])
+            s.receipts[rec["id"]] = rec
+        elif sql == sp.SQL_SUPERSEDE:
+            when, owner, gid = params
+            g = s.generations.get(gid)
+            if g and g["owner_id"] == owner and g["effective_marker"] == 1:
+                g["effective_marker"] = None
+                g["superseded_at"] = when
+                self.rowcount = 1
+        elif sql == sp.SQL_INSERT_GENERATION:
+            rec = dict(zip(sp.GENERATION_COLUMNS, params))
+            rec["superseded_at"] = None
+            for other in s.generations.values():
+                same = (other["account_id"], other["resource"]) == (
+                    rec["account_id"],
+                    rec["resource"],
+                )
+                if same and (
+                    other["generation_no"] == rec["generation_no"]
+                    or (other["effective_marker"] == 1 == rec["effective_marker"])
+                ):
+                    raise DuplicateKey()
+            s.generations[rec["id"]] = rec
+        elif sql == sp.SQL_INSERT_LINEAGE:
+            s.lineage.append(dict(zip(sp.LINEAGE_COLUMNS, params)))
+        elif sql == sp.SQL_INSERT_PRIVACY:
+            s.privacy.append(dict(zip(sp.PRIVACY_COLUMNS, params)))
+        else:  # pragma: no cover - a new statement needs a handler
+            raise AssertionError("unexpected SQL")
+
+
+class FakeConn:
+    def __init__(self, database: str = "openbb_portfolio") -> None:
+        self.database = database
+        self.sql_mode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"
+        self.committed = State()
+        self.work = self.committed
+        self.in_txn = False
+        self.log: list[str] = []
+        self.autocommitted: list[str] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.isolation_set = 0
+        self.fail_commit = False
+
+    def cursor(self) -> Cursor:
+        return Cursor(self)
+
+    def begin(self) -> None:
+        self.work = copy.deepcopy(self.committed)
+        self.in_txn = True
+        self.log.append("BEGIN")
+
+    def commit(self) -> None:
+        if self.fail_commit:
+            raise ConnectionError("lost connection during commit")
+        self.committed = self.work
+        self.in_txn = False
+        self.commits += 1
+        self.log.append("COMMIT")
+
+    def rollback(self) -> None:
+        self.work = self.committed
+        self.in_txn = False
+        self.rollbacks += 1
+        self.log.append("ROLLBACK")
+
+    # -- seeding (committed state, outside any transaction) -----------------
+    def seed_epoch(self, owner: str, epoch: int) -> None:
+        self.committed.epochs.setdefault(owner, []).append(epoch)
+
+    def seed_decision(
+        self, owner: str, decision: str, ref: str, epoch: int, outcome="accepted"
+    ) -> None:
+        self.committed.decisions[(owner, decision)] = (outcome, ref, epoch)
+
+    def effective(self, account: str, resource: str) -> list[dict[str, Any]]:
+        return [
+            g
+            for g in self.committed.generations.values()
+            if g["account_id"] == account
+            and g["resource"] == resource
+            and g["effective_marker"] == 1
+        ]
