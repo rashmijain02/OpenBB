@@ -1,0 +1,577 @@
+"""FS-036 (#1577): scheduler, incremental windows, freshness, stuck runs, backoff.
+
+Offline only (the autouse FS-006 harness blocks sockets and kills DB access).
+A fake clock drives every schedule decision. The shadow sync is either the
+real one over the in-memory mirror (window and watchdog wiring) or a
+recording fake (worker scheduling). The live-MySQL stuck/lock paths are in
+``tests/snaptrade_integration/test_scheduler_live.py``.
+"""
+
+# pylint: disable=redefined-outer-name,protected-access
+# Test names describe the behaviour; docstrings would repeat them.
+# ruff: noqa: D101, D102, D103, D107, S101
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from portfolio_utils.portfolio_db import freshness
+from portfolio_utils.portfolio_db.connector_control import (
+    Binding,
+    ConnectorControl,
+    ConsentRecord,
+    InMemoryControlRepository,
+)
+from portfolio_utils.snaptrade import (
+    envelope,
+    schedule as sch,
+    worker as w,
+)
+from portfolio_utils.snaptrade.sync import SyncReport
+
+from .test_connector_worker import (
+    BINDING,
+    CONSENT,
+    OWNER,
+    _env,
+    _health,
+    _write_secrets,
+)
+from .test_shadow_sync import (
+    A101,
+    NOW as SYNC_NOW,
+    World,
+)
+
+# 12:00 UTC = 07:00 America/New_York (EST) on 2026-12-17.
+T0 = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+ALL = ("accounts", "balances", "positions", "transactions")
+
+
+class Clock:
+    def __init__(self, now: datetime = T0) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kw) -> None:
+        self.now += timedelta(**kw)
+
+
+# -- freshness (shared constant) ------------------------------------------------------
+
+
+def test_freshness_thresholds_are_36h_warn_and_72h_escalate():
+    now = T0
+    assert timedelta(hours=36) == freshness.WARN_AFTER
+    assert timedelta(hours=72) == freshness.ESCALATE_AFTER
+    assert freshness.classify(None, now) == "unknown"
+    assert freshness.classify(now - timedelta(hours=35, minutes=59), now) == "fresh"
+    assert freshness.classify(now - timedelta(hours=36), now) == "warn"
+    assert freshness.classify(now - timedelta(hours=71, minutes=59), now) == "warn"
+    assert freshness.classify(now - timedelta(hours=72), now) == "escalate"
+    assert freshness.classify(now + timedelta(minutes=5), now) == "unknown"
+
+
+def test_every_freshness_consumer_uses_the_shared_constant():
+    from portfolio_utils.portfolio_db.read_api import service  # noqa: PLC0415
+
+    assert service.DEFAULT_STALE_AFTER == freshness.WARN_AFTER
+    assert freshness.WARN_AFTER.total_seconds() == envelope.DEFAULT_MAX_AGE_SECONDS
+
+
+# -- pure planning ------------------------------------------------------------------
+
+
+def test_first_run_is_a_full_reconcile():
+    assert sch.plan_kind(sch.ScheduleState(), T0) == "full"
+
+
+def test_daily_weekly_monthly_cadence():
+    done = sch.ScheduleState(
+        last_full_at=T0, last_reconcile_at=T0, last_incremental_at=T0
+    )
+    assert sch.plan_kind(done, T0 + timedelta(days=1)) == "incremental"
+    assert sch.plan_kind(done, T0 + timedelta(days=6, hours=23)) == "incremental"
+    assert sch.plan_kind(done, T0 + timedelta(days=7)) == "reconcile_90"
+    assert sch.plan_kind(done, T0 + timedelta(days=30)) == "full"
+
+
+def test_an_interrupted_full_reconcile_resumes_first():
+    state = sch.ScheduleState(
+        last_full_at=T0, last_reconcile_at=T0, full_cursor=date(2024, 1, 1)
+    )
+    assert sch.plan_kind(state, T0 + timedelta(days=1)) == "full"
+
+
+def test_on_demand_kind_wins_and_unknown_is_refused():
+    assert sch.plan_kind(sch.ScheduleState(), T0, "incremental") == "incremental"
+    with pytest.raises(ValueError):
+        sch.plan_kind(sch.ScheduleState(), T0, "weekly")
+
+
+def test_windows_end_yesterday_and_overlap():
+    today = T0.date()
+    (inc,) = sch.plan_windows("incremental", today)
+    assert inc.end == today - timedelta(days=1)
+    assert (inc.end - inc.start).days + 1 == 30
+    (rec,) = sch.plan_windows("reconcile_90", today)
+    assert rec.end == inc.end and (rec.end - rec.start).days + 1 == 90
+    # Tomorrow's 30-day window overlaps today's by 29 days.
+    (nxt,) = sch.plan_windows("incremental", today + timedelta(days=1))
+    assert (inc.end - nxt.start).days + 1 == 29
+
+
+def test_full_reconcile_is_chunked_newest_first_without_gaps():
+    today = T0.date()
+    chunks = sch.plan_windows("full", today)
+    assert len(chunks) == sch.FULL_HISTORY_DAYS // sch.FULL_CHUNK_DAYS
+    assert chunks[0].end == today - timedelta(days=1)
+    for newer, older in zip(chunks, chunks[1:]):
+        assert older.end == newer.start - timedelta(days=1)
+    covered = sum((c.end - c.start).days + 1 for c in chunks)
+    assert covered == sch.FULL_HISTORY_DAYS
+    assert all((c.end - c.start).days + 1 <= sch.FULL_CHUNK_DAYS for c in chunks)
+
+
+def test_full_reconcile_resumes_from_the_cursor():
+    today = T0.date()
+    chunks = sch.plan_windows("full", today)
+    resumed = sch.plan_windows("full", today, cursor=chunks[3].end)
+    assert resumed == chunks[3:]
+
+
+def test_a_cursor_older_than_history_restarts_the_reconcile():
+    today = T0.date()
+    stale = today - timedelta(days=sch.FULL_HISTORY_DAYS + 10)
+    assert sch.plan_windows("full", today, cursor=stale) == sch.plan_windows(
+        "full", today
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[" * 100000 + "]" * 100000,
+        '{"last_status_at": "9999-12-31T23:59:59+00:00"}',
+        '{"full_cursor": "0001-01-01"}',
+        '{"retry_at": "2026-12-17T12:00:00"}',
+    ],
+)
+def test_tampered_state_starts_fresh_instead_of_crashing(tmp_path, text):
+    f = sch.ScheduleStateFile(tmp_path / "schedule.json")
+    f.path.write_text(text, encoding="utf-8")
+    assert f.load() == sch.ScheduleState()
+
+
+def test_backoff_doubles_with_jitter_and_caps_at_six_hours():
+    def top():
+        return 1.0
+
+    assert sch.backoff(0, top) == timedelta(0)
+    assert sch.backoff(1, top) == timedelta(minutes=15)
+    assert sch.backoff(2, top) == timedelta(minutes=30)
+    assert sch.backoff(3, top) == timedelta(hours=1)
+    assert sch.backoff(10, top) == timedelta(hours=6)
+    assert sch.backoff(1, lambda: 0.0) == timedelta(minutes=7, seconds=30)
+
+
+def test_watchdog_flags_30_minutes_without_progress():
+    clock = Clock()
+    beats = []
+    dog = sch.Watchdog(clock, on_progress=lambda: beats.append(1))
+    clock.advance(minutes=29)
+    assert dog.stop_reason() is None
+    dog.progress()
+    clock.advance(minutes=29, seconds=59)
+    assert dog.stop_reason() is None
+    clock.advance(seconds=1)
+    assert dog.stop_reason() == "stuck"
+    assert beats == [1]
+
+
+def test_schedule_state_round_trips_and_garbage_starts_fresh(tmp_path):
+    f = sch.ScheduleStateFile(tmp_path / "s" / "schedule.json")
+    assert f.load() == sch.ScheduleState()
+    state = sch.ScheduleState(
+        last_full_at=T0, full_cursor=date(2025, 1, 31), failures=2, retry_at=T0
+    )
+    f.save(state)
+    assert f.load() == state
+    f.path.write_text('{"failures": "x"}', encoding="utf-8")
+    assert f.load() == sch.ScheduleState()
+    f.path.write_text('{"balance": 1}', encoding="utf-8")
+    assert f.load() == sch.ScheduleState()
+
+
+# -- the real shadow sync: window and watchdog wiring ---------------------------------
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    return World(tmp_path)
+
+
+def test_sync_reads_the_given_window_and_watermarks_only_the_trailing_edge(world):
+    yesterday = SYNC_NOW.date() - timedelta(days=1)
+    start = yesterday - timedelta(days=29)
+    # Discovery included: the watermark needs the provider's initial-sync flag.
+    report = world.sync.run(world.job(), window=(start, yesterday))
+    assert report.outcome == "complete"
+    (row,) = world.coverage("transactions", A101)
+    assert str(row["window_start"]) == start.isoformat()
+    assert str(row["window_end"]) == yesterday.isoformat()
+    assert str(row["complete_through"]) == yesterday.isoformat()
+
+
+def test_an_older_full_chunk_never_moves_the_watermark(world):
+    end = SYNC_NOW.date() - timedelta(days=400)
+    start = end - timedelta(days=364)
+    report = world.sync.run(world.job(), window=(start, end))
+    assert report.outcome == "complete"
+    (row,) = world.coverage("transactions", A101)
+    assert str(row["window_end"]) == end.isoformat()
+    assert row["complete_through"] is None
+
+
+def test_sync_refuses_an_inverted_window(world):
+    day = SYNC_NOW.date() - timedelta(days=2)
+    with pytest.raises(ValueError):
+        world.sync.run(world.job(), window=(day, day - timedelta(days=1)))
+
+
+class StuckAfter:
+    """Watchdog fake: reports progress calls; says stuck after ``n`` checks."""
+
+    def __init__(self, n: int) -> None:
+        self.n, self.checks, self.beats = n, 0, 0
+
+    def stop_reason(self):
+        self.checks += 1
+        return "stuck" if self.checks > self.n else None
+
+    def progress(self):
+        self.beats += 1
+
+
+def test_no_progress_stop_keeps_completed_batches_and_closes_the_run(world):
+    dog = StuckAfter(3)
+    report = world.sync.run(world.job(), watchdog=dog)
+    assert (report.outcome, report.reason) == ("failed", "stuck")
+    assert dog.beats == 3  # progress after every successful heartbeat
+    row = world.run_row(report.run_id)
+    assert (row["state"], row["error_class"]) == ("failed", "stuck")
+    committed = [
+        b
+        for b in world.db.rows("source_snapshot_batches")
+        if b["committed_at"] is not None
+    ]
+    assert committed  # completed staged work is kept, never rolled back
+    open_batches = [
+        b for b in world.db.rows("source_snapshot_batches") if b["committed_at"] is None
+    ]
+    assert open_batches == []
+
+
+# -- worker scheduling ------------------------------------------------------------------
+
+
+def _control(state: str = "active", resources=ALL) -> ConnectorControl:
+    repo = InMemoryControlRepository()
+    repo.add_binding(Binding(BINDING, OWNER, "snaptrade", state))
+    repo.record_consent(
+        ConsentRecord(
+            id=CONSENT,
+            owner_id=OWNER,
+            provider="snaptrade",
+            policy_version="v1",
+            approved_resources=tuple(resources),
+            approved_at=T0 - timedelta(days=1),
+        )
+    )
+    return ConnectorControl(repo, w.ScheduleQueue(), clock=lambda: T0)
+
+
+class RecordingSync:
+    """Fake sync: records (resources, window); outcome per call from a script."""
+
+    def __init__(self, outcomes=None) -> None:
+        self.calls: list[tuple[tuple[str, ...], tuple[date, date] | None]] = []
+        self.outcomes = list(outcomes or [])
+        self.watchdogs = []
+
+    def __call__(self, job, *, window=None, watchdog=None):
+        self.calls.append((job.resources, window))
+        self.watchdogs.append(watchdog)
+        outcome = self.outcomes.pop(0) if self.outcomes else "complete"
+        reason = None if outcome == "complete" else outcome
+        return SyncReport(job.job_id, "run", outcome, reason, {"pages": 1})
+
+
+def _worker(tmp_path, clock, sync, control=None, **env):
+    cfg = w.WorkerConfig.from_env(_env(tmp_path, **env))
+    return w.ConnectorWorker(
+        cfg,
+        control=control or _control(),
+        sync=sync,
+        health=w.HealthFile(cfg.state_dir / "health.json", clock=clock),
+        lock=w.SingleFlight(cfg.state_dir / "worker.lock"),
+        clock=clock,
+        schedule=sch.ScheduleStateFile(cfg.state_dir / "schedule.json"),
+        rng=lambda: 1.0,
+    )
+
+
+def _state(tmp_path) -> sch.ScheduleState:
+    return sch.ScheduleStateFile(tmp_path / "state" / "schedule.json").load()
+
+
+def test_first_scheduled_run_reconciles_full_history_in_chunks(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    assert _worker(tmp_path, clock, sync).run_once() == "complete"
+    chunks = sch.plan_windows("full", T0.date())
+    assert [c[1] for c in sync.calls] == [(c.start, c.end) for c in chunks]
+    assert sync.calls[0][0] == ALL  # snapshots once
+    assert {c[0] for c in sync.calls[1:]} == {("transactions",)}
+    state = _state(tmp_path)
+    assert state.full_cursor is None and state.last_full_at == T0
+    assert state.last_reconcile_at == T0 and state.last_success_at == T0
+    health = _health(tmp_path)
+    assert health["window"] == "full" and health["freshness"] == "fresh"
+    assert health["counters"]["pages"] == len(chunks)
+
+
+def test_then_daily_30_weekly_90_monthly_full(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    worker.run_once()
+    sync.calls.clear()
+    clock.advance(days=1)
+    worker.run_once()
+    ((resources, (start, end)),) = sync.calls
+    assert resources == ALL and (end - start).days + 1 == 30
+    sync.calls.clear()
+    clock.advance(days=6)
+    worker.run_once()
+    ((_, (start, end)),) = sync.calls
+    assert (end - start).days + 1 == 90
+    sync.calls.clear()
+    clock.advance(days=23)
+    worker.run_once()
+    assert len(sync.calls) == len(sch.plan_windows("full", clock.now.date()))
+
+
+def test_a_failed_chunk_saves_the_cursor_backs_off_and_resumes(tmp_path):
+    clock = Clock()
+    sync = RecordingSync(["complete", "complete", "complete", "failed"])
+    worker = _worker(tmp_path, clock, sync)
+    assert worker.run_once() == "failed"
+    chunks = sch.plan_windows("full", T0.date())
+    state = _state(tmp_path)
+    assert state.full_cursor == chunks[3].end
+    assert state.failures == 1 and state.retry_at == T0 + timedelta(minutes=15)
+    assert state.last_full_at is None and state.last_success_at is None
+    sync.calls.clear()
+    clock.advance(minutes=15)
+    assert worker.run_once() == "complete"
+    assert sync.calls[0] == (ALL, (chunks[3].start, chunks[3].end))
+    assert len(sync.calls) == len(chunks) - 3
+    state = _state(tmp_path)
+    assert state.full_cursor is None and state.failures == 0
+    assert state.retry_at is None
+
+
+def test_full_on_demand(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    worker.run_once()
+    sync.calls.clear()
+    clock.advance(hours=2)
+    worker.run_once("full")
+    assert len(sync.calls) == len(sch.plan_windows("full", clock.now.date()))
+
+
+def test_repeated_failures_back_off_exponentially_and_reset_on_success(tmp_path):
+    clock = Clock()
+    sync = RecordingSync(["failed"] * 4)
+    worker = _worker(tmp_path, clock, sync)
+    for expected in (15, 30, 60, 120):
+        worker.run_once()
+        assert _state(tmp_path).retry_at == clock.now + timedelta(minutes=expected)
+        clock.advance(minutes=expected)
+    assert _state(tmp_path).failures == 4
+    worker.run_once()
+    assert _state(tmp_path).failures == 0 and _state(tmp_path).retry_at is None
+
+
+@pytest.mark.parametrize("stop", ["blocked", "paused", "cancelled"])
+def test_kill_switch_stops_never_retry(tmp_path, stop):
+    clock = Clock()
+    worker = _worker(tmp_path, clock, RecordingSync([stop]))
+    assert worker.run_once() == stop
+    state = _state(tmp_path)
+    assert state.retry_at is None and state.failures == 0
+    assert state.last_success_at is None
+
+
+@pytest.mark.parametrize("binding_state", ["paused", "disconnected"])
+def test_kill_switch_stops_every_job_kind_before_any_fetch(tmp_path, binding_state):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync, control=_control(binding_state))
+    for kind in ("auto", "full", "incremental", "reconcile_90"):
+        assert worker.run_once(kind) == "blocked"
+    assert worker.poll_status() == "blocked"
+    assert sync.calls == []
+    assert _state(tmp_path).retry_at is None
+
+
+def test_in_flight_retries_and_is_flagged_stuck_after_30_minutes(tmp_path):
+    clock = Clock()
+    sync = RecordingSync(["in_flight"] * 3)
+    worker = _worker(tmp_path, clock, sync)
+    assert worker.run_once() == "in_flight"
+    assert _state(tmp_path).in_flight_since == T0
+    assert _state(tmp_path).retry_at == T0 + timedelta(minutes=15)
+    clock.advance(minutes=15)
+    assert worker.run_once() == "in_flight"
+    assert _health(tmp_path)["reason"] == "in_flight"
+    clock.advance(minutes=30)
+    assert worker.run_once() == "stuck"
+    health = _health(tmp_path)
+    assert (health["last_outcome"], health["reason"]) == ("stuck", "stuck_run")
+    assert not w.HealthFile.check(tmp_path / "state" / "health.json", clock.now)
+    # The next claim recovers (mirror takeover); the flag clears.
+    clock.advance(hours=1)
+    assert worker.run_once() == "complete"
+    assert _state(tmp_path).in_flight_since is None
+
+
+def test_watchdog_progress_refreshes_the_health_heartbeat(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    worker.run_once("incremental")
+    (dog,) = sync.watchdogs
+    assert isinstance(dog, sch.Watchdog)
+    clock.advance(minutes=40)
+    dog.progress()
+    updated = datetime.fromisoformat(_health(tmp_path)["updated_at"])
+    assert updated == clock.now
+
+
+def test_status_poll_reads_connection_metadata_only(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    assert worker.poll_status() == "complete"
+    assert sync.calls == [(("accounts",), None)]
+    state = _state(tmp_path)
+    assert state.last_status_at == T0 and state.last_success_at is None
+    assert _health(tmp_path)["last_status_at"] == T0.isoformat()
+
+
+def test_status_poll_is_skipped_without_discovery(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(
+        tmp_path, clock, sync, SNAPTRADE_WORKER_RESOURCES="positions,transactions"
+    )
+    assert worker.poll_status() == "skipped"
+    assert sync.calls == []
+
+
+def test_next_due_picks_the_earliest_of_daily_retry_and_status_poll(tmp_path):
+    clock, sync = Clock(T0 + timedelta(hours=1)), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    daily = w.next_run_at(clock.now, worker._config.daily_at, "America/New_York")
+    due, kind = worker._next_due(clock.now)
+    assert (due, kind) == (clock.now + timedelta(hours=6), "status")
+    sch.ScheduleStateFile(worker._schedule.path).save(
+        sch.ScheduleState(retry_at=clock.now + timedelta(minutes=5))
+    )
+    assert worker._next_due(clock.now) == (clock.now + timedelta(minutes=5), "data")
+    off = _worker(tmp_path / "b", clock, sync, SNAPTRADE_WORKER_STATUS_POLL_HOURS="0")
+    assert off._next_due(clock.now) == (daily, "data")
+
+
+def test_status_poll_interval_is_at_most_six_hours(tmp_path):
+    cfg = w.WorkerConfig.from_env(_env(tmp_path))
+    assert cfg.status_poll_hours == 6
+    for bad in ("7", "-1", "x"):
+        with pytest.raises(w.WorkerRefused):
+            w.WorkerConfig.from_env(
+                _env(tmp_path, SNAPTRADE_WORKER_STATUS_POLL_HOURS=bad)
+            )
+
+
+def test_health_freshness_warns_at_36h_and_escalates_at_72h(tmp_path):
+    clock, sync = Clock(), RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    worker.run_once()
+    sync.outcomes = ["failed"] * 50
+    clock.advance(hours=36)
+    worker.run_once()
+    assert _health(tmp_path)["freshness"] == "warn"
+    clock.advance(hours=36)
+    worker.run_once()
+    health = _health(tmp_path)
+    assert health["freshness"] == "escalate"
+    assert health["last_success_at"] == T0.isoformat()
+
+
+def test_serve_runs_status_polls_and_daily_runs_on_a_fake_clock(tmp_path):
+    clock = Clock(T0 + timedelta(minutes=1))
+    sync = RecordingSync()
+    worker = _worker(tmp_path, clock, sync)
+    stop = w.threading.Event()
+
+    def fake_wait(seconds):
+        clock.advance(seconds=seconds)
+        if clock.now >= T0 + timedelta(days=1, seconds=30):
+            stop.set()
+        return stop.is_set()
+
+    worker.serve(stop, wait=fake_wait)
+    kinds = [c[0] for c in sync.calls]
+    assert kinds.count(("accounts",)) == 3  # +6h, +12h, +18h
+    assert ALL in kinds  # the 07:00 daily run (first: full reconcile)
+    assert _health(tmp_path)["state"] == "stopped"
+
+
+def test_health_and_state_files_hold_no_secret_or_financial_value(tmp_path):
+    clock, sync = Clock(), RecordingSync(["failed"])
+    _worker(tmp_path, clock, sync).run_once()
+    text = (tmp_path / "state" / "schedule.json").read_text("utf-8")
+    assert set(json.loads(text)) <= set(sch.ScheduleState.__dataclass_fields__)
+    assert OWNER not in text and BINDING not in text
+    assert set(_health(tmp_path)) <= w.HEALTH_FIELDS
+
+
+def test_build_service_uses_the_shared_stuck_timeout_for_takeover(tmp_path):
+    _write_secrets(tmp_path)
+    cfg = w.WorkerConfig.from_env(_env(tmp_path))
+    service = w.build_service(cfg, w.load_secrets(cfg), connect=lambda db: None)
+    shadow = service.sync.__self__
+    assert shadow._config.stale_after_seconds == int(sch.STUCK_AFTER.total_seconds())
+
+
+def test_main_once_accepts_a_window_kind(tmp_path, monkeypatch):
+    seen = []
+
+    class Fake:
+        def __init__(self, *a, **k):
+            pass
+
+        def run_once(self, window="auto"):
+            seen.append(window)
+            return "complete"
+
+    _write_secrets(tmp_path)
+    monkeypatch.setattr(w, "ConnectorWorker", Fake)
+    monkeypatch.setattr(
+        w, "build_service", lambda c, s: w.ConnectorService(None, None, None, None)
+    )
+    assert w.main(["once", "--window", "full"], env=_env(tmp_path)) == w.EXIT_OK
+    assert seen == ["full"]
+    with pytest.raises(SystemExit):
+        w.main(["once", "--window", "weekly"], env=_env(tmp_path))
