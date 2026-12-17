@@ -28,6 +28,15 @@ its ``X-CSRF-Token`` (:mod:`.owner_auth`), exactly like the #1558 controls; the
 widget token alone is refused, and so is every GET. The owner is the session's,
 never one named in the body. GETs never enqueue, fetch or call a broker.
 
+Each decision bumps the owner's policy epoch through the control plane
+(``record_mapping_change``), so a batch fetched or approved under the previous
+mapping is refused by the snapshot publisher (#1569, ``policy_epoch_changed``).
+The review then shows the decision as pending until a read confirms it, and
+after 20 s as a background state with its elapsed time (PRD 12.3). "Last
+retrieved" (fetch time) and "Data as of" (newest complete provider date) are
+separate columns. Both are native Workspace ``table`` widgets with no custom
+controls, so keyboard navigation is Workspace's own grid behaviour.
+
 Both widgets carry the ``snaptrade_`` prefix, so the manifest sets
 ``disableRetrievalForCopilot`` and the advisor agent denies them before
 retrieval (the status widget is reduced to the D5 allowlist instead). The
@@ -49,7 +58,11 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 
 from portfolio_utils import ai_privacy
-from portfolio_utils.portfolio_db.connector_control import PROVIDERS, ConnectorControl
+from portfolio_utils.portfolio_db.connector_control import (
+    PROVIDERS,
+    ConnectorControl,
+    ControlError,
+)
 from portfolio_utils.portfolio_db.mapping import (
     ACTIONS,
     DecisionRequest,
@@ -64,6 +77,7 @@ from portfolio_utils.snaptrade_cache.read_api.service import (
 )
 
 from . import owner_auth
+from .masking import mask_label_in_place
 
 LOG = logging.getLogger("portfolio_utils.import_wizard.connector_panel")
 
@@ -90,6 +104,9 @@ COVERAGE_COMPLETE = frozenset({"complete", "verified_empty"})
 COVERAGE_LIMIT = 500
 COVERAGE_MAX_PAGES = 20  # beyond this, coverage is reported unknown
 SYNC_RUNS_LIMIT = 20
+# PRD 12.3: no endless spinner; a decision not yet confirmed by a read shows
+# as pending, and after 20 s as a background state with its elapsed time.
+PENDING_FOREGROUND = timedelta(seconds=20)
 FINISHED_RUN_STATES = frozenset({"complete", "incomplete", "failed", "cancelled"})
 BODY_LIMIT = 4096
 _REF = re.compile(r"acct_[0-9a-f]{24}")
@@ -118,6 +135,11 @@ class PanelSources:
     mapping: MappingEngine | None = None
     mirror: Any = None
     scope: MirrorScope | None = field(default=None, repr=False)
+    # (owner, source key) -> (expected link state, decided at): decisions not
+    # yet confirmed by a review read (PRD 12.3 pending state).
+    pending: dict[tuple[str, str], tuple[str, datetime]] = field(
+        default_factory=dict, repr=False
+    )
 
 
 def default_sources(control: Callable[[], ConnectorControl]) -> PanelSources:
@@ -167,10 +189,16 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def freshness(last_success: datetime | None, now: datetime) -> str:
-    """``never``, ``fresh``, ``warn`` (> 36 h) or ``stale`` (> 72 h)."""
+def freshness(
+    last_success: datetime | None, now: datetime, *, known: bool = True
+) -> str | None:
+    """``never``, ``fresh``, ``warn`` (> 36 h), ``stale`` (> 72 h) or ``None``.
+
+    ``None`` (unknown) when there is no timestamp and the mirror could not be
+    read: absence of evidence is not "never".
+    """
     if last_success is None:
-        return "never"
+        return "never" if known else None
     age = now - last_success
     if age > STALE_AFTER:
         return "stale"
@@ -309,7 +337,8 @@ def status_row(
         "queued_jobs": control.get("queued_jobs"),
         "last_successful_retrieval_at": _iso(retrieved),
         "last_successful_publication_at": control.get("last_publication_at"),
-        "freshness": freshness(retrieved, now),
+        "data_as_of": _data_as_of(latest) if coverage is not None else None,
+        "freshness": freshness(retrieved, now, known=sync is not None),
         "error_category": error_category(last_error) if sync is not None else None,
         "mirror": mirror_state,
         "coverage_complete": complete if coverage is not None else None,
@@ -325,6 +354,16 @@ def status_row(
 # -- mapping review ----------------------------------------------------------
 
 
+def _data_as_of(latest: dict[tuple[str, str], dict]) -> str | None:
+    """Newest provider data date with complete coverage (not the fetch time)."""
+    dates = [
+        str(r["complete_through"])
+        for r in latest.values()
+        if r.get("state") in COVERAGE_COMPLETE and r.get("complete_through")
+    ]
+    return max(dates) if dates else None
+
+
 def _evidence_text(evidence: tuple[Any, ...]) -> str:
     parts = []
     for ev in evidence:
@@ -333,8 +372,28 @@ def _evidence_text(evidence: tuple[Any, ...]) -> str:
     return "; ".join(parts)
 
 
-def review_rows(sources: PanelSources, owner_id: str) -> list[dict[str, Any]]:
+def _decision_status(
+    sources: PanelSources, owner_id: str, key: str, state: str, now: datetime
+) -> str:
+    """Confirm, or report as pending, an owner decision (PRD 12.3)."""
+    entry = sources.pending.get((owner_id, key))
+    if entry is None:
+        return "settled"
+    expected, at = entry
+    if state == expected:
+        sources.pending.pop((owner_id, key), None)
+        return "confirmed"
+    elapsed = int((now - at).total_seconds())
+    if now - at < PENDING_FOREGROUND:
+        return f"pending ({elapsed} s)"
+    return f"pending in background ({elapsed} s); showing last known state"
+
+
+def review_rows(
+    sources: PanelSources, owner_id: str, now: datetime | None = None
+) -> list[dict[str, Any]]:
     """Return the owner's mapping review rows, stamped private/no-model."""
+    now = now or datetime.now(timezone.utc)
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
         raise HTTPException(503, {"message": "account mapping review not configured"})
@@ -360,10 +419,18 @@ def review_rows(sources: PanelSources, owner_id: str) -> list[dict[str, Any]]:
         rows.append(
             {
                 "account_ref": ref,
-                "account": " ".join(
-                    p
-                    for p in (rec.institution_name, rec.account_type, rec.masked_number)
-                    if p
+                # Provider free text (institution, raw type) may carry digits:
+                # the joined label is masked as a whole (all digits counted).
+                "account": mask_label_in_place(
+                    " ".join(
+                        p
+                        for p in (
+                            rec.institution_name,
+                            rec.account_type,
+                            rec.masked_number,
+                        )
+                        if p
+                    )
                 ),
                 "kind": _CATEGORY_TO_KIND.get(str(rec.category or "").lower(), "other"),
                 "state": state,
@@ -379,6 +446,9 @@ def review_rows(sources: PanelSources, owner_id: str) -> list[dict[str, Any]]:
                     )
                     if body is not None
                     else "unknown: coverage not available"
+                ),
+                "decision_status": _decision_status(
+                    sources, owner_id, rec.source_key, state, now
                 ),
                 "next_action": _next_action(state, open_item),
             }
@@ -481,6 +551,7 @@ PANEL_WIDGETS: dict[str, dict[str, Any]] = {
                     _col("blocked_reason", "Blocked because"),
                     _col("freshness", "Freshness"),
                     _col("last_successful_retrieval_at", "Last retrieved (UTC)"),
+                    _col("data_as_of", "Data as of"),
                     _col("last_successful_publication_at", "Last accepted (UTC)"),
                     _col("error_category", "Last error"),
                     _col("coverage_complete", "Complete", cellDataType="number"),
@@ -516,6 +587,7 @@ PANEL_WIDGETS: dict[str, dict[str, Any]] = {
                     _col("account", "Account"),
                     _col("kind", "Kind"),
                     _col("state", "Mapping"),
+                    _col("decision_status", "Decision"),
                     _col("mapped_to", "Canonical account"),
                     _col("review", "Review"),
                     _col("suggested_account", "Suggested match"),
@@ -561,7 +633,7 @@ def register(
     @app.get(ACCOUNTS_ROUTE)
     def panel_accounts(provider: str) -> list[dict[str, Any]]:
         checked(provider)
-        return review_rows(get_sources(), owner_auth.configured_owner_id())
+        return review_rows(get_sources(), owner_auth.configured_owner_id(), now())
 
     @app.post(DECISION_ROUTE)
     async def decide(
@@ -579,15 +651,30 @@ def register(
             raise HTTPException(
                 503, {"message": "account mapping review not configured"}
             )
+        control = sources.control()
         try:
-            decision = engine.decide(req, now=now())
+            control.require_binding(who, provider)
+        except ControlError as exc:
+            raise HTTPException(
+                409, {"message": "connector is not configured"}
+            ) from exc
+        at = now()
+        try:
+            decision = engine.decide(req, now=at)
         except MappingError as exc:
             LOG.info("connector panel: decision refused (%s)", exc.reason)
             raise HTTPException(
                 409, {"message": "decision refused", "reason": exc.reason}
             ) from exc
+        # Fence (#1558/#1569): anything fetched or approved under the old
+        # mapping carries the previous epoch and can no longer publish.
+        epoch = control.record_mapping_change(who, provider)
+        state = engine.link_state(who, rec.source_key)
+        sources.pending[(who, rec.source_key)] = (state, at)
         return {
-            "message": "mapping decision recorded",
+            "message": "mapping decision recorded; pending until the review confirms",
             "decision_id": decision.id,
-            "state": engine.link_state(who, rec.source_key),
+            "state": state,
+            "decision_status": "pending",
+            "policy_epoch": epoch,
         }

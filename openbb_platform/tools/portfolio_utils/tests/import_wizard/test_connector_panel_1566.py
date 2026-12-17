@@ -28,8 +28,11 @@ from portfolio_utils.portfolio_db import (
     connector_control as cc,
     mapping as mp,
 )
+from portfolio_utils.portfolio_db.publish import snapshots as sp
 from portfolio_utils.portfolio_db.read_api.errors import Unavailable
 from portfolio_utils.snaptrade_cache.read_api.service import MirrorScope, account_ref
+
+from ..portfolio_db.snapshot_fakes import FakeConn
 
 TOKEN = "synthetic-widget-token"  # noqa: S105  # nosec B105
 OWNER_SECRET = "synthetic-owner-secret-canary-0123456789"  # noqa: S105  # nosec B105
@@ -232,6 +235,8 @@ def test_status_shows_connection_freshness_and_coverage(h: Harness) -> None:
     assert row["blocked"] is True and row["blocked_reason"]
     assert row["last_successful_retrieval_at"] == "2026-12-16T10:00:00Z"
     assert row["freshness"] == "fresh"
+    # provider data date (complete coverage), separate from the fetch time
+    assert row["data_as_of"] == "2026-12-16"
     assert row["error_category"] == "rate_limited"
     # newest record per (account, resource): positions complete, txns not
     assert row["coverage_complete"] == 1 and row["coverage_incomplete"] == 1
@@ -261,7 +266,9 @@ def test_unknown_is_not_zero_when_sources_are_missing(h: Harness) -> None:
     row = h.client.get(cp.STATUS_PATH, headers=AUTH).json()[0]
     assert row["mirror"] == "not_configured"
     assert row["coverage_complete"] is None and row["approved_accounts"] is None
-    assert row["error_category"] is None and row["freshness"] == "never"
+    # no control timestamp and no mirror: freshness is unknown, not "never"
+    assert row["error_category"] is None and row["freshness"] is None
+    assert row["data_as_of"] is None
     assert row["operational_counts"] == {}
 
 
@@ -525,3 +532,118 @@ def test_default_sources_refuse_a_mirror_bound_to_another_owner(monkeypatch):
     monkeypatch.setenv("PDP_MIRROR_API_REF_KEY", REF_KEY.decode())
     sources = cp.default_sources(lambda: None)  # type: ignore[arg-type,return-value]
     assert sources.scope is None and sources.mirror is None
+
+
+# -- #1566 review round 2: masking, data-as-of, pending, freshness, epoch --
+
+
+def test_provider_free_text_in_the_label_is_masked(h: Harness) -> None:
+    h.engine.discover(
+        OWNER,
+        [_rec("rem-acct-canary-9999", "****4321", account_type=f"IRA {FULL_NUMBER}")],
+        now=NOW,
+    )
+    res = h.client.get(cp.ACCOUNTS_PATH, headers=AUTH)
+    assert res.status_code == 200
+    assert "99887766" not in res.text
+    row = next(
+        r for r in res.json() if r["account_ref"] == h.ref("rem-acct-canary-9999")
+    )
+    assert row["account"].startswith("Fidelity IRA")
+
+
+def test_mirror_outage_without_control_timestamp_is_unknown_freshness(h) -> None:
+    h.sources.mirror = FakeMirror(fail=True)
+    row = h.client.get(cp.STATUS_PATH, headers=AUTH).json()[0]
+    assert row["freshness"] is None and row["last_successful_retrieval_at"] is None
+
+
+def test_connected_mirror_without_any_success_is_never(h) -> None:
+    assert cp.freshness(None, NOW, known=True) == "never"
+    assert cp.freshness(None, NOW, known=False) is None
+
+
+def test_decision_is_pending_then_confirmed_by_the_next_read(h: Harness) -> None:
+    owner = h.login()
+    res = _decide(h, owner, {"action": "exclude"})
+    assert res.status_code == 200
+    assert res.json()["decision_status"] == "pending"
+    rows = {
+        r["account_ref"]: r for r in h.client.get(cp.ACCOUNTS_PATH, headers=AUTH).json()
+    }
+    assert rows[h.ref()]["decision_status"] == "confirmed"
+    again = {
+        r["account_ref"]: r for r in h.client.get(cp.ACCOUNTS_PATH, headers=AUTH).json()
+    }
+    assert again[h.ref()]["decision_status"] == "settled"
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(5, "pending (5 s)"), (25, "pending in background (25 s)")],
+)
+def test_unconfirmed_decision_shows_pending_with_elapsed_time(seconds, expected):
+    sources = cp.PanelSources(control=lambda: None)  # type: ignore[arg-type]
+    sources.pending[(OWNER, "k")] = ("included", NOW)
+    status = cp._decision_status(  # pylint: disable=protected-access
+        sources, OWNER, "k", "excluded", NOW + timedelta(seconds=seconds)
+    )
+    assert status.startswith(expected)
+    assert (OWNER, "k") in sources.pending
+
+
+def test_decision_bumps_the_policy_epoch(h: Harness) -> None:
+    before = h.control_repo.current_epoch(OWNER)
+    owner = h.login()
+    res = _decide(
+        h, owner, {"action": "map_existing", "target_account_id": "acct-csv-1"}
+    )
+    assert res.status_code == 200
+    after = h.control_repo.current_epoch(OWNER)
+    assert after == before + 1 == res.json()["policy_epoch"]
+    assert h.control_repo.epochs[-1][2] == "mapping_decision"
+
+
+def test_refused_decision_does_not_bump_the_epoch(h: Harness) -> None:
+    before = h.control_repo.current_epoch(OWNER)
+    owner = h.login()
+    _decide(h, owner, {"action": "map_existing", "target_account_id": "nope"})
+    assert h.control_repo.current_epoch(OWNER) == before
+
+
+def test_decision_without_a_connector_binding_is_refused(h: Harness) -> None:
+    h.control_repo.bindings.clear()
+    owner = h.login()
+    res = _decide(h, owner, {"action": "exclude"})
+    assert res.status_code == 409 and not h.engine.decisions(OWNER)
+
+
+def test_batch_fetched_under_the_old_mapping_cannot_publish(h: Harness) -> None:
+    """The #1569 publisher re-checks the epoch the decision advanced."""
+    owner = h.login()
+    _decide(h, owner, {"action": "exclude"})  # epoch N: the batch is fetched now
+    stale = h.control_repo.current_epoch(OWNER)
+    candidate = sp.SnapshotCandidate(
+        owner_id=OWNER,
+        account_id="0000000b-0000-4000-8000-000000000002",
+        resource="positions",
+        source_kind="snaptrade",
+        valid_as_of=NOW,
+        observed_at=NOW,
+        completeness="complete_empty",
+        adapter_version="snaptrade-adapter/1",
+        normalizer_version="snaptrade-normalize/1",
+        source_ref="batch:0001",
+        policy_epoch=stale,
+        positions=(),
+    )
+    conn = FakeConn()
+    conn.seed_epoch(OWNER, stale)
+    decision_id = "0000000d-0000-4000-8000-000000000001"
+    conn.seed_decision(OWNER, decision_id, candidate.candidate_ref, stale)
+    # the owner remaps before the batch publishes: epoch N+1
+    _decide(h, owner, {"action": "map_existing", "target_account_id": "acct-csv-1"})
+    conn.seed_epoch(OWNER, h.control_repo.current_epoch(OWNER))
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, candidate, approval_ref=decision_id)
+    assert info.value.code == "policy_epoch_changed"
