@@ -1,0 +1,401 @@
+"""Canonical read service (#1560, FS-019; PRD 13.6, spec US4).
+
+DB-only: it reads ``openbb_portfolio`` through a repository session and never
+calls a broker, the SnapTrade adapter or any network service, on a miss, a
+stale generation, an outage or an unknown resource alike.
+
+``cache_state`` of a resource read:
+
+* ``unsupported``: the account kind cannot have the resource (a deposit
+  account has no positions), or the resource is capability-gated (orders, D6);
+* ``miss``: a known account with no published generation, so ``data`` is null
+  and coverage is null (never "0 holdings");
+* ``verified-empty``: a published complete-empty generation, ``data`` is ``[]``
+  with its completeness evidence;
+* ``stale``: a published generation older than the threshold (served, with a
+  warning; never refreshed inline);
+* ``hit``: a fresh published generation;
+* ``unavailable``: the store cannot be read (raised as ``Unavailable``).
+
+Pagination is generation bound: a cursor carries the generation id it was cut
+from, and a later page whose generation in force differs is refused with
+``generation_changed`` instead of mixing two generations.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from ... import ai_privacy
+from . import codec
+from .errors import (
+    GenerationChanged,
+    InvalidCursor,
+    InvalidRequest,
+    NotFound,
+    Unavailable,
+)
+
+DEFAULT_LIMIT = 100
+MAX_LIMIT = 500
+# PRD 16: warn after 36 hours without a newer provider sync.
+DEFAULT_STALE_AFTER = timedelta(hours=36)
+PRIVATE_SOURCE = "openbb_portfolio"
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_ALL_KINDS = frozenset(
+    {
+        "investment",
+        "deposit",
+        "credit",
+        "line_of_credit",
+        "annuity",
+        "mortgage",
+        "other",
+    }
+)
+# Resource -> account kinds that can carry it (PRD 13.5: kind-specific).
+SUPPORTED_KINDS: dict[str, frozenset[str]] = {
+    "positions": frozenset({"investment", "annuity", "other"}),
+    "balances": _ALL_KINDS,
+    "activities": _ALL_KINDS,
+    "orders": frozenset(),  # D6: deferred, capability-gated
+}
+_SNAPSHOT_RESOURCES = frozenset({"positions", "balances"})
+_POSITION_VALUES = (
+    "units",
+    "price",
+    "market_value",
+    "cost_basis_total",
+    "cost_basis_per_unit",
+)
+_ACTIVITY_VALUES = (
+    "units",
+    "price",
+    "amount",
+    "fee",
+    "commission",
+    "accrued_interest",
+    "fx_rate",
+)
+
+
+def _values(row: dict[str, Any], columns: tuple[str, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for col in columns:
+        out[col], out[f"{col}_state"] = codec.vstate(row[col], row[f"{col}_state"])
+    return out
+
+
+def _account(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "account_kind": row["account_kind"],
+        "institution": row["institution"],
+        "masked_label": row["masked_label"],
+        "base_currency": codec.currency(row["base_currency"]),
+        "lifecycle": row["lifecycle"],
+    }
+
+
+def _position(row: dict[str, Any]) -> dict[str, Any]:
+    cash = row["cash_equivalent"]
+    return {
+        "instrument_id": row["instrument_id"],
+        "position_discriminator": row["position_discriminator"],
+        "row_kind": row["row_kind"],
+        "symbol": row["primary_symbol"],
+        "instrument_kind": row["instrument_kind"],
+        "instrument_description": row["instrument_description"],
+        "analytics_support": row["analytics_support"],
+        **_values(row, _POSITION_VALUES),
+        "currency": codec.currency(row["currency"]),
+        "cash_equivalent": None if cash is None else bool(cash),
+        "counted_in_cash": row["counted_in_cash"],
+        "acquired_date": codec.day(row["acquired_date"]),
+        "term": row["term"],
+    }
+
+
+def _balance(row: dict[str, Any]) -> dict[str, Any]:
+    amount, state = codec.vstate(row["amount"], row["amount_state"])
+    return {
+        "component": row["component"],
+        "currency": codec.currency(row["currency"]),
+        "amount": amount,
+        "amount_state": state,
+        "sign_convention": row["sign_convention"],
+    }
+
+
+def _activity(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "activity_class": row["activity_class"],
+        "trade_date": codec.day(row["trade_date"]),
+        "trade_at": codec.instant(row["trade_at"]),
+        "time_precision": row["time_precision"],
+        "settle_date": codec.day(row["settle_date"]),
+        "instrument_id": row["instrument_id"],
+        "revision_no": row["revision_no"],
+        "valid_as_of": codec.instant(row["valid_as_of"]),
+        "observed_at": codec.instant(row["observed_at"]),
+        "original_type": row["original_type"],
+        **_values(row, _ACTIVITY_VALUES),
+        "currency": codec.currency(row["currency"]),
+        "description": row["description"],
+    }
+
+
+# resource -> (session method, row encoder, public sort key of an encoded row)
+_RESOURCES: dict[str, tuple[str, Callable, Callable]] = {
+    "positions": (
+        "positions",
+        _position,
+        lambda r: [r["instrument_id"], r["position_discriminator"]],
+    ),
+    "balances": ("balances", _balance, lambda r: [r["component"], r["currency"]]),
+    "activities": ("activities", _activity, lambda r: [r["trade_date"], r["id"]]),
+}
+
+
+def _generation_meta(gen: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": gen["id"],
+        "number": gen["generation_no"],
+        "valid_as_of": codec.instant(gen["valid_as_of"]),
+        "published_at": codec.instant(gen["published_at"]),
+        "superseded_at": codec.instant(gen["superseded_at"]),
+    }
+
+
+def _envelope(
+    data: Any,
+    cache_state: str | None,
+    meta: dict[str, Any],
+    pagination: dict[str, Any] | None = None,
+    warnings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the PRD 13.6 envelope and stamp it private/no-model (FS-018)."""
+    body = {
+        "data": data,
+        "pagination": pagination,
+        "cache_state": cache_state,
+        "meta": {**meta, "privacy_classification": ai_privacy.PRIVATE_NO_MODEL},
+        "errors": [],
+        "warnings": warnings or [],
+        ai_privacy.LINEAGE_KEY: [PRIVATE_SOURCE],
+    }
+    return ai_privacy.label(body, [PRIVATE_SOURCE])
+
+
+def error_envelope(error: dict[str, Any], cache_state: str | None) -> dict[str, Any]:
+    """Envelope for an error response (no data, labelled private/no-model)."""
+    body = _envelope(None, cache_state, {})
+    body["errors"] = [error]
+    return body
+
+
+class ReadService:
+    """Envelope-producing reads over a repository (see module docstring)."""
+
+    def __init__(
+        self,
+        repository: Any,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        stale_after: timedelta = DEFAULT_STALE_AFTER,
+    ) -> None:
+        """``clock`` returns naive UTC now (stored instants are naive UTC)."""
+        self._repo = repository
+        self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+        self._stale_after = stale_after
+
+    # -- helpers ---------------------------------------------------------------
+
+    @staticmethod
+    def _limit(limit: int) -> int:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise InvalidRequest("limit must be an integer")
+        if not 1 <= limit <= MAX_LIMIT:
+            raise InvalidRequest(f"limit must be between 1 and {MAX_LIMIT}")
+        return limit
+
+    @staticmethod
+    def _known_account(session: Any, owner_id: str, account_id: str) -> dict:
+        if not isinstance(account_id, str) or not _UUID.fullmatch(account_id):
+            raise NotFound()
+        row = session.account(owner_id, account_id)
+        if row is None:
+            raise NotFound()
+        return row
+
+    @staticmethod
+    def _cursor(cursor: str | None, scope: str) -> tuple[str | None, list | None]:
+        if cursor is None:
+            return None, None
+        c_scope, gen, after = codec.decode_cursor(cursor)
+        if c_scope != scope:
+            raise InvalidCursor()
+        return gen, after
+
+    def _page(self, rows, limit, encode, key, scope, gen_id):
+        more = len(rows) > limit
+        data = [encode(r) for r in rows[:limit]]
+        nxt = codec.encode_cursor(scope, gen_id, key(data[-1])) if more else None
+        return data, {"limit": limit, "next_cursor": nxt, "generation_id": gen_id}
+
+    # -- accounts --------------------------------------------------------------
+
+    def list_accounts(
+        self, owner_id: str, *, cursor: str | None = None, limit: int = DEFAULT_LIMIT
+    ) -> dict[str, Any]:
+        """List the owner's non-excluded accounts in id order."""
+        limit = self._limit(limit)
+        _gen, after = self._cursor(cursor, "accounts")
+        if after is not None and len(after) != 1:
+            raise InvalidCursor()
+        with self._repo.session() as s:
+            rows = s.accounts(owner_id, after[0] if after else None, limit)
+            data, page = self._page(
+                rows, limit, _account, lambda r: [r["id"]], "accounts", None
+            )
+        return _envelope(data, "hit", {"resource": "accounts"}, page)
+
+    def get_account(self, owner_id: str, account_id: str) -> dict[str, Any]:
+        """One account (unknown and foreign ids are the same ``not found``)."""
+        with self._repo.session() as s:
+            row = self._known_account(s, owner_id, account_id)
+            return _envelope(_account(row), "hit", {"resource": "account"})
+
+    # -- account resources -----------------------------------------------------
+
+    def read_resource(
+        self,
+        owner_id: str,
+        account_id: str,
+        resource: str,
+        *,
+        cursor: str | None = None,
+        limit: int = DEFAULT_LIMIT,
+        as_of: datetime | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict[str, Any]:
+        """Read one resource of one account from its published generation."""
+        limit = self._limit(limit)
+        as_of_db = self._as_of(as_of)
+        if resource not in SUPPORTED_KINDS:
+            raise NotFound()
+        if resource != "activities" and (start_date or end_date):
+            raise InvalidRequest("start_date/end_date apply to activities only")
+        if start_date and end_date and start_date > end_date:
+            raise InvalidRequest("start_date is after end_date")
+        scope = "|".join(
+            [
+                resource,
+                account_id,
+                codec.instant(as_of_db) or "",
+                codec.day(start_date) or "",
+                codec.day(end_date) or "",
+            ]
+        )
+        meta: dict[str, Any] = {
+            "resource": resource,
+            "account_id": account_id,
+            "as_of": codec.instant(as_of_db),
+            "source": None,
+            "generation": None,
+            "source_as_of": None,
+            "retrieved_at": None,
+            "published_at": None,
+            "coverage": None,
+        }
+        with self._repo.session() as s:
+            account = self._known_account(s, owner_id, account_id)
+            pinned, after = self._cursor(cursor, scope)
+            if account["account_kind"] not in SUPPORTED_KINDS[resource]:
+                return _envelope(None, "unsupported", meta)
+            gen = s.generation(owner_id, account_id, resource, as_of_db)
+            if after is not None and (gen is None or gen["id"] != pinned):
+                raise GenerationChanged()
+            if gen is None:
+                return _envelope(None, "miss", meta)
+            window = (start_date, end_date)
+            return self._read_generation(
+                s,
+                (owner_id, account_id, resource),
+                gen,
+                (after, limit, scope),
+                window,
+                meta,
+            )
+
+    def _as_of(self, as_of: datetime | None) -> datetime | None:
+        if as_of is None:
+            return None
+        try:
+            return codec.to_utc_naive(as_of)
+        except ValueError:
+            raise InvalidRequest("as_of must be timezone-qualified") from None
+
+    def _read_generation(  # pylint: disable=too-many-arguments,too-many-locals
+        self, s, target, gen, paging, window, meta
+    ) -> dict[str, Any]:
+        owner_id, account_id, resource = target
+        after, limit, scope = paging
+        method, encode, key = _RESOURCES[resource]
+        expected_key_len = 2
+        if after is not None and len(after) != expected_key_len:
+            raise InvalidCursor()
+        if resource in _SNAPSHOT_RESOURCES:
+            if gen["snapshot_id"] is None:
+                raise Unavailable()  # integrity: a snapshot generation needs one
+            rows = getattr(s, method)(owner_id, gen["snapshot_id"], after, limit)
+        else:
+            rows = s.activities(owner_id, account_id, *window, after, limit)
+        data, page = self._page(rows, limit, encode, key, scope, gen["id"])
+
+        completeness = gen.get("completeness")
+        meta.update(
+            source=gen.get("source_kind"),
+            generation=_generation_meta(gen),
+            source_as_of=codec.instant(gen.get("source_as_of") or gen["valid_as_of"]),
+            retrieved_at=codec.instant(gen.get("retrieved_at")),
+            published_at=codec.instant(gen["published_at"]),
+            coverage=(
+                {"completeness": completeness, "row_count": gen.get("row_count")}
+                if completeness is not None
+                else None
+            ),
+        )
+        warnings: list[dict[str, Any]] = []
+        if completeness == "complete_empty" or (
+            resource == "activities" and after is None and not data
+        ):
+            state = "verified-empty"
+        else:
+            state = "hit"
+        if completeness == "partial":
+            warnings.append(
+                {"code": "incomplete_generation", "message": "generation is partial"}
+            )
+        elif completeness == "legacy_unverified":
+            warnings.append(
+                {"code": "legacy_unverified", "message": "legacy import, unverified"}
+            )
+        reference = self._clock() if meta["as_of"] is None else None
+        fresh_at = gen.get("retrieved_at") or gen["published_at"]
+        if reference is not None and reference - fresh_at > self._stale_after:
+            state = "stale"
+            warnings.append(
+                {
+                    "code": "stale",
+                    "message": "no newer accepted generation within "
+                    f"{int(self._stale_after.total_seconds() // 3600)} hours",
+                }
+            )
+        return _envelope(data, state, meta, page, warnings)
