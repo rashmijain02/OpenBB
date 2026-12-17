@@ -29,6 +29,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from portfolio_utils.portfolio_db.connector_control import (
     PROVIDERS,
@@ -106,21 +107,24 @@ def register(
     def owner(request: Request) -> str:
         return owner_auth.require_owner(request, sessions)
 
+    owner_auth.log_startup_check(widget_token())
+
     @app.post("/owner/session")
     async def open_session(request: Request) -> JSONResponse:
-        if sessions.locked():
-            raise HTTPException(429, {"message": "too many attempts; try later"})
+        # Every await happens before the login critical section: the lock
+        # check, the secret check and the failure record run back to back.
+        source = await run_in_threadpool(owner_auth.client_key, request)
         body = await _body(request)
         secret = body.get("secret")
+        given = secret if isinstance(secret, str) else ""
         try:
-            owner_auth.check_login(
-                secret if isinstance(secret, str) else "", widget_token()
+            sessions.attempt_login(
+                source, lambda: owner_auth.check_login(given, widget_token())
             )
-        except HTTPException as exc:
-            if exc.status_code == 403:
-                sessions.record_failure()
-            raise
-        sessions.record_success()
+        except owner_auth.LoginLocked as exc:
+            raise HTTPException(
+                429, {"message": "too many attempts; try later"}
+            ) from exc
         sid, csrf = sessions.create(owner_auth.configured_owner_id())
         res = JSONResponse({"message": "owner session open", "csrf_token": csrf})
         res.set_cookie(
@@ -130,7 +134,7 @@ def register(
             httponly=True,
             secure=owner_auth.cookie_secure(),
             samesite="strict",
-            path="/",
+            path=owner_auth.cookie_path(),
         )
         return res
 
@@ -139,7 +143,13 @@ def register(
         owner(request)
         sessions.end(request.cookies.get(owner_auth.COOKIE_NAME, ""))
         res = JSONResponse({"message": "owner session closed"})
-        res.delete_cookie(owner_auth.COOKIE_NAME, path="/")
+        res.delete_cookie(
+            owner_auth.COOKIE_NAME,
+            path=owner_auth.cookie_path(),
+            secure=owner_auth.cookie_secure(),
+            httponly=True,
+            samesite="strict",
+        )
         return res
 
     def change(

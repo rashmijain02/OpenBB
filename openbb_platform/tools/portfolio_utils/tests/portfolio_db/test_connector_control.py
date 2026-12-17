@@ -246,3 +246,69 @@ def test_status_keys_are_the_operational_allowlist_only() -> None:
     assert status["policy_epoch"] == 1
     assert OWNER not in repr(status)
     assert "bind-1" not in repr(status)
+
+
+# -- the job carries the epoch its consent was verified under -------------------
+
+
+def _revoke(repo, at=NOW) -> None:
+    repo.commit_change(
+        cc.PolicyChange(
+            OWNER, "snaptrade", "consent_revoked", at, revoke_active_consent=True
+        )
+    )
+
+
+def test_revoke_committing_after_the_consent_read_stales_the_job() -> None:
+    """A revoke landing between the consent check and the epoch stamp."""
+
+    class RevokeAfterConsentRead(cc.InMemoryControlRepository):
+        fired = False
+
+        def active_consent(self, owner_id, provider):
+            found = super().active_consent(owner_id, provider)
+            if not self.fired:
+                self.fired = True
+                _revoke(self)  # interleaved control change
+            return found
+
+    repo = RevokeAfterConsentRead()
+    repo.add_binding(cc.Binding("bind-1", OWNER, "snaptrade", "ready"))
+    repo.record_consent(consent())
+    job = control(repo).request_sync(OWNER, "snaptrade", ("positions",))
+    assert repo.fired
+    assert job.policy_epoch == 0
+    assert not cc.epoch_is_current(repo, OWNER, job.policy_epoch)
+
+
+def test_concurrent_revoke_waits_for_the_snapshot() -> None:
+    """Another thread's revoke cannot commit inside the gate's snapshot."""
+    import threading  # pylint: disable=import-outside-toplevel
+
+    class Racy(cc.InMemoryControlRepository):
+        worker: threading.Thread | None = None
+
+        def active_consent(self, owner_id, provider):
+            found = super().active_consent(owner_id, provider)
+            if self.worker is None:
+                self.worker = threading.Thread(target=_revoke, args=(self,))
+                self.worker.start()
+                self.worker.join(timeout=0.5)  # commits now unless blocked
+            return found
+
+    repo = Racy()
+    repo.add_binding(cc.Binding("bind-1", OWNER, "snaptrade", "ready"))
+    repo.record_consent(consent())
+    job = control(repo).request_sync(OWNER, "snaptrade", ("positions",))
+    repo.worker.join(timeout=5)
+    assert cc.read_policy_epoch(repo, OWNER) == 1
+    assert job.policy_epoch == 0
+    assert not cc.epoch_is_current(repo, OWNER, job.policy_epoch)
+
+
+def test_snapshot_is_read_in_one_call() -> None:
+    repo = seeded(state="ready")
+    repo.record_consent(consent())
+    snap = repo.gate_snapshot(OWNER, "snaptrade")
+    assert snap.epoch == 0
+    assert snap.binding.id == "bind-1" and snap.consent.id == "consent-1"

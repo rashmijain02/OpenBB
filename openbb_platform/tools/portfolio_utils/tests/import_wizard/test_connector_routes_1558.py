@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from pathlib import Path
 
@@ -17,7 +19,8 @@ from portfolio_utils.import_wizard.store import EvidenceStore
 from portfolio_utils.portfolio_db import connector_control as cc
 
 TOKEN = "synthetic-widget-token"  # noqa: S105  # nosec B105
-OWNER_SECRET = "synthetic-owner-secret-canary"  # noqa: S105  # nosec B105
+OWNER_SECRET = "synthetic-owner-secret-canary-0123456789"  # noqa: S105  # nosec B105
+FILE_SECRET = "synthetic-file-owner-secret-abcdefghij"  # noqa: S105  # nosec B105
 OWNER = "00000000-0000-4000-8000-00000000000a"
 OTHER = "00000000-0000-4000-8000-00000000000b"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -111,13 +114,11 @@ def test_unconfigured_owner_secret_fails_closed(h, monkeypatch) -> None:
 
 def test_owner_secret_file_wins(h, tmp_path, monkeypatch) -> None:
     secret = tmp_path / "owner"
-    secret.write_text("file-owner-secret", encoding="utf-8")
+    secret.write_text(FILE_SECRET, encoding="utf-8")
     monkeypatch.setenv(owner_auth.SECRET_FILE_ENV, str(secret))
     bad = h.client.post("/owner/session", json={"secret": OWNER_SECRET}, headers=AUTH)
     assert bad.status_code == 403
-    ok = h.client.post(
-        "/owner/session", json={"secret": "file-owner-secret"}, headers=AUTH
-    )
+    ok = h.client.post("/owner/session", json={"secret": FILE_SECRET}, headers=AUTH)
     assert ok.status_code == 200
 
 
@@ -319,3 +320,222 @@ def test_no_secret_in_logs_or_responses(h: Harness, caplog) -> None:
     assert OWNER_SECRET not in text and "bad-guess" not in text
     assert owner[owner_auth.CSRF_HEADER] not in text
     assert OWNER not in text
+
+
+# -- login lockout: race, per-source buckets, secret strength, cookie path -------
+
+
+async def _raw_post(
+    app,
+    path: str,
+    payload: dict,
+    headers: dict[str, str],
+    peer: str = "198.51.100.7",
+) -> tuple[int, dict[str, str]]:
+    """POST through the ASGI app as a real server would: the body arrives later.
+
+    ``receive`` yields to the event loop before handing over the body, so
+    concurrent requests interleave at the body read like they do under uvicorn.
+    """
+    body = json.dumps(payload).encode()
+    done = asyncio.Event()
+    state = {"sent": False, "status": 0, "headers": {}}
+
+    async def receive():
+        if not state["sent"]:
+            await asyncio.sleep(0)
+            state["sent"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            state["status"] = message["status"]
+            state["headers"] = {
+                k.decode().lower(): v.decode() for k, v in message["headers"]
+            }
+        elif message["type"] == "http.response.body" and not message.get("more_body"):
+            done.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            *((k.lower().encode(), v.encode()) for k, v in headers.items()),
+        ],
+        "client": (peer, 50000),
+        "server": ("testserver", 80),
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=10)
+    return state["status"], state["headers"]
+
+
+def _bad_logins(app, n: int, peer: str = "198.51.100.7", headers=None):
+    async def run():
+        return await asyncio.gather(
+            *(
+                _raw_post(
+                    app,
+                    "/owner/session",
+                    {"secret": f"wrong-{i}"},
+                    {**AUTH, **(headers or {})},
+                    peer,
+                )
+                for i in range(n)
+            )
+        )
+
+    return [status for status, _ in asyncio.run(run())]
+
+
+def test_concurrent_wrong_secrets_are_evaluated_at_most_max_failures(
+    h: Harness, monkeypatch
+) -> None:
+    evaluated: list[str] = []
+    real = owner_auth.check_login
+
+    def spy(secret: str, widget_token: str) -> None:
+        evaluated.append("x")
+        real(secret, widget_token)
+
+    monkeypatch.setattr(owner_auth, "check_login", spy)
+    statuses = _bad_logins(h.client.app, 50)
+    assert len(evaluated) <= owner_auth.MAX_FAILURES
+    assert statuses.count(403) == len(evaluated)
+    assert statuses.count(429) == 50 - len(evaluated)
+
+
+def test_lockout_is_per_source(h: Harness) -> None:
+    statuses = _bad_logins(h.client.app, owner_auth.MAX_FAILURES, peer="192.0.2.10")
+    assert statuses == [403] * owner_auth.MAX_FAILURES
+    locked = _bad_logins(h.client.app, 1, peer="192.0.2.10")
+    assert locked == [429]
+    # another source (the owner's own browser) can still log in
+    status, _ = asyncio.run(
+        _raw_post(
+            h.client.app,
+            "/owner/session",
+            {"secret": OWNER_SECRET},
+            AUTH,
+            peer="192.0.2.11",
+        )
+    )
+    assert status == 200
+
+
+def test_global_ceiling_is_a_backstop(h: Harness) -> None:
+    per_source = owner_auth.MAX_FAILURES - 1
+    sources = owner_auth.GLOBAL_MAX_FAILURES // per_source + 1
+    for i in range(sources):
+        _bad_logins(h.client.app, per_source, peer=f"192.0.2.{20 + i}")
+    status, _ = asyncio.run(
+        _raw_post(
+            h.client.app, "/owner/session", {"secret": OWNER_SECRET}, AUTH, "192.0.2.99"
+        )
+    )
+    assert status == 429
+
+
+def test_forwarded_for_is_ignored_from_an_untrusted_peer(h: Harness, monkeypatch):
+    monkeypatch.delenv(owner_auth.TRUSTED_PROXIES_ENV, raising=False)
+    for i in range(owner_auth.MAX_FAILURES):
+        _bad_logins(h.client.app, 1, headers={"X-Forwarded-For": f"203.0.113.{i}"})
+    spoofed = _bad_logins(h.client.app, 1, headers={"X-Forwarded-For": "203.0.113.77"})
+    assert spoofed == [429]
+
+
+def test_forwarded_for_is_used_from_the_trusted_gateway(h: Harness, monkeypatch):
+    gateway = "172.18.0.5"
+    monkeypatch.setenv(owner_auth.TRUSTED_PROXIES_ENV, gateway)
+    attacker = {"X-Forwarded-For": "203.0.113.1"}
+    _bad_logins(h.client.app, owner_auth.MAX_FAILURES, peer=gateway, headers=attacker)
+    assert _bad_logins(h.client.app, 1, peer=gateway, headers=attacker) == [429]
+    # the owner behind the same gateway is a different source; a forged
+    # left-hand entry does not move the attacker into the owner's bucket
+    status, _ = asyncio.run(
+        _raw_post(
+            h.client.app,
+            "/owner/session",
+            {"secret": OWNER_SECRET},
+            {**AUTH, "X-Forwarded-For": "203.0.113.1, 198.51.100.200"},
+            peer=gateway,
+        )
+    )
+    assert status == 200
+
+
+def test_client_key_resolves_trusted_proxy_names(monkeypatch) -> None:
+    monkeypatch.setenv(owner_auth.TRUSTED_PROXIES_ENV, "gateway, 10.9.0.0/16, ::bad")
+    monkeypatch.setattr(owner_auth, "_resolve", lambda name: ("172.18.0.9",))
+
+    class Req:
+        def __init__(self, peer: str, xff: str) -> None:
+            self.client = type("C", (), {"host": peer})()
+            self.headers = {"x-forwarded-for": xff}
+
+    assert owner_auth.client_key(Req("172.18.0.9", "203.0.113.4")) == "203.0.113.4"
+    assert owner_auth.client_key(Req("10.9.1.1", "a, 203.0.113.5")) == "203.0.113.5"
+    assert owner_auth.client_key(Req("10.9.1.1", "not-an-ip")) == "10.9.1.1"
+    assert owner_auth.client_key(Req("192.0.2.1", "203.0.113.4")) == "192.0.2.1"
+
+
+@pytest.mark.parametrize(
+    "weak", ["short-secret", "a" * 64, "0123456789abcdef0123456789abcde"]
+)
+def test_weak_owner_secret_fails_closed(h: Harness, monkeypatch, caplog, weak) -> None:
+    monkeypatch.setenv(owner_auth.SECRET_ENV, weak)
+    with caplog.at_level(logging.WARNING):
+        res = h.client.post("/owner/session", json={"secret": weak}, headers=AUTH)
+    assert res.status_code == 503
+    assert "too weak" in caplog.text
+    assert weak not in caplog.text and weak not in res.text
+
+
+def test_weak_owner_secret_is_logged_at_startup(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("IMPORT_WIZARD_TOKEN", TOKEN)
+    monkeypatch.setenv(owner_auth.SECRET_ENV, "short-secret")
+    monkeypatch.delenv(owner_auth.SECRET_FILE_ENV, raising=False)
+    store = EvidenceStore(tmp_path / "ev")
+    store.ensure()
+    wizard = Wizard(store, sandbox_target(str(tmp_path / "ev" / "s.sqlite")))
+    with caplog.at_level(logging.WARNING):
+        create_app(
+            wizard,
+            control=cc.ConnectorControl(
+                cc.InMemoryControlRepository(), cc.InMemoryJobQueue()
+            ),
+        )
+    assert "too weak" in caplog.text and "short-secret" not in caplog.text
+
+
+def _cookie_attrs(res) -> str:
+    return res.headers.get("set-cookie", "").lower()
+
+
+def test_session_cookie_path_defaults_to_the_import_mount(h, monkeypatch) -> None:
+    monkeypatch.delenv(owner_auth.COOKIE_PATH_ENV, raising=False)
+    res = h.client.post("/owner/session", json={"secret": OWNER_SECRET}, headers=AUTH)
+    assert "path=/import;" in _cookie_attrs(res) + ";"
+    owner = h.login()
+    end = h.client.post("/owner/session/end", headers=owner)
+    assert end.status_code == 200
+    assert "path=/import;" in _cookie_attrs(end) + ";"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("/wizard", "/wizard"), ("/", "/"), ("import", "/import"), ("/a;b", "/import")],
+)
+def test_session_cookie_path_is_configurable(h, monkeypatch, value, expected) -> None:
+    monkeypatch.setenv(owner_auth.COOKIE_PATH_ENV, value)
+    res = h.client.post("/owner/session", json={"secret": OWNER_SECRET}, headers=AUTH)
+    assert f"path={expected};" in _cookie_attrs(res) + ";"

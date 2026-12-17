@@ -5,7 +5,12 @@ Reads and writes ``connector_bindings``, ``consent_policies``,
 Parameterised SQL only; the target is resolved through
 :func:`._migrate.resolve_target`, so only ``openbb_portfolio`` is accepted, and
 every connection checks ``SELECT DATABASE()`` before use. A control change and
-its epoch row commit in one transaction (rolled back on any error). Needs the
+its epoch row commit in one transaction (rolled back on any error).
+:meth:`MySqlControlRepository.gate_snapshot` reads the epoch first with
+``FOR SHARE`` (next-key locks on the owner's ``policy_epochs`` range, which
+:meth:`~MySqlControlRepository.commit_change`'s ``FOR UPDATE`` waits on), then
+the binding and consent, in one transaction: no control change can commit
+between the epoch and the consent it stamps on a job. Needs the
 ``pdp_owner_control`` grants (``privileges.md``); the worker reads epochs with
 ``pdp_sync_writer``'s SELECT. Datetimes are stored as naive UTC.
 """
@@ -23,7 +28,19 @@ from ._migrate import (
     default_connect,
     resolve_target,
 )
-from .connector_control import Binding, ConsentRecord, PolicyChange
+from .connector_control import Binding, ConsentRecord, ControlSnapshot, PolicyChange
+
+_BINDING_SQL = (
+    "SELECT id, owner_id, provider, state FROM connector_bindings "
+    "WHERE owner_id = %s AND provider = %s ORDER BY id LIMIT 1"
+)
+_CONSENT_SQL = (
+    "SELECT id, owner_id, provider, policy_version, approved_resources, "
+    "approved_at, revoked_at, gate_ref, mode FROM consent_policies "
+    "WHERE owner_id = %s AND provider = %s AND revoked_at IS NULL "
+    "ORDER BY approved_at DESC LIMIT 1"
+)
+_EPOCH_SQL = "SELECT COALESCE(MAX(epoch), 0) FROM policy_epochs WHERE owner_id = %s"
 
 
 def _db_ts(value: datetime) -> datetime:
@@ -36,6 +53,23 @@ def _py_ts(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _consent(row: Any) -> ConsentRecord | None:
+    if not row:
+        return None
+    resources = json.loads(row[4]) if isinstance(row[4], (str, bytes)) else row[4]
+    return ConsentRecord(
+        id=row[0],
+        owner_id=row[1],
+        provider=row[2],
+        policy_version=row[3],
+        approved_resources=tuple(resources or ()),
+        approved_at=_py_ts(row[5]) or datetime.min.replace(tzinfo=timezone.utc),
+        revoked_at=_py_ts(row[6]),
+        gate_ref=row[7],
+        mode=row[8],
+    )
 
 
 class MySqlControlRepository:
@@ -70,36 +104,33 @@ class MySqlControlRepository:
 
     def binding(self, owner_id: str, provider: str) -> Binding | None:
         """See :class:`ControlRepository`."""
-        row = self._one(
-            "SELECT id, owner_id, provider, state FROM connector_bindings "
-            "WHERE owner_id = %s AND provider = %s ORDER BY id LIMIT 1",
-            (owner_id, provider),
-        )
+        row = self._one(_BINDING_SQL, (owner_id, provider))
         return Binding(*row) if row else None
 
     def active_consent(self, owner_id: str, provider: str) -> ConsentRecord | None:
         """See :class:`ControlRepository`."""
-        row = self._one(
-            "SELECT id, owner_id, provider, policy_version, approved_resources, "
-            "approved_at, revoked_at, gate_ref, mode FROM consent_policies "
-            "WHERE owner_id = %s AND provider = %s AND revoked_at IS NULL "
-            "ORDER BY approved_at DESC LIMIT 1",
-            (owner_id, provider),
-        )
-        if not row:
-            return None
-        resources = json.loads(row[4]) if isinstance(row[4], (str, bytes)) else row[4]
-        return ConsentRecord(
-            id=row[0],
-            owner_id=row[1],
-            provider=row[2],
-            policy_version=row[3],
-            approved_resources=tuple(resources or ()),
-            approved_at=_py_ts(row[5]) or datetime.min.replace(tzinfo=timezone.utc),
-            revoked_at=_py_ts(row[6]),
-            gate_ref=row[7],
-            mode=row[8],
-        )
+        return _consent(self._one(_CONSENT_SQL, (owner_id, provider)))
+
+    def gate_snapshot(self, owner_id: str, provider: str) -> ControlSnapshot:
+        """See :class:`ControlRepository` (one locking-read transaction)."""
+        conn = self._open()
+        try:
+            cur = conn.cursor()
+            cur.execute(_EPOCH_SQL + " FOR SHARE", (owner_id,))
+            row = cur.fetchone()
+            epoch = int(row[0]) if row else 0
+            cur.execute(_BINDING_SQL, (owner_id, provider))
+            row = cur.fetchone()
+            binding = Binding(*row) if row else None
+            cur.execute(_CONSENT_SQL, (owner_id, provider))
+            consent = _consent(cur.fetchone())
+            conn.commit()
+            return ControlSnapshot(epoch, binding, consent)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def consent_version_exists(
         self, owner_id: str, provider: str, policy_version: str
@@ -114,10 +145,7 @@ class MySqlControlRepository:
 
     def current_epoch(self, owner_id: str) -> int:
         """See :class:`ControlRepository`."""
-        row = self._one(
-            "SELECT COALESCE(MAX(epoch), 0) FROM policy_epochs WHERE owner_id = %s",
-            (owner_id,),
-        )
+        row = self._one(_EPOCH_SQL, (owner_id,))
         return int(row[0]) if row else 0
 
     def commit_change(self, change: PolicyChange) -> int:

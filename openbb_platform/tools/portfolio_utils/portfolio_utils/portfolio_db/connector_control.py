@@ -14,7 +14,12 @@ Rules this module enforces:
   :class:`PolicyChange`, committed atomically by the repository, and always
   increments the owner's policy epoch.
 * :meth:`ConnectorControl.request_sync` only records a :class:`JobRequest` on a
-  :class:`JobQueue`. It never fetches and never returns financial data.
+  :class:`JobQueue`. It never fetches and never returns financial data. The
+  gate reads epoch, binding and consent as one :class:`ControlSnapshot`
+  (:meth:`ControlRepository.gate_snapshot`: epoch first, atomically with
+  respect to :meth:`ControlRepository.commit_change`), and the job carries
+  that epoch: the one its consent was verified under. A revoke or pause that
+  commits afterwards bumps the epoch, so the worker sees the job as stale.
 * Only read-only resources can be approved; orders, lots and anything
   billable (D6/D8) are refused here, before any adapter exists.
 * :meth:`ConnectorControl.status` returns the D5 operational allowlist only.
@@ -157,6 +162,15 @@ class JobStatus:
 
 
 @dataclass(frozen=True)
+class ControlSnapshot:
+    """Epoch, binding and active consent read atomically (no change between)."""
+
+    epoch: int
+    binding: Binding | None
+    consent: ConsentRecord | None
+
+
+@dataclass(frozen=True)
 class GateResult:
     """Outcome of the consent/policy gate."""
 
@@ -164,6 +178,7 @@ class GateResult:
     reason: str | None
     binding: Binding | None = None
     consent: ConsentRecord | None = None
+    epoch: int = 0
 
 
 class ControlRepository(Protocol):
@@ -185,6 +200,9 @@ class ControlRepository(Protocol):
 
     def commit_change(self, change: PolicyChange) -> int:
         """Apply ``change`` atomically, bump and return the new epoch."""
+
+    def gate_snapshot(self, owner_id: str, provider: str) -> ControlSnapshot:
+        """Read epoch (first), binding and active consent with no change between."""
 
 
 class JobQueue(Protocol):
@@ -268,25 +286,26 @@ class ConnectorControl:
         """Return whether a sync for owner and provider may be enqueued now."""
         if provider not in PROVIDERS:
             return GateResult(False, "unsupported_provider")
-        binding = self.repo.binding(owner_id, provider)
+        snap = self.repo.gate_snapshot(owner_id, provider)
+        epoch, binding = int(snap.epoch), snap.binding
         if binding is None:
-            return GateResult(False, "unconfigured")
+            return GateResult(False, "unconfigured", epoch=epoch)
         if binding.owner_id != owner_id or binding.provider != provider:
-            return GateResult(False, "wrong_owner")
+            return GateResult(False, "wrong_owner", epoch=epoch)
         if binding.state in BLOCKING_STATES:
-            return GateResult(False, binding.state, binding)
-        consent = self.repo.active_consent(owner_id, provider)
+            return GateResult(False, binding.state, binding, epoch=epoch)
+        consent = snap.consent
         if consent is None or consent.revoked_at is not None:
-            return GateResult(False, "consent_required", binding)
+            return GateResult(False, "consent_required", binding, epoch=epoch)
         if consent.owner_id != owner_id or consent.provider != provider:
-            return GateResult(False, "wrong_owner", binding)
+            return GateResult(False, "wrong_owner", binding, epoch=epoch)
         now = _utc(self.clock())
         approved = _utc(consent.approved_at)
         if approved > now:
-            return GateResult(False, "consent_invalid", binding)
+            return GateResult(False, "consent_invalid", binding, epoch=epoch)
         if now - approved > self.consent_max_age:
-            return GateResult(False, "consent_expired", binding)
-        return GateResult(True, None, binding, consent)
+            return GateResult(False, "consent_expired", binding, epoch=epoch)
+        return GateResult(True, None, binding, consent, epoch)
 
     # -- enqueue only --------------------------------------------------------
     def request_sync(
@@ -313,7 +332,8 @@ class ConnectorControl:
             binding_id=gate.binding.id,
             provider=provider,
             consent_policy_id=gate.consent.id,
-            policy_epoch=read_policy_epoch(self.repo, owner_id),
+            # The epoch the consent was verified under, never a later read.
+            policy_epoch=gate.epoch,
             requested_by=requested_by,
             resources=wanted,
             queued_at=_utc(self.clock()),
@@ -423,7 +443,7 @@ class ConnectorControl:
             "connection_state": binding.state if owned and binding else "unconfigured",
             "blocked": not gate.allowed,
             "blocked_reason": gate.reason,
-            "policy_epoch": read_policy_epoch(self.repo, owner_id),
+            "policy_epoch": gate.epoch,
             "queued_jobs": int(self.queue.count_queued(owner_id, provider)),
             "last_successful_retrieval_at": _iso(retrieved),
             "last_publication_at": _iso(published),
@@ -479,7 +499,8 @@ class InMemoryControlRepository:
     consents: list[ConsentRecord] = field(default_factory=list)
     epochs: list[tuple[str, int, str, datetime]] = field(default_factory=list)
     lifecycle: list[LifecycleEvent] = field(default_factory=list)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Re-entrant: gate_snapshot holds it across the public read methods.
+    _lock: Any = field(default_factory=threading.RLock, repr=False)
 
     def add_binding(self, binding: Binding) -> None:
         """Seed a binding (bindings are created by the connector setup)."""
@@ -524,6 +545,16 @@ class InMemoryControlRepository:
         """See :class:`ControlRepository`."""
         with self._lock:
             return max((e[1] for e in self.epochs if e[0] == owner_id), default=0)
+
+    def gate_snapshot(self, owner_id: str, provider: str) -> ControlSnapshot:
+        """See :class:`ControlRepository` (one critical section)."""
+        with self._lock:
+            epoch = self.current_epoch(owner_id)
+            return ControlSnapshot(
+                epoch,
+                self.binding(owner_id, provider),
+                self.active_consent(owner_id, provider),
+            )
 
     def commit_change(self, change: PolicyChange) -> int:
         """See :class:`ControlRepository`."""

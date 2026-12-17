@@ -149,9 +149,54 @@ def test_commit_change_rolls_back_on_error() -> None:
 def test_mysql_repo_drives_the_gate() -> None:
     naive = AT.replace(tzinfo=None)
     rows = [
+        (2,),  # gate_snapshot reads the epoch first
         ("b1", OWNER, "snaptrade", "ready"),
         ("c1", OWNER, "snaptrade", "v1", '["positions"]', naive, None, None, "m"),
     ]
     ctl = cc.ConnectorControl(repo_with(FakeConn(rows=rows)), cc.InMemoryJobQueue())
     ctl.clock = lambda: AT
-    assert ctl.gate(OWNER, "snaptrade").allowed
+    gate = ctl.gate(OWNER, "snaptrade")
+    assert gate.allowed and gate.epoch == 2
+
+
+def test_gate_snapshot_is_one_locking_transaction() -> None:
+    naive = AT.replace(tzinfo=None)
+    rows = [
+        (3,),
+        ("b1", OWNER, "snaptrade", "ready"),
+        ("c1", OWNER, "snaptrade", "v1", '["positions"]', naive, None, None, "m"),
+    ]
+    conn = FakeConn(rows=rows)
+    repo = repo_with(conn)
+    snap = repo.gate_snapshot(OWNER, "snaptrade")
+    assert snap.epoch == 3
+    assert snap.binding == cc.Binding("b1", OWNER, "snaptrade", "ready")
+    assert snap.consent.id == "c1"
+    assert repo.targets == ["openbb_portfolio"]  # one connection
+    sqls = [s for s, _ in conn.log]
+    # the epoch is read first, under a lock that commit_change's FOR UPDATE
+    # waits on, so no control change can commit until the snapshot ends
+    assert sqls[1].startswith("SELECT COALESCE(MAX(epoch), 0) FROM policy_epochs")
+    assert sqls[1].endswith("FOR SHARE")
+    assert "connector_bindings" in sqls[2] and "consent_policies" in sqls[3]
+    assert conn.committed and conn.closed
+
+
+def test_gate_snapshot_rolls_back_on_error() -> None:
+    conn = FakeConn(rows=[(1,)], fail_on="connector_bindings")
+    with pytest.raises(RuntimeError):
+        repo_with(conn).gate_snapshot(OWNER, "snaptrade")
+    assert conn.rolled_back and not conn.committed and conn.closed
+
+
+def test_request_sync_stamps_the_snapshot_epoch() -> None:
+    naive = AT.replace(tzinfo=None)
+    rows = [
+        (6,),
+        ("b1", OWNER, "snaptrade", "ready"),
+        ("c1", OWNER, "snaptrade", "v1", '["positions"]', naive, None, None, "m"),
+        (7,),  # a later, separate epoch read would see a concurrent change
+    ]
+    ctl = cc.ConnectorControl(repo_with(FakeConn(rows=rows)), cc.InMemoryJobQueue())
+    ctl.clock = lambda: AT
+    assert ctl.request_sync(OWNER, "snaptrade", ("positions",)).policy_epoch == 6
