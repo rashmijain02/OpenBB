@@ -1,0 +1,41 @@
+{
+  "account_id": "00000000-0000-4000-8000-000000000101",
+  "cash_or_margin": "margin",
+  "net_value": {
+    "amount": "987654.321",
+    "currency": "USD"
+  },
+  "cash": [
+    {
+      "currency": "USD",
+      "amount": "-250.10"
+    },
+    {
+      "currency": "CAD",
+      "amount": "200.00"
+    }
+  ],
+  "buying_power": [
+    {
+      "currency": "USD",
+      "amount": "5000.00",
+      "basis": "settled"
+    },
+    {
+      "currency": "USD",
+      "amount": "9999.99",
+      "basis": "margin"
+    }
+  ],
+  "margin": {
+    "loan_balances": [
+      {
+        "currency": "USD",
+        "amount": "250.10"
+      }
+    ]
+  },
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}

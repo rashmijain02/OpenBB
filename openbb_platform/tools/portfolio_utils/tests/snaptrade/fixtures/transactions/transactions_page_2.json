@@ -1,0 +1,85 @@
+{
+  "data": [
+    {
+      "transaction_id": "CANARY-TX-0005",
+      "type": "REI",
+      "date": "2026-06-15T00:00:00Z",
+      "description": "CANARY DIVIDEND REINVESTMENT",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-12.34",
+      "price": "99.99",
+      "units": "0.123412341",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0006",
+      "type": "FEE",
+      "date": "2026-07-01T00:00:00Z",
+      "description": "CANARY ADVISORY FEE",
+      "instrument": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-3.00",
+      "price": null,
+      "units": "0",
+      "fee": "3.00",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0007",
+      "type": "TRANSFER_OUT",
+      "date": "2026-08-01T00:00:00Z",
+      "description": "CANARY TRANSFER OUT (leg 1)",
+      "instrument": null,
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "-1000.00",
+      "price": null,
+      "units": "0",
+      "fee": "0",
+      "fx_rate": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0008",
+      "type": "TRANSFER_IN",
+      "date": "2026-08-01T00:00:00Z",
+      "description": "CANARY TRANSFER IN (leg 2)",
+      "instrument": null,
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "1000.00",
+      "price": null,
+      "units": "0",
+      "fee": "0",
+      "fx_rate": null
+    }
+  ],
+  "pagination": {
+    "offset": 4,
+    "limit": 4,
+    "total": 11
+  }
+}

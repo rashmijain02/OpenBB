@@ -1,0 +1,153 @@
+{
+  "results": [
+    {
+      "brokerage_order_id": "CANARY-ORD-0001",
+      "status": "EXECUTED",
+      "order_type": {
+        "kind": "market"
+      },
+      "time_in_force": "DAY",
+      "expiry_date": null,
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "price_effect": "DEBIT",
+      "total_quantity": "10",
+      "filled_quantity": "10",
+      "canceled_quantity": null,
+      "open_quantity": null,
+      "execution_price": "98765.4321",
+      "time_placed": "2026-03-06T14:00:00Z",
+      "time_updated": "2026-03-06T14:01:00Z",
+      "time_executed": "2026-03-06T14:01:00Z",
+      "group": null,
+      "legs": [
+        {
+          "leg_id": "CANARY-LEG-1",
+          "instrument": {
+            "kind": "stock",
+            "id": "00000000-0000-4000-8000-000000000301",
+            "symbol": "CNRYX",
+            "raw_symbol": "CNRYX",
+            "description": "CANARY SYNTHETIC CORP",
+            "currency": "USD",
+            "exchange": "CANARY-XNYS",
+            "figi_instrument": null
+          },
+          "action": "BUY",
+          "total_quantity": "10",
+          "filled_quantity": "10",
+          "canceled_quantity": null,
+          "execution_price": "98765.4321",
+          "status": "EXECUTED"
+        }
+      ]
+    },
+    {
+      "brokerage_order_id": "CANARY-ORD-0002",
+      "status": "PARTIALLY_EXECUTED",
+      "order_type": {
+        "kind": "limit",
+        "limit_price": "100.00"
+      },
+      "time_in_force": "DAY",
+      "expiry_date": null,
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "price_effect": "DEBIT",
+      "total_quantity": "10",
+      "filled_quantity": "4.5",
+      "canceled_quantity": null,
+      "open_quantity": null,
+      "execution_price": "99.90",
+      "time_placed": "2026-03-06T14:00:00Z",
+      "time_updated": "2026-03-06T14:01:00Z",
+      "time_executed": "2026-03-06T14:01:00Z",
+      "group": null,
+      "legs": [
+        {
+          "leg_id": "CANARY-LEG-1",
+          "instrument": {
+            "kind": "stock",
+            "id": "00000000-0000-4000-8000-000000000301",
+            "symbol": "CNRYX",
+            "raw_symbol": "CNRYX",
+            "description": "CANARY SYNTHETIC CORP",
+            "currency": "USD",
+            "exchange": "CANARY-XNYS",
+            "figi_instrument": null
+          },
+          "action": "SELL",
+          "total_quantity": "10",
+          "filled_quantity": "4.5",
+          "canceled_quantity": null,
+          "execution_price": "99.90",
+          "status": "PARTIALLY_EXECUTED"
+        }
+      ]
+    },
+    {
+      "brokerage_order_id": "CANARY-ORD-0003",
+      "status": "EXECUTED",
+      "order_type": {
+        "kind": "other",
+        "raw_type": "CANARY-RAW-TYPE",
+        "limit_price": null,
+        "stop_price": null
+      },
+      "time_in_force": "DAY",
+      "expiry_date": null,
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "price_effect": "DEBIT",
+      "total_quantity": null,
+      "filled_quantity": null,
+      "canceled_quantity": null,
+      "open_quantity": null,
+      "execution_price": null,
+      "time_placed": "2026-03-06T14:00:00Z",
+      "time_updated": "2026-03-06T14:01:00Z",
+      "time_executed": "2026-03-06T14:01:00Z",
+      "group": null,
+      "legs": [
+        {
+          "leg_id": "CANARY-LEG-1",
+          "instrument": {
+            "kind": "option",
+            "id": "00000000-0000-4000-8000-000000000307",
+            "symbol": "CNRYX 270115C00100000",
+            "option_type": "CALL",
+            "strike_price": "100",
+            "expiration_date": "2027-01-15",
+            "multiplier": "100",
+            "description": "CANARY CALL",
+            "underlying": {
+              "kind": "stock",
+              "id": "00000000-0000-4000-8000-000000000301",
+              "symbol": "CNRYX",
+              "raw_symbol": "CNRYX",
+              "description": "CANARY SYNTHETIC CORP",
+              "currency": "USD",
+              "exchange": "CANARY-XNYS",
+              "figi_instrument": null
+            }
+          },
+          "action": "BUY_TO_OPEN",
+          "total_quantity": null,
+          "filled_quantity": null,
+          "canceled_quantity": null,
+          "execution_price": null,
+          "status": null
+        }
+      ]
+    }
+  ],
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}

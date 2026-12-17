@@ -1,0 +1,174 @@
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000101",
+    "brokerage_authorization": "00000000-0000-4000-8000-000000000201",
+    "name": "CANARY Individual",
+    "number": "CANARY-ACCT-0000-9999",
+    "institution_account_id": "CANARY-INST-0001",
+    "institution_name": "CANARY Brokerage (synthetic)",
+    "created_date": "2020-01-01T00:00:00Z",
+    "funding_date": null,
+    "opening_date": null,
+    "sync_status": {
+      "transactions": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-14",
+        "first_transaction_date": "2020-01-02"
+      },
+      "holdings": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-15T21:00:00Z",
+        "holdings_unavailable": false
+      }
+    },
+    "balance": {
+      "total": {
+        "amount": 987654.321,
+        "currency": "USD"
+      }
+    },
+    "status": "open",
+    "raw_type": "Individual",
+    "account_category": "INVESTMENT",
+    "meta": {},
+    "cash_restrictions": [],
+    "is_paper": false
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000102",
+    "brokerage_authorization": "00000000-0000-4000-8000-000000000201",
+    "name": null,
+    "number": "CANARY-ACCT-0000-0002",
+    "institution_account_id": null,
+    "institution_name": "CANARY Brokerage (synthetic)",
+    "created_date": "2020-01-01T00:00:00Z",
+    "funding_date": null,
+    "opening_date": null,
+    "sync_status": {
+      "transactions": {
+        "initial_sync_completed": false,
+        "last_successful_sync": null,
+        "first_transaction_date": null
+      },
+      "holdings": {
+        "initial_sync_completed": false,
+        "last_successful_sync": null,
+        "holdings_unavailable": false
+      }
+    },
+    "balance": {
+      "total": null
+    },
+    "status": "open",
+    "raw_type": null,
+    "account_category": "INVESTMENT",
+    "meta": {},
+    "cash_restrictions": [],
+    "is_paper": false
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000103",
+    "brokerage_authorization": "00000000-0000-4000-8000-000000000202",
+    "name": "CANARY Joint (second connection)",
+    "number": "CANARY-ACCT-1111-9999",
+    "institution_account_id": "CANARY-INST-0001",
+    "institution_name": "CANARY Brokerage (synthetic)",
+    "created_date": "2020-01-01T00:00:00Z",
+    "funding_date": null,
+    "opening_date": null,
+    "sync_status": {
+      "transactions": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-14",
+        "first_transaction_date": "2020-01-02"
+      },
+      "holdings": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-15T21:00:00Z",
+        "holdings_unavailable": false
+      }
+    },
+    "balance": {
+      "total": {
+        "amount": 987654.321,
+        "currency": "USD"
+      }
+    },
+    "status": "open",
+    "raw_type": "Joint",
+    "account_category": "INVESTMENT",
+    "meta": {},
+    "cash_restrictions": [],
+    "is_paper": false
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000104",
+    "brokerage_authorization": "00000000-0000-4000-8000-000000000203",
+    "name": "CANARY Other Broker IRA",
+    "number": "CANARY-ACCT-2222-9999",
+    "institution_account_id": null,
+    "institution_name": "CANARY Other Broker (synthetic)",
+    "created_date": "2020-01-01T00:00:00Z",
+    "funding_date": null,
+    "opening_date": null,
+    "sync_status": {
+      "transactions": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-14",
+        "first_transaction_date": "2020-01-02"
+      },
+      "holdings": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-15T21:00:00Z",
+        "holdings_unavailable": false
+      }
+    },
+    "balance": {
+      "total": {
+        "amount": 1234.5,
+        "currency": "USD"
+      }
+    },
+    "status": "open",
+    "raw_type": "Traditional IRA",
+    "account_category": "INVESTMENT",
+    "meta": {},
+    "cash_restrictions": [],
+    "is_paper": false
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000105",
+    "brokerage_authorization": "00000000-0000-4000-8000-000000000201",
+    "name": "CANARY Closed",
+    "number": "CANARY-ACCT-3333-0005",
+    "institution_account_id": "CANARY-INST-0005",
+    "institution_name": "CANARY Brokerage (synthetic)",
+    "created_date": "2020-01-01T00:00:00Z",
+    "funding_date": null,
+    "opening_date": null,
+    "sync_status": {
+      "transactions": {
+        "initial_sync_completed": true,
+        "last_successful_sync": "2026-12-14",
+        "first_transaction_date": "2020-01-02"
+      },
+      "holdings": {
+        "initial_sync_completed": true,
+        "last_successful_sync": null,
+        "holdings_unavailable": true
+      }
+    },
+    "balance": {
+      "total": {
+        "amount": 0.0,
+        "currency": "USD"
+      }
+    },
+    "status": "closed",
+    "raw_type": "Individual",
+    "account_category": "INVESTMENT",
+    "meta": {},
+    "cash_restrictions": [],
+    "is_paper": false
+  }
+]
