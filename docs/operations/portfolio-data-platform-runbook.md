@@ -58,7 +58,8 @@ Order and the special cases:
 | 5a | `python -m portfolio_utils.snaptrade_cache.migrate_source_mirror` (mirror schema, `PDP_MIRROR_DB_*`) | Must be applied before 5c: the mirror erasure migration refuses to run unless `source_mirror_001` is recorded. |
 | 5b | `migrate_erasure` (canonical) | Owner runs after a backup. Requires `migrate_publication`. |
 | 5c | `python -m portfolio_utils.snaptrade_cache.migrate_mirror_erasure` (mirror, `PDP_MIRROR_DB_*`) | Owner runs after a backup. Both 5b and 5c are required before erasure can be enabled. |
-| 6 | `migrate_auto_publish` | **Pending #1578** (not on this branch yet). Expected shape: `--emit-grants=roles` before `--apply`, then `--emit-grants=tables`. Do not run until the PR merges and the module exists. |
+| 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
+| 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure` (5b). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -134,14 +135,70 @@ has a 120 s stop grace period. Confirm with
 healthy, otherwise non-zero).
 
 **Step 3: revert active source pointers to the prior approved source.**
-No operator command implements an owner-approved pointer revert today (see
-section 8, gap G-1, filed as #1640: owner-approved rollback of source pointers to
-the last non-SnapTrade generation). Procedure until it exists: leave the effective generation
-as is (history is intact and labelled by source), keep read paths on stale or
-disconnected labels, and record the owner's decision on the issue. The only
-shipped path that restores the previous non-SnapTrade generation as effective
-is the owner-confirmed local erasure (section 4), which is destructive for
-SnapTrade-derived rows and is not a routine rollback.
+An owner decision moves one account's effective `positions` or `balances`
+generation back to an earlier accepted generation (#1640). It never deletes or
+edits facts; it records an append-only `pointer_rollback_decisions` row (owner,
+channel, reason, from/to generation, SHA-256). It is refused while steps 1-2
+are not done for that account (`connector_fence_open`: the SnapTrade binding
+must be `paused` or `disconnected`, or the account's SnapTrade link excluded).
+Activities are out of scope (they have per-activity revision pointers). Needs
+`PDP_POINTER_ROLLBACK_DB_*` (section 2, step 7).
+
+List the chain (owner session needed; no CSRF for a GET). The newest earlier
+committed non-SnapTrade generation is marked `"suggested": true`; any other
+earlier accepted generation may be chosen:
+
+```bash
+A=<account-uuid>; RES=positions          # or balances
+curl -s -b jar -H @hdr \
+  "$W/owner/pointer-rollback?account_id=$A&resource=$RES" \
+  | jq '{effective_generation_id, rolled_back,
+         generations: [.generations[] | {generation_id, generation_no, source_kind,
+                                         receipt_status, effective, suggested}]}'
+```
+
+Check (dry run, writes nothing), then apply. Put the reason in a file so the
+body is built by jq, never by hand:
+
+```bash
+TO=<target generation_id>; CUR=<effective_generation_id from the listing>
+body() { jq -n --arg a "$A" --arg r "$RES" --arg to "$TO" --arg cur "$CUR" \
+  --rawfile why <reason-file> --argjson dry "$1" \
+  '{account_id: $a, resource: $r, to_generation_id: $to,
+    expected_current_generation_id: $cur, reason: ($why | sub("\\s+$"; "")),
+    dry_run: $dry}'; }
+body true  | curl -s -b jar -H @hdr -H 'Content-Type: application/json' \
+               -X POST "$W/owner/pointer-rollback" --data-binary @-
+body false | curl -s -b jar -H @hdr -H 'Content-Type: application/json' \
+               -X POST "$W/owner/pointer-rollback" --data-binary @-
+```
+
+A refusal is HTTP 409 with a `reason` code: `stale_pointer` (list again),
+`target_not_earlier`, `target_not_accepted`, `target_erased`,
+`connector_fence_open` (finish steps 1-2), `history_conflict` (see below),
+`restore_fence_closed` / `connector_erased` (SnapTrade target behind the
+erasure fence). Without the wizard, the operator CLI does the same with channel
+`operator_cli` (dry run unless `--apply`; `PDP_POINTER_ROLLBACK_DB_*` in the
+environment, never on the command line):
+
+```bash
+python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
+    --owner <owner-uuid> --account "$A" --resource "$RES"
+python -m portfolio_utils.portfolio_db.publish.pointer_rollback rollback \
+    --owner <owner-uuid> --account "$A" --resource "$RES" \
+    --to "$TO" --expect-current "$CUR" --reason "<short reason>"      # add --apply
+```
+
+The rollback stays in place only while SnapTrade stays stopped for the account:
+a later accepted publish supersedes it once the connector resumes and the link
+is included. Read paths label the generation `rolled_back`.
+
+History caveat (#1643): re-activating a generation reopens its as-of window.
+A rollback to a generation older than one that was itself restored by an
+earlier rollback would make as-of reads in between return the wrong
+generation, so it is refused (`history_conflict`); pick the generation the
+earlier rollback restored, or wait for #1643. Erasure's restore of the previous
+generation reopens a window the same way.
 
 **Step 4: keep historical receipts and source versions.** Nothing to run.
 Do not run erasure, `DELETE` or any prune on `openbb_portfolio` or
@@ -192,8 +249,11 @@ source dates and the last committed receipt/checkpoint.
    `compose.sh --profile snaptrade up -d snaptrade-worker`). Let a normal run
    re-fetch the overlapping window; never edit watermarks or schedule state to
    hide a failed run.
-5. Review and publish through the normal owner review path; nothing publishes
-   automatically while the auto-publish policy (#1578) is absent.
+5. Review and publish through the normal owner review path. Nothing publishes
+   automatically unless the owner holds an open account-scoped auto-publish
+   policy (#1578); revoke it (`POST /connectors/snaptrade/auto-publish-policies/revoke`)
+   to keep every batch in review. A newer accepted publish supersedes a
+   pointer rollback (section 3, step 3).
 
 ## 5. Credential rotation and revocation
 
@@ -299,12 +359,13 @@ Forbidden in any log, metric, label, trace, ticket or dashboard:
 If a metric needs a dimension, use a closed enum (state, resource kind,
 reason class), never a free-text or id-valued label.
 
-## 8. Known gaps (no implementation yet)
+## 8. Known gaps
 
 | Id | Item | Status |
 |---|---|---|
-| G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | No CLI or route in the code. Source pointer changes happen only through publication and erasure. Filed as #1640. |
-| G-2 | `migrate_auto_publish` and the auto-publish kill switch | Pending #1578 (open PR). |
+| G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | Resolved by #1640: `/owner/pointer-rollback` and the `pointer_rollback` CLI (section 3, step 3). |
+| G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
+| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Not implemented; pause, resume and disconnect are wizard HTTP routes only. |
 | G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Not covered by the drill; extend `test_rollback_drill_live.py`. |

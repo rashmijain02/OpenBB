@@ -49,6 +49,9 @@ class State:
     rollbacks: list[dict[str, Any]] = field(default_factory=list)
     tombstones: list[tuple[str, str]] = field(default_factory=list)
     binding_ids: list[str] = field(default_factory=lambda: ["bind-1"])
+    # PRD 21 steps 1-2 done by default: the connector is paused
+    connector_states: list[str] = field(default_factory=lambda: ["paused"])
+    link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
 
 
 class Cursor:
@@ -124,6 +127,33 @@ class Cursor:
                 for k, d in s.decisions.items()
                 if d["owner_id"] == owner and d["candidate_ref"] == ref
             )
+        elif sql == pr.SQL_HISTORY_CONFLICTS:
+            owner, account, resource, below, prior = params
+            self._rows = [
+                (
+                    sum(
+                        1
+                        for g in self._chain(owner, account, resource)
+                        if g["generation_no"] < below
+                        and g["superseded_at"] is not None
+                        and g["superseded_at"] > prior
+                    ),
+                )
+            ]
+        elif sql == pr.SQL_NEWER_SOURCES:
+            owner, account, resource, from_no = params
+            self._rows = [
+                (k,)
+                for k in {
+                    s.receipts[g["receipt_id"]]["source_kind"]
+                    for g in self._chain(owner, account, resource)
+                    if g["generation_no"] >= from_no
+                }
+            ]
+        elif sql == sp.SQL_CONNECTOR_STATES:
+            self._rows = [(x,) for x in s.connector_states]
+        elif sql == sp.SQL_SOURCE_LINK_KINDS:
+            self._rows = [(x,) for x in s.link_kinds]
         elif sql == sp.SQL_TOMBSTONES:
             self._rows = list(s.tombstones)
         elif sql == sp.SQL_BINDING_IDS:
@@ -341,6 +371,12 @@ def test_lock_order_matches_the_publishers():
         assert sql.rstrip().endswith("FOR UPDATE")
 
 
+def test_acceptance_reads_are_locking_reads_like_the_publisher():
+    # #1606: a concurrently committed hold or rejection is waited for, not missed
+    for sql in (pr.SQL_TARGET_RECEIPT, pr.SQL_APPROVAL, pr.SQL_REF_DECISIONS):
+        assert sql.rstrip().endswith("FOR SHARE")
+
+
 def test_statement_order(world):
     conn, g1, g2 = world
     run(conn, req(g1, g2))
@@ -350,6 +386,9 @@ def test_statement_order(world):
         pr.SQL_LOCK_TARGET,
         pr.SQL_TARGET_RECEIPT,
         pr.SQL_APPROVAL,
+        pr.SQL_HISTORY_CONFLICTS,
+        pr.SQL_NEWER_SOURCES,
+        sp.SQL_CONNECTOR_STATES,
         pr.SQL_UNSET_CURRENT,
         pr.SQL_SET_TARGET,
         pr.SQL_INSERT_DECISION,
@@ -408,11 +447,12 @@ def test_a_later_owner_rejection_of_the_target_candidate_wins():
     assert refused(conn, req(g1, g2)) == "target_not_accepted"
 
 
-def test_a_legacy_import_needs_no_approval_row():
+def test_a_generation_without_an_approval_is_refused_whatever_its_source():
+    # legacy CSV imports write no canonical_generations; fail closed regardless
     conn = FakeConn()
     g1 = conn.gen(1, source="csv_legacy", approval=False)
     g2 = conn.gen(2, effective=True, source="snaptrade")
-    assert run(conn, req(g1, g2)).to_source_kind == "csv_legacy"
+    assert refused(conn, req(g1, g2)) == "target_not_accepted"
 
 
 def test_foreign_owner_other_account_and_other_resource_are_refused(world):
@@ -575,3 +615,92 @@ def test_cli_is_dry_run_unless_apply(world):
     assert pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append) == 2
     assert json.loads(lines[-1]) == {"refused": "stale_pointer"}
     assert REASON not in "".join(lines)
+
+
+# ---- history guard (#1640 review; general fix #1643) ------------------------------
+
+
+def test_second_rollback_below_an_earlier_one_is_a_history_conflict():
+    # g1 csv, g2 csv, g3 snaptrade -> roll back to g1 at T -> g4 supersedes g1
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2)
+    g3 = conn.gen(3, source="snaptrade", effective=True)
+    run(conn, req(g1, g3))
+    gens = conn.committed.generations
+    later = datetime(2026, 12, 20)
+    g4 = conn.gen(4, source="snaptrade")
+    gens[g1].update(effective_marker=None, superseded_at=later)
+    gens[g4].update(effective_marker=1, superseded_at=None)
+    # g2 was first superseded on 12-03, but g1 was in force until 12-20
+    assert refused(conn, req(g2, g4)) == "history_conflict"
+    # rolling back to g1 again is still consistent (no lower generation)
+    assert run(conn, req(g1, g4)).to_generation_no == 1
+
+
+def test_a_target_without_a_superseded_at_is_refused():
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2, effective=True)
+    conn.committed.generations[g1]["superseded_at"] = None
+    assert refused(conn, req(g1, g2)) == "history_conflict"
+
+
+# ---- connector fence (PRD 21 steps 1-2) -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("states", "links", "ok"),
+    [
+        (["ready"], ["snaptrade"], False),
+        (["ready"], ["csv_import", "snaptrade"], False),
+        (["paused"], ["snaptrade"], True),
+        (["disconnected"], ["snaptrade"], True),
+        (["ready", "paused"], ["snaptrade"], True),
+        (["ready"], [], True),  # the owner excluded the account's link
+        (["ready"], ["csv_import"], True),
+    ],
+)
+def test_rolling_away_from_snaptrade_needs_the_connector_stopped(
+    world, states, links, ok
+):
+    conn, g1, g2 = world  # g2 (effective) is SnapTrade
+    conn.committed.connector_states = states
+    conn.committed.link_kinds = links
+    if ok:
+        assert run(conn, req(g1, g2)).applied
+    else:
+        assert refused(conn, req(g1, g2)) == "connector_fence_open"
+
+
+def test_a_newer_snaptrade_generation_above_the_current_one_is_fenced_too():
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2, effective=True)  # csv, effective after an earlier rollback
+    g3 = conn.gen(3, source="snaptrade")
+    conn.committed.generations[g3]["superseded_at"] = datetime(2026, 12, 9)
+    conn.committed.connector_states = ["ready"]
+    assert refused(conn, req(g1, g2)) == "connector_fence_open"
+    conn.committed.link_kinds = []
+    assert run(conn, req(g1, g2)).applied
+
+
+def test_csv_only_chains_skip_the_connector_reads():
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2, effective=True)
+    conn.committed.connector_states = ["ready"]
+    run(conn, req(g1, g2))
+    assert sp.SQL_CONNECTOR_STATES not in conn.log
+
+
+def test_list_suggests_the_newest_earlier_committed_non_snaptrade_generation():
+    conn = FakeConn()
+    conn.gen(1)
+    g2 = conn.gen(2, source="manual")
+    conn.gen(3, source="snaptrade")
+    conn.gen(4, source="csv_import", status="archived")
+    conn.gen(5, source="snaptrade", effective=True)
+    out = pr.list_chain(conn, OWNER, ACCOUNT, "positions")
+    assert [g["generation_id"] for g in out["generations"] if g["suggested"]] == [g2]
+    assert len(out["generations"]) == 5  # every generation is listed

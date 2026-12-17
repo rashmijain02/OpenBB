@@ -129,6 +129,39 @@ class Env:
         (row,) = self.w.effective()
         return row[0]
 
+    def connector(self, state: str) -> None:
+        _exec(
+            self.w.admin(),
+            "UPDATE connector_bindings SET state=%s WHERE id=%s",
+            (state, self.w.binding),
+        )
+
+    def exclude_link(self) -> None:
+        _exec(
+            self.w.admin(),
+            "UPDATE account_source_links SET link_state='excluded', active_marker=NULL,"
+            " effective_to=NOW(6) WHERE owner_id=%s AND account_id=%s"
+            " AND source_kind='snaptrade'",
+            (self.w.owner, self.w.account),
+        )
+
+    def superseded_at(self, gid: str):
+        return _exec(
+            self.w.admin(),
+            "SELECT superseded_at FROM canonical_generations WHERE id=%s",
+            (gid,),
+        ).fetchone()[0]
+
+    def as_of(self, when) -> str:
+        rconn = self.w.reader_conn()
+        try:
+            gen = SqlSession(rconn.cursor()).generation(
+                self.w.owner, self.w.account, "positions", when
+            )
+        finally:
+            rconn.close()
+        return gen["id"]
+
     def publish(self, day: int, source="snaptrade", units="10"):
         c = cand(
             self.w,
@@ -177,6 +210,10 @@ def test_rollback_fences_readers_and_resume(world: World):
     assert e.refused(g1, g2, resource="activities") == "unsupported_resource"
     stranger = str(uuid.uuid4())
     assert e.refused(g1, g2, owner=stranger) == "no_effective_generation"
+
+    # ---- PRD 21 steps 1-2 first: a live SnapTrade connector refuses -------------
+    assert e.refused(g1, g2) == "connector_fence_open"
+    e.connector("paused")
 
     # ---- dry run checks and writes nothing --------------------------------------
     before = e.state()
@@ -245,11 +282,6 @@ def test_rollback_fences_readers_and_resume(world: World):
     pub.close()
 
     # ---- fences: a paused connector still refuses, the pointer stays ------------
-    _exec(
-        w.admin(),
-        "UPDATE connector_bindings SET state='paused' WHERE id=%s",
-        (w.binding,),
-    )
     with pytest.raises(sp.PublishRefused) as refusal:
         e.publish(3)
     assert refusal.value.code == "connector_paused" and e.effective_id() == g1
@@ -287,21 +319,67 @@ def test_rollback_fences_readers_and_resume(world: World):
         "UPDATE ingest_receipts SET status='committed' WHERE id=%s",
         (receipt2,),
     )
-    assert e.rollback(g2, r3.generation_id, apply=False).to_source_kind == "snaptrade"
+    # g1 was in force (rollback .. r3) after g2 was first superseded: making g2
+    # effective again would rewrite that history (#1643 tracks the general fix)
+    assert e.refused(g2, r3.generation_id) == "history_conflict"
 
     # ---- owner excludes the account: the rollback then stays in place -----------
+    assert e.refused(g1, r3.generation_id) == "connector_fence_open"
+    e.exclude_link()  # connector still ready: the excluded link closes the fence
     e.rollback(g1, r3.generation_id)
-    _exec(
-        w.admin(),
-        "UPDATE account_source_links SET link_state='excluded', active_marker=NULL,"
-        " effective_to=NOW(6) WHERE owner_id=%s AND account_id=%s"
-        " AND source_kind='snaptrade'",
-        (w.owner, w.account),
-    )
     with pytest.raises(sp.PublishRefused) as refusal:
         e.publish(5, units="12")
     assert refusal.value.code == "source_link_missing" and e.effective_id() == g1
     assert w.count(mr.TABLE) == 2
+
+
+def test_second_rollback_below_an_earlier_one_is_refused(world: World):
+    """Review finding: a reopened window must not shadow a lower generation."""
+    e = Env(world)
+    g1 = e.publish(0, source="csv_import").generation_id
+    g2 = e.publish(1, source="csv_import").generation_id
+    g3 = e.publish(2).generation_id
+    e.connector("paused")
+    e.rollback(g1, g3)
+    instant = e.superseded_at(g3)  # T: the moment g1 came back into force
+    assert e.as_of(instant) == g1
+    e.connector("ready")
+    g4 = e.publish(3).generation_id  # supersedes g1
+    assert e.effective_id() == g4
+    e.connector("paused")
+    # without the guard this succeeds and the as-of read at T returns g2
+    assert e.refused(g2, g4) == "history_conflict"
+    assert e.as_of(instant) == g1
+    assert e.as_of(None) == g4
+    # rolling back to g1 again is consistent (nothing below it)
+    assert e.rollback(g1, g4).to_generation_no == 1
+    assert e.as_of(instant) == g1
+
+
+def test_a_newer_snaptrade_generation_keeps_the_connector_fence(world: World):
+    """PRD 21 steps 1-2 also apply when SnapTrade sits above the current one."""
+    e = Env(world)
+    g1 = e.publish(0, source="csv_import").generation_id
+    g2 = e.publish(1, source="csv_import").generation_id
+    g3 = e.publish(2).generation_id
+    e.connector("disconnected")
+    e.rollback(g2, g3)  # a disconnected connector closes the fence
+    e.connector("ready")
+    assert e.refused(g1, g2) == "connector_fence_open"  # g3 is SnapTrade
+    e.exclude_link()
+    assert e.rollback(g1, g2).to_generation_no == 1
+    assert e.effective_id() == g1
+
+
+def test_snaptrade_target_dry_run_passes_the_erasure_fence(world: World):
+    e = Env(world)
+    g1 = e.publish(0).generation_id
+    g2 = e.publish(1, source="csv_import").generation_id
+    # rolling away from CSV: no connector fence; the SnapTrade target is
+    # checked against the publishers' erasure fence (role grants included)
+    dry = e.rollback(g1, g2, apply=False)
+    assert not dry.applied and dry.to_source_kind == "snaptrade"
+    assert e.effective_id() == g2
 
 
 @pytest.fixture(autouse=True)

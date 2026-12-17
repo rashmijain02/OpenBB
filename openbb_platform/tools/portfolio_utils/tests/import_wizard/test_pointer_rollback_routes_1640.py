@@ -105,14 +105,30 @@ BODY = {
 }
 
 
-def test_list_needs_the_token_and_reads_the_configured_owner(h):
+def test_list_needs_the_token_and_the_owner_session(h):
     q = f"{prr.PATH}?account_id={ACCOUNT}&resource=positions"
     assert h.client.get(q).status_code in (401, 403)
-    res = h.client.get(q, headers=AUTH)
+    # the bearer token alone is not enough: the owner session is required too
+    assert h.client.get(q, headers=AUTH).status_code == 403
+    headers = h.login()
+    bogus = {**AUTH, "Cookie": f"{owner_auth.COOKIE_NAME}=not-a-session"}
+    assert h.client.get(q, headers=bogus).status_code == 403
+    assert h.store.calls == []
+    # a GET changes nothing, so the session cookie suffices (no CSRF token)
+    headers.pop(owner_auth.CSRF_HEADER)
+    res = h.client.get(q, headers=headers)
     assert res.status_code == 200
     assert h.store.calls == [("list", OWNER, ACCOUNT, "positions")]
-    bad = h.client.get(f"{prr.PATH}?account_id={ACCOUNT}&resource=x", headers=AUTH)
+    bad = h.client.get(f"{prr.PATH}?account_id={ACCOUNT}&resource=x", headers=headers)
     assert bad.status_code == 422
+
+
+def test_list_session_must_belong_to_the_configured_owner(h, monkeypatch):
+    headers = h.login()
+    monkeypatch.setenv(owner_auth.OWNER_ID_ENV, str(uuid.UUID(int=0xBAD)))
+    q = f"{prr.PATH}?account_id={ACCOUNT}&resource=positions"
+    assert h.client.get(q, headers=headers).status_code == 403
+    assert h.store.calls == []
 
 
 def test_rollback_needs_owner_session_and_csrf(h):
@@ -173,6 +189,7 @@ def test_store_refusal_and_failure(h):
 
 
 def test_unconfigured_store_answers_503(tmp_path, h):
-    bare = TestClient(_app(tmp_path / "b", None))
+    bare = H(TestClient(_app(tmp_path / "b", None)), None)
     q = f"{prr.PATH}?account_id={ACCOUNT}&resource=positions"
-    assert bare.get(q, headers=AUTH).status_code == 503
+    assert bare.client.get(q, headers=AUTH).status_code == 403  # session first
+    assert bare.client.get(q, headers=bare.login()).status_code == 503

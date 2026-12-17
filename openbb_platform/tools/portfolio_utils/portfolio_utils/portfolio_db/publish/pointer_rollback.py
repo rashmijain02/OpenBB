@@ -13,7 +13,9 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   target ``effective_marker = 1, superseded_at = NULL`` (its previous
   ``superseded_at`` is kept in the decision row). As-known-at reads of the read
   API (``published_at``/``superseded_at`` windows, newest generation number
-  first) keep answering the history correctly.
+  first) keep answering the history correctly, because a move that would make
+  the target's reopened window cover a lower generation's time in force is
+  refused (``history_conflict``; general fix tracked in #1643).
 * **Refusals (codes, nothing written):** ``unsupported_resource`` (activities
   have per-activity revision pointers, not a snapshot generation; out of
   scope), ``no_effective_generation``, ``stale_pointer`` (the caller's
@@ -22,14 +24,20 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   ``target_other_account`` / ``target_other_resource``, ``target_is_current``,
   ``target_not_earlier``, ``target_erased`` (its receipt is ``erased``),
   ``target_not_accepted`` (receipt not ``committed``, approval missing or not
-  ``accepted``, or a later hold or rejection of the same candidate; a legacy
-  import counts as accepted without an approval row), and, for a SnapTrade
-  target, the erasure fence of the publishers (``restore_fence_closed``,
-  ``connector_erased``, ledger codes): erased data is never resurrected.
+  ``accepted``, or a later hold or rejection of the same candidate),
+  ``history_conflict`` (a lower generation was in force after the target was
+  first superseded, see above), for a SnapTrade target the erasure fence of
+  the publishers (``restore_fence_closed``, ``connector_erased``, ledger
+  codes): erased data is never resurrected, and ``connector_fence_open`` (PRD
+  21 steps 1-2: the generation rolled away from, or a newer one, is SnapTrade
+  and the connector is neither paused nor disconnected while the account's
+  SnapTrade link is still included).
 * **Locking**: the chain head ``FOR UPDATE`` (the publishers' own lock, so a
   publish of the same account/resource waits), then the effective and the
-  target rows ``FOR UPDATE``. ``REPEATABLE READ``.
-* **Resume semantics.** The rollback does not pause anything. A later publish
+  target rows ``FOR UPDATE``; acceptance, erasure and connector-fence reads are
+  ``FOR SHARE`` like the publishers'. ``REPEATABLE READ``.
+* **Resume semantics.** The rollback does not pause anything (it requires the
+  connector to be stopped first, see ``connector_fence_open``). A later publish
   of this account/resource still passes every publisher fence (a paused,
   disconnected or erased SnapTrade connector, a closed or excluded source link,
   an ended auto-publish policy and a stale policy epoch all refuse it). A
@@ -76,8 +84,8 @@ ROLE = "pdp_pointer_rollback"
 RESOURCES = ("positions", "balances")
 CHANNELS = ("owner_session", "operator_cli")
 REASON_MAX = 500
-LEGACY_SOURCE = "csv_legacy"
 MAX_ATTEMPTS = 3
+FENCED = tuple(_snap.FENCED_SOURCES)
 
 # ---- SQL (named so tests can dispatch on them) ----------------------------------
 
@@ -92,17 +100,38 @@ SQL_LOCK_TARGET = (
     "SELECT id, account_id, resource, generation_no, receipt_id, superseded_at "
     "FROM canonical_generations WHERE owner_id = %s AND id = %s FOR UPDATE"
 )
+# Acceptance reads are locking reads FOR SHARE, as in the publisher (#1606): a
+# hold or rejection committed concurrently is waited for and seen, never missed.
 SQL_TARGET_RECEIPT = (
     "SELECT source_kind, status, approval_ref FROM ingest_receipts "
-    "WHERE owner_id = %s AND id = %s"
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 SQL_APPROVAL = (
     "SELECT outcome, candidate_ref FROM reconciliation_decisions "
-    "WHERE owner_id = %s AND id = %s"
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 SQL_REF_DECISIONS = (
     "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
-    "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id"
+    "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
+)
+# History guard (review of #1640; the general fix is #1643). Making the target
+# effective again sets its superseded_at to NULL, so its as-known-at window
+# becomes open-ended from its original published_at. That is only correct while
+# no LOWER generation of the chain was in force after the target was first
+# superseded (i.e. after an earlier rollback below it). Count such generations;
+# the chain head lock keeps the chain still while this runs.
+SQL_HISTORY_CONFLICTS = (
+    "SELECT COUNT(*) FROM canonical_generations WHERE owner_id = %s "
+    "AND account_id = %s AND resource = %s AND generation_no < %s "
+    "AND superseded_at > %s"
+)
+# PRD 21 steps 1-2: source kinds of the generation being rolled away from and of
+# every newer generation of the chain (the head lock keeps the chain still).
+SQL_NEWER_SOURCES = (
+    "SELECT DISTINCT r.source_kind FROM canonical_generations g "
+    "JOIN ingest_receipts r ON r.owner_id = g.owner_id AND r.id = g.receipt_id "
+    "WHERE g.owner_id = %s AND g.account_id = %s AND g.resource = %s "
+    "AND g.generation_no >= %s"
 )
 SQL_UNSET_CURRENT = (
     "UPDATE canonical_generations SET effective_marker = NULL, superseded_at = %s "
@@ -268,16 +297,18 @@ def _db_ts(value: datetime) -> datetime:
 
 
 def _check_accepted(cur: Any, owner: str, receipt: tuple) -> None:
-    source_kind, status, approval_ref = receipt
+    _source_kind, status, approval_ref = receipt
     if status == "erased":
         raise RollbackRefused("target_erased")
     if status != "committed":
         raise RollbackRefused("target_not_accepted")
     if approval_ref is None:
-        # the legacy importer (owner-run, INSERT-only) writes no approval row
-        if source_kind != LEGACY_SOURCE:
-            raise RollbackRefused("target_not_accepted")
-        return
+        # Every generation comes from a publisher, which always records an
+        # approval ref. The legacy CSV importer (#1553) writes snapshots and
+        # receipts but never a canonical_generations row (csv_legacy is not a
+        # publishable source), so no legacy import can be a target here. A
+        # generation without an approval is therefore not accepted: fail closed.
+        raise RollbackRefused("target_not_accepted")
     cur.execute(SQL_APPROVAL, (owner, approval_ref))
     row = cur.fetchone()
     if row is None or row[0] != "accepted":
@@ -285,6 +316,52 @@ def _check_accepted(cur: Any, owner: str, receipt: tuple) -> None:
     cur.execute(SQL_REF_DECISIONS, (owner, row[1]))
     if _snap.blocking_decisions(cur.fetchall(), approval_ref):
         raise RollbackRefused("target_not_accepted")
+
+
+def _check_history(
+    cur: Any, req: RollbackRequest, target_no: int, prior_superseded: Any
+) -> None:
+    """Refuse a move that would rewrite as-known-at history (``history_conflict``).
+
+    See :data:`SQL_HISTORY_CONFLICTS`. A non-effective target always has a
+    ``superseded_at``; a NULL one is inconsistent and refused too (fail closed).
+    Tracked for a general fix (also erasure's ``_restore_effective``) in #1643.
+    """
+    if prior_superseded is None:
+        raise RollbackRefused("history_conflict")
+    cur.execute(
+        SQL_HISTORY_CONFLICTS,
+        (req.owner_id, req.account_id, req.resource, target_no, prior_superseded),
+    )
+    row = cur.fetchone()
+    if row is None or int(row[0]) != 0:
+        raise RollbackRefused("history_conflict")
+
+
+def _check_connector_fence(cur: Any, req: RollbackRequest, current_no: int) -> None:
+    """PRD 21 steps 1-2 before step 3 (``connector_fence_open``).
+
+    When the generation being rolled away from, or any newer one of the chain,
+    came from a fenced connector (SnapTrade), that connector must already be
+    stopped for this account: the owner's binding is ``paused`` or
+    ``disconnected``, or the account has no open ``included`` link of that
+    source (the owner excluded it). Otherwise the next connector publish would
+    simply supersede the rollback. The same FOR SHARE reads as the publishers,
+    so a concurrent resume or re-include waits for this transaction.
+    """
+    cur.execute(
+        SQL_NEWER_SOURCES, (req.owner_id, req.account_id, req.resource, current_no)
+    )
+    kinds = {str(r[0]) for r in cur.fetchall()}
+    for provider in sorted({_snap.FENCED_SOURCES[k] for k in kinds if k in FENCED}):
+        cur.execute(_snap.SQL_CONNECTOR_STATES, (req.owner_id, provider))
+        states = {str(r[0]) for r in cur.fetchall()}
+        if states & {"paused", "disconnected"}:
+            continue
+        cur.execute(_snap.SQL_SOURCE_LINK_KINDS, (req.owner_id, req.account_id))
+        linked = {str(r[0]) for r in cur.fetchall()}
+        if any(_snap.FENCED_SOURCES.get(k) == provider for k in linked):
+            raise RollbackRefused("connector_fence_open")
 
 
 def _rollback_txn(  # pylint: disable=too-many-locals
@@ -324,6 +401,7 @@ def _rollback_txn(  # pylint: disable=too-many-locals
     if receipt is None:
         raise RollbackRefused("target_not_accepted")
     _check_accepted(cur, owner, receipt)
+    _check_history(cur, req, int(tno), prior_superseded)
     source_kind = str(receipt[0])
     provider = _snap.FENCED_SOURCES.get(source_kind)
     if provider is not None:
@@ -333,6 +411,7 @@ def _rollback_txn(  # pylint: disable=too-many-locals
             )
         except _snap.PublishRefused as exc:
             raise RollbackRefused(exc.code) from None
+    _check_connector_fence(cur, req, int(current[1]))
     # 3. the decision
     stamp = _db_ts(now())
     facts = {
@@ -485,6 +564,22 @@ def list_chain(
         for r in rows
     ]
     effective = next((g for g in generations if g["effective"]), None)
+    # A hint, not a restriction: the newest earlier generation with a committed
+    # receipt whose source is not a fenced connector (PRD 21 step 3's "last
+    # accepted non-SnapTrade generation"). The POST still runs every check.
+    below = effective["generation_no"] if effective else head + 1
+    suggested = next(
+        (
+            g
+            for g in generations  # newest first
+            if g["generation_no"] < below
+            and g["receipt_status"] == "committed"
+            and g["source_kind"] not in _snap.FENCED_SOURCES
+        ),
+        None,
+    )
+    for g in generations:
+        g["suggested"] = g is suggested
     return {
         "account_id": account_id,
         "resource": resource,

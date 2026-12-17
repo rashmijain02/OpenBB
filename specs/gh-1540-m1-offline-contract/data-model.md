@@ -469,6 +469,18 @@ Owner-approved rollback (#1640, PRD 21 step 3): `publish/pointer_rollback.py` mo
 `effective_marker` to an earlier accepted generation (receipt `committed`, approval `accepted` and not overridden,
 not erased, SnapTrade targets behind the erasure fence) and appends one `pointer_rollback_decisions` row in the
 same transaction; facts are never deleted or edited. Activities are out of scope (per-activity revision pointers).
+When the generation rolled away from, or a newer one of the chain, is SnapTrade-sourced, PRD 21 steps 1-2 must be
+done first: the owner's SnapTrade binding is `paused` or `disconnected`, or the account has no open `included`
+SnapTrade link (refusal `connector_fence_open`).
+
+**History caveat (#1643).** Making the target effective again sets its `superseded_at` to NULL, so its as-known-at
+window reopens from its original `published_at`. The read API's as-of query picks the highest `generation_no` whose
+window matches, so this is only correct while no lower generation of the chain was in force after the target was
+first superseded. The rollback refuses such a move (`history_conflict`: a lower generation's `superseded_at` is later
+than the target's prior `superseded_at`, kept in the decision row). Example: g1 CSV, g2 CSV, g3 SnapTrade; roll back
+to g1 at T; g4 publishes; rolling back g4 -> g2 would make an as-of read at T return g2 instead of g1, so it is
+refused. Erasure's `_restore_effective` reopens a window the same way. A general fix (window history kept as
+intervals rather than one `superseded_at`) is tracked in #1643.
 A generation in force below a newer one of its chain is labelled `rolled_back` by the read API and the PM/advisor
 coverage. A later publish passes the usual fences and, if newer than the generation in force, supersedes it.
 

@@ -119,5 +119,21 @@ def test_reader_select_covers_every_column_the_writer_reads():
         assert col in mr.READ_COLUMNS["ingest_receipts"] and col in sql
     for col in ("outcome", "candidate_ref", "decided_by", "discrepancy_class"):
         assert col in mr.READ_COLUMNS["reconciliation_decisions"]
-    for col in ("completeness", "row_count", "valid_as_of"):
-        assert col in mr.READ_COLUMNS["account_snapshots"]
+    # only what the chain listing joins (the generation's own valid_as_of is used)
+    assert mr.READ_COLUMNS["account_snapshots"] == (
+        "id",
+        "owner_id",
+        "completeness",
+        "row_count",
+    )
+    for col in ("completeness", "row_count"):
+        assert f"s.{col}" in pr.SQL_LIST_CHAIN
+
+
+def test_connector_fence_reads_are_granted():
+    # PRD 21 steps 1-2: binding state and the account's source links, FOR SHARE
+    assert "state" in mr.READ_COLUMNS["connector_bindings"]
+    for col in ("owner_id", "account_id", "source_kind", "link_state", "active_marker"):
+        assert col in mr.READ_COLUMNS["account_source_links"]
+    for col in ("source_kind", "status"):
+        assert col in mr.READ_COLUMNS["ingest_receipts"]

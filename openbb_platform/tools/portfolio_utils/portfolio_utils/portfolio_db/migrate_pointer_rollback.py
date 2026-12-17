@@ -18,8 +18,9 @@ import wizard's owner route and the operator CLI, ``PDP_POINTER_ROLLBACK_DB_*``)
 * **Least privilege** (phase 2): SELECT, INSERT on the decision table; SELECT
   and column UPDATE ``(effective_marker, superseded_at)`` on
   ``canonical_generations`` (the locking reads ``FOR UPDATE`` need both); column
-  SELECT on the receipt, snapshot-header, decision, tombstone and binding
-  columns the checks read (ids, states, source kinds; never an amount). No
+  SELECT on the receipt, snapshot-header, decision, tombstone, binding and
+  source-link columns the checks read (ids, states, source kinds; never an
+  amount), read ``FOR SHARE`` where the publishers do. No
   DELETE, no table UPDATE, no LOCK TABLES, no GRANT OPTION, no ``*.*``.
 
 DRY RUN by default. Runs AFTER ``portfolio_erasure`` (``requires``; the role
@@ -46,6 +47,7 @@ from __future__ import annotations
 import sys
 
 from ._migrate import Migration, Table, run_migration, signal, trigger
+from .migrate_connector_guards import PUBLISHER_LINK_COLUMNS
 from .migrate_core import ID, SOURCE_KINDS, TS
 from .migrate_erasure import (
     MIGRATION_NAME as ERASURE_NAME,
@@ -82,15 +84,8 @@ INSERT_COLUMNS = (
 # Column SELECTs the rollback checks read (ids, states, kinds; no amounts).
 READ_COLUMNS: dict[str, tuple[str, ...]] = {
     "ingest_receipts": ("id", "owner_id", "source_kind", "status", "approval_ref"),
-    "account_snapshots": (
-        "id",
-        "owner_id",
-        "source_kind",
-        "completeness",
-        "row_count",
-        "valid_as_of",
-        "observed_at",
-    ),
+    # the chain listing's LEFT JOIN only (completeness and row count)
+    "account_snapshots": ("id", "owner_id", "completeness", "row_count"),
     "reconciliation_decisions": (
         "id",
         "owner_id",
@@ -100,7 +95,10 @@ READ_COLUMNS: dict[str, tuple[str, ...]] = {
         "discrepancy_class",
     ),
     "erasure_tombstones": ("id", "owner_id", "provider", "binding_id"),
-    "connector_bindings": ("id", "owner_id", "provider"),
+    # erasure fence (binding ids) and the connector fence (state, PRD 21 1-2)
+    "connector_bindings": ("id", "owner_id", "provider", "state"),
+    # connector fence: is the account's SnapTrade link still included?
+    "account_source_links": PUBLISHER_LINK_COLUMNS,
 }
 
 

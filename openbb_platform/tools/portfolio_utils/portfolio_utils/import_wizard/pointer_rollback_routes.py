@@ -5,10 +5,13 @@ Routes (behind the app's bearer-token gate)::
     GET  /owner/pointer-rollback?account_id=<id>&resource=positions|balances
     POST /owner/pointer-rollback
 
-The GET lists one account/resource chain (generation ids and numbers, dates,
+The GET needs the owner session cookie (no CSRF token: it changes nothing)
+and lists one account/resource chain (generation ids and numbers, dates,
 source kinds, receipt states, completeness and row counts; never an amount)
 and its earlier rollback decisions, so the owner can pick a target and see the
-effective generation id to send back. The POST needs the owner session cookie
+effective generation id to send back; the newest earlier committed
+non-SnapTrade generation carries ``suggested: true`` (a hint, not a limit).
+The POST needs the owner session cookie
 and its ``X-CSRF-Token`` (:mod:`.owner_auth`); the owner is the session's, and
 the body names ``account_id``, ``resource``, ``to_generation_id``,
 ``expected_current_generation_id`` (optimistic check) and a ``reason``;
@@ -114,9 +117,12 @@ def register(
         return store
 
     @app.get(PATH)
-    def chain(account_id: str = "", resource: str = "") -> dict[str, Any]:
+    def chain(
+        request: Request, account_id: str = "", resource: str = ""
+    ) -> dict[str, Any]:
+        # Owner session first (read-only, so no CSRF): nothing is read before it.
+        owner = owner_auth.require_owner_session(request, sessions)
         store = store_or_503()
-        owner = owner_auth.configured_owner_id()
         try:
             return store.list(owner, account_id.strip(), resource.strip())
         except pr.RollbackRefused as exc:
