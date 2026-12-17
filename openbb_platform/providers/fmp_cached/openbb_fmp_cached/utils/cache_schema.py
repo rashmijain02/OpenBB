@@ -21,7 +21,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from .database import auto_create_enabled, execute_query, safe_identifier
+from .database import (
+    auto_create_enabled,
+    execute_query,
+    refuse_brokerage_database,
+    safe_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -6327,6 +6332,8 @@ def prune_expired_cache(
             f"batch_size must be between 1 and {_PRUNE_MAX_BATCH_SIZE}; "
             f"got {batch_size}"
         )
+    # Durable brokerage schemas are never a prune target (#1554, PRD 15.4).
+    refuse_brokerage_database("fmp_cached prune")
     rules = CACHE_EXPIRY_RULES
     if tables is not None:
         wanted = list(tables)

@@ -902,6 +902,18 @@ def _connect(database: str) -> Any:
     )
 
 
+def check_settings(target: str) -> None:
+    """Public mirror target check (``PDP_MIRROR_DB_*`` only); raises ValueError."""
+    _check_settings(target)
+
+
+def connect(database: str) -> Any:
+    """Open a transactional (autocommit off) connection to the mirror schema."""
+    conn = _connect(resolve_target(database))
+    conn.autocommit(False)
+    return conn
+
+
 def _apply(conn: Any, target: str) -> int:
     cur = conn.cursor()
     cur.execute("SELECT DATABASE()")
