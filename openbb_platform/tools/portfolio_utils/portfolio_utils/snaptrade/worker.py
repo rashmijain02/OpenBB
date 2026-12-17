@@ -105,16 +105,20 @@ from .credentials import PersonalApiKey
 from .retry import ResilientReader, build_reader
 from .schedule import (
     GAP_AFTER_ATTEMPTS,
-    MAX_GAPS,
     MAX_STATUS_POLL_HOURS,
+    NON_STRIKE_REASONS,
     RETRYABLE,
     STUCK_AFTER,
     ScheduleState,
     ScheduleStateFile,
     Watchdog,
+    add_gap,
     backoff,
+    newer_full_progress,
     plan_kind,
     plan_windows,
+    reconcile_due,
+    subtract_range,
 )
 from .sync import PROVIDER, ShadowSync, SyncConfig, SyncReport
 from .transport import Transport, UrllibTransport
@@ -204,6 +208,7 @@ HEALTH_FIELDS = frozenset(
         "last_status_at",
         "known_gaps",
         "state_persisted",
+        "state_issue",
     }
 )
 #: ``health`` fails after these last outcomes (until a later run succeeds).
@@ -903,7 +908,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
                 for name in _SUCCESS_FIELDS
                 if getattr(mem, name) or getattr(state, name)
             }
-            state = mem.with_(**newer)
+            saved, _ = state.clamped(now)  # a future-dated file cannot win
+            state = newer_full_progress(mem, saved).with_(**newer)
         state, dropped = state.clamped(now)
         if dropped:
             logger.warning(
@@ -944,7 +950,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
         )
         counters: dict[str, int] = {}
         # 1. Recent data first, every run (never starved by an old chunk).
-        trailing = "reconcile_90" if kind == "reconcile_90" else "incremental"
+        weekly = kind == "reconcile_90" or reconcile_due(state, now)
+        trailing = "reconcile_90" if weekly else "incremental"
         first = plan_windows(trailing, today)[0] if has_activity else None
         outcome, reason = self._job(
             self._config.resources,
@@ -977,13 +984,16 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             following = chunks[index + 1].end if index + 1 < len(chunks) else None
             got, why = self._job(("transactions",), (chunk.start, chunk.end), counters)
             if got == "complete":
-                state = state.with_(full_cursor=following, chunk_attempts=0)
-            elif got == "incomplete":
+                gaps = subtract_range(state.gaps, chunk.start, chunk.end)
+                state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
+            elif got == "failed" and why in NON_STRIKE_REASONS:
+                return state, (got, why)  # throttled/slow: not the chunk's fault
+            elif got in ("incomplete", "failed"):
                 attempts = state.chunk_attempts + 1
                 if attempts < GAP_AFTER_ATTEMPTS:
                     return state.with_(chunk_attempts=attempts), (got, why)
                 # Persistently incomplete: a recorded known gap, never complete.
-                gaps = (*state.gaps, (chunk.start, chunk.end))[-MAX_GAPS:]
+                gaps = add_gap(state.gaps, chunk.start, chunk.end)
                 state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
                 logger.warning(
                     "snaptrade worker: full-reconcile chunk recorded as a known gap"
@@ -1075,8 +1085,9 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             # stop. Never retry; the next scheduled slot asks the gate again.
             state = state.with_(retry_at=None, in_flight_since=None)
         self._save(state)
-        if not self.state_persisted:
-            reason = "state_not_persisted"
+        # Keep the real reason; report the persistence problem beside it (#1620).
+        issue = None if self.state_persisted else "state_not_persisted"
+        reason = reason or issue
         self._health.write(
             state="blocked" if outcome == "blocked" else "idle",
             reason=reason,
@@ -1088,6 +1099,7 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             freshness=freshness.classify(state.last_success_at, now),
             known_gaps=len(state.gaps),
             state_persisted=self.state_persisted,
+            state_issue=issue,
         )
         logger.info(
             "snaptrade worker: run %s (%s)", _code(outcome), _code(reason) or "-"
