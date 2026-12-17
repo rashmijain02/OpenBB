@@ -21,6 +21,9 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
 * **Out of order**: a candidate whose ``(valid_as_of, observed_at)`` is not newer
   than the effective generation's is stored as evidence with an ``archived``
   receipt and no generation; the pointer never moves backwards.
+  After an owner-approved rollback (#1640) the effective generation may be
+  older than the chain head; it is locked ``FOR UPDATE`` and a newer candidate
+  supersedes it normally (the comparison is with the generation in force).
 * **Exactly once**: ``UNIQUE(owner_id, target, candidate_sha256)`` on receipts.
   A retry after a crash (before or after commit) either finds nothing (InnoDB
   rolled back) and publishes, or finds the receipt and returns ``already_published``
@@ -131,6 +134,13 @@ SQL_LOCK_CHAIN = (
     "SELECT id, generation_no, effective_marker, valid_as_of, snapshot_id "
     "FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
     "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
+)
+# #1640: after an owner rollback the effective generation is not the chain head;
+# lock it too (same columns as the head) so the supersede moves the right row.
+SQL_LOCK_EFFECTIVE = (
+    "SELECT id, generation_no, effective_marker, valid_as_of, snapshot_id "
+    "FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
+    "AND resource = %s AND effective_marker = 1 FOR UPDATE"
 )
 SQL_RECEIPT = (
     "SELECT id, status FROM ingest_receipts WHERE owner_id = %s AND target = %s "
@@ -871,10 +881,16 @@ def _publish_txn(  # pylint: disable=too-many-locals
     # 4. newer than the effective generation? (older data never moves it back)
     as_of, observed = _db_ts(c.valid_as_of), _db_ts(c.observed_at)
     effective = None
-    if head is not None and head[2] == 1:
-        cur.execute(SQL_SNAPSHOT_OBSERVED, (owner, head[4]))
+    current = head if head is not None and head[2] == 1 else None
+    if head is not None and current is None:
+        # #1640: an owner rollback left an older generation effective; a newer
+        # candidate supersedes it (compared with it, not with the chain head)
+        cur.execute(SQL_LOCK_EFFECTIVE, (owner, c.account_id, c.resource))
+        current = cur.fetchone()
+    if current is not None:
+        cur.execute(SQL_SNAPSHOT_OBSERVED, (owner, current[4]))
         obs = cur.fetchone()
-        effective = (head[3], obs[0] if obs else head[3])
+        effective = (current[3], obs[0] if obs else current[3])
     newer = effective is None or (as_of, observed) > effective
     stamp = _db_ts(now())
     rows = c.rows
@@ -935,10 +951,10 @@ def _publish_txn(  # pylint: disable=too-many-locals
     generation_no = None
     if newer:
         if effective is not None:
-            cur.execute(SQL_SUPERSEDE, (stamp, owner, head[0]))
+            cur.execute(SQL_SUPERSEDE, (stamp, owner, current[0]))
             if cur.rowcount != 1:
                 raise PublishFailed("effective_pointer_moved")
-            superseded = head[0]
+            superseded = current[0]
             fault("superseded")
         generation_id = str(uuid.uuid4())
         generation_no = int(head[1]) + 1 if head is not None else 1

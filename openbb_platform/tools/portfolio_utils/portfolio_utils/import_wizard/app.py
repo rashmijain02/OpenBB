@@ -53,6 +53,11 @@ Auto-publish policies (#1578): ``GET /advisor/connectors/snaptrade/auto-publish-
 version; refused unless ``PDP_AUTO_PUBLISH_ENABLED=1``) and
 ``POST .../auto-publish-policies/revoke`` (see ``auto_publish_routes``).
 
+Pointer rollback (#1640, PRD 21 step 3): ``GET /owner/pointer-rollback``
+(read only: one account/resource chain, no amounts) and the owner-gated
+``POST /owner/pointer-rollback`` (move the effective generation to an earlier
+accepted one with a recorded decision; see ``pointer_rollback_routes``).
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -118,6 +123,11 @@ from .masking import mask_label
 from .owner_console import (
     CONSOLE_PATHS,
     register as register_owner_console,
+)
+from .pointer_rollback_routes import (
+    RollbackStore,
+    default_store as default_rollback_store,
+    register as register_pointer_rollback,
 )
 from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
@@ -238,9 +248,10 @@ def create_app(
     erasure: ErasureService | None = None,
     review: ReviewSources | None = None,
     policies: PolicyStore | None = None,
+    rollbacks: RollbackStore | None = None,
 ) -> FastAPI:
     """Build the app (tests pass their own wizard, control, panel, clock, eraser,
-    review, policies).
+    review, policies, rollbacks).
     """
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
@@ -764,6 +775,17 @@ def create_app(
         return app.state.policies
 
     register_auto_publish(app, get_policies, sessions)
+
+    # Pointer rollback (#1640): read-only chain listing; the move needs the same
+    # owner session + CSRF and records an append-only owner decision.
+    app.state.rollbacks = rollbacks
+
+    def get_rollbacks() -> RollbackStore | None:
+        if app.state.rollbacks is None:
+            app.state.rollbacks = default_rollback_store()
+        return app.state.rollbacks
+
+    register_pointer_rollback(app, get_rollbacks, sessions)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

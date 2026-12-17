@@ -458,11 +458,19 @@ Because `mode` is part of the key, a `manual` policy and an auto policy (or the 
 | `source_lineage` | id ROWID, owner_id, canonical_table VARCHAR(48), canonical_ref VARCHAR(64), source_kind, source_ref VARCHAR(200), normalizer_version, receipt_id | INDEX(canonical_table, canonical_ref) |
 | `privacy_classifications` | id ROWID, owner_id, subject_table, subject_ref, class ENUM('private_no_model','status_only','public_reference'), propagated_from JSON, assigned_at | UNIQUE(subject_table, subject_ref) |
 | `legacy_import_runs` | id ID, owner_id, legacy_schema VARCHAR(64), legacy_table VARCHAR(64), max_legacy_id BIGINT, row_count BIGINT, checksum HASH, receipt_id, imported_at | UNIQUE(legacy_table, max_legacy_id, checksum) |
+| `pointer_rollback_decisions` (#1640, `migrate_pointer_rollback`) | id ID, owner_id, account_id, resource ENUM('positions','balances'), from_generation_id ID, from_generation_no, to_generation_id ID, to_generation_no, to_source_kind, to_prior_superseded_at TS NULL, decided_by ENUM('owner'), channel ENUM('owner_session','operator_cli'), reason VARCHAR(500), decision_sha256 HASH, decided_at TS | UNIQUE(owner_id, decision_sha256); CHECK to_generation_no < from_generation_no; FK account (owner-scoped); no FK on the generation ids (erasure may delete a SnapTrade generation, the decision stays as audit); triggers refuse UPDATE and DELETE |
 
 Default classification for every SnapTrade-sourced and legacy brokerage fact is `private_no_model`; derived rows
 inherit the strictest input class (D5, PRD 15.3).
 
 Publication commits facts + receipt + generation pointer + lineage in one InnoDB transaction (PRD 13.7).
+
+Owner-approved rollback (#1640, PRD 21 step 3): `publish/pointer_rollback.py` moves one account/resource's
+`effective_marker` to an earlier accepted generation (receipt `committed`, approval `accepted` and not overridden,
+not erased, SnapTrade targets behind the erasure fence) and appends one `pointer_rollback_decisions` row in the
+same transaction; facts are never deleted or edited. Activities are out of scope (per-activity revision pointers).
+A generation in force below a newer one of its chain is labelled `rolled_back` by the read API and the PM/advisor
+coverage. A later publish passes the usual fences and, if newer than the generation in force, supersedes it.
 
 ## 4. Legacy tables: disposition (one writable copy only)
 

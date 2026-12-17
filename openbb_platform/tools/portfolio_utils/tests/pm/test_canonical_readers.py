@@ -812,3 +812,28 @@ def test_route_enabled_serves_the_canonical_generation(client, tmp_path, monkeyp
     assert got["total_value"] == 650.0
     assert got["provenance"]["cache_state"] == "hit"
     assert got[ai_privacy.CLASSIFICATION_KEY] == ai_privacy.PRIVATE_NO_MODEL
+
+
+# ---- #1640: owner-approved pointer rollback label -------------------------------
+
+
+def test_rolled_back_generation_is_read_and_labelled(tmp_path):
+    """A generation in force below a newer one is an owner rollback: labelled."""
+    kept = gen(rows=[pos(value="600.00")], no=1, effective=1)
+    rolled_away = gen(rows=[pos(value="9999.00")], no=2, effective=0)
+    old_cash = bal(no=1, effective=1)
+    new_cash = bal(rows=cash("7777.00"), no=2, effective=0)
+    got = _source(tmp_path, [kept, rolled_away, old_cash, new_cash]).read("2026-07-01")
+    assert vals(got)[(BROKERAGE, "VTI")] == 600.0
+    assert vals(got)[(BROKERAGE, "CASH")] == 50.0
+    (entry,) = got.provenance.as_dict()["coverage"]
+    assert entry["rolled_back"] is True and entry["balances_rolled_back"] is True
+    assert got.provenance.cache_state == "hit"
+
+
+def test_head_generation_carries_no_rollback_label(tmp_path):
+    old = gen(rows=[pos(value="9999.00")], no=1, effective=0)
+    new = gen(rows=[pos(value="600.00")], no=2)
+    got = _source(tmp_path, [old, new, bal()]).read("2026-07-01")
+    (entry,) = got.provenance.as_dict()["coverage"]
+    assert "rolled_back" not in entry and "balances_rolled_back" not in entry

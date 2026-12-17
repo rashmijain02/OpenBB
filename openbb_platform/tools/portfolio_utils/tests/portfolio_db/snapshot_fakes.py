@@ -107,6 +107,21 @@ class Cursor:
                 )
                 for g in chain[:1]
             ]
+        elif sql == sp.SQL_LOCK_EFFECTIVE:  # #1640: effective below the head
+            owner, account, resource = params
+            self._rows = [
+                (
+                    g["id"],
+                    g["generation_no"],
+                    g["effective_marker"],
+                    g["valid_as_of"],
+                    g["snapshot_id"],
+                )
+                for g in s.generations.values()
+                if (g["owner_id"], g["account_id"], g["resource"])
+                == (owner, account, resource)
+                and g["effective_marker"] == 1
+            ]
         elif sql == sp.SQL_SNAPSHOT_OBSERVED:
             owner, sid = params
             snap = s.snapshots.get(sid)

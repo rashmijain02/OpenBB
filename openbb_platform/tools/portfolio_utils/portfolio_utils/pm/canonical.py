@@ -44,6 +44,9 @@ Rules (PRD 12.2 PM rows, FR-036, AT-11):
   read gives ``mixed_currency``: no value is summed (all values unknown) and
   the read is blocking.
 * **Unknown is not zero.** A value whose state is not ``value`` is ``None``.
+* **Rollback label (#1640).** A generation in force while a newer one of the
+  same chain exists was put back by an owner-approved rollback; its coverage
+  entry says ``rolled_back`` (positions) / ``balances_rolled_back``.
 * **Privacy.** Provenance is ``private_no_model`` and carries masked labels,
   generation numbers and completeness only, no amounts.
 """
@@ -85,7 +88,12 @@ _GENERATIONS_SQL = (  # noqa: S608
     "(SELECT COUNT(*) FROM position_snapshots p WHERE p.owner_id = g.owner_id "
     "AND p.snapshot_id = g.snapshot_id "
     "AND (p.cash_equivalent IS NULL OR p.cash_equivalent = 1) "
-    "AND p.counted_in_cash = 'unresolved') "
+    "AND p.counted_in_cash = 'unresolved'), "
+    # #1640: a newer generation of the chain exists, so this one is in force
+    # because of an owner-approved rollback (publishers never move back)
+    "(SELECT COUNT(*) FROM canonical_generations n WHERE n.owner_id = g.owner_id "
+    "AND n.account_id = g.account_id AND n.resource = g.resource "
+    "AND n.generation_no > g.generation_no) "
     "FROM canonical_generations g JOIN account_snapshots s "
     "ON s.owner_id = g.owner_id AND s.id = g.snapshot_id "
     "JOIN accounts a ON a.owner_id = g.owner_id AND a.id = g.account_id "
@@ -161,6 +169,7 @@ class _Gen:  # one effective generation of one resource of one account
     day: str
     observed: datetime | None
     cash_unresolved: int
+    rolled_back: bool = False
 
 
 @dataclass
@@ -298,7 +307,9 @@ class CanonicalPositions:
     @staticmethod
     def _accounts(gens: list[tuple]) -> dict[str, _Account]:
         accounts: dict[str, _Account] = {}
-        for acct, resource, gid, no, src, comp, count, valid, seen, label, cu in gens:
+        for row in gens:
+            acct, resource, gid, no, src, comp, count, valid, seen, label, cu = row[:11]
+            newer = row[11] if len(row) > 11 else 0
             entry = accounts.setdefault(str(acct), _Account(str(label or "")))
             if getattr(entry, resource) is not None:
                 raise Conflict  # two effective generations: never summed
@@ -314,6 +325,7 @@ class CanonicalPositions:
                     _day(valid),
                     _instant(seen),
                     int(cu or 0),
+                    bool(int(newer or 0)),
                 ),
             )
         return accounts
@@ -390,6 +402,8 @@ class CanonicalPositions:
                 st.partial = True
         if pos is not None and pos in usable:
             entry |= {"generation_no": pos.no, "completeness": pos.completeness}
+            if pos.rolled_back:
+                entry["rolled_back"] = True  # #1640 owner rollback label
             mine = by_gen.get(pos.gen_id, [])
             if len(mine) != pos.row_count:
                 raise Conflict  # header and rows disagree: a generation moved
@@ -398,6 +412,8 @@ class CanonicalPositions:
                 "balances_generation_no": bal.no,
                 "balances_completeness": bal.completeness,
             }
+            if bal.rolled_back:
+                entry["balances_rolled_back"] = True
             if int(bal_counts.get(bal.gen_id, 0)) != bal.row_count:
                 raise Conflict
         if not usable:
