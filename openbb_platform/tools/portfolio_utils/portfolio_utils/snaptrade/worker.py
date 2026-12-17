@@ -35,7 +35,8 @@ Rules
   sync's per-binding lock and the mirror's locking claim.
 * **No port.** Status is the health file (``<state dir>/health.json``) and
   the exit status; ``python -m portfolio_utils.snaptrade.worker health`` is
-  the container healthcheck.
+  the container healthcheck. It fails when the file is stale, the worker
+  refused to start, or the last run ``failed`` (until a later run does not).
 * Logs and the health file carry state/reason codes, timestamps and
   operational counts only: never secrets, account ids or financial values.
 """
@@ -52,6 +53,7 @@ import logging
 import os
 import re
 import signal
+import ssl
 import stat
 import sys
 import threading
@@ -138,6 +140,7 @@ MIRROR_KEYS_FILE = "snaptrade_mirror_keys"
 #: CA bundle (PEM) for ``PDP_SYNC_DB_TLS=verify``; not a secret, same mount.
 DB_CA_FILE = "snaptrade_sync_db_ca"
 DB_TLS_MODES = frozenset({"verify", "required", "disabled"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 ALLOWED_DATABASES = frozenset({PORTFOLIO_DATABASE, MIRROR_DATABASE})
 MAX_SECRET_BYTES = 4096
@@ -482,12 +485,18 @@ def load_secrets(config: WorkerConfig) -> WorkerSecrets:
 def _db_tls_kwargs(config: WorkerConfig) -> dict[str, Any]:
     """PyMySQL TLS settings for ``PDP_SYNC_DB_TLS``.
 
-    ``required`` (default): encrypted, server certificate not verified.
-    ``verify``: encrypted, certificate and host name verified against the CA
-    bundle mounted as ``snaptrade_sync_db_ca``. ``disabled``: plain TCP (only
-    for a loopback-only MySQL).
+    ``required`` (default): TLS is mandatory (no plaintext fallback), server
+    certificate not verified. ``verify``: TLS mandatory, certificate and host
+    name verified against the CA bundle mounted as ``snaptrade_sync_db_ca``.
+    ``disabled``: plain TCP, accepted only for a loopback host.
+
+    PyMySQL treats an empty ``ssl`` dict as "no options" and silently falls
+    back to PREFERRED (plaintext if the server or a network attacker declines
+    TLS), so every TLS mode passes a non-empty dict.
     """
     if config.db_tls == "disabled":
+        if config.db_host not in LOOPBACK_HOSTS:
+            raise WorkerRefused("db_tls_disabled_non_loopback")
         return {"ssl_disabled": True}
     if config.db_tls == "verify":
         ca = config.secrets_dir / DB_CA_FILE
@@ -497,8 +506,14 @@ def _db_tls_kwargs(config: WorkerConfig) -> dict[str, Any]:
             raise WorkerRefused("db_tls_ca_missing") from None
         if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             raise WorkerRefused("db_tls_ca_missing")
-        return {"ssl": {"ca": str(ca), "check_hostname": True}}
-    return {"ssl": {}}
+        return {
+            "ssl": {
+                "ca": str(ca),
+                "check_hostname": True,
+                "verify_mode": ssl.CERT_REQUIRED,
+            }
+        }
+    return {"ssl": {"check_hostname": False, "verify_mode": ssl.CERT_NONE}}
 
 
 def db_connector(config: WorkerConfig, password: str) -> Callable[[str], Any]:
@@ -709,6 +724,10 @@ class HealthFile:
             return False
         limit = MAX_HEALTH_AGE.get(str(data.get("state")))
         if limit is None:
+            return False
+        # A failed last run (DB/control unavailable, internal error) reports
+        # unhealthy until the next run that does not fail.
+        if data.get("last_outcome") == "failed":
             return False
         return (now or _utcnow()) - updated <= limit
 

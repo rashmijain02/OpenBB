@@ -463,13 +463,16 @@ Isolation:
   The MySQL session is TLS-encrypted by default (`PDP_SYNC_DB_TLS=required`);
   `verify` also checks the server certificate and host name against the CA
   bundle the owner places in `secrets/snaptrade_sync_db_ca` (created empty).
-  `disabled` is only for a loopback-only MySQL.
+  Both TLS modes refuse a plaintext fallback. `disabled` is refused unless
+  the host is loopback.
 - **Single flight**: one run at a time (lock file, per-binding lock and the
   mirror's locking claim).
 - **Status**: `/run/snaptrade-worker/health.json` (state, reason code,
   timestamps, operational counts only) and the exit status: 0 ok/disabled,
   1 failed run (`once`), 78 refused settings or secrets. Docker's healthcheck
-  runs `python -m portfolio_utils.snaptrade.worker health`.
+  runs `python -m portfolio_utils.snaptrade.worker health`; it reports
+  unhealthy when the file is stale, the worker refused to start, or the last
+  run failed (until a later run does not fail).
 
 Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
 

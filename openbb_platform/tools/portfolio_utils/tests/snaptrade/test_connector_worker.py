@@ -349,7 +349,7 @@ def test_db_connector_is_lazy_and_uses_only_its_own_settings(tmp_path, monkeypat
     assert calls[0]["password"] == DB_PASSWORD_CANARY
     assert calls[0]["database"] == "openbb_snaptrade_cache"
     assert calls[0]["autocommit"] is False
-    assert calls[0]["ssl"] == {}  # default: encrypted (PDP_SYNC_DB_TLS=required)
+    assert calls[0]["ssl"]  # non-empty: PyMySQL treats {} as PREFERRED
     assert "ssl_disabled" not in calls[0]
 
 
@@ -370,10 +370,8 @@ def test_db_tls_verify_needs_the_mounted_ca(tmp_path, monkeypatch):
     folder = _write_secrets(tmp_path)
     (folder / "snaptrade_sync_db_ca").write_text("PEM", encoding="utf-8")
     w.db_connector(cfg, DB_PASSWORD_CANARY)("openbb_portfolio")
-    assert calls[0]["ssl"] == {
-        "ca": str(folder / "snaptrade_sync_db_ca"),
-        "check_hostname": True,
-    }
+    assert calls[0]["ssl"]["ca"] == str(folder / "snaptrade_sync_db_ca")
+    assert calls[0]["ssl"]["check_hostname"] is True
 
 
 def test_db_tls_disabled_is_explicit_only(tmp_path, monkeypatch):
@@ -391,6 +389,63 @@ def test_db_tls_disabled_is_explicit_only(tmp_path, monkeypatch):
     assert calls[0]["ssl_disabled"] is True and "ssl" not in calls[0]
     with pytest.raises(w.WorkerRefused):
         w.WorkerConfig.from_env(_env(tmp_path, PDP_SYNC_DB_TLS="off"))
+
+
+@pytest.mark.parametrize("host", ["10.0.0.9", "db.example", "192.0.2.1"])
+def test_db_tls_disabled_is_refused_for_a_non_loopback_host(tmp_path, host):
+    cfg = w.WorkerConfig.from_env(
+        _env(tmp_path, PDP_SYNC_DB_TLS="disabled", PDP_SYNC_DB_HOST=host)
+    )
+    with pytest.raises(w.WorkerRefused) as exc:
+        w.db_connector(cfg, DB_PASSWORD_CANARY)
+    assert exc.value.code == "db_tls_disabled_non_loopback"
+
+
+def _real_pymysql_connection(tmp_path, mode):
+    """Build a real (deferred, never connected) PyMySQL Connection."""
+    pymysql = pytest.importorskip("pymysql")
+    certifi = pytest.importorskip("certifi")
+    folder = _write_secrets(tmp_path)
+    (folder / "snaptrade_sync_db_ca").write_bytes(Path(certifi.where()).read_bytes())
+    cfg = w.WorkerConfig.from_env(_env(tmp_path, PDP_SYNC_DB_TLS=mode))
+    captured = {}
+
+    class Capture:
+        @staticmethod
+        def connect(**kw):
+            captured.update(kw)
+
+    import sys  # pylint: disable=import-outside-toplevel
+
+    real = sys.modules["pymysql"]
+    sys.modules["pymysql"] = Capture
+    try:
+        w.db_connector(cfg, DB_PASSWORD_CANARY)("openbb_portfolio")
+    finally:
+        sys.modules["pymysql"] = real
+    # defer_connect: the object is configured but never opens a socket (the
+    # FS-006 harness blocks sockets anyway). The fmp_cached test guard wraps
+    # __init__ to refuse real databases; call the original initialiser.
+    cls = pymysql.connections.Connection
+    init = getattr(cls.__init__, "_fmp_guard_original", cls.__init__)
+    conn = cls.__new__(cls)
+    init(conn, **captured, defer_connect=True)
+    return conn
+
+
+@pytest.mark.parametrize("mode", ["required", "verify"])
+def test_tls_modes_make_pymysql_require_tls(tmp_path, mode):
+    conn = _real_pymysql_connection(tmp_path, mode)
+    assert conn.ssl is True
+    assert conn._ssl_required is True  # no plaintext fallback (not PREFERRED)
+    if mode == "verify":
+        assert conn.ctx.verify_mode == __import__("ssl").CERT_REQUIRED
+        assert conn.ctx.check_hostname is True
+
+
+def test_tls_disabled_on_loopback_is_plain(tmp_path):
+    conn = _real_pymysql_connection(tmp_path, "disabled")
+    assert conn.ssl is False and conn._ssl_required is False
 
 
 class _Cursor:
@@ -667,6 +722,15 @@ def test_health_command(tmp_path):
     assert w.main(["health"], env=env) == w.EXIT_OK
     hf.write(state="refused", reason="secret_missing")
     assert w.main(["health"], env=env) == w.EXIT_FAILED
+
+
+def test_health_command_fails_after_a_failed_run(tmp_path):
+    env = _env(tmp_path)
+    hf = w.HealthFile(tmp_path / "state" / "health.json")
+    hf.write(state="idle", last_outcome="failed", reason="control_unavailable")
+    assert w.main(["health"], env=env) == w.EXIT_FAILED
+    hf.write(state="idle", last_outcome="blocked", reason="paused")
+    assert w.main(["health"], env=env) == w.EXIT_OK
 
 
 def test_health_command_flags_a_stale_heartbeat(tmp_path):
