@@ -12,16 +12,18 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from .types import CURRENCY_NOT_REPORTED, FX_RATE, MONEY, PRICE, UNITS
+
 NORMALIZER_VERSION = "snaptrade-activities/1"
 DEFAULT_SOURCE = "snaptrade"
 
-# Decimal scales from the FS-009 design (data-model.md): (precision, scale).
-# TODO(FS-014 merge): import these from snaptrade/normalize/types.py instead.
-MONEY_PRECISION = (24, 8)
-UNITS_PRECISION = (30, 12)
-PRICE_PRECISION = (24, 10)
-RATE_PRECISION = (24, 12)
-CCY_NOT_REPORTED = "XXX"  # ISO "no currency"; never default to USD
+# Decimal scales (FS-009 data-model.md) are defined once in ``types.py``; the
+# (precision, scale) tuples below are kept for FS-015's public names.
+MONEY_PRECISION = (MONEY.precision, MONEY.scale)
+UNITS_PRECISION = (UNITS.precision, UNITS.scale)
+PRICE_PRECISION = (PRICE.precision, PRICE.scale)
+RATE_PRECISION = (FX_RATE.precision, FX_RATE.scale)
+CCY_NOT_REPORTED = CURRENCY_NOT_REPORTED  # ISO "no currency"; never default to USD
 
 # Lifecycle/status values.
 STATUS_EFFECTIVE = "effective"
