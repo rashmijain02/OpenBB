@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from portfolio_utils.portfolio_db import mapping as m
-from portfolio_utils.snaptrade.normalize.accounts import normalize_accounts
+from portfolio_utils.snaptrade_normalize.accounts import normalize_accounts
 
 from ..snaptrade.isolation import CANARY_ACCOUNT_NUMBER, load_fixture
 
