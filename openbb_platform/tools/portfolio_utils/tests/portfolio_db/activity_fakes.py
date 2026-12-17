@@ -43,6 +43,9 @@ class State:
     connector_states: list[str] = field(default_factory=lambda: ["ready"])
     consent_active: bool = True
     consent_age_days: int = 1  # days before the publisher's "now"
+    # #1630: source kinds of the account's open included account_source_links
+    link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
+    link_params: list[tuple] = field(default_factory=list)
 
 
 class Cursor:
@@ -121,6 +124,9 @@ class Cursor:
             self._rows = [(e,) for e in s.epochs.get(params[0], [])]
         elif sql == ap.SQL_CONNECTOR_STATES:
             self._rows = [(st,) for st in s.connector_states]
+        elif sql == ap.SQL_SOURCE_LINK_KINDS:
+            s.link_params.append(tuple(params))
+            self._rows = [(k,) for k in s.link_kinds]
         elif sql == ap.SQL_ACTIVE_CONSENT:
             self._rows = []
             if s.consent_active:

@@ -59,7 +59,8 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   ``policy_epochs``, plus the FS-038 connector-fence columns.
 * **Connector fence** (FS-038 #1579): a ``snaptrade`` candidate is refused when
   the binding is paused, disconnected or not ready, or its consent is revoked
-  (shared with the snapshot publisher).
+  (shared with the snapshot publisher), or when the account has no open
+  ``included`` link of that source kind (#1630).
 
 Money stays :class:`~decimal.Decimal`; nothing is rounded, quantized or coerced.
 A value with more digits than its column is refused. Zero, null, absent and
@@ -155,6 +156,7 @@ SQL_LOCK_CHAIN = _snap.SQL_LOCK_CHAIN
 SQL_EPOCHS = _snap.SQL_EPOCHS
 SQL_CONNECTOR_STATES = _snap.SQL_CONNECTOR_STATES
 SQL_ACTIVE_CONSENT = _snap.SQL_ACTIVE_CONSENT
+SQL_SOURCE_LINK_KINDS = _snap.SQL_SOURCE_LINK_KINDS
 # discrepancy_class too: FS-027 records a source cancellation as a rejected,
 # ``cancelled_at_source`` decision, which publishes a cancellation revision.
 SQL_APPROVAL = (
@@ -744,6 +746,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
         raise PublishRefused("policy_epoch_changed")
     # FS-038 connector fence: paused / disconnected / revoked never publishes
     _snap._check_connector_fence(cur, owner, c.source_kind, now())
+    _snap._check_source_link(cur, owner, c.account_id, c.source_kind)
     plans: list[_Plan] = []
     for r in c.rows:
         ref = approvals[r.lineage_key]

@@ -470,6 +470,8 @@
         "/advisor/connectors/{provider}/status",
         "/advisor/connectors/{provider}/accounts",
         "/connectors/{provider}/accounts/{account_ref}/decision",
+        "/advisor/connectors/{provider}/sync-batches",
+        "/connectors/{provider}/sync-batches/{batch_id}/decision",
         "/owner/console",
         "/owner/console/console.js",
         "/owner/console/console.css"
@@ -478,7 +480,7 @@
       "disposition": "restricted",
       "access_class": "private_portfolio_read",
       "admitted_profiles": [],
-      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF, and the same-origin owner console (#1612) that drives them is a human-only page. No MCP profile may read or call them, in any scope."
+      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF, and the same-origin owner console (#1612) that drives them is a human-only page. The API sync batch review (#1571) shows SnapTrade-derived batch scope, dates and counts, and its approve, hold or reject decisions need an owner session plus CSRF. No MCP profile may read or call them, in any scope."
     },
     {
       "id": "deny-advisor-household-private",
@@ -1085,11 +1087,12 @@
         "implementation_state": "implemented_product"
       },
       "snaptrade-connector-panel": {
-        "owner_issues": ["#1612 Same-origin owner console for account-mapping accept/exclude", "#1566 FS-025 Advisor/Accounts Fidelity connection panel, Settings & Health status and account-mapping review", "#1558 FS-017 Connector control plane and owner gate", "#1559 FS-018 Source-lineage AI exclusion"],
+        "owner_issues": ["#1612 Same-origin owner console for account-mapping accept/exclude", "#1566 FS-025 Advisor/Accounts Fidelity connection panel, Settings & Health status and account-mapping review", "#1558 FS-017 Connector control plane and owner gate", "#1559 FS-018 Source-lineage AI exclusion", "#1571 FS-030 API sync batches review with immutable-candidate approval"],
         "rationale": "The import-wizard backend serves the Fidelity connection panel: a status row (D5 operational fields) and the owner's SnapTrade account-mapping review, plus owner-session + CSRF connector and mapping controls. The backend is not MCP-inventoried; this rule keeps every one of its connector, owner and panel paths restricted for all profiles and scopes if it ever is.",
         "source_evidence": [
           "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_panel.py",
           "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_routes.py",
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/sync_batches.py",
           "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/owner_console.py",
           "openbb_platform/extensions/mcp_server/tests/service/test_snaptrade_panel_policy.py"
         ],
