@@ -1,0 +1,12 @@
+# Build context is the release root; send only what the worker image needs.
+*
+!deploy/docker/snaptrade-worker-requirements.txt
+!openbb_platform/tools/portfolio_utils/portfolio_utils/__init__.py
+!openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/__init__.py
+!openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/masking.py
+!openbb_platform/tools/portfolio_utils/portfolio_utils/portfolio_db
+!openbb_platform/tools/portfolio_utils/portfolio_utils/snaptrade
+!openbb_platform/tools/portfolio_utils/portfolio_utils/snaptrade_cache
+!openbb_platform/tools/portfolio_utils/portfolio_utils/snaptrade_normalize
+**/__pycache__
+**/*.pyc

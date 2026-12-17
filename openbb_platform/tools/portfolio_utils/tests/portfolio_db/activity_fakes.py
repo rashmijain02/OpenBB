@@ -1,0 +1,299 @@
+"""In-memory stand-in for the ``openbb_portfolio`` tables the activity publisher touches.
+
+Like ``snapshot_fakes`` it dispatches on the publisher's named SQL constants (never
+on free SQL text), keeps committed and in-transaction state apart and restores on
+rollback, so unit tests can check atomicity, lineage and replay offline. The live
+test (``test_activity_publisher_live.py``) checks the same flows on MySQL 8.4.
+"""
+
+# ruff: noqa: D101, D102, D103, D107
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from portfolio_utils.portfolio_db.publish import activities as ap
+
+
+class DuplicateKey(Exception):
+    """Mimics ``pymysql.IntegrityError`` (errno 1062)."""
+
+    def __init__(self) -> None:
+        super().__init__(1062, "duplicate entry")
+
+
+@dataclass
+class State:
+    epochs: dict[str, list[int]] = field(default_factory=dict)
+    decisions: dict[tuple[str, str], tuple[str, str, int, str]] = field(
+        default_factory=dict
+    )
+    receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    generations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    activities: dict[str, dict[str, Any]] = field(default_factory=dict)
+    revisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    links: list[dict[str, Any]] = field(default_factory=list)
+    lineage: list[dict[str, Any]] = field(default_factory=list)
+    privacy: list[dict[str, Any]] = field(default_factory=list)
+
+
+class Cursor:
+    def __init__(self, conn: FakeConn) -> None:
+        self.conn = conn
+        self._rows: list[tuple] = []
+        self.rowcount = 0
+
+    @property
+    def s(self) -> State:
+        return self.conn.work
+
+    def fetchall(self) -> list[tuple]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple | None:
+        return self._rows[0] if self._rows else None
+
+    def executemany(self, sql: str, seq) -> None:
+        for params in seq:
+            self.execute(sql, params)
+
+    def execute(  # noqa: PLR0912,PLR0915  # pylint: disable=too-many-branches,too-many-statements
+        self, sql: str, params: Any = None
+    ) -> None:
+        conn = self.conn
+        conn.log.append(sql)
+        if conn.in_txn is False and sql not in ap.SESSION_SQL:
+            conn.autocommitted.append(sql)
+        hook = conn.before.get(sql)
+        if hook is not None:
+            hook()
+        self._rows, self.rowcount = [], 0
+        s = self.s
+        if sql == ap.SQL_DATABASE:
+            self._rows = [(conn.database,)]
+        elif sql == ap.SQL_SQL_MODE:
+            self._rows = [(conn.sql_mode,)]
+        elif sql == ap.SQL_ISOLATION:
+            conn.isolation_set += 1
+        elif sql == ap.SQL_LOCK_CHAIN:
+            owner, account, resource = params
+            chain = [
+                g
+                for g in s.generations.values()
+                if (g["owner_id"], g["account_id"], g["resource"])
+                == (owner, account, resource)
+            ]
+            chain.sort(key=lambda g: g["generation_no"], reverse=True)
+            self._rows = [
+                (
+                    g["id"],
+                    g["generation_no"],
+                    g["effective_marker"],
+                    g["valid_as_of"],
+                    g["snapshot_id"],
+                )
+                for g in chain[:1]
+            ]
+        elif sql == ap.SQL_RECEIPT:
+            owner, target, sha = params
+            self._rows = [
+                (r["id"], r["status"], r["record_counts"])
+                for r in s.receipts.values()
+                if (r["owner_id"], r["target"], r["candidate_sha256"])
+                == (owner, target, sha)
+            ]
+        elif sql == ap.SQL_REPLAY_GENERATION:
+            owner, receipt = params
+            self._rows = [
+                (g["id"], g["generation_no"])
+                for g in s.generations.values()
+                if g["owner_id"] == owner and g["receipt_id"] == receipt
+            ]
+        elif sql == ap.SQL_EPOCHS:
+            self._rows = [(e,) for e in s.epochs.get(params[0], [])]
+        elif sql == ap.SQL_APPROVAL:
+            owner, decision = params
+            row = s.decisions.get((owner, decision))
+            self._rows = [row] if row else []
+        elif sql == ap.SQL_LINEAGE_LINKS:
+            owner, source_kind, key = params
+            self._rows = [
+                (link["activity_id"],)
+                for link in s.links
+                if (
+                    link["owner_id"],
+                    link["source_kind"],
+                    link["source_key"],
+                    link["link_state"],
+                )
+                == (owner, source_kind, key, "primary")
+            ]
+        elif sql == ap.SQL_LOCK_ACTIVITY:
+            owner, aid = params
+            a = s.activities.get(aid)
+            if a and a["owner_id"] == owner:
+                self._rows = [tuple(a[c] for c in ap.ACTIVITY_LOCK_COLUMNS)]
+        elif sql == ap.SQL_REVISIONS:
+            owner, aid = params
+            revs = [
+                r
+                for r in s.revisions.values()
+                if r["owner_id"] == owner and r["activity_id"] == aid
+            ]
+            revs.sort(key=lambda r: r["revision_no"])
+            self._rows = [
+                (r["id"], r["revision_no"], r["content_sha256"]) for r in revs
+            ]
+        elif sql == ap.SQL_INSERT_RECEIPT:
+            rec = dict(zip(ap.RECEIPT_COLUMNS, params))
+            for other in s.receipts.values():
+                if all(
+                    other[k] == rec[k]
+                    for k in ("owner_id", "target", "candidate_sha256")
+                ):
+                    raise DuplicateKey()
+            json.loads(rec["record_counts"])
+            s.receipts[rec["id"]] = rec
+        elif sql == ap.SQL_SUPERSEDE:
+            when, owner, gid = params
+            g = s.generations.get(gid)
+            if g and g["owner_id"] == owner and g["effective_marker"] == 1:
+                g["effective_marker"] = None
+                g["superseded_at"] = when
+                self.rowcount = 1
+        elif sql == ap.SQL_INSERT_GENERATION:
+            rec = dict(zip(ap.GENERATION_COLUMNS, params))
+            rec["superseded_at"] = None
+            for other in s.generations.values():
+                same = (other["account_id"], other["resource"]) == (
+                    rec["account_id"],
+                    rec["resource"],
+                )
+                if same and (
+                    other["generation_no"] == rec["generation_no"]
+                    or (other["effective_marker"] == 1 == rec["effective_marker"])
+                ):
+                    raise DuplicateKey()
+            s.generations[rec["id"]] = rec
+        elif sql == ap.SQL_INSERT_ACTIVITY:
+            rec = dict(zip(ap.ACTIVITY_COLUMNS, params))
+            assert rec["id"] not in s.activities
+            s.activities[rec["id"]] = rec
+        elif sql == ap.SQL_INSERT_REVISION:
+            rec = dict(zip(ap.REVISION_COLUMNS, params))
+            assert rec["activity_id"] in s.activities  # FK
+            assert rec["generation_id"] in s.generations  # FK
+            for other in s.revisions.values():
+                if (other["activity_id"], other["revision_no"]) == (
+                    rec["activity_id"],
+                    rec["revision_no"],
+                ):
+                    raise DuplicateKey()
+            for name in ap.REVISION_AMOUNTS:
+                assert (rec[f"{name}_state"] == "value") == (rec[name] is not None)
+            s.revisions[rec["id"]] = rec
+        elif sql == ap.SQL_INSERT_LINK:
+            rec = dict(zip(ap.LINK_COLUMNS, params))
+            assert rec["revision_id"] in s.revisions  # FK
+            for other in s.links:
+                if (other["source_key"], other["revision_id"]) == (
+                    rec["source_key"],
+                    rec["revision_id"],
+                ):
+                    raise DuplicateKey()
+            s.links.append(rec)
+        elif sql == ap.SQL_SET_EFFECTIVE:
+            status, new_rev, owner, aid, old_rev = params
+            a = s.activities.get(aid)
+            if a and a["owner_id"] == owner and a["effective_revision_id"] == old_rev:
+                a["status"] = status
+                a["effective_revision_id"] = new_rev
+                self.rowcount = 1
+        elif sql == ap.SQL_INSERT_LINEAGE:
+            s.lineage.append(dict(zip(ap.LINEAGE_COLUMNS, params)))
+        elif sql == ap.SQL_INSERT_PRIVACY:
+            rec = dict(zip(ap.PRIVACY_COLUMNS, params))
+            for other in s.privacy:
+                if (other["subject_table"], other["subject_ref"]) == (
+                    rec["subject_table"],
+                    rec["subject_ref"],
+                ):
+                    raise DuplicateKey()
+            s.privacy.append(rec)
+        else:  # pragma: no cover - a new statement needs a handler
+            raise AssertionError("unexpected SQL")
+
+
+class FakeConn:
+    def __init__(self, database: str = "openbb_portfolio") -> None:
+        self.database = database
+        self.sql_mode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"
+        self.committed = State()
+        self.work = self.committed
+        self.in_txn = False
+        self.log: list[str] = []
+        self.autocommitted: list[str] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.isolation_set = 0
+        self.fail_commit = False
+        self.before: dict[str, Any] = {}
+
+    def cursor(self) -> Cursor:
+        return Cursor(self)
+
+    def begin(self) -> None:
+        self.work = copy.deepcopy(self.committed)
+        self.in_txn = True
+        self.log.append("BEGIN")
+
+    def commit(self) -> None:
+        if self.fail_commit:
+            raise ConnectionError("lost connection during commit")
+        self.committed = self.work
+        self.in_txn = False
+        self.commits += 1
+        self.log.append("COMMIT")
+
+    def rollback(self) -> None:
+        self.work = self.committed
+        self.in_txn = False
+        self.rollbacks += 1
+        self.log.append("ROLLBACK")
+
+    # -- seeding (committed state, outside any transaction) -----------------
+    def seed_epoch(self, owner: str, epoch: int) -> None:
+        self.committed.epochs.setdefault(owner, []).append(epoch)
+
+    def seed_decision(  # pylint: disable=too-many-arguments
+        self,
+        owner: str,
+        decision: str,
+        ref: str,
+        epoch: int,
+        *,
+        outcome: str,
+        discrepancy_class: str = "none",
+    ) -> None:
+        """Seed a decision; the outcome is always explicit (no silent accept)."""
+        self.committed.decisions[(owner, decision)] = (
+            outcome,
+            ref,
+            epoch,
+            discrepancy_class,
+        )
+
+    def counts(self) -> dict[str, int]:
+        s = self.committed
+        return {
+            "receipts": len(s.receipts),
+            "generations": len(s.generations),
+            "activities": len(s.activities),
+            "revisions": len(s.revisions),
+            "links": len(s.links),
+            "lineage": len(s.lineage),
+            "privacy": len(s.privacy),
+        }
