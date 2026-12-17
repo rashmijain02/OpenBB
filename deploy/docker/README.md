@@ -28,6 +28,7 @@ ours. Never run `docker system|volume|network prune` on the Docker host.
 | Workspace Redis | `openbb-workspace-redis` | - (internal) | - | - | `redis-cli ping` |
 | LLM relay | `openbb-llm-relay` | - (gateway only) | - | PC tunnel | `nc -z <gateway> 14000` |
 | Local CI runner (profile `ci`) | `openbb-ci-runner` | - | - | - | git, uv, `/ci` writable |
+| SnapTrade connector worker (profile `snaptrade`, #1564; off by default) | `openbb-snaptrade-worker` | - (no port) | - | DB (`pdp_sync_writer`), SnapTrade API | health file + exit status |
 
 Only the gateway listens on the LAN (443, plus 80 which only redirects to
 HTTPS). Every other host port binds `127.0.0.1` on the Docker host (for the
@@ -424,6 +425,82 @@ provider, `beforeSubmit` review hook, `startAnnotation()`).
   429.
 - **Storage.** `/mnt/data1/openbb-feedback` (`feedback.json`,
   `gitea-issues.json`), created by `remote.sh`, copied by `backup.sh`.
+
+## SnapTrade connector worker (#1564)
+
+`snaptrade-worker` runs the FS-024 shadow sync (SnapTrade read-only into
+`openbb_snaptrade_cache`) once a day. It is **off by default** and stays off
+until the owner's G3 approval:
+
+- It is in the compose profile `snaptrade`. `remote.sh up`/deploys never start
+  a profile, and `compose.sh build` does not build its image.
+- Even when started, it exits 0 unless `SNAPTRADE_WORKER_ENABLED=true` is in
+  `secrets.env`. `init_secrets.py` renders every `SNAPTRADE_*` and
+  `PDP_SYNC_DB_*` setting into `snaptrade-worker.env`, which only this
+  service reads (never `runtime.env`, which the other services share).
+- It also does nothing unless the FS-017 control plane has an active binding
+  and an approved, unrevoked consent for the owner. Pausing the binding or
+  revoking consent (the kill switch) stops the next run before any fetch and
+  any run in progress before its next commit.
+
+Isolation:
+
+- **Own image** (`snaptrade-worker.Dockerfile`): only the worker modules and
+  hash-locked `cryptography`, `PyMySQL` and `tzdata`; non-root, read-only
+  root filesystem, all capabilities dropped, no port, own network
+  (`openbb-connector-net`, which no other service joins).
+- **Secrets as files only**: `secrets/snaptrade_client_id`,
+  `snaptrade_consumer_key`, `snaptrade_sync_db_password` and
+  `snaptrade_mirror_keys` are mounted only into this service. The worker
+  refuses to start if any secret value is in its environment, or if a proxy
+  or CA/TLS override variable (`*_PROXY`, `SSL_CERT_*`, `PYTHONHTTPSVERIFY`,
+  `SSLKEYLOGFILE`, ...) is set.
+- **Egress**: HTTPS to the pinned official SnapTrade host only, verified TLS
+  (system CA store, TLS 1.2+), no proxy, no redirects; enforced in code
+  before any request is signed. MySQL is reached with its own
+  `PDP_SYNC_DB_*` settings (never `DB_*`); the worker refuses any database
+  other than `openbb_portfolio` (control reads) and `openbb_snaptrade_cache`.
+  The MySQL session is TLS-encrypted by default (`PDP_SYNC_DB_TLS=required`);
+  `verify` also checks the server certificate and host name against the CA
+  bundle the owner places in `secrets/snaptrade_sync_db_ca` (created empty).
+  `disabled` is only for a loopback-only MySQL.
+- **Single flight**: one run at a time (lock file, per-binding lock and the
+  mirror's locking claim).
+- **Status**: `/run/snaptrade-worker/health.json` (state, reason code,
+  timestamps, operational counts only) and the exit status: 0 ok/disabled,
+  1 failed run (`once`), 78 refused settings or secrets. Docker's healthcheck
+  runs `python -m portfolio_utils.snaptrade.worker health`.
+
+Owner steps at G3 (after G0 consent, G1 and the FS-010/FS-011 migrations):
+
+1. Create a MySQL account holding only the `pdp_sync_writer` role
+   (`specs/gh-1540-m1-offline-contract/privileges.md`). The control-plane
+   gate reads `policy_epochs ... FOR SHARE`; on MySQL 8.0.22+ that needs
+   more than SELECT, so confirm the grant with a dry `check`/`once`.
+2. In `~/openbb-env/secrets.env` (add the lines if the file predates #1564)
+   fill `SNAPTRADE_WORKER_OWNER_ID`, `PDP_SYNC_DB_HOST/PORT/USER`,
+   `SNAPTRADE_CLIENT_ID`, `SNAPTRADE_CONSUMER_KEY`, `PDP_SYNC_DB_PASSWORD`
+   and `SNAPTRADE_MIRROR_KEYS` (one line:
+   `active=k1;k1=<base64 32 bytes>;addressing=<base64 32 bytes>`; generate
+   the bytes on the host, never print or copy them, and back the line up
+   with the other secrets: losing it makes stored payloads unreadable).
+3. Prefer `PDP_SYNC_DB_TLS=verify` with the MySQL server's CA in
+   `secrets/snaptrade_sync_db_ca`, and `REQUIRE SSL` on the account.
+4. Optional: restrict the host's egress for `openbb-connector-net` to the
+   SnapTrade API and the MySQL host with `DOCKER-USER` firewall rules.
+5. Check offline first, then enable:
+
+   ```bash
+   ~/openbb-env/current/deploy/docker/remote.sh up      # renders the secret files
+   ~/openbb-env/current/deploy/docker/compose.sh --profile snaptrade run --rm snaptrade-worker check
+   # set SNAPTRADE_WORKER_ENABLED=true in secrets.env, then:
+   ~/openbb-env/current/deploy/docker/remote.sh up
+   ~/openbb-env/current/deploy/docker/compose.sh --profile snaptrade up -d --build snaptrade-worker
+   ```
+
+To stop: pause the binding (kill switch), then
+`compose.sh --profile snaptrade stop snaptrade-worker`, and set
+`SNAPTRADE_WORKER_ENABLED=false`.
 
 ## Deploy (from Git Bash on the owner's PC)
 
