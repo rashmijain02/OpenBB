@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Protocol
+from urllib.parse import unquote_plus
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -70,6 +71,11 @@ STRIPPED_MARKER = "[stripped]"
 PAYLOAD_FORMAT = b"\x01"  # 1 = zlib + AES-256-GCM, 12-byte nonce prefix
 _AAD_PREFIX = b"openbb_snaptrade_cache/source_payloads/v1|"
 _RID_MAX = 128
+# An erased payload stays as a tombstone under its UNIQUE content address. An
+# identical page fetched later is stored as a fresh row under the next
+# generation's address (domain-separated HMAC); this bounds the search.
+MAX_PAYLOAD_GENERATIONS = 32
+_GENERATION_PREFIX = b"\x00openbb_snaptrade_cache/payload-generation|"
 
 # Resource -> allowlisted adapter operation ids (FS-007 ``operations.ALLOWLIST``).
 RESOURCE_OPERATIONS: Mapping[str, frozenset[str]] = {
@@ -173,9 +179,27 @@ class PayloadCipher:
         """Key id for new payloads."""
         return self._keys.active_key_id()
 
-    def address(self, plaintext: bytes) -> str:
-        """Content address: lower-case hex HMAC-SHA-256."""
+    def address(self, plaintext: bytes, generation: int = 0) -> str:
+        """Content address: lower-case hex HMAC-SHA-256.
+
+        Generation 0 addresses the bytes themselves. A later generation (used
+        only after the earlier address was erased) is domain-separated by a
+        prefix that canonical JSON can never start with.
+        """
+        if generation:
+            if not 0 < generation <= MAX_PAYLOAD_GENERATIONS:
+                raise ValueError("payload generation out of range")
+            plaintext = (
+                _GENERATION_PREFIX + str(generation).encode("ascii") + b"|" + plaintext
+            )
         return hmac.new(self._keys.addressing_key(), plaintext, "sha256").hexdigest()
+
+    def matches_address(self, plaintext: bytes, content_hmac: str) -> bool:
+        """Check ``content_hmac`` is an address of ``plaintext`` (any generation)."""
+        return any(
+            hmac.compare_digest(self.address(plaintext, gen), content_hmac)
+            for gen in range(MAX_PAYLOAD_GENERATIONS + 1)
+        )
 
     def mac(self, text: str) -> str:
         """HMAC over a short ASCII string (payload-set addressing)."""
@@ -212,7 +236,7 @@ class PayloadCipher:
             raise PayloadIntegrityError(
                 f"payload cannot be decrypted ({type(exc).__name__})"
             ) from None
-        if not hmac.compare_digest(self.address(plaintext), content_hmac):
+        if not self.matches_address(plaintext, content_hmac):
             raise PayloadIntegrityError("payload does not match its content address")
         return plaintext
 
@@ -244,12 +268,28 @@ _DENY_KEYS = frozenset(
     }
 )
 _DENY_SUFFIXES = ("token", "secret", "signature", "password", "apikey")
-_SIGNED_QUERY = re.compile(
-    r"[?&](x-amz-signature|x-amz-credential|x-amz-security-token|signature|sig|"
-    r"token|access_token|key-pair-id|policy|se|sp|sv|expires|code|session|"
-    r"sessionid)=",
-    re.IGNORECASE,
+# URL / query-string parameters: everything denied as a dict key, plus names
+# that only mean "credential" inside a signed or session URL.
+_URL_DENY_KEYS = frozenset(
+    {
+        "sig",
+        "se",
+        "sp",
+        "sv",
+        "policy",
+        "expires",
+        "code",
+        "session",
+        "jsessionid",
+        "phpsessid",
+        "keypairid",
+        "key",
+        "auth",
+    }
 )
+_URL_DENY_SUFFIXES = ("credential", "credentials")
+# A parameter name: text between a separator (or the start) and ``=``.
+_PARAM_NAME = re.compile(r"(?:^|[?&#;])([^=?&#;]*)=")
 _AUTH_VALUE = re.compile(r"^\s*(bearer|basic|digest|hmac)\s+\S+", re.IGNORECASE)
 
 
@@ -262,12 +302,41 @@ def _denied_key(key: str) -> bool:
     return norm in _DENY_KEYS or norm.endswith(_DENY_SUFFIXES)
 
 
-def _denied_value(value: str) -> bool:
-    if _AUTH_VALUE.match(value):
-        return True
-    return value.lower().startswith(("http://", "https://")) and bool(
-        _SIGNED_QUERY.search(value)
+def _param_name(raw: str) -> str:
+    """Percent-decode a parameter name (repeatedly, for double encoding)."""
+    name = raw
+    for _ in range(4):
+        decoded = unquote_plus(name)
+        if decoded == name:
+            break
+        name = decoded
+    return _norm_key(name)
+
+
+def _denied_param(raw: str) -> bool:
+    norm = _param_name(raw)
+    return (
+        norm in _DENY_KEYS
+        or norm.endswith(_DENY_SUFFIXES)
+        or norm in _URL_DENY_KEYS
+        or norm.endswith(_URL_DENY_SUFFIXES)
     )
+
+
+def _denied_value(value: str) -> bool:
+    """Auth header value, or a URL/query/fragment carrying a credential param.
+
+    Every ``name=`` after ``?``, ``&``, ``#`` or ``;`` (or at the start) is
+    checked with the same normalisation as dict keys, so ``userSecret``,
+    ``client_id``, ``access_token`` and ``jsessionid`` are caught whatever the
+    case, separators, leading whitespace or percent-encoding of the name.
+    """
+    text = value.strip()
+    if _AUTH_VALUE.match(text):
+        return True
+    if "=" not in text:
+        return False
+    return any(_denied_param(name) for name in _PARAM_NAME.findall(text))
 
 
 def _strip(obj: Any, counter: list[int]) -> Any:
@@ -950,20 +1019,40 @@ class MirrorRepository:
     def _store_payload(
         self, cur: Any, page: _Prepared, schema_version: str
     ) -> tuple[int, bool]:
-        cur.execute(
-            "SELECT id FROM source_payloads WHERE content_hmac = %s",
-            (page.content_hmac,),
-        )
-        row = cur.fetchone()
-        if row is not None:
-            return int(row[0]), False
-        key_id, blob = self._cipher.seal(page.plaintext, page.content_hmac)
+        """Reuse the live payload row for these bytes, or insert a fresh one.
+
+        An erased row (tombstone) is never linked to a new batch. Its address
+        stays taken (UNIQUE), so the bytes are stored under the next
+        generation's address instead.
+        """
+        address = None
+        for generation in range(MAX_PAYLOAD_GENERATIONS + 1):
+            candidate = (
+                page.content_hmac
+                if generation == 0
+                else self._cipher.address(page.plaintext, generation)
+            )
+            cur.execute(
+                "SELECT id, erased_at FROM source_payloads WHERE content_hmac = %s",
+                (candidate,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                address = candidate
+                break
+            if row[1] is None:
+                return int(row[0]), False
+        if address is None:
+            raise MirrorError(
+                "payload address generations exhausted by erasures", "payload_erased"
+            )
+        key_id, blob = self._cipher.seal(page.plaintext, address)
         cur.execute(
             "INSERT INTO source_payloads (content_hmac, key_id, ciphertext, "
             "media_type, schema_version, operation, request_params, byte_length) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
             (
-                page.content_hmac,
+                address,
                 key_id,
                 blob,
                 page.media_type,

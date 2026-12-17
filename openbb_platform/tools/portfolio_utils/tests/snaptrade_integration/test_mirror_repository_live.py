@@ -329,3 +329,50 @@ def test_payloads_are_ciphertext_at_rest(repo, connect):
     assert rows
     for (blob,) in rows:
         assert b"CNRYX" not in blob and b"987654.321" not in blob
+
+
+def test_identical_page_after_erasure_is_stored_fresh_against_real_ddl(repo, connect):
+    body = _load("positions/positions_all.json")
+    body["zz_erasure_probe"] = "fs-013-erasure"  # a payload no other test shares
+
+    def write():
+        return repo.write_batch(
+            _run(repo),
+            binding_id=BINDING,
+            remote_account_id="acct-erasure",
+            resource="positions_all",
+            pages=[Page(body=body, operation="get_positions")],
+            completeness=FetchCompleteness(complete=True, expected_pages=1),
+            schema_version="snaptrade-openapi-test",
+            adapter_version="fs-007/test",
+        )
+
+    first = write()
+    ((payload_id,),) = _query(
+        connect,
+        "SELECT payload_id FROM source_payload_observations WHERE batch_id = %s",
+        (first.batch_id,),
+    )
+    conn = connect()
+    try:  # erasure as the owner-run job does it: tombstone, empty ciphertext
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE source_payloads SET ciphertext = '', erased_at = NOW(6) "
+            "WHERE id = %s",
+            (payload_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    second = write()
+    assert second.payloads_new == 1 and second.payloads_reused == 0
+    linked = _query(
+        connect,
+        "SELECT o.payload_id, p.erased_at FROM source_payload_observations o "
+        "JOIN source_payloads p ON p.id = o.payload_id WHERE o.batch_id = %s",
+        (second.batch_id,),
+    )
+    assert len(linked) == 1 and linked[0][0] != payload_id and linked[0][1] is None
+    assert repo.rebuild(second.batch_id).matches_stored
+    third = write()
+    assert third.payloads_reused == 1 and third.payloads_new == 0

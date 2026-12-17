@@ -392,6 +392,66 @@ def test_identical_pages_dedupe_and_every_observation_is_kept(db, repo, run_id):
     assert len(db.rows("source_payload_observations")) == 2
 
 
+def _erase_all_payloads(db) -> None:
+    import sqlite3
+
+    raw = sqlite3.connect(db.path)
+    raw.execute(
+        "UPDATE source_payloads SET ciphertext = X'', "
+        "erased_at = '2026-12-17 00:00:00' WHERE erased_at IS NULL"
+    )
+    raw.commit()
+    raw.close()
+
+
+def _new_run(repo) -> str:
+    return repo.start_sync_run(
+        binding_id=BINDING,
+        consent_policy_id=POLICY,
+        policy_epoch=1,
+        requested_by="schedule",
+        scope={},
+    )
+
+
+def test_identical_page_after_erasure_stores_a_fresh_payload(db, repo, run_id):
+    first = _write_positions(repo, run_id)
+    _erase_all_payloads(db)
+    (tomb,) = db.rows("source_payloads")
+    second = _write_positions(repo, _new_run(repo))
+    assert second.payloads_new == 1 and second.payloads_reused == 0
+    payloads = db.rows("source_payloads")
+    assert len(payloads) == 2
+    fresh = next(p for p in payloads if p["id"] != tomb["id"])
+    assert fresh["erased_at"] is None and fresh["content_hmac"] != tomb["content_hmac"]
+    # the new batch links only the fresh row, never the tombstone
+    linked = {
+        o["payload_id"]
+        for o in db.rows(
+            "source_payload_observations", "batch_id = ?", (second.batch_id,)
+        )
+    }
+    assert linked == {fresh["id"]}
+    assert repo.rebuild(second.batch_id).matches_stored
+    with pytest.raises(PayloadIntegrityError):
+        repo.rebuild(first.batch_id)
+    # later identical pages dedupe onto the fresh row
+    third = _write_positions(repo, _new_run(repo))
+    assert third.payloads_reused == 1 and third.payloads_new == 0
+    assert len(db.rows("source_payloads")) == 2
+
+
+def test_repeated_erasure_keeps_storing_fresh_payloads(db, repo, run_id):
+    _write_positions(repo, run_id)
+    for _ in range(3):
+        _erase_all_payloads(db)
+        result = _write_positions(repo, _new_run(repo))
+        assert result.payloads_new == 1
+        assert repo.rebuild(result.batch_id).matches_stored
+    hmacs = [p["content_hmac"] for p in db.rows("source_payloads")]
+    assert len(hmacs) == len(set(hmacs)) == 4
+
+
 def test_auth_headers_portal_tokens_and_signed_urls_are_stripped(db, repo, run_id):
     body = _positions_body()
     body["redirectURI"] = f"https://app.example.invalid/c?token={CANARY_SECRETS[0]}"
@@ -433,6 +493,71 @@ def test_request_params_with_secrets_are_refused(db, repo, run_id, params):
     for value in ("Bearer x", "abc", CANARY_SECRETS[2]):
         assert value not in str(err.value)
     assert db.rows("source_snapshot_batches") == []
+
+
+URL_SECRET = "S3CRET-URL-CANARY"  # noqa: S105  # synthetic canary
+SNAPTRADE_SIGNED = (
+    "https://api.snaptrade.com/api/v1/accounts?clientId=CID-CANARY"
+    f"&timestamp=1&userId=UID-CANARY&userSecret={URL_SECRET}"
+)
+_SECRET_URLS = [
+    SNAPTRADE_SIGNED,
+    f"https://app.example.invalid/cb#access_token={URL_SECRET}",
+    f"https://app.example.invalid/p;jsessionid={URL_SECRET}",
+    f"  https://app.example.invalid/c?token={URL_SECRET}",
+    f"\thttps://app.example.invalid/c?page=1&api-key={URL_SECRET}",
+    f"HTTPS://APP.EXAMPLE.INVALID/c?Consumer_Key={URL_SECRET}",
+    f"https://app.example.invalid/c?user%53ecret={URL_SECRET}",
+    f"https://app.example.invalid/c?user%2553ecret={URL_SECRET}",
+    f"https://app.example.invalid/c?%20userSecret={URL_SECRET}",
+    f"https://app.example.invalid/c?user_id=UID&X-Amz-Security-Token={URL_SECRET}",
+    f"//app.example.invalid/c?clientId=C&userSecret={URL_SECRET}",
+    f"userSecret={URL_SECRET}&clientId=C",
+]
+
+
+@pytest.mark.parametrize("url", _SECRET_URLS)
+def test_urls_carrying_auth_params_are_stripped(db, repo, run_id, url):
+    body = _positions_body()
+    body["results"][0]["next_url"] = url
+    result = _write_positions(repo, run_id, body)
+    assert result.stripped_fields == 1
+    (page,) = repo.read_payloads(result.batch_id)
+    assert URL_SECRET.encode() not in page.plaintext
+    assert b"CID-CANARY" not in page.plaintext
+    stored = json.loads(page.plaintext)
+    assert stored["results"][0]["next_url"] == repo_mod.STRIPPED_MARKER
+
+
+@pytest.mark.parametrize("url", _SECRET_URLS)
+def test_request_params_with_auth_urls_are_refused(db, repo, run_id, url):
+    page = Page(
+        body=_positions_body(),
+        operation="get_positions",
+        request_params={"next": url},
+    )
+    with pytest.raises(SanitizationError) as err:
+        _write_positions(repo, run_id, pages=[page])
+    assert URL_SECRET not in str(err.value)
+    assert db.rows("source_snapshot_batches") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://docs.example.invalid/positions?page=2&sort=asc#section-1",
+        "https://docs.example.invalid/a;version=3",
+        "Signature guarantee required",
+        "units=10; price=50.10",
+    ],
+)
+def test_urls_without_auth_params_are_kept(db, repo, run_id, text):
+    body = _positions_body()
+    body["results"][0]["next_url"] = text
+    result = _write_positions(repo, run_id, body)
+    assert result.stripped_fields == 0
+    (page,) = repo.read_payloads(result.batch_id)
+    assert json.loads(page.plaintext)["results"][0]["next_url"] == text
 
 
 def test_operation_must_be_allowlisted_for_the_resource(db, repo, run_id):
