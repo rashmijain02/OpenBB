@@ -34,6 +34,11 @@ Connector control (#1558): ``/owner/session`` and ``/connectors/{provider}/...``
 session (``IMPORT_WIZARD_OWNER_SECRET[_FILE]``, ``IMPORT_WIZARD_OWNER_ID``) and
 its ``X-CSRF-Token``; ``POST .../sync-jobs`` only enqueues.
 
+Fidelity connection panel (#1566): ``GET /advisor/connectors/snaptrade/status``
+and ``/accounts`` (read only) and the owner-gated
+``POST /connectors/snaptrade/accounts/{account_ref}/decision`` (see
+``connector_panel``).
+
 No access log, and the app logs ids, states, counts and hashes only.
 """
 
@@ -45,7 +50,8 @@ import hmac
 import json
 import logging
 import os
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
@@ -71,6 +77,11 @@ from . import (
 )
 from .cli_api import register as register_cli_api
 from .config_widgets import readout
+from .connector_panel import (
+    PanelSources,
+    default_sources,
+    register as register_panel,
+)
 from .connector_routes import (
     build_control,
     register as register_connectors,
@@ -154,9 +165,12 @@ def register_goal_routes(api: FastAPI, get_wizard: Any) -> None:
 
 
 def create_app(
-    wizard: Wizard | None = None, control: ConnectorControl | None = None
+    wizard: Wizard | None = None,
+    control: ConnectorControl | None = None,
+    panel: PanelSources | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
-    """Build the app (tests pass their own wizard and connector control)."""
+    """Build the app (tests pass their own wizard, control, panel and clock)."""
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -173,7 +187,7 @@ def create_app(
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
-    state: dict[str, Any] = {"wizard": wizard, "control": control}
+    state: dict[str, Any] = {"wizard": wizard, "control": control, "panel": panel}
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -598,7 +612,17 @@ def create_app(
             state["control"] = build_control()
         return state["control"]
 
-    register_connectors(app, get_control, owner_auth.OwnerSessions(), configured_token)
+    sessions = owner_auth.OwnerSessions()
+    register_connectors(app, get_control, sessions, configured_token)
+
+    # Fidelity connection panel (#1566): read-only status and mapping review;
+    # mapping decisions need the same owner session + CSRF.
+    def get_panel() -> PanelSources:
+        if state["panel"] is None:
+            state["panel"] = default_sources(get_control)
+        return state["panel"]
+
+    register_panel(app, get_panel, sessions, configured_token, clock)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")
