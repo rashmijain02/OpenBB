@@ -10,12 +10,12 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import (
+from portfolio_utils.snaptrade_normalize import (
     activities as act,
     activity_types as at,
 )
 
-from .isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT, CANARY_SYMBOL
+from ..snaptrade.isolation import CANARY_ACCOUNT_NUMBER, CANARY_AMOUNT, CANARY_SYMBOL
 
 ACCT = CANARY_ACCOUNT_NUMBER
 T = "transactions/"

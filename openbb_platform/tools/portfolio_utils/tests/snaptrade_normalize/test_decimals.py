@@ -3,8 +3,8 @@
 from decimal import Decimal
 
 import pytest
-from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize._common import parse_amount
+from portfolio_utils.snaptrade_normalize import types as t
+from portfolio_utils.snaptrade_normalize._common import parse_amount
 
 SPEC = t.MONEY
 
