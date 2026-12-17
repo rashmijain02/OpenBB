@@ -35,6 +35,9 @@ provably SnapTrade-sourced: by its own ``source_kind``, its snapshot's, or the
 receipt/snapshot of its generation; activities, transfer links and privacy
 rows are refused while a non-SnapTrade source link remains. So even the eraser
 cannot delete ``csv_import``, ``csv_legacy`` or ``manual`` facts.
+``migrate_erasure_hardening`` (#1637) replaces the ``activities``,
+``transfer_links`` and ``privacy_classifications`` guards with versions that
+also require a SnapTrade link, so an activity with no source link is refused.
 """
 
 # CLI: prints are its output (DDL and names only, never credentials).

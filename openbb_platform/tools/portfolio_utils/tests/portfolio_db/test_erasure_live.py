@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -422,11 +423,11 @@ class _FailOnce:
     def scope(self, *args):
         return self.store.scope(*args)
 
-    def apply(self, tombstone):
+    def apply(self, tombstone, chain):
         if not self.failed:
             self.failed = True
             raise RuntimeError("simulated crash")
-        return self.store.apply(tombstone)
+        return self.store.apply(tombstone, chain)
 
 
 def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
@@ -578,3 +579,317 @@ def test_eraser_cannot_delete_csv_rows_and_erasure_keeps_csv_legacy(world: World
     # the newest remaining (CSV) generation is effective again
     assert [g[0] for g in w.effective()] == [csv.generation_id]
     assert w.count("activities") == 0
+
+
+# ---- #1637 erasure hardening ------------------------------------------------------
+
+
+def test_eraser_needs_a_snaptrade_link_to_delete_an_activity(world: World):
+    """#1637: an activity with no source link at all was deletable by the
+    eraser (the #1580 guards only refused while a non-SnapTrade link remained).
+    Its transfer links and privacy rows were deletable too. Not any more, and a
+    SnapTrade erasure next to it still works.
+    """
+    w = world
+    control = control_for(w)
+    snap = al.publish(
+        w, al.cand(w, [al.row(w, key="snaptrade:bind1:acct1:k0001")], ref="batch:1")
+    )
+    assert snap.outcome == "published"
+    admin = w.admin()
+    bare = _uid()  # no source link of any kind
+    _exec(
+        admin,
+        "INSERT INTO activities (id, owner_id, account_id, activity_class,"
+        " trade_date) VALUES (%s,%s,%s,'buy','2026-01-02')",
+        (bare, w.owner, w.account),
+    )
+    link = _uid()
+    _exec(
+        admin,
+        "INSERT INTO transfer_links (id, owner_id, out_activity_id, state,"
+        " evidence) VALUES (%s,%s,%s,'unmatched','{}')",
+        (link, w.owner, bare),
+    )
+    _exec(
+        admin,
+        "INSERT INTO privacy_classifications (owner_id, subject_table, subject_ref,"
+        " assigned_at) VALUES (%s,'activities',%s,NOW(6))",
+        (w.owner, bare),
+    )
+    # a second bare activity with NO child rows: no FK (1451) can refuse its
+    # delete, so only the guard (SIGNAL 45000, error 1644) stands in the way
+    lone = _uid()
+    _exec(
+        admin,
+        "INSERT INTO activities (id, owner_id, account_id, activity_class,"
+        " trade_date) VALUES (%s,%s,%s,'buy','2026-01-03')",
+        (lone, w.owner, w.account),
+    )
+    store = _store(w)
+    eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
+    assert "only SnapTrade" in _rejected(
+        eraser, "DELETE FROM activities WHERE id=%s", (lone,), code=1644
+    )
+    for sql, args in (
+        ("DELETE FROM privacy_classifications WHERE subject_ref=%s", (bare,)),
+        ("DELETE FROM transfer_links WHERE id=%s", (link,)),
+        ("DELETE FROM activities WHERE id=%s", (bare,)),
+        (
+            "INSERT INTO erasure_activity_marks (id, owner_id, activity_id)"
+            " VALUES (%s,%s,%s)",
+            (_uid(), w.owner, bare),
+        ),
+    ):
+        assert "only SnapTrade" in _rejected(eraser, sql, args, code=1644), sql
+    # the eraser cannot remove or rewrite marks or anchors either
+    _rejected(eraser, "DELETE FROM erasure_activity_marks", code=1142)
+    _rejected(eraser, "DELETE FROM erasure_ledger_anchors", code=1142)
+    eraser.close()
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    service = er.ErasureService(control, store, el.ledger_from_env())
+    out = service.preview(w.owner, "snaptrade", "owner")
+    res = service.confirm(
+        w.owner,
+        "snaptrade",
+        "owner",
+        out["preview_sha256"],
+        out["confirm_token"],
+        "erase",
+    )
+    assert res["status"] == "erased", res
+    assert res["erased"]["activities"] >= 1
+    left = {r[0] for r in _exec(w.admin(), "SELECT id FROM activities").fetchall()}
+    assert left == {bare, lone}  # only the link-less activities are left
+    assert w.count("transfer_links") == 1 and w.count("privacy_classifications") == 1
+    assert w.count("erasure_activity_marks") == 0  # cascaded with the activities
+
+
+def _ledger_tamper(path: Path, kind: str, older: Path) -> None:
+    if kind == "truncated":
+        path.write_text(path.read_text().splitlines()[0] + "\n")
+    elif kind == "rolled_back":
+        shutil.copyfile(older, path)
+    else:  # replaced: another valid ledger of the same length
+        path.unlink()
+        forged = el.TombstoneLedger.create(path)
+        for n in (1, 2):
+            forged.append(
+                cc.Tombstone(
+                    _uid(), _uid(), "snaptrade", _uid(), "0" * 64, "1" * 64, sl.T0
+                )
+            )
+    el.TombstoneLedger(path).entries()  # the chain alone still verifies
+
+
+def test_ledger_tail_anchor_detects_truncation_rollback_and_replacement(
+    world: World, tmp_path
+):
+    """#1637: every fence compares the ledger file with the DB anchor."""
+    w = world
+    control = control_for(w)
+    w.publish(sl.cand(w, [sl.pos(w.inst[1], "2", "2")]))
+    ledger = el.ledger_from_env()
+    other = cc.Tombstone(_uid(), _uid(), "snaptrade", _uid(), "0" * 64, "1" * 64, sl.T0)
+    ledger.append(other)  # another owner's earlier erasure
+    older = tmp_path / "older.ledger"
+    shutil.copyfile(ledger.path, older)
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    service = er.ErasureService(control, _store(w), ledger)
+    out = service.preview(w.owner, "snaptrade", "owner")
+    args = (out["preview_sha256"], out["confirm_token"], "erase")
+    assert service.confirm(w.owner, "snaptrade", "owner", *args)["status"] == "erased"
+    chain = ledger.chain()
+    admin = w.admin()
+    row = _exec(
+        admin,
+        "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors"
+        " WHERE owner_id=%s",
+        (w.owner,),
+    ).fetchall()
+    assert row == ((2, chain[2]),)  # written in the erasure transaction
+    assert control.repo.ledger_anchor(w.owner) == cc.LedgerAnchor(2, chain[2])
+    # the anchor only moves forward and is never removed, whoever asks
+    assert "only moves forward" in _rejected(
+        admin, "UPDATE erasure_ledger_anchors SET entry_count = 1", code=1644
+    )
+    assert "only moves forward" in _rejected(
+        admin,
+        "UPDATE erasure_ledger_anchors SET tail_sha256 = REPEAT('f', 64)",
+        code=1644,
+    )
+    _rejected(admin, "DELETE FROM erasure_ledger_anchors", code=1644)
+    good = tmp_path / "good.ledger"
+    shutil.copyfile(ledger.path, good)
+    now = control.current_epoch(w.owner)
+
+    def snap_candidate():
+        return sl.cand(
+            w, [sl.pos(w.inst[2], "1", "1")], as_of=sl.T0 + timedelta(days=3), epoch=now
+        )
+
+    def gate() -> str | None:
+        return el.connector_refusal(
+            ledger, control.repo, w.owner, "snaptrade", _uid(), "fresh-key"
+        )
+
+    # intact ledger: the only refusal is the erased connector (owner decision)
+    assert refused(lambda: w.publish(snap_candidate())) == "connector_erased"
+    assert gate() is None
+    for kind, code in (
+        ("truncated", "ledger_truncated"),
+        ("rolled_back", "ledger_truncated"),
+        ("replaced", "ledger_replaced"),
+    ):
+        shutil.copyfile(good, ledger.path)
+        _ledger_tamper(ledger.path, kind, older)
+        assert refused(lambda: w.publish(snap_candidate())) == code, kind
+        assert gate() == code, kind
+        lines: list[str] = []
+        assert (
+            el.main(["--owner", w.owner], repo=control.repo, out=lines.append) == 2
+        ), kind
+        assert lines == [f"refused: {code}"], kind
+    # CSV is never fenced by the connector ledger
+    csv = sl.cand(
+        w,
+        [sl.pos(w.inst[2], "1", "1")],
+        as_of=sl.T0 + timedelta(days=4),
+        epoch=now,
+        source_kind="csv_import",
+    )
+    assert w.publish(csv).outcome == sp.OUTCOME_PUBLISHED
+
+
+def _erase(w: World, control, store) -> dict:
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    service = er.ErasureService(control, store, el.ledger_from_env())
+    out = service.preview(w.owner, "snaptrade", "owner")
+    return service.confirm(
+        w.owner,
+        "snaptrade",
+        "owner",
+        out["preview_sha256"],
+        out["confirm_token"],
+        "erase",
+    )
+
+
+def test_replay_after_erasure_or_tamper_is_refused_not_reported(world: World):
+    """#1637 review: both publishers run the erasure fence before the replay
+    lookup, so a retry of a batch committed before the erasure (its receipt is
+    kept, status ``erased``) is refused rather than reported as published.
+    """
+    w = world
+    control = control_for(w)
+    snap = sl.cand(w, [sl.pos(w.inst[1], "2", "2")])
+    assert w.publish(snap).outcome == sp.OUTCOME_PUBLISHED
+    assert w.publish(snap).outcome == sp.OUTCOME_REPLAYED
+    act = al.cand(w, [al.row(w, key="snaptrade:bind1:acct1:k0001")], ref="batch:1")
+    assert al.publish(w, act).outcome == "published"
+    assert al.publish(w, act).outcome == sp.OUTCOME_REPLAYED
+    assert _erase(w, control, _store(w))["status"] == "erased"
+    assert refused(lambda: w.publish(snap)) == "connector_erased"
+    assert refused(lambda: al.publish(w, act)) == "connector_erased"
+    ledger = el.ledger_from_env()
+    ledger.path.write_text(ledger.path.read_text().splitlines()[0] + "\n")
+    assert refused(lambda: w.publish(snap)) == "ledger_truncated"
+    assert refused(lambda: al.publish(w, act)) == "ledger_truncated"
+
+
+def test_eraser_rereads_the_ledger_under_the_anchor_lock(world: World):
+    """#1637 review: two erasures for one owner each append to the ledger; the
+    later one may commit first. The store re-reads the file after locking the
+    anchor, so the earlier one is compared with the current chain, not refused
+    as truncated (without the re-read it is).
+    """
+    w = world
+    control = control_for(w)
+    w.publish(sl.cand(w, [sl.pos(w.inst[1], "2", "2")]))
+    control.disconnect(w.owner, "snaptrade", confirm="disconnect")
+    ledger = el.ledger_from_env()
+
+    def tomb(binding: str) -> cc.Tombstone:
+        return cc.Tombstone(
+            _uid(), w.owner, "snaptrade", binding, "0" * 64, "1" * 64, sl.T0
+        )
+
+    first, second = tomb(w.binding), tomb(_uid())
+    chain_first = ledger.append(first)
+    chain_second = ledger.append(second)
+    store = _store(w)
+    store.ledger = ledger
+    store.apply(second, chain_second)  # the later erasure commits first
+    # no ledger: no re-read (the #1637 store before this review)
+    stale = MySqlErasureStore(
+        connect=store._connect
+    )  # pylint: disable=protected-access
+    stale.database, stale.mirror = store.database, store.mirror
+    with pytest.raises(er.ErasureRefused) as info:
+        stale.apply(first, chain_first)
+    assert info.value.reason == "ledger_truncated"
+    store.apply(first, chain_first)  # re-read under the lock: accepted
+    assert w.count("erasure_tombstones") == 2
+    chain = ledger.chain()
+    assert control.repo.ledger_anchor(w.owner) == cc.LedgerAnchor(2, chain[2])
+    gate = el.connector_refusal(ledger, control.repo, w.owner, "snaptrade", _uid())
+    assert gate is None  # fence open: both tombstones in the DB
+    assert w.count("account_snapshots") == 0
+
+
+def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
+    """#1637 review: ``erasure_ledger --anchor`` writes the first anchor of an
+    owner erased before the anchor existed, as pdp_eraser, and never moves an
+    existing one.
+    """
+    w = world
+    control = control_for(w)
+    ledger = el.ledger_from_env()
+    t = cc.Tombstone(_uid(), w.owner, "snaptrade", w.binding, "0" * 64, "1" * 64, sl.T0)
+    chain = ledger.append(t)
+    admin = w.admin()
+    _exec(  # a #1580 erasure: tombstone row, no anchor
+        admin,
+        "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id,"
+        " secret_ref_sha256, preview_sha256, erased_counts, erased_at)"
+        " VALUES (%s,%s,'snaptrade',%s,%s,%s,'{}',NOW(6))",
+        (t.id, w.owner, w.binding, t.secret_ref_sha256, t.preview_sha256),
+    )
+    store = _store(w)
+    store.ledger = ledger
+
+    def cli(*args: str) -> tuple[int, list[str]]:
+        lines: list[str] = []
+        code = el.main(
+            ["--owner", w.owner, *args],
+            repo=control.repo,
+            store=store,
+            out=lines.append,
+        )
+        return code, lines
+
+    assert cli("--anchor") == (0, ["dry run: would anchor 1 entries (add --apply)"])
+    assert w.count("erasure_ledger_anchors") == 0
+    assert cli("--anchor", "--apply") == (0, ["anchored 1 entries"])
+    row = _exec(
+        admin,
+        "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors"
+        " WHERE owner_id=%s",
+        (w.owner,),
+    ).fetchall()
+    assert row == ((1, chain[1]),)
+    ledger.append(  # another owner's later erasure grows the file
+        cc.Tombstone(_uid(), _uid(), "snaptrade", _uid(), "0" * 64, "1" * 64, sl.T0)
+    )
+    assert cli("--anchor", "--apply") == (0, ["anchor: present, unchanged"])
+    assert store.anchor(w.owner, ledger.chain()) is False
+    again = _exec(
+        admin,
+        "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors"
+        " WHERE owner_id=%s",
+        (w.owner,),
+    ).fetchall()
+    assert again == row
+    # the anchor now fences this owner: a rolled-back file is refused
+    ledger.path.write_text(ledger.path.read_text().splitlines()[0] + "\n")
+    assert cli("--anchor", "--apply") == (2, ["refused: ledger_truncated"])

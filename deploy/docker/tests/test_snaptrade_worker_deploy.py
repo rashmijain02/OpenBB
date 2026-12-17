@@ -153,6 +153,20 @@ def test_erasure_ledger_is_configured_read_only_for_the_worker(compose, worker):
     assert "openbb-erasure" not in backup  # never restored with the database
 
 
+def test_readme_creates_the_ledger_dir_as_uid_1000_before_compose_up():
+    """#1637: Docker creates a missing bind-mount source as root, and the wizard
+    (uid 1000) could not write the ledger. The README must create it first.
+    """
+    text = (DOCKER_DIR / "README.md").read_text(encoding="utf-8")
+    install = "sudo install -d -o 1000 -g 1000 -m 0700 /mnt/data2/openbb-erasure"
+    layout = text.split("## Layout on the Docker host", 1)[1].split("\n## ", 1)[0]
+    assert install in layout
+    assert "before the first `docker compose up`" in layout
+    checklist = text.split("## Owner checklist", 1)[1].split("\n## ", 1)[0]
+    assert install in checklist
+    assert checklist.index(install) < checklist.index("remote.sh up")
+
+
 def test_worker_gets_only_its_own_secrets_as_files(compose, worker):
     assert set(worker["secrets"]) == WORKER_SECRETS
     for name in WORKER_SECRETS:

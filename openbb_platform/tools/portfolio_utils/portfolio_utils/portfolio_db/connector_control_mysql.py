@@ -33,6 +33,7 @@ from .connector_control import (
     ConsentRecord,
     ControlError,
     ControlSnapshot,
+    LedgerAnchor,
     PolicyChange,
     Tombstone,
 )
@@ -52,6 +53,10 @@ TOMBSTONES_SQL = (
     "SELECT id, owner_id, provider, binding_id, secret_ref_sha256, "
     "preview_sha256, erased_at FROM erasure_tombstones "
     "WHERE owner_id = %s AND provider = %s ORDER BY erased_at, id"
+)
+# #1637: DDL in ``migrate_erasure_hardening``; the owner's ledger tail anchor.
+LEDGER_ANCHOR_SQL = (
+    "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors WHERE owner_id = %s"
 )
 _EPOCH_SQL = "SELECT COALESCE(MAX(epoch), 0) FROM policy_epochs WHERE owner_id = %s"
 
@@ -152,6 +157,11 @@ class MySqlControlRepository:
             (binding_id, owner_id),
         )
         return str(row[0]) if row else None
+
+    def ledger_anchor(self, owner_id: str) -> LedgerAnchor | None:
+        """See :class:`ControlRepository` (#1637 erasure-ledger tail anchor)."""
+        row = self._one(LEDGER_ANCHOR_SQL, (owner_id,))
+        return LedgerAnchor(int(row[0]), str(row[1])) if row else None
 
     def tombstones(self, owner_id: str, provider: str) -> tuple[Tombstone, ...]:
         """See :class:`ControlRepository` (FS-039 erasure tombstones)."""

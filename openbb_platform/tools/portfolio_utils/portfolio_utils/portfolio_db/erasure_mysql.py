@@ -24,6 +24,18 @@ Scope, never widened:
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
+* Each activity to delete is first marked in ``erasure_activity_marks`` while
+  its SnapTrade link still exists (#1637): the ``activities`` delete guard
+  requires the mark, so an activity with no source link is never deletable.
+* The owner's ``erasure_ledger_anchors`` row (#1637) is read ``FOR UPDATE``
+  first: the ledger chain the caller passes must extend it
+  (``erasure_ledger.anchor_refusal``), else nothing is erased. It is then moved
+  to the chain's tail in the same transaction as the tombstone row. With a
+  ``ledger`` the chain is re-read *after* that lock, so two erasures for one
+  owner (wizard and re-apply) each compare against, and anchor, the current
+  file rather than the chain they appended to. The first anchor of an owner is
+  an INSERT: two first erasures racing on it make one fail on the unique key
+  (fail closed, ``incomplete``; ``--reapply`` finishes it).
 
 Every statement is parameterised and filters by ``owner_id`` (canonical) or the
 binding (mirror). Logs carry counts and error classes only.
@@ -38,6 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,8 +70,14 @@ from ._migrate import (
     default_connect,
     resolve_target,
 )
-from .connector_control import Tombstone
+from .connector_control import LedgerAnchor, Tombstone
 from .erasure import AccountRef, ErasureRefused, ErasureScope
+from .erasure_ledger import (
+    LedgerError,
+    TombstoneLedger,
+    anchor_refusal,
+    tail_anchor,
+)
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure_mysql")
 
@@ -120,8 +139,10 @@ class MySqlErasureStore:
         database: str = PORTFOLIO_DATABASE,
         mirror_database: str = MIRROR_DATABASE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        ledger: TombstoneLedger | None = None,
     ) -> None:
         self.database = resolve_target(database)
+        self.ledger = ledger
         if not _IDENT.match(mirror_database):
             raise ValueError("invalid mirror database name")
         self.mirror = mirror_database
@@ -383,15 +404,24 @@ class MySqlErasureStore:
             preserved=preserved,
         )
 
-    def apply(self, tombstone: Tombstone) -> dict[str, int]:
-        """Erase the scope and insert the tombstone, one transaction (idempotent)."""
+    def apply(self, tombstone: Tombstone, chain: Sequence[str]) -> dict[str, int]:
+        """Erase the scope, insert the tombstone and anchor ``chain``, one
+        transaction (idempotent). ``chain`` is the verified ledger chain that
+        holds ``tombstone`` (``TombstoneLedger.append`` / ``state``).
+        """
+        if not chain:
+            raise ErasureRefused("ledger_unanchored")
         owner, binding = tombstone.owner_id, tombstone.binding_id
         conn = self._open()
         try:
             cur = conn.cursor()
             cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             conn.begin()
+            locked = self._lock_anchor(cur, owner)
+            chain = self._fresh_chain(tombstone, chain)
+            anchored = self._check_chain(chain, locked)
             counts = self._apply_txn(cur, tombstone, owner, binding)
+            self._write_anchor(cur, owner, chain, anchored)
             conn.commit()
         except Exception as exc:
             conn.rollback()
@@ -401,6 +431,120 @@ class MySqlErasureStore:
             conn.close()
         LOG.info("erasure committed: %d rows", sum(counts.values()))
         return counts
+
+    def anchor(self, owner_id: str, chain: Sequence[str]) -> bool:
+        """Write the owner's first anchor (``--anchor`` backfill, #1637).
+
+        Returns ``False`` and writes nothing when an anchor row exists: an
+        existing anchor is never moved here. With a ``ledger`` the chain is
+        re-read under the lock and must extend ``chain``. A concurrent first
+        anchor fails on the unique key (fail closed).
+        """
+        if not chain:
+            raise ErasureRefused("ledger_unanchored")
+        conn = self._open()
+        try:
+            cur = conn.cursor()
+            cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            conn.begin()
+            if self._lock_anchor(cur, owner_id) is not None:
+                conn.rollback()
+                return False
+            if self.ledger is not None:
+                try:
+                    fresh = self.ledger.chain()
+                except LedgerError as exc:
+                    raise ErasureRefused(exc.code) from None
+                if tuple(fresh[: len(chain)]) != tuple(chain):
+                    raise ErasureRefused("ledger_replaced")
+                chain = fresh
+            self._write_anchor(cur, owner_id, chain, None)
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            LOG.warning("anchor rolled back: %s", type(exc).__name__)
+            raise
+        finally:
+            conn.close()
+        LOG.info("erasure ledger anchor written (%d entries)", len(chain) - 1)
+        return True
+
+    @staticmethod
+    def _lock_anchor(cur: Any, owner: str) -> LedgerAnchor | None:
+        """Read the owner's anchor ``FOR UPDATE`` (serializes erasures)."""
+        cur.execute(
+            "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors "
+            "WHERE owner_id = %s FOR UPDATE",
+            (owner,),
+        )
+        row = cur.fetchone()
+        return None if row is None else LedgerAnchor(int(row[0]), str(row[1]))
+
+    def _fresh_chain(self, t: Tombstone, chain: Sequence[str]) -> Sequence[str]:
+        """Re-read the ledger under the anchor lock (#1637).
+
+        The fresh chain must still extend ``chain`` (the one the caller
+        appended to) and hold ``t``; otherwise the file changed underneath and
+        nothing is erased. Without a ledger the caller's chain is used.
+        """
+        if self.ledger is None:
+            return chain
+        try:
+            entries, fresh = self.ledger.state()
+        except LedgerError as exc:
+            raise ErasureRefused(exc.code) from None
+        if tuple(fresh[: len(chain)]) != tuple(chain):
+            raise ErasureRefused("ledger_replaced")
+        if not any(e.id == t.id for e in entries):
+            raise ErasureRefused("ledger_unanchored")
+        return fresh
+
+    @staticmethod
+    def _check_chain(chain: Sequence[str], db: LedgerAnchor | None) -> int | None:
+        """Refuse a chain that does not extend the locked anchor."""
+        reason = anchor_refusal(chain, db)
+        if reason:
+            raise ErasureRefused(reason)
+        return None if db is None else db.entry_count
+
+    def _write_anchor(
+        self, cur: Any, owner: str, chain: Sequence[str], anchored: int | None
+    ) -> None:
+        tail = tail_anchor(chain)
+        now = _db_ts(self.clock())
+        if anchored is None:
+            cur.execute(
+                "INSERT INTO erasure_ledger_anchors (id, owner_id, entry_count, "
+                "tail_sha256, anchored_at) VALUES (%s, %s, %s, %s, %s)",
+                (str(uuid.uuid4()), owner, tail.entry_count, tail.tail_sha256, now),
+            )
+        elif tail.entry_count > anchored:
+            cur.execute(
+                "UPDATE erasure_ledger_anchors SET entry_count = %s, "
+                "tail_sha256 = %s, anchored_at = %s WHERE owner_id = %s",
+                (tail.entry_count, tail.tail_sha256, now, owner),
+            )
+
+    @staticmethod
+    def _mark_activities(cur: Any, owner: str, ids: Sequence[Any]) -> None:
+        """Mark the activities to delete while their SnapTrade link exists."""
+        marked = {
+            r[0]
+            for r in _ids_in(
+                cur,
+                "SELECT activity_id FROM erasure_activity_marks WHERE owner_id = %s "
+                "AND activity_id IN ({marks})",
+                (owner,),
+                ids,
+            )
+        }
+        for activity in ids:
+            if activity not in marked:
+                cur.execute(
+                    "INSERT INTO erasure_activity_marks (id, owner_id, activity_id) "
+                    "VALUES (%s, %s, %s)",
+                    (str(uuid.uuid4()), owner, activity),
+                )
 
     def _apply_txn(  # pylint: disable=too-many-locals
         self, cur: Any, t: Tombstone, owner: str, binding: str
@@ -441,6 +585,7 @@ class MySqlErasureStore:
             n = self._delete(cur, m(table), None, p.mirror.get(table, []))
             if n:
                 counts[table] = n
+        self._mark_activities(cur, owner, p.canonical.get("activities", []))
         for table in (
             "privacy_classifications",
             "source_lineage",
@@ -530,10 +675,15 @@ class MySqlErasureStore:
                 )
 
 
-def erasure_store_from_env() -> MySqlErasureStore | None:
-    """Return the MySQL store when ``PDP_ERASER_DB_USER`` is set, else ``None`` (503)."""
+def erasure_store_from_env(
+    ledger: TombstoneLedger | None = None,
+) -> MySqlErasureStore | None:
+    """Return the MySQL store when ``PDP_ERASER_DB_USER`` is set, else ``None`` (503).
+
+    ``ledger`` is re-read under the anchor lock in :meth:`MySqlErasureStore.apply`.
+    """
     import os  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
     if not os.environ.get(f"{ENV_PREFIX}USER"):
         return None
-    return MySqlErasureStore()
+    return MySqlErasureStore(ledger=ledger)

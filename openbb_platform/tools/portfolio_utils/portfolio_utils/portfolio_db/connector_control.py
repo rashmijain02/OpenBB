@@ -228,6 +228,16 @@ class Tombstone:
 
 
 @dataclass(frozen=True)
+class LedgerAnchor:
+    """One ``erasure_ledger_anchors`` row (#1637): the owner's last anchored
+    position in the erasure ledger (entry count and the chain hash there).
+    """
+
+    entry_count: int
+    tail_sha256: str
+
+
+@dataclass(frozen=True)
 class PolicyChange:
     """One atomic control change; committing it always bumps the epoch."""
 
@@ -325,6 +335,9 @@ class ControlRepository(Protocol):
 
     def tombstones(self, owner_id: str, provider: str) -> tuple[Tombstone, ...]:
         """Return the owner's erasure tombstones for ``provider`` (FS-039)."""
+
+    def ledger_anchor(self, owner_id: str) -> LedgerAnchor | None:
+        """Return the owner's erasure-ledger anchor, ``None`` if none yet (#1637)."""
 
 
 class JobQueue(Protocol):
@@ -758,6 +771,7 @@ class InMemoryControlRepository:
     secret_refs: dict[str, str] = field(default_factory=dict)
     disconnected_at: dict[str, datetime] = field(default_factory=dict)
     erasures: list[Tombstone] = field(default_factory=list)
+    anchors: dict[str, LedgerAnchor] = field(default_factory=dict)
     # Re-entrant: gate_snapshot holds it across the public read methods.
     _lock: Any = field(default_factory=threading.RLock, repr=False)
 
@@ -791,6 +805,11 @@ class InMemoryControlRepository:
                 for t in self.erasures
                 if t.owner_id == owner_id and t.provider == provider
             )
+
+    def ledger_anchor(self, owner_id: str) -> LedgerAnchor | None:
+        """See :class:`ControlRepository`."""
+        with self._lock:
+            return self.anchors.get(owner_id)
 
     def record_consent(self, record: ConsentRecord) -> None:
         """Seed a consent row directly (tests)."""
