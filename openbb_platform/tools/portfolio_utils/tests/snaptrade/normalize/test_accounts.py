@@ -133,3 +133,17 @@ def test_not_a_list_rejected():
     """Not a list rejected."""
     with pytest.raises(t.NormalizationError):
         normalize_accounts({"id": "x"})
+
+
+def test_duplicate_provider_account_id_flagged(raw):
+    """Same provider id twice in a batch is a coverage note."""
+    dup = copy.deepcopy(raw)
+    dup.append(copy.deepcopy(dup[0]))
+    res = normalize_accounts(dup)
+    codes = [(n.code, n.subject) for n in res.notes]
+    assert (t.NOTE_DUPLICATE_PROVIDER_ACCOUNT_ID, dup[0]["id"]) in codes
+    assert not [
+        n
+        for n in normalize_accounts(raw).notes
+        if n.code == "duplicate_provider_account_id"
+    ]

@@ -284,3 +284,21 @@ def test_error_message_has_no_value(raw):
     with pytest.raises(t.NormalizationError) as ei:
         normalize_positions(ACCT, bad)
     assert "5555" not in str(ei.value)
+
+
+def test_instrument_repr_hides_symbol_and_description():
+    """NormalizedInstrument repr must not leak symbol/description."""
+    from portfolio_utils.snaptrade.normalize.positions import NormalizedInstrument
+
+    inst = NormalizedInstrument(
+        identity_key="k",
+        provider_instrument_id="p",
+        kind="stock",
+        identifiers=(),
+        symbol="CANARYSYM",
+        description="CANARYDESC",
+        exchange=None,
+        currency="USD",
+        supported=True,
+    )
+    assert "CANARYSYM" not in repr(inst) and "CANARYDESC" not in repr(inst)

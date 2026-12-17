@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from typing import Any
 
 from .types import (
@@ -19,7 +20,7 @@ from .types import (
     ScaleSpec,
 )
 
-_PLAIN_DECIMAL = re.compile(r"-?\d+(\.\d+)?")
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 _CURRENCY = re.compile(r"[A-Z]{3}")
 # ISO 4217 "no currency": syntactically valid but not a usable currency.
 UNKNOWN_CURRENCIES = frozenset({"XXX"})
@@ -49,16 +50,25 @@ def parse_amount(raw: Any, spec: ScaleSpec, path: str) -> Amount:
             raise NormalizationError(path, "decimal_malformed") from None
     else:
         raise NormalizationError(path, "decimal_wrong_type")
-    exponent = value.normalize().as_tuple().exponent
+    # Exact arithmetic: a context sized to the operand never rounds, so the
+    # scale/overflow checks see every digit (the default 28-digit context
+    # would round first and hide excess scale).
+    digits = value.as_tuple().digits
+    ctx = Context(
+        prec=len(digits) + precision + 5,
+        Emax=decimal.MAX_EMAX,
+        Emin=decimal.MIN_EMIN,
+    )
+    norm = value.normalize(ctx)
+    exponent = norm.as_tuple().exponent
     if isinstance(exponent, int) and -exponent > scale:
         raise NormalizationError(path, "decimal_scale_exceeded")
-    int_digits = len(str(abs(int(value))))
-    if int(value) != 0 and int_digits > precision - scale:
+    if norm != 0 and norm.adjusted() + 1 > precision - scale:
         raise NormalizationError(path, "decimal_overflow")
-    quantum = Decimal(1).scaleb(-scale)
-    value = value.quantize(quantum)
+    quantum = Decimal(1).scaleb(-scale, ctx)
+    value = norm.quantize(quantum, context=ctx)
     if value == 0:
-        value = Decimal(0).quantize(quantum)  # no negative zero
+        value = Decimal(0).quantize(quantum, context=ctx)  # no negative zero
     return Amount(FieldState.VALUE, value)
 
 
