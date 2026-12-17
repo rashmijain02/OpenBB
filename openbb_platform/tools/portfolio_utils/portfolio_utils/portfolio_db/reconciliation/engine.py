@@ -306,6 +306,13 @@ def reconcile_activities(  # noqa: PLR0912,PLR0915  # pylint: disable=too-many-l
                     **common,
                 )
                 acc.add_fact(a, d)
+                # An accepted API record that duplicates a CSV event replaces
+                # it as the one effective fact (never counted twice).
+                for cid, cmp_ in cands.items():
+                    if cmp_.exact:
+                        csv_demoted.add(cid)
+                        claimed[cid] = a.evidence_id
+                        acc.attached[a.fact_key].append(cid)
                 continue
             stale = ("owner_decision_invalid",)
 
@@ -669,39 +676,39 @@ def reconcile_positions(  # noqa: PLR0912,PLR0915  # pylint: disable=too-many-lo
                     CLASS_INCOMPLETE,
                     ["snapshot_incomplete", "owner_cannot_accept_incomplete"],
                 )
+                # The other snapshot follows the normal rule; an approved
+                # complete one is never downgraded by the invalid owner pick.
+                winner, winner_decision = _default_positions_flow(
+                    rule,
+                    None if s is csv_s else csv_s,
+                    None if s is api_s else api_s,
+                    api_cls,
+                    api_reasons,
+                    links,
+                    decide,
+                    auto_approved,
+                    account,
+                    owners,
+                )
+            else:
+                winner = s
+                winner_decision = decide(
+                    s,
+                    OUTCOME_ACCEPTED,
+                    CLASS_NONE,
+                    [od.reason_code],
+                    by=DECIDED_OWNER,
+                    od=od,
+                )
                 for other in (csv_s, api_s):
                     if other is not None and other is not s:
-                        _default_positions_decision(
+                        decide(
                             other,
-                            rule,
-                            api_cls,
-                            api_reasons,
-                            links,
-                            decide,
-                            acc,
-                            auto_approved,
-                            csv_s,
-                            api_s,
+                            OUTCOME_REJECTED,
+                            CLASS_NOT_SELECTED,
+                            ["owner_selected_other_snapshot"],
+                            [s.snapshot_id],
                         )
-                continue
-            winner = s
-            winner_decision = decide(
-                s,
-                OUTCOME_ACCEPTED,
-                CLASS_NONE,
-                [od.reason_code],
-                by=DECIDED_OWNER,
-                od=od,
-            )
-            for other in (csv_s, api_s):
-                if other is not None and other is not s:
-                    decide(
-                        other,
-                        OUTCOME_REJECTED,
-                        CLASS_NOT_SELECTED,
-                        ["owner_selected_other_snapshot"],
-                        [s.snapshot_id],
-                    )
         elif len(owner_pick) > 1:
             for s in group:
                 decide(
@@ -767,16 +774,6 @@ def reconcile_positions(  # noqa: PLR0912,PLR0915  # pylint: disable=too-many-lo
     result = acc.result()
     logger.info("reconcile positions: %s", sorted(result.counts().items()))
     return result
-
-
-def _default_positions_decision(
-    s, rule, api_cls, api_reasons, links, decide, acc, auto_approved, csv_s, api_s
-):  # pylint: disable=too-many-arguments,too-many-positional-arguments,unused-argument
-    """Decision for the non-owner-chosen snapshot when the owner pick is invalid."""
-    if source_family(s.source_kind) == FAMILY_SNAPTRADE and api_cls:
-        decide(s, OUTCOME_NEEDS_REVIEW, api_cls, api_reasons)
-    else:
-        decide(s, OUTCOME_NEEDS_REVIEW, CLASS_APPROVAL, ["owner_choice_pending"])
 
 
 def _default_positions_flow(  # pylint: disable=too-many-arguments,too-many-positional-arguments,unused-argument

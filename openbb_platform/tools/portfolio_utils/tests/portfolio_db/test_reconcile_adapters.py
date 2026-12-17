@@ -152,7 +152,7 @@ def test_csv_positions_grouped_into_snapshots_from_float_values():
 
 
 def test_snaptrade_activity_adapter_and_end_to_end_match():
-    (api,) = snaptrade_activity_evidence([_api_act()], ACCT)
+    (api,), _ = snaptrade_activity_evidence([_api_act()], ACCT)
     assert api.fact_key == f"snaptrade:{ACCT}:" + "k" * 64
     assert api.quantity.state is t.FieldState.VALUE and api.flags == ()
     (csv,), _ = csv_activity_evidence([_csv_act()], ACCOUNT_MAP)
@@ -161,7 +161,7 @@ def test_snaptrade_activity_adapter_and_end_to_end_match():
 
 
 def test_snaptrade_non_publishable_record_flagged():
-    (api,) = snaptrade_activity_evidence(
+    (api,), _ = snaptrade_activity_evidence(
         [_api_act(review_flags=("sign_conflict_cash",))], ACCT
     )
     assert "source_not_publishable" in api.flags

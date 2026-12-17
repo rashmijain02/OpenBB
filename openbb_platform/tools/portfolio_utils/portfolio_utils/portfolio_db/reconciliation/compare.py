@@ -103,8 +103,7 @@ def _compare_values(a: Evidence, b: Evidence, attr: str, sem: set, ari: set) -> 
         return
     if va is None or vb is None:
         # Present on one side only: an unknown is never treated as zero.
-        if (va or 0) != 0 or (vb or 0) != 0 or attr == "cash":
-            sem.add("value_state_mismatch")
+        sem.add("value_state_mismatch")
         return
     if _sign(va) and _sign(vb) and _sign(va) != _sign(vb):
         sem.add("sign_mismatch")

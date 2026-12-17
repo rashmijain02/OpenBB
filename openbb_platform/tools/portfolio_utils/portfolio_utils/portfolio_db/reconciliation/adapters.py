@@ -20,7 +20,10 @@ from typing import Any
 
 from portfolio_utils.import_wizard.importers import CORRECTION, StagedRecord
 from portfolio_utils.snaptrade.normalize import types as t
-from portfolio_utils.snaptrade.normalize.activity_types import NormalizedActivity
+from portfolio_utils.snaptrade.normalize.activity_types import (
+    STATUS_CONFLICT,
+    NormalizedActivity,
+)
 from portfolio_utils.snaptrade.normalize.positions import (
     NormalizedInstrument,
     PositionsSnapshot,
@@ -224,9 +227,19 @@ def snaptrade_position_snapshot(
     """Map a normalized positions snapshot (plus optional broker net value)."""
     as_of = snapshot.as_of.date()
     positions = []
+    dup_keys = {
+        n.subject for n in snapshot.notes if n.code == t.NOTE_DUPLICATE_INSTRUMENT_ROWS
+    }
+    seen: dict[str, int] = defaultdict(int)
     for idx, p in enumerate(snapshot.positions):
         token = p.instrument.identity_key or f"row:{idx}"
-        key = sha256_json([account_id, as_of.isoformat(), token])[:32]
+        seen[token] += 1
+        # Repeated rows of one instrument keep distinct fact keys (never
+        # overwrite one another) and are flagged so the snapshot is held.
+        dup = token in dup_keys or seen[token] > 1
+        key = sha256_json(
+            [account_id, as_of.isoformat(), token] + ([seen[token]] if dup else [])
+        )[:32]
         if p.quantity.state is t.FieldState.VALUE and p.price.state is (
             t.FieldState.VALUE
         ):
@@ -238,6 +251,8 @@ def snaptrade_position_snapshot(
         )
         if not p.instrument.supported:
             flags += ("unsupported_instrument",)
+        if dup and "source_flagged" not in flags:
+            flags += ("source_flagged",)
         positions.append(
             Evidence.build(
                 fact_key=f"{SOURCE_SNAPTRADE}:pos:{key}",
@@ -276,10 +291,23 @@ def _state_amount(value: Decimal | None, state: str | None) -> t.Amount:
 
 def snaptrade_activity_evidence(
     activities: Iterable[NormalizedActivity], account_id: str
-) -> tuple[Evidence, ...]:
-    """Map normalized activity revisions (effective and superseded) to evidence."""
+) -> tuple[tuple[Evidence, ...], dict[str, int]]:
+    """Map normalized activity revisions (effective and superseded) to evidence.
+
+    Returns ``(evidence, skipped)``. Same-batch conflicting records (status
+    ``conflict``) get distinct fact keys and a ``source_conflict`` flag so they
+    are held for review instead of colliding on one evidence id. A dateless
+    revision borrows its date from another revision of the same activity and
+    is flagged; with no date at all it is counted and skipped.
+    """
+    acts = list(activities)
+    dates: dict[str, date] = {}
+    for a in acts:
+        if a.event_date is not None:
+            dates.setdefault(a.identity_key, a.event_date)
     out = []
-    for a in activities:
+    skipped: dict[str, int] = {}
+    for a in acts:
         inst = None
         if a.instrument:
             ids = tuple(
@@ -288,15 +316,25 @@ def snaptrade_activity_evidence(
                 if k in a.instrument
             )
             inst = InstrumentRef(None, a.instrument.get("symbol"), ids)
-        if a.event_date is None:
-            continue
+        flags: tuple[str, ...] = () if a.publishable else ("source_not_publishable",)
+        event_date = a.event_date
+        if event_date is None:
+            event_date = dates.get(a.identity_key)
+            if event_date is None:
+                _bump(skipped, "missing_date")
+                continue
+            flags += ("dateless_revision",)
+        fact_key = f"{SOURCE_SNAPTRADE}:{account_id}:{a.identity_key}"
+        if a.status == STATUS_CONFLICT:
+            fact_key += f":conflict:{a.content_hash[:16]}"
+            flags += ("source_conflict",)
         out.append(
             Evidence.build(
-                fact_key=f"{SOURCE_SNAPTRADE}:{account_id}:{a.identity_key}",
+                fact_key=fact_key,
                 source_kind=SOURCE_SNAPTRADE,
                 resource=RESOURCE_ACTIVITIES,
                 account_id=account_id,
-                effective_date=a.event_date,
+                effective_date=event_date,
                 kind=a.kind,
                 instrument=inst,
                 quantity=_state_amount(a.quantity_effect, a.states.get("units")),
@@ -304,7 +342,7 @@ def snaptrade_activity_evidence(
                 currency=a.cash_currency,
                 revision=a.revision,
                 status=a.status,
-                flags=() if a.publishable else ("source_not_publishable",),
+                flags=flags,
             )
         )
-    return tuple(sorted(out, key=lambda e: e.evidence_id))
+    return tuple(sorted(out, key=lambda e: e.evidence_id)), skipped
