@@ -432,3 +432,130 @@ def test_restricted_rule_without_reason_is_invalid(tmp_path):
     )
     with pytest.raises(ValidationError, match="require a reason"):
         ExposurePolicy.load(path)
+
+
+# -- snaptrade_cached: Fidelity financial data is private/no-model (#1562) ------
+
+_SNAPTRADE_PREFIX = "/api/v1/snaptrade_cached/"
+_SNAPTRADE_ROUTES = (
+    "/api/v1/snaptrade_cached/accounts",
+    "/api/v1/snaptrade_cached/positions",
+    "/api/v1/snaptrade_cached/balances",
+    "/api/v1/snaptrade_cached/activities",
+)
+_PROFILES = ("platform-standard", "portfolio-read", "portfolio-ops")
+
+
+def _snaptrade_row(model: str, *, routed: bool) -> ProviderModelMetadata:
+    return ProviderModelMetadata(
+        provider="snaptrade_cached",
+        model=model,
+        fetcher_class=f"{model}Fetcher",
+        fetcher_module="openbb_snaptrade_cached.models.synthetic",
+        implementation_id="python:synthetic",
+        persistence="dedicated",
+        commands=("/snaptrade_cached/positions",) if routed else (),
+        tool_names=("snaptrade_cached_positions",) if routed else (),
+        credential_fields=(),
+        provider_registered=True,
+        status="routed" if routed else "unrouted",
+    )
+
+
+@pytest.mark.parametrize("path", _SNAPTRADE_ROUTES)
+def test_snaptrade_cached_routes_are_denied_for_every_profile(policy, path):
+    """Catalogued snaptrade_cached reads are restricted with no profile."""
+    decision = policy.classify_path("GET", path)
+    assert decision.rule_id == "deny-snaptrade-cached-private-reads"
+    assert decision.disposition == "restricted"
+    assert decision.access_class == "private_portfolio_read"
+    assert decision.admitted_profiles == ()
+    assert "private_no_model" in decision.reason
+    for profile in _PROFILES:
+        assert not policy.is_operation_admitted("GET", path, profile)
+        assert not policy.evaluate_exposure(capability(path), profile)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_uncatalogued_snaptrade_cached_paths_stay_denied(policy, method):
+    """A future route under the namespace is denied until reviewed."""
+    path = _SNAPTRADE_PREFIX + "orders"
+    for profile in _PROFILES:
+        assert not policy.is_operation_admitted(method, path, profile)
+
+
+def test_snaptrade_cached_catalog_rows_cover_only_reads(policy):
+    """Exactly the four GET reads are catalogued, and none is mounted."""
+    rows = {
+        (scope, method, path)
+        for scope, method, path in policy.reviewed_operations
+        if path.startswith(_SNAPTRADE_PREFIX)
+    }
+    assert rows == {
+        ("portfolio-venv-core-in-process", "GET", path) for path in _SNAPTRADE_ROUTES
+    }
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_snaptrade_cached_provider_rows_are_restricted_even_when_routed(policy, routed):
+    """A private provider never inherits the generic routed admission."""
+    decision = policy.classify_provider_model(
+        _snaptrade_row("SnapTradeCachedPositions", routed=routed)
+    )
+    assert decision.rule_id == "provider-private-snaptrade_cached"
+    assert decision.disposition == "restricted"
+    assert decision.admitted_profiles == ()
+    assert decision.reason
+
+
+def test_other_routed_providers_keep_generic_admission(policy):
+    """The private-provider rule does not change other providers."""
+    row = _snaptrade_row("Quote", routed=True).model_copy(
+        update={"provider": "fmp_cached"}
+    )
+    decision = policy.classify_provider_model(row)
+    assert decision.rule_id == "provider-routed"
+    assert decision.disposition == "direct"
+
+
+def test_real_snaptrade_cached_models_are_all_restricted(policy):
+    """Every model the installed provider registers is denied for MCP."""
+    provider = pytest.importorskip("openbb_snaptrade_cached")
+    models = provider.snaptrade_cached_provider.fetcher_dict
+    assert models
+    for model in models:
+        decision = policy.classify_provider_model(_snaptrade_row(model, routed=True))
+        assert decision.disposition == "restricted", model
+        assert decision.admitted_profiles == (), model
+
+
+def test_snaptrade_cached_rules_are_owned_by_a_traceable_family(policy):
+    """Both deny rules map to the FS-021 work family (no unowned drift)."""
+    owners = policy.document.traceability.rule_owners
+    family = owners["deny-snaptrade-cached-private-reads"]
+    assert owners["provider-private-snaptrade_cached"] == family
+    entry = policy.document.traceability.work_families[family]
+    assert entry.implementation_state == "approved_exclusion"
+    assert any("#1562" in issue for issue in entry.owner_issues)
+
+
+def test_private_provider_rule_cannot_admit_profiles(tmp_path):
+    """A private provider entry that admits a profile is an invalid policy."""
+    source = (
+        Path(__file__).parents[2]
+        / "openbb_mcp_server"
+        / "assets"
+        / "capability_policy.json"
+    )
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    invalid = deepcopy(payload)
+    invalid["private_providers"]["snaptrade_cached"]["admitted_profiles"] = [
+        "portfolio-read"
+    ]
+    path = tmp_path / "invalid-policy.json"
+    path.write_text(json.dumps(invalid), encoding="utf-8")
+    (tmp_path / payload["operation_catalog"]["file"]).write_bytes(
+        (source.parent / payload["operation_catalog"]["file"]).read_bytes()
+    )
+    with pytest.raises(ValidationError, match="cannot admit profiles"):
+        ExposurePolicy.load(path)

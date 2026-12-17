@@ -52,6 +52,27 @@ def _summary(state: str = "blocked") -> dict[str, Any]:
     }
 
 
+def _connector_status() -> dict[str, Any]:
+    """D5 status plus fields a buggy or hostile gateway might add (#1562)."""
+    return {
+        "provider": "snaptrade",
+        "read_only_mode": True,
+        "configured": True,
+        "connection_state": "active",
+        "blocked": True,
+        "blocked_reason": "consent_required",
+        "policy_epoch": 4,
+        "queued_jobs": 1,
+        "last_successful_retrieval_at": "2026-12-17T07:30:00+00:00",
+        "last_publication_at": None,
+        # Never allowed through to the CLI or an agent:
+        "positions": [{"symbol": ROW_CELL, "units": "10"}],
+        "account_number": "CANARY-ACCT-0000-9999",
+        "balance": "987654.321",
+        "owner_name": ROW_CELL,
+    }
+
+
 class Stub:
     """Shared state for the stub server."""
 
@@ -184,6 +205,8 @@ def _handler(stub: Stub) -> type[BaseHTTPRequestHandler]:
                 return self._send(200, b"symbol,account\n", "text/csv")
             if method == "GET" and path == "/import/api/templates/config_yaml":
                 return self._send(200, b"schema_version: 1\n", "application/yaml")
+            if method == "GET" and path == "/import/connectors/snaptrade/status":
+                return self._send(200, _connector_status())
             return self._send(404, {"message": "not found"})
 
         def do_GET(self) -> None:  # noqa: N802
@@ -569,3 +592,86 @@ def test_connection_oserror_maps_to_unavailable(stub, monkeypatch) -> None:
     with pytest.raises(UnavailableError) as exc:
         client.health()
     assert "SECRET-OS-DETAIL" not in str(exc.value)
+
+
+# ---- connector status: D5 operational allowlist only (#1562) ----------------
+
+STATUS_KEYS = {
+    "provider",
+    "read_only_mode",
+    "configured",
+    "connection_state",
+    "blocked",
+    "blocked_reason",
+    "policy_epoch",
+    "queued_jobs",
+    "last_successful_retrieval_at",
+    "last_publication_at",
+}
+
+
+def test_connector_status_keeps_only_the_d5_allowlist(stub, capsys, caplog) -> None:
+    code, out = run(capsys, caplog, "connector-status", "--json")
+    assert code == 0
+    body = json.loads(out)
+    assert set(body) == STATUS_KEYS
+    assert body["provider"] == "snaptrade"
+    assert body["blocked"] is True and body["blocked_reason"] == "consent_required"
+    assert body["queued_jobs"] == 1
+    assert body["last_successful_retrieval_at"] == "2026-12-17T07:30:00+00:00"
+    assert body["last_publication_at"] is None
+    for leak in ("CANARY-ACCT", "987654", "units"):
+        assert leak not in out
+    [req] = [r for r in stub.requests if "connectors" in r["path"]]
+    assert req["method"] == "GET"
+    assert req["path"] == "/import/connectors/snaptrade/status"
+
+
+def test_connector_status_text_output(stub, capsys, caplog) -> None:
+    code, out = run(capsys, caplog, "connector-status")
+    assert code == 0
+    assert "snaptrade" in out and "consent_required" in out
+
+
+def test_connector_status_rejects_unknown_provider_before_any_request(
+    stub, capsys, caplog
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli.main(["connector-status", "--provider", "fidelity"])
+    assert info.value.code == 2
+    assert not [r for r in stub.requests if "connectors" in r["path"]]
+    with pytest.raises(ValidationError):
+        ImportClient(load_config()).connector_status("fidelity")
+    assert not [r for r in stub.requests if "connectors" in r["path"]]
+
+
+def test_sanitise_connector_status_drops_off_shape_values() -> None:
+    from openbb_import_client.client import sanitise_connector_status
+
+    out = sanitise_connector_status(
+        {
+            "provider": "snaptrade",
+            "connection_state": "ACCT 12345678 active",
+            "blocked_reason": "x" * 200,
+            "provider_name_typo": "acct12345678",
+            "configured": "acct12345678",
+            "queued_jobs": "12",
+            "blocked": "yes",
+            "policy_epoch": True,
+            "last_publication_at": "yesterday at 987654.321",
+            "extra": "dropped",
+        }
+    )
+    assert set(out) == STATUS_KEYS
+    assert out["connection_state"] is None
+    assert out["blocked_reason"] is None
+    assert (
+        sanitise_connector_status({"connection_state": "acct12345678"})[
+            "connection_state"
+        ]
+        is None
+    )
+    assert out["queued_jobs"] is None
+    assert out["blocked"] is None
+    assert out["policy_epoch"] is None
+    assert out["last_publication_at"] is None

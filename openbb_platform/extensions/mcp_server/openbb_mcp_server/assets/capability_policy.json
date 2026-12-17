@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "0791c420ea43038e4ebce20ef1f8460bcfd5531380104609510d2d5e9cbc7a92"
+    "sha256": "1c1ac4ce1faf556f32e1830dd92fc695c955955d06c5db8ddde2fe05fc5fe26b"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -437,6 +437,16 @@
       ]
     },
     {
+      "id": "deny-snaptrade-cached-private-reads",
+      "priority": 100,
+      "scopes": ["portfolio-venv-core-in-process"],
+      "path_prefixes": ["/api/v1/snaptrade_cached/"],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity/SnapTrade financial facts from openbb_portfolio are private_no_model (PRD 15.3, #1562): never inventoried for MCP or returned to agents."
+    },
+    {
       "id": "deny-raw-portfolio-private",
       "priority": 90,
       "scopes": ["live-portfolio-custom"],
@@ -452,6 +462,20 @@
       "access_class": "private_portfolio_read",
       "admitted_profiles": [],
       "reason": "Raw lot, account, owner, cost-basis, and tax data cannot be exposed through MCP."
+    },
+    {
+      "id": "deny-snaptrade-connector-panel",
+      "priority": 100,
+      "paths": [
+        "/advisor/connectors/{provider}/status",
+        "/advisor/connectors/{provider}/accounts",
+        "/connectors/{provider}/accounts/{account_ref}/decision"
+      ],
+      "path_prefixes": ["/advisor/connectors/", "/connectors/", "/owner/"],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity connection panel (#1566): SnapTrade-derived account mapping and connector status are private/no-model, and connector or mapping changes need an owner session plus CSRF. No MCP profile may read or call them, in any scope."
     },
     {
       "id": "deny-advisor-household-private",
@@ -739,8 +763,33 @@
       "reason": "Provider registration has no callable command for this provider/model."
     }
   },
+  "private_providers": {
+    "snaptrade_cached": {
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Fidelity/SnapTrade financial facts from openbb_portfolio are private_no_model (PRD 15.3, #1562): never inventoried for MCP or returned to agents."
+    }
+  },
   "traceability": {
     "work_families": {
+      "snaptrade-cached-private-provider": {
+        "owner_issues": [
+          "#1562 snaptrade_cached DB-only OpenBB provider + capability_policy and openbb-import/MCP inventory"
+        ],
+        "rationale": "The DB-only snaptrade_cached provider serves Fidelity/SnapTrade facts from openbb_portfolio. They are private_no_model: the provider and every route under /api/v1/snaptrade_cached/ are restricted for all profiles, no router is registered by default, and openbb-import exposes connector status only.",
+        "source_evidence": [
+          "openbb_platform/providers/snaptrade_cached/openbb_snaptrade_cached",
+          "openbb_platform/providers/snaptrade_cached/tests",
+          "openbb_platform/extensions/mcp_server/tests/service/test_exposure_policy.py"
+        ],
+        "review_triggers": [
+          "snaptrade_cached router registered",
+          "endpoint policy changed",
+          "D5 status allowlist changed"
+        ],
+        "implementation_state": "approved_exclusion"
+      },
       "notebook-story-techtrade": {
         "owner_issues": ["#2316 TechTrade validation-gate and indicator analytics over MCP"],
         "rationale": "Portfolio profiles run the TechTrade notebooks' local calculations server-side through openbb_techtrade.engine.story_analytics: market weather, the local 13F summary, actionable plan review, round-trip P&L, forward-bar replay and indicator-config review; bounded finite inputs, provider failures are errors.",
@@ -1032,6 +1081,17 @@
         "review_triggers": ["URL parser changed", "hostname allowlist changed", "redirect handling changed", "admitted route set changed"],
         "implementation_state": "implemented_product"
       },
+      "snaptrade-connector-panel": {
+        "owner_issues": ["#1566 FS-025 Advisor/Accounts Fidelity connection panel, Settings & Health status and account-mapping review", "#1558 FS-017 Connector control plane and owner gate", "#1559 FS-018 Source-lineage AI exclusion"],
+        "rationale": "The import-wizard backend serves the Fidelity connection panel: a status row (D5 operational fields) and the owner's SnapTrade account-mapping review, plus owner-session + CSRF connector and mapping controls. The backend is not MCP-inventoried; this rule keeps every one of its connector, owner and panel paths restricted for all profiles and scopes if it ever is.",
+        "source_evidence": [
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_panel.py",
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/import_wizard/connector_routes.py",
+          "openbb_platform/extensions/mcp_server/tests/service/test_snaptrade_panel_policy.py"
+        ],
+        "review_triggers": ["connector route added", "panel route added", "privacy disposition changed", "admitted profile changed"],
+        "implementation_state": "implemented_product"
+      },
       "advisor-household-private": {
         "owner_issues": ["#1487 Advisor Workspace MOCK to real program", "#1494 AC-03 Real-account resolver and header mapping for PI account widgets", "#1497 AC-06 Advisor cash flow and upcoming obligations"],
         "rationale": "Advisor routes added by the MOCK-to-real program return household-private data: bank cash flow and obligations (#1497) and the owner/account selector helpers of the Portfolio Intelligence backend (#1494). They are token-gated Workspace routes, restricted and admitted to no MCP profile.",
@@ -1045,6 +1105,8 @@
       }
     },
     "rule_owners": {
+      "deny-snaptrade-cached-private-reads": "snaptrade-cached-private-provider",
+      "provider-private-snaptrade_cached": "snaptrade-cached-private-provider",
       "story-techtrade-analytics": "notebook-story-techtrade",
       "story-attribution-whatif": "notebook-story-attribution",
       "story-single-name-analysis": "notebook-story-single-name",
@@ -1083,6 +1145,7 @@
       "deny-portfolio-non-tools": "portfolio-custom-api",
       "deny-advisor-household-private": "advisor-household-private",
       "deny-intelligence-owner-selectors": "advisor-household-private",
+      "deny-snaptrade-connector-panel": "snaptrade-connector-panel",
       "operator-ops-health-reads": "advisor-ops-health",
       "core-provider-and-compute": "fmp-routing-waves",
       "fmp-cached-gap-routes": "fmp-cached-gap-fetchers",

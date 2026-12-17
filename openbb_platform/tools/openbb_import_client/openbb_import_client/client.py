@@ -69,6 +69,29 @@ _KIND = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DOCUMENT = re.compile(r"^[a-z]+:[a-z0-9_]{1,64}$")
 _UPLOAD_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
+# Connector status (#1562): openbb-import exposes the D5 / PRD 15.3 item 5
+# operational allowlist only, never balances, positions, symbols, account
+# numbers or owner names. Every field is shape-checked; anything else becomes
+# None, and unknown fields are dropped.
+CONNECTOR_PROVIDERS = frozenset({"snaptrade"})
+CONNECTOR_STATUS_FIELDS: dict[str, str] = {
+    "provider": "token",
+    "read_only_mode": "flag",
+    "configured": "flag",
+    "connection_state": "token",
+    "blocked": "flag",
+    "blocked_reason": "token",
+    "policy_epoch": "count",
+    "queued_jobs": "count",
+    "last_successful_retrieval_at": "instant",
+    "last_publication_at": "instant",
+}
+# Letters and underscores only: a digit run could carry an account number.
+_STATUS_TOKEN = re.compile(r"^[a-z][a-z_]{0,47}$")
+_STATUS_INSTANT = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})?$"
+)
+
 
 # ---- errors ------------------------------------------------------------------
 
@@ -414,6 +437,15 @@ class ImportClient:
             if isinstance(r, dict) and _KIND.match(str(r.get("kind", "")))
         ]
 
+    def connector_status(self, provider: str = "snaptrade") -> dict[str, Any]:
+        """Operational connector status (D5 allowlist only; no financial data)."""
+        if provider not in CONNECTOR_PROVIDERS:
+            raise ValidationError("unknown connector provider")
+        body = self._request("GET", f"/connectors/{provider}/status")
+        if not isinstance(body, dict):
+            raise UnavailableError("unexpected connector status shape")
+        return sanitise_connector_status(body)
+
     def template(self, kind: str) -> str:
         """Blank copy of one template."""
         if not _KIND.match(kind or ""):
@@ -450,3 +482,23 @@ def mask_summary(body: dict[str, Any]) -> dict[str, Any]:
     out["reason"] = mask_label(str(out.get("reason") or ""))
     out["messages"] = [mask_label(str(m)) for m in out.get("messages") or []]
     return out
+
+
+def _status_value(kind: str, value: Any) -> Any:
+    if kind == "flag":
+        return value if isinstance(value, bool) else None
+    if kind == "count":
+        ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        return value if ok else None
+    if not isinstance(value, str):
+        return None
+    pattern = _STATUS_TOKEN if kind == "token" else _STATUS_INSTANT
+    return value if pattern.match(value) else None
+
+
+def sanitise_connector_status(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Return exactly the D5 status fields, each shape-checked (else None)."""
+    return {
+        name: _status_value(kind, body.get(name))
+        for name, kind in CONNECTOR_STATUS_FIELDS.items()
+    }

@@ -31,6 +31,7 @@ from portfolio_utils.parse_fidelity_positions import (
     _rebuild_portfolio_basket_for_snapshot,
 )
 
+from ..db_tls import opt_in_tls_kwargs
 from .account_register import DDL_SQLITE as REGISTER_DDL_SQLITE
 from .config_store import CONFIG_SANDBOX_DDL
 from .importers import (
@@ -412,8 +413,11 @@ def mysql_target(database: str) -> SqlTarget:
     def connect() -> Any:
         import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
+        host = os.environ.get("DB_HOST", "127.0.0.1")
+        # TODO(#1610): owner G2 decision to require TLS by default here; today TLS
+        # is opt-in through PORTFOLIO_DB_TLS (unset keeps PyMySQL's PREFERRED mode).
         return pymysql.connect(
-            host=os.environ.get("DB_HOST", "127.0.0.1"),
+            host=host,
             port=int(os.environ.get("DB_PORT", "3306")),
             user=os.environ.get("DB_USER", ""),
             password=os.environ.get("DB_PASSWORD", ""),
@@ -421,6 +425,7 @@ def mysql_target(database: str) -> SqlTarget:
             charset="utf8mb4",
             autocommit=False,
             connect_timeout=10,
+            **opt_in_tls_kwargs(host),
         )
 
     return SqlTarget(f"mysql:{database}", connect, "mysql")

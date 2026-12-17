@@ -10,6 +10,7 @@ inventories it.
 | Setting | Meaning |
 |---|---|
 | `PDP_MIRROR_DB_HOST/PORT/USER/PASSWORD/NAME` | `pdp_mirror_reader` login; all required, no `DB_*`/`MYSQL_*`/`PDP_PORTFOLIO_DB_*` fallback; `NAME` must be `openbb_snaptrade_cache` |
+| `PDP_MIRROR_DB_TLS` / `PDP_MIRROR_DB_TLS_CA` | `required` (default), `verify` (with a CA bundle) or `disabled` (loopback host only); #1610 |
 | `PDP_MIRROR_API_TOKEN_FILE` or `PDP_MIRROR_API_TOKEN` | bearer secret (file wins), compared in constant time; must differ from the canonical `PDP_READ_API_TOKEN[_FILE]` or the API refuses to serve (503) |
 | `PDP_MIRROR_API_OWNER_ID` | the owner the token is bound to (D1) |
 | `PDP_MIRROR_API_BINDING_ID` | that owner's `connector_bindings.id`; every query is filtered on it |

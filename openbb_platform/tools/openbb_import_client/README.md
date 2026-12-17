@@ -63,6 +63,12 @@ openbb-import templates --download ./blank --kind holding_map_csv
 
 # Accepted-upload receipts (counts and hash prefixes).
 openbb-import receipts --json
+
+# Broker connector status (#1562): operational fields only (provider,
+# read-only mode, configured/blocked state and reason, policy epoch, queued
+# job count, last retrieval/publication times). Never balances, positions,
+# symbols, account numbers or owner names; other fields are dropped.
+openbb-import connector-status --json
 ```
 
 Sources: `fidelity-positions`, `fidelity-lots`, `fidelity-history`
