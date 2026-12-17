@@ -98,13 +98,14 @@ from .credentials import PersonalApiKey
 from .retry import ResilientReader, build_reader
 from .schedule import (
     GAP_AFTER_ATTEMPTS,
-    MAX_GAPS,
     MAX_STATUS_POLL_HOURS,
+    NON_STRIKE_REASONS,
     RETRYABLE,
     STUCK_AFTER,
     ScheduleState,
     ScheduleStateFile,
     Watchdog,
+    add_gap,
     backoff,
     newer_full_progress,
     plan_kind,
@@ -893,7 +894,8 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
                 for name in _SUCCESS_FIELDS
                 if getattr(mem, name) or getattr(state, name)
             }
-            state = newer_full_progress(mem, state).with_(**newer)
+            saved, _ = state.clamped(now)  # a future-dated file cannot win
+            state = newer_full_progress(mem, saved).with_(**newer)
         state, dropped = state.clamped(now)
         if dropped:
             logger.warning(
@@ -970,12 +972,14 @@ class ConnectorWorker:  # pylint: disable=too-many-instance-attributes
             if got == "complete":
                 gaps = subtract_range(state.gaps, chunk.start, chunk.end)
                 state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
+            elif got == "failed" and why in NON_STRIKE_REASONS:
+                return state, (got, why)  # throttled/slow: not the chunk's fault
             elif got in ("incomplete", "failed"):
                 attempts = state.chunk_attempts + 1
                 if attempts < GAP_AFTER_ATTEMPTS:
                     return state.with_(chunk_attempts=attempts), (got, why)
                 # Persistently incomplete: a recorded known gap, never complete.
-                gaps = (*state.gaps, (chunk.start, chunk.end))[-MAX_GAPS:]
+                gaps = add_gap(state.gaps, chunk.start, chunk.end)
                 state = state.with_(full_cursor=following, chunk_attempts=0, gaps=gaps)
                 logger.warning(
                     "snaptrade worker: full-reconcile chunk recorded as a known gap"
