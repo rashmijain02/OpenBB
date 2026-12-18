@@ -84,6 +84,7 @@
     "ops_mcp": "intel",
     "ops_readiness": "intel",
     "ops_warming": "intel",
+    "owner_controls": "import",
     "pi_alert_rules": "intel",
     "pi_alerts_panel": "intel",
     "pi_backtest_button": "intel",
@@ -185,7 +186,7 @@
   },
   "previousPrefixes": {},
   "fingerprints": {
-    "Personal Financial Advisor": "c173c20a",
+    "Personal Financial Advisor": "66e895d0",
     "Trading Intelligence": "c26f6047",
     "Portfolio Manager": "20853990"
   }

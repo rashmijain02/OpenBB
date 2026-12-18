@@ -315,10 +315,22 @@ def test_batch_ids_are_opaque_and_stable(h: Harness) -> None:
     assert ACCOUNT not in " ".join(first)
 
 
-def test_listing_without_a_stager_fails_closed(h: Harness) -> None:
+def test_listing_without_a_stager_is_an_empty_state(h: Harness) -> None:
+    """#1693: no stager configured is not an error tile; it lists nothing."""
     h.client.app.state.review = sb.ReviewSources(batches=None, decisions=None)
     res = h.client.get(sb.LIST_PATH, headers=AUTH)
-    assert res.status_code == 503
+    assert res.status_code == 200
+    assert res.json() == []
+
+
+def test_listing_stager_error_stays_an_error(h: Harness) -> None:
+    class Boom:
+        def staged_batches(self, owner_id):  # noqa: ARG002
+            raise RuntimeError("stager down")
+
+    h.client.app.state.review = sb.ReviewSources(batches=Boom(), decisions=None)
+    with pytest.raises(RuntimeError, match="stager down"):
+        h.client.get(sb.LIST_PATH, headers=AUTH)
 
 
 def test_list_needs_the_widget_token(h: Harness) -> None:
