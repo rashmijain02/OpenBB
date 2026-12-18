@@ -247,13 +247,25 @@ def _quiet(action: Callable[[], Any]) -> None:
 class PortfolioReadRepository:
     """Opens one read-only snapshot session per request."""
 
-    def __init__(self, connect: Callable[[], Any], database: str) -> None:
-        """``connect`` returns a new DB-API connection to ``database``."""
+    def __init__(
+        self,
+        connect: Callable[[], Any],
+        database: str,
+        *,
+        session_factory: Callable[[Any], Any] = SqlSession,
+    ) -> None:
+        """``connect`` returns a new DB-API connection to ``database``.
+
+        ``session_factory`` wraps the open read-only cursor; the status summary
+        (#1690) passes its own aggregate session and shares this transaction
+        handling.
+        """
         self._connect = connect
         self._database = database
+        self._session_factory = session_factory
 
     @contextmanager
-    def session(self) -> Iterator[SqlSession]:
+    def session(self) -> Iterator[Any]:
         """Yield a :class:`SqlSession`; any store failure is ``Unavailable``."""
         try:
             conn = self._connect()
@@ -270,7 +282,7 @@ class PortfolioReadRepository:
             # The consistent snapshot only holds under REPEATABLE READ.
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            yield SqlSession(cur)
+            yield self._session_factory(cur)
         except ReadApiError:
             raise
         except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
