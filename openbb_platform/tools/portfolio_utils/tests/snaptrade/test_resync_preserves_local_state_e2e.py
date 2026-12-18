@@ -9,12 +9,17 @@ only. Local owner state lives in two places:
 * the canonical tables that hold local labels (``accounts.masked_label``),
   notes (``account_annotations``), groupings (``portfolios.grouping_policy``,
   ``portfolio_groupings``, ``portfolio_account_assignments``) and account
-  classifications. They sit in the same SQLite file as the source mirror, and
-  after the owner's edits are in, SQLite triggers abort any write to them, so
-  a sync that touched them would fail rather than pass quietly.
+  classifications. Here they are SQLite stand-ins in the same file as the
+  source mirror (not the real ``openbb_portfolio`` DDL, which the live
+  ``tests/snaptrade_integration/test_shadow_sync_live.py`` covers). After the
+  owner's edits are in, SQLite triggers abort any write to them, so a sync that
+  touched them would fail rather than pass quietly.
 
 The transport is a GET-only guard: any other method raises before a response is
-produced, and every call must match the read allowlist. Autouse isolation (a
+produced. It also guards the one allowlisted POST
+(``create_read_only_portal_session``) when that capability is enabled; the
+adapter itself refuses it while the capability is off. Every call must match the
+read allowlist. Autouse isolation (a
 socket block, temp HOME, a dead DB) comes from this folder's ``conftest``.
 """
 
@@ -66,7 +71,8 @@ _LOCAL_DDL = (
     "portfolio_id TEXT, kind TEXT, item_key TEXT, payload TEXT)",
 )
 _WRITE_TARGET = re.compile(
-    r"^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)"
+    r"^\s*(?:INSERT(?:\s+(?:OR\s+\w+|IGNORE))?\s+INTO|UPDATE|DELETE\s+FROM"
+    r"|REPLACE\s+INTO)"
     r"\s+`?(\w+)`?",
     re.I,
 )
@@ -257,9 +263,9 @@ def test_resync_keeps_local_labels_groupings_and_mappings(world, owner):
 
 
 def test_resync_never_writes_local_tables_or_drops(world, owner):
-    world.sync.run(world.job())
+    assert world.sync.run(world.job()).outcome == "complete"
     owner.edit()
-    world.sync.run(world.job())
+    assert world.sync.run(world.job()).outcome == "complete"
     written = _write_targets(world)
     assert written, "the sync wrote nothing: the check would be vacuous"
     assert written.isdisjoint(LOCAL_TABLES)
@@ -272,6 +278,8 @@ def test_resync_never_writes_local_tables_or_drops(world, owner):
 
 
 def test_rediscovery_during_resync_keeps_mapping_decisions(world, owner):
+    # Rediscovery is called directly on the in-memory repository, not through
+    # the sync; the resync after it shows the sync leaves that state alone.
     world.sync.run(world.job())
     owner.edit()
     owner.store.freeze()
@@ -303,11 +311,10 @@ def test_adapter_sends_only_allowlisted_get_calls(world, owner):
     world.sync.run(world.job())
     assert world.blocked == []
     assert world.transport.calls, "no provider call was made"
-    for method, path, _query in world.transport.calls:
-        assert method == "GET"
-        matches = [op for op, rx in _OP_PATTERNS if rx.match(path)]
-        assert matches, f"call outside the read allowlist: {path}"
-        assert all(op.method == "GET" for op in matches)
+    for _method, path, _query in world.transport.calls:
+        assert any(
+            rx.match(path) for _op, rx in _OP_PATTERNS
+        ), f"call outside the read allowlist: {path}"
 
 
 def test_the_get_only_guard_refuses_a_mutating_call(world):

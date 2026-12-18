@@ -11,7 +11,7 @@ and no-change receipts, and a kill-switch stop that commits no partial batch.
 
 # pylint: disable=redefined-outer-name,protected-access
 # Test names describe the behaviour; docstrings would repeat them.
-# ruff: noqa: D102, D103
+# ruff: noqa: D102, D103, S608
 from __future__ import annotations
 
 import os
@@ -21,7 +21,15 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from portfolio_utils.portfolio_db.mapping import MappingEngine
+from portfolio_utils.portfolio_db import (
+    _migrate,
+    migrate_core,
+    migrate_facts,
+    migrate_mapping,
+    migrate_publication,
+)
+from portfolio_utils.portfolio_db.mapping import CanonicalAccount, MappingEngine
+from portfolio_utils.portfolio_db.mapping_mysql import MySqlMappingRepository
 from portfolio_utils.snaptrade import sync as sync_mod
 from portfolio_utils.snaptrade.sync import MappingEngineScope, ShadowSync, SyncConfig
 from portfolio_utils.snaptrade_cache import migrate_source_mirror as mm
@@ -288,3 +296,176 @@ def test_writer_role_is_least_privilege_but_can_claim(connect):
             cur.execute("DELETE FROM source_sync_runs WHERE 1 = 0")
     finally:
         conn.close()
+
+
+# -- local state in the real ``openbb_portfolio`` schema (AT-31, #1650) ------------
+
+PORTFOLIO_MIGRATIONS = (
+    migrate_core.MIGRATION,
+    migrate_facts.MIGRATION,
+    migrate_publication.MIGRATION,
+    migrate_mapping.MIGRATION,
+)
+LOCAL_TABLES = (
+    "accounts",
+    "account_mapping_profiles",
+    "account_annotations",
+    "account_classifications",
+    "portfolios",
+    "portfolio_account_assignments",
+    "portfolio_groupings",
+)
+PDB = migrate_core.DB
+
+
+def _grant_statements(text: str) -> list[str]:
+    body = "\n".join(
+        ln for ln in text.splitlines() if ln.strip() and not ln.startswith("--")
+    )
+    return [st.strip() for st in body.split(";") if st.strip()]
+
+
+@pytest.fixture(scope="module")
+def portfolio_db(connect):
+    """Apply the real core/facts/publication/mapping DDL and grants to ``openbb_portfolio``.
+
+    Applied as the throwaway server's root account. ``pdp_sync_writer`` already
+    exists (the mirror fixture) and receives exactly the emitted core grants.
+    """
+    cfg = _settings()
+    root = pymysql.connect(**cfg, charset="utf8mb4", autocommit=True)
+    cur = root.cursor()
+    cur.execute("SET GLOBAL log_bin_trust_function_creators = 1")
+    cur.execute(f"DROP DATABASE IF EXISTS {PDB}")
+    cur.execute(f"CREATE DATABASE {PDB} CHARACTER SET utf8mb4")
+
+    def open_core(_database: str = PDB):
+        return pymysql.connect(**cfg, database=PDB, charset="utf8mb4", autocommit=False)
+
+    for migration in PORTFOLIO_MIGRATIONS:
+        if migration.grants:
+            for stmt in _grant_statements(migration.grants()):
+                cur.execute(stmt)
+    for migration in PORTFOLIO_MIGRATIONS:
+        code = _migrate.run_migration(
+            migration, ["--apply", "--yes"], connect=open_core, out=lambda _s: None
+        )
+        assert code == 0, migration.name
+    for migration in PORTFOLIO_MIGRATIONS:
+        if migration.table_grants:
+            for stmt in _grant_statements(migration.table_grants()):
+                cur.execute(stmt)
+    open_core.root = lambda: pymysql.connect(  # type: ignore[attr-defined]
+        **cfg, database=PDB, charset="utf8mb4", autocommit=True
+    )
+    yield open_core
+    cur.execute(f"DROP DATABASE IF EXISTS {PDB}")
+    root.close()
+
+
+def test_writer_cannot_write_local_label_note_or_grouping_tables(portfolio_db, connect):
+    conn = connect.writer()
+    try:
+        cur = conn.cursor()
+        for sql in (
+            f"UPDATE {PDB}.accounts SET masked_label = 'x' WHERE 1 = 0",
+            f"INSERT INTO {PDB}.account_annotations (id) VALUES ('x')",
+            f"UPDATE {PDB}.portfolios SET label = 'x' WHERE 1 = 0",
+            f"UPDATE {PDB}.portfolio_groupings SET item_key = 'x' WHERE 1 = 0",
+            f"UPDATE {PDB}.portfolio_account_assignments SET role = 'x' WHERE 1 = 0",
+        ):
+            with pytest.raises(pymysql.err.OperationalError) as err:
+                cur.execute(sql)
+            assert err.value.args[0] in (1142, 1143), sql
+    finally:
+        conn.close()
+
+
+def _seed_local_state(portfolio_db) -> tuple[str, str]:
+    owner, household = "o" * 8 + "-0000-4000-8000-000000000001", "h" * 8 + (
+        "-0000-4000-8000-000000000001"
+    )
+    root = portfolio_db.root()
+    cur = root.cursor()
+    cur.execute(
+        f"INSERT INTO {PDB}.owners (id, owner_id, label) VALUES (%s, %s, 'resync')",
+        (owner, owner),
+    )
+    cur.execute(
+        f"INSERT INTO {PDB}.households (id, owner_id, slug) VALUES (%s, %s, 'h1')",
+        (household, owner),
+    )
+    repo = MySqlMappingRepository(connect=portfolio_db)
+    for i, label in ((1, "Retirement ****0101"), (2, "Brokerage ****0102")):
+        repo.add_account(
+            CanonicalAccount(
+                f"acct-{i:04d}", owner, household, "investment", "Fidelity",
+                label, "USD", account_type="IRA",
+            )
+        )  # fmt: skip
+    cur.execute(
+        f"INSERT INTO {PDB}.account_annotations (id, owner_id, account_id, "
+        "note_kind, body) VALUES ('n-1', %s, 'acct-0001', 'note', 'rollover')",
+        (owner,),
+    )
+    cur.execute(
+        f"INSERT INTO {PDB}.account_classifications (id, owner_id, account_id, "
+        "tax_type, is_liability, in_net_worth, source, effective_from) VALUES "
+        "('c-1', %s, 'acct-0001', 'ira', 0, 1, 'owner', '2026-01-01 00:00:00')",
+        (owner,),
+    )
+    cur.execute(
+        f"INSERT INTO {PDB}.portfolios (id, owner_id, household_id, label, purpose, "
+        "reporting_currency, grouping_policy) VALUES ('p-1', %s, %s, 'Core', "
+        "'growth', 'USD', '{\"by\": \"sleeve\"}')",
+        (owner, household),
+    )
+    cur.execute(
+        f"INSERT INTO {PDB}.portfolio_account_assignments (id, owner_id, "
+        "portfolio_id, account_id, role, effective_from) VALUES "
+        "('a-1', %s, 'p-1', 'acct-0001', 'member', '2026-01-01')",
+        (owner,),
+    )
+    cur.execute(
+        f"INSERT INTO {PDB}.portfolio_groupings (id, owner_id, portfolio_id, kind, "
+        "item_key, payload, effective_from) VALUES ('g-1', %s, 'p-1', 'sleeve', "
+        "'growth', '{\"weight\": 0.6}', '2026-01-01')",
+        (owner,),
+    )
+    # The owner's own edits: a relabel and a regrouping.
+    cur.execute(
+        f"UPDATE {PDB}.accounts SET masked_label = 'Roth (mine) ****0101' "
+        "WHERE id = 'acct-0001'"
+    )
+    cur.execute(
+        f'UPDATE {PDB}.portfolios SET grouping_policy = \'{{"by": "region"}}\' '
+        "WHERE id = 'p-1'"
+    )
+    root.close()
+    return owner, household
+
+
+def _dump_local(portfolio_db) -> dict[str, tuple]:
+    root = portfolio_db.root()
+    try:
+        cur = root.cursor()
+        out = {}
+        for table in LOCAL_TABLES:
+            cur.execute(f"SELECT * FROM {PDB}.{table} ORDER BY 1")  # noqa: S608
+            out[table] = tuple(cur.fetchall())
+        return out
+    finally:
+        root.close()
+
+
+def test_shadow_resync_leaves_local_labels_groupings_and_mappings_unchanged(
+    world, portfolio_db
+):
+    _seed_local_state(portfolio_db)
+    before = _dump_local(portfolio_db)
+    assert all(before[t] for t in LOCAL_TABLES), "a seeded table is empty"
+    assert any("Roth (mine)" in str(r) for r in before["accounts"])
+    assert world.sync.run(world.job()).outcome == "complete"
+    world.transport.positions = "positions/positions_empty_complete.json"
+    assert world.sync.run(world.job()).outcome == "complete"
+    assert _dump_local(portfolio_db) == before
