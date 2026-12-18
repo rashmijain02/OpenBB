@@ -1,8 +1,7 @@
 """#1624: with PORTFOLIO_WIDGETS_CANONICAL on, no portfolio_* widget reaches MCP.
 
-The static capability policy cannot follow a runtime flag, so the Portfolio
-composition withholds the canonical widget routes while the flag is on. The
-flag-off inventory is unchanged (covered by ``test_portfolio_adapter``).
+Since #1689 the Portfolio composition withholds every /portfolio/ and /espp/
+route whatever the flag says, so the canonical widgets never reach MCP.
 """
 
 from unittest.mock import patch
@@ -33,23 +32,23 @@ def _paths(app: FastAPI) -> set[str]:
 
 
 def test_canonical_paths_are_the_seven_portfolio_widgets():
-    """Every canonical widget maps onto an approved Portfolio route."""
+    """No canonical widget maps onto an approved Portfolio route (#1689)."""
     assert len(CANONICAL_PATHS) == 7
-    assert CANONICAL_PATHS <= APPROVED_PORTFOLIO_PATHS
+    assert CANONICAL_PATHS.isdisjoint(APPROVED_PORTFOLIO_PATHS)
 
 
 def test_flag_off_composes_every_approved_route(monkeypatch):
-    """Off (the default) nothing changes: all 19 approved routes are composed."""
+    """Off (the default): every approved public route is composed."""
     monkeypatch.delenv(canonical.ENABLE_ENV, raising=False)
     assert _paths(compose_portfolio_app(FastAPI())) >= APPROVED_PORTFOLIO_PATHS
 
 
 def test_flag_on_withholds_canonical_routes(monkeypatch):
-    """On, the composition drops the seven canonical widget routes only."""
+    """On, the composition is the same: no canonical widget route (#1689)."""
     monkeypatch.setenv(canonical.ENABLE_ENV, "1")
     composed = _paths(compose_portfolio_app(FastAPI()))
     assert CANONICAL_PATHS.isdisjoint(composed)
-    assert composed >= APPROVED_PORTFOLIO_PATHS - CANONICAL_PATHS
+    assert composed >= APPROVED_PORTFOLIO_PATHS
 
 
 def _synthetic_read(*_args, **_kwargs) -> canonical.Read:
@@ -92,7 +91,8 @@ async def test_flag_on_portfolio_profiles_list_and_call_no_canonical_tool(
     mcp = create_mcp_server(settings, FastAPI(), auth=("synthetic-user", "x" * 32))
     names = {tool.name for tool in await mcp.list_tools()}
     assert CANONICAL_TOOLS.isdisjoint(names)
-    assert "portfolio_espp_purchases" in names  # the rest of the profile stays
+    assert "portfolio_espp_purchases" not in names  # withheld too (#1689)
+    assert "portfolio_stock_profile" in names  # the public reads stay
 
     payloads = []
     with patch.object(canonical, "read", side_effect=_synthetic_read), patch.object(
