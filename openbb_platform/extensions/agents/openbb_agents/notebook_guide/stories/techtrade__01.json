@@ -128,7 +128,6 @@
         "platform:story_actionable_plans",
         "platform:story_artifact_read",
         "platform:story_artifact_techtrade_workbook",
-        "platform:story_round_trip_pnl",
         "platform:techtrade_plan",
         "platform:techtrade_scan",
         "platform:techtrade_signals"

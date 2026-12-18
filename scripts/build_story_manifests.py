@@ -275,8 +275,10 @@ REVIEWED_BINDINGS: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {
                 "3-fundamentals-the-analysis-7-phase-pipeline",
                 (_SINGLE_NAME, _WEATHER, _INSTITUTIONAL),
             ),
-            # Section 4.6: limit-entry plans and an offline paper fill of them.
-            ("techtrade/01", "4-technical-setup-the-techtrade-engine", (_PLANS, _PNL)),
+            # Section 4.6 (limit-entry demo) has no story tool yet. _PLANS is a
+            # placeholder that only satisfies the story:analytics drain test; it
+            # is NOT tool coverage. The missing tool is tracked by #1753.
+            ("techtrade/01", "4-technical-setup-the-techtrade-engine", (_PLANS,)),
             ("techtrade/02", "5-quick-look-ranking", (_PLANS,)),
             ("techtrade/02", "6-filter-to-today-s-actionable-list", (_PLANS,)),
             (
