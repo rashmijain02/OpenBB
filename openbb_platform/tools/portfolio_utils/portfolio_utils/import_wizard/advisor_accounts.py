@@ -10,7 +10,11 @@ Backs the four ``adv_acct_*`` / ``adv_ov_coverage`` advisor widgets. Inputs:
 States are never collapsed: ``fresh`` (data within the cadence), ``stale``
 (older than the cadence), ``unknown`` (the register lists the account but no
 data exists; never counted as zero) and ``unavailable`` (a data source could
-not be read). A reconciliation break needs ``|delta| > 0.01``.
+not be read). Freshness itself comes from the shared rule
+(:mod:`portfolio_utils.portfolio_db.freshness`, #1691) with the account's
+cadence: ``AccountState.freshness`` carries the shared class (``fresh``,
+``warn``, ``escalate``) and ``stale`` is its display word for warn/escalate.
+A reconciliation break needs ``|delta| > 0.01``.
 
 Logs and responses carry masked labels, counts, ids and hashes only; no
 balances. Reconciliation deltas are the one money value shown, by design.
@@ -24,6 +28,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+
+from portfolio_utils.portfolio_db import freshness as shared_freshness
 
 from . import config_store
 from .account_register import COLUMNS, TABLE, label_is_masked, safe_label
@@ -52,6 +58,26 @@ class AccountState:
     last_date: str = ""
     age_days: int | None = None
     status: str = UNKNOWN
+    freshness: str | None = None  # shared class (#1691); None without data
+
+
+def day_freshness(day: str, as_of: date, cadence_days: int) -> str:
+    """Shared freshness class of day-dated data refreshed every ``cadence_days``."""
+    warn, escalate = shared_freshness.cadence_thresholds(cadence_days)
+    return shared_freshness.classify(
+        datetime.fromisoformat(day[:10]),
+        datetime.combine(as_of, datetime.min.time()),
+        warn_after=warn,
+        escalate_after=escalate,
+    )
+
+
+def apply_freshness(state: AccountState, day: str, as_of: date) -> None:
+    """Set ``last_date``, ``age_days``, ``freshness`` and ``status`` from ``day``."""
+    state.last_date = day
+    state.age_days = (as_of - date.fromisoformat(day)).days
+    state.freshness = day_freshness(day, as_of, state.cadence_days)
+    state.status = STALE if shared_freshness.is_stale(state.freshness) else FRESH
 
 
 @dataclass
@@ -193,9 +219,7 @@ def load_snapshot(
         )
         day = last.get(str(label), "")
         if day:
-            state.last_date = day
-            state.age_days = (as_of - date.fromisoformat(day)).days
-            state.status = STALE if state.age_days > state.cadence_days else FRESH
+            apply_freshness(state, day, as_of)
         elif not snap.sources_ok:
             state.status = UNAVAILABLE
         snap.register.append(state)

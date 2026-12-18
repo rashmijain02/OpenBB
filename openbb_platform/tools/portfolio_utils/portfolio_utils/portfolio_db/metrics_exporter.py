@@ -72,6 +72,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .freshness import STATES as FRESHNESS_VOCABULARY
+
 LOG = logging.getLogger("portfolio_utils.portfolio_db.metrics_exporter")
 
 DEFAULT_HOST = "127.0.0.1"
@@ -105,7 +107,8 @@ OUTCOMES = frozenset(
         OTHER,
     }
 )
-FRESHNESS_STATES = frozenset({"fresh", "warn", "escalate", "unknown", OTHER})
+# The shared freshness vocabulary (#1691); no local copy.
+FRESHNESS_STATES = frozenset({*FRESHNESS_VOCABULARY, OTHER})
 WINDOWS = frozenset({"auto", "incremental", "reconcile_90", "full", OTHER})
 # The worker's run counters (``snaptrade.sync._Run.counters``).
 COUNTERS = frozenset(

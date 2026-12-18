@@ -124,6 +124,10 @@ from .owner_console import (
     CONSOLE_PATHS,
     register as register_owner_console,
 )
+from .owner_controls import (
+    SHELL_PATHS as CONTROLS_SHELL_PATHS,
+    register as register_owner_controls,
+)
 from .pointer_rollback_routes import (
     RollbackStore,
     default_store as default_rollback_store,
@@ -155,7 +159,12 @@ TOKEN_ENV = "IMPORT_WIZARD_TOKEN"  # noqa: S105  # nosec B105 - env var name
 TOKEN_FILE_ENV = "IMPORT_WIZARD_TOKEN_FILE"  # noqa: S105  # nosec B105
 # The owner console shell (#1612) is constant bytes with no data: a browser
 # navigation cannot send a bearer, and every data route it calls stays gated.
-OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"}) | CONSOLE_PATHS
+# The owner controls shell (#1694) is the same kind of page.
+OPEN_PATHS = (
+    frozenset({"/health", "/widgets.json", "/apps.json"})
+    | CONSOLE_PATHS
+    | CONTROLS_SHELL_PATHS
+)
 
 
 def configured_token() -> str:
@@ -201,11 +210,13 @@ def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
 
 
 def advisor_source(as_of: Any) -> advisor_canonical.AdvisorRead | None:
-    """Return the opt-in canonical advisor read at ``as_of`` (#1573), or None.
+    """Return the canonical advisor read at ``as_of`` (#1573), or None.
 
-    Off by default (``IMPORT_WIZARD_ADVISOR_CANONICAL``): every advisor route
-    then answers exactly as before. On, but missing ``PDP_PORTFOLIO_DB_*`` /
-    ``PDP_READ_API_OWNER_ID``: 503 (names only), never a silent CSV fallback.
+    Canonical by default (#1692, ``IMPORT_WIZARD_ADVISOR_CANONICAL`` unset):
+    in force whenever a ``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID``
+    setting is present; incomplete settings are a 503 (names only), never a
+    silent CSV fallback. None: the legacy register answers, labelled
+    ``not_configured`` unless the flag explicitly selects ``legacy``.
     """
     try:
         source = advisor_canonical.from_env()
@@ -448,7 +459,7 @@ def create_app(
             snap, None if rows is None else advisor_accounts.break_count(rows)
         )
         if canonical is None:
-            return cards
+            return advisor_canonical.fallback_rows(cards)
         return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/accounts/coverage")
@@ -480,7 +491,7 @@ def create_app(
         canonical = advisor_source(snap.as_of)
         text = advisor_accounts.coverage_markdown(snap)
         if canonical is None:
-            return text
+            return advisor_canonical.fallback_markdown(text)
         return advisor_canonical.label_markdown(text, canonical)
 
     @app.get("/advisor/accounts/reconciliation")
@@ -523,7 +534,7 @@ def create_app(
             raise HTTPException(422, {"message": str(exc)}) from exc
         cards = networth.kpi_cards(result)
         if canonical is None:
-            return cards
+            return advisor_canonical.fallback_rows(cards)
         return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/networth/history")
@@ -554,7 +565,7 @@ def create_app(
             raise HTTPException(422, {"message": str(exc)}) from exc
         figure = networth.history_figure(results)
         if canonical is None:
-            return figure
+            return advisor_canonical.fallback_figure(figure)
         return advisor_canonical.label_figure(figure, canonical)
 
     @app.get("/w/quarantine")
@@ -753,6 +764,9 @@ def create_app(
 
     register_panel(app, get_panel, sessions, configured_token, clock)
     register_owner_console(app)
+    # Owner controls page (#1694): consent, pause/resume, disconnect, erasure
+    # and rollback over the routes above, with the same owner session + CSRF.
+    register_owner_controls(app)
 
     # API sync batch review (#1571): read-only list; approve/hold/reject of the
     # exact candidate needs the same owner session + CSRF.

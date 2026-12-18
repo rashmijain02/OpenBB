@@ -2,19 +2,19 @@
   "body": [
     {
       "label": "Annualized Volatility (%)",
-      "value": 18.4
+      "value": "Unavailable"
     },
     {
       "label": "1-Day 95% VaR (%)",
-      "value": -2.1
+      "value": "Unavailable"
     },
     {
       "label": "Beta vs SPY",
-      "value": 1.08
+      "value": "Unavailable"
     },
     {
       "label": "Data State",
-      "value": "Demo: synthetic sample book"
+      "value": "Unavailable: account resolver not wired: no account is selected; pick a household or account in the header"
     }
   ],
   "endpoint": "pi/risk/dashboard",

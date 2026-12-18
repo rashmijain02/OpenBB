@@ -818,7 +818,9 @@ class InMemoryControlRepository:
     def add_binding(
         self, binding: Binding, secret_ref: str = "default"  # noqa: S107  # nosec
     ) -> None:
-        """Seed a binding (bindings are created by the connector setup)."""
+        """Seed a binding (tests). Real bindings come from the owner-run operator
+        step (runbook section 2, "Create the connector binding", #1682).
+        """
         with self._lock:
             self.bindings[(binding.owner_id, binding.provider)] = binding
             self.secret_refs[binding.id] = secret_ref
