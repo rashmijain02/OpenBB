@@ -251,6 +251,10 @@ REAL: dict[str, Real] = {
     # batches apart from uploaded files; private/no-model like the panel, and
     # approve/hold/reject need the owner session + CSRF, never a widget form.
     "snaptrade_sync_batches": Real(IMPORT, 40, 10),
+    # Owner controls link (#1694), Settings & Health: constant markdown that
+    # opens the same-origin owner-session page for consent, pause/resume,
+    # disconnect, erasure and rollback; never a widget form.
+    "owner_controls": Real(IMPORT, 40, 6),
     # Net worth and balance register (#1496): header params by their shared names.
     "adv_ov_kpis": Real(IMPORT, 28, 5, NETWORTH_PARAMS),
     "adv_ov_networth": Real(IMPORT, 20, 10, NETWORTH_PARAMS),
@@ -565,6 +569,7 @@ ADVISOR = App(
                 "adv_set_models",
                 "adv_set_backup",
                 "snaptrade_status",
+                "owner_controls",
             ],
         ),
         (

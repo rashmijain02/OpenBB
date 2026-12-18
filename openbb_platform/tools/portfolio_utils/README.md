@@ -92,7 +92,16 @@ Then set `PDP_PORTFOLIO_DB_NAME=openbb_portfolio_demo` (and `HOST/PORT/USER/
 PASSWORD` for that user), `PDP_READ_API_OWNER_ID=<demo owner id>`,
 `PORTFOLIO_WIDGETS_CANONICAL=1`, and for the mirror status API
 `PDP_MIRROR_DB_NAME=openbb_snaptrade_cache_demo`. The reader settings accept
-exactly these two demo names besides the live ones. Live test:
+exactly these two demo names besides the live ones.
+
+The advisor widgets (`adv_ov_kpis`, `adv_ov_networth`, `adv_ov_coverage`,
+`adv_acct_kpis`) read canonical by default (#1692): with
+`IMPORT_WIZARD_ADVISOR_CANONICAL` unset they use these settings whenever any of
+them is present (incomplete settings answer 503). Without any of them they
+show the legacy register labelled `cache_state=not_configured`. The documented
+fallback is `IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` (or `0`), which serves the
+legacy register exactly as before. Canonical rows carry the shared freshness
+class, `cache_state`, `warnings` and, for an empty state, one `state_message`. Live test:
 `tests/portfolio_db/test_demo_seed_live.py` (throwaway MySQL, `PDP_DDL_SMOKE_*`).
 
 ## Docs

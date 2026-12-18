@@ -1,0 +1,25 @@
+{
+  "body": [
+    {
+      "backend": null,
+      "cagr": null,
+      "data_as_of": "unknown",
+      "data_source": "backtest-run-store",
+      "data_state": "unavailable",
+      "mdd": null,
+      "period": null,
+      "price_basis": null,
+      "recorded_at": null,
+      "review": null,
+      "run_id": null,
+      "sharpe": null,
+      "state": "blocked: the server has no token configured",
+      "strategy": null,
+      "symbols": null,
+      "vol": null
+    }
+  ],
+  "endpoint": "pi/backtest/lab/runs",
+  "params": {},
+  "status_code": 200
+}

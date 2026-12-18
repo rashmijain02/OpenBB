@@ -108,11 +108,14 @@ STATUS_FIELDS = frozenset(
         "last_publication_at",
     }
 )
-_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
-_GATE_RE = re.compile(r"^[A-Za-z0-9._-]{1,16}$")
+_VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")  # fullmatch only (#1726)
+_GATE_RE = re.compile(r"[A-Za-z0-9._-]{1,16}")  # fullmatch only (#1726)
 # A secret-store *name* (never a value); ``:`` is excluded so no owner-supplied
-# name can look like the locked tombstone.
-_SECRET_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# name can look like the locked tombstone. Always ``fullmatch``: ``$`` also
+# matches before a trailing newline (#1710). ``migrate_connector_binding_creation``
+# enforces the same pattern in the database, anchored with ``\z``.
+SECRET_REF_PATTERN = r"[A-Za-z0-9._-]{1,64}"  # noqa: S105  # nosec B105 (a name)
+_SECRET_REF_RE = re.compile(SECRET_REF_PATTERN)
 LOCKED_SECRET_PREFIX = "locked:"  # noqa: S105  # nosec B105 (a name prefix)
 DISCONNECT_CONFIRMATION = "disconnect"
 PAUSABLE_STATES = frozenset({"ready", "consent_required"})
@@ -513,9 +516,11 @@ class ConnectorControl:
         """Record a new consent version (replacing the active one)."""
         _check_provider(provider)
         approved = check_resources(resources)
-        if not isinstance(policy_version, str) or not _VERSION_RE.match(policy_version):
+        if not isinstance(policy_version, str) or not _VERSION_RE.fullmatch(
+            policy_version
+        ):
             raise ControlError("invalid policy version")
-        if gate_ref is not None and not _GATE_RE.match(gate_ref):
+        if gate_ref is not None and not _GATE_RE.fullmatch(gate_ref):
             raise ControlError("invalid gate reference")
         if self.repo.consent_version_exists(owner_id, provider, policy_version):
             raise ControlError("policy version already recorded", kind="conflict")
@@ -629,7 +634,7 @@ class ConnectorControl:
         if binding.state not in RECONNECTABLE_STATES:
             raise ControlError(f"connector is {binding.state}", kind="conflict")
         if secret_ref is not None and (
-            not isinstance(secret_ref, str) or not _SECRET_REF_RE.match(secret_ref)
+            not isinstance(secret_ref, str) or not _SECRET_REF_RE.fullmatch(secret_ref)
         ):
             raise ControlError("invalid secret reference")
         current = self.repo.binding_secret_ref(owner_id, binding.id) or ""
@@ -816,7 +821,9 @@ class InMemoryControlRepository:
     def add_binding(
         self, binding: Binding, secret_ref: str = "default"  # noqa: S107  # nosec
     ) -> None:
-        """Seed a binding (bindings are created by the connector setup)."""
+        """Seed a binding (tests). Real bindings come from the owner-run operator
+        step (runbook section 2, "Create the connector binding", #1682).
+        """
         with self._lock:
             self.bindings[(binding.owner_id, binding.provider)] = binding
             self.secret_refs[binding.id] = secret_ref
