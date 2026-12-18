@@ -49,6 +49,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
 from portfolio_utils.mortgage_amortization import MortgageCalculator
+from portfolio_utils.portfolio_db import freshness as shared_freshness
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from . import account_value, advisor_accounts, config_store
@@ -259,7 +260,8 @@ def _status(day: str, at: date, cadence: int, month_start: date | None) -> str:
     seen = date.fromisoformat(day)
     if month_start is not None:
         return FRESH if seen >= month_start else STALE
-    return FRESH if (at - seen).days <= cadence else STALE
+    fresh_class = advisor_accounts.day_freshness(day, at, cadence)  # shared rule
+    return STALE if shared_freshness.is_stale(fresh_class) else FRESH
 
 
 def _money(value: Decimal) -> float:

@@ -39,7 +39,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ... import ai_privacy
-from ..freshness import WARN_AFTER
+from .. import freshness
 from . import codec
 from .errors import (
     GenerationChanged,
@@ -51,8 +51,9 @@ from .errors import (
 
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
-# PRD 16: warn after 36 hours without a newer provider sync (shared constant).
-DEFAULT_STALE_AFTER = WARN_AFTER
+# PRD 16 / #1691: the shared freshness rule (warn >= 36 h, escalate >= 72 h).
+DEFAULT_STALE_AFTER = freshness.WARN_AFTER
+DEFAULT_ESCALATE_AFTER = freshness.ESCALATE_AFTER
 PRIVATE_SOURCE = "openbb_portfolio"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -232,11 +233,13 @@ class ReadService:
         *,
         clock: Callable[[], datetime] | None = None,
         stale_after: timedelta = DEFAULT_STALE_AFTER,
+        escalate_after: timedelta = DEFAULT_ESCALATE_AFTER,
     ) -> None:
         """``clock`` returns naive UTC now (stored instants are naive UTC)."""
         self._repo = repository
         self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
         self._stale_after = stale_after
+        self._escalate_after = max(escalate_after, stale_after)
 
     # -- helpers ---------------------------------------------------------------
 
@@ -342,6 +345,7 @@ class ReadService:
             "retrieved_at": None,
             "published_at": None,
             "coverage": None,
+            "freshness": None,  # shared class; null for as-of (historical) reads
         }
         with self._repo.session() as s:
             account = self._known_account(s, owner_id, account_id)
@@ -446,14 +450,18 @@ class ReadService:
                 {"code": "legacy_unverified", "message": "legacy import, unverified"}
             )
         reference = self._clock() if meta["as_of"] is None else None
-        fresh_at = gen.get("retrieved_at") or gen["published_at"]
-        if reference is not None and reference - fresh_at > self._stale_after:
-            state = "stale"
-            warnings.append(
-                {
-                    "code": "stale",
-                    "message": "no newer accepted generation within "
-                    f"{int(self._stale_after.total_seconds() // 3600)} hours",
-                }
+        if reference is not None:
+            fresh_at = gen.get("retrieved_at") or gen["published_at"]
+            thresholds = {
+                "warn_after": self._stale_after,
+                "escalate_after": self._escalate_after,
+            }
+            meta["freshness"] = freshness.classify(fresh_at, reference, **thresholds)
+            if freshness.is_stale(meta["freshness"]):
+                state = "stale"
+            warnings.extend(
+                freshness.stale_warnings(
+                    meta["freshness"], subject="accepted generation", **thresholds
+                )
             )
         return _envelope(data, state, meta, page, warnings)

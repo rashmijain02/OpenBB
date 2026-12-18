@@ -327,6 +327,72 @@ so it stays a wizard route.
 - Tests: `tests/portfolio_db/test_connector_cli_1646.py` (offline); `test_connector_cli_live.py` (live, a user
   holding only `pdp_owner_control`, publisher as `pdp_publisher`, throwaway MySQL 8.4).
 
+### Binding creation (#1682)
+
+No package code creates a `connector_bindings` row. `migrate_owner_control_binding_insert_revoke` (#1678) removed the
+unused table-level INSERT from `pdp_owner_control`, and `test_no_package_code_inserts_a_binding` allows exactly one
+writer: `portfolio_db/demo_seed.py` (admin, synthetic `_demo` database only, #1686). A real binding is therefore
+created by an **owner-run operator step**, not by a role: runbook section 2, "Create the connector binding (#1682)".
+
+**Decision: operator step, no standing INSERT grant.** Options weighed:
+
+| Option | For | Against |
+|---|---|---|
+| A. Operator step: the owner runs one guarded `INSERT` as the admin account that already applies the `--emit-grants` text (**chosen**) | No new role or credential; nothing in a long-running process can create a binding; it happens once per owner and provider (D1: one owner, one provider), and every later credential change goes through reconnect, which already exists | Manual; correctness depends on the runbook's precondition checks (owner, no existing row, no tombstone, ref naming) rather than on code; known audit gap: no `connector_lifecycle_events` row records the creation (the event ENUM has none); only `created_at` does |
+| B. Narrow role (`pdp_binding_creator`: column `INSERT (id, owner_id, provider, secret_ref, state)` plus the SELECTs its checks need) behind a wizard connect route | Checks live in code and tests; audit through the route | Brings back a standing binding INSERT in the wizard process, which #1678 just removed; a compromised wizard could add a binding; needs a connect flow that does not exist yet |
+
+Threat analysis (what a wrongly created binding could do, and what stops it):
+
+- **T1, second binding shadows the first (kill-switch bypass).** The control plane and the worker gate
+  (`MySqlControlRepository.binding` / `gate_snapshot`) read `WHERE owner_id = ? AND provider = ? ORDER BY id LIMIT 1`.
+  The unique key is `(owner_id, provider, secret_ref)`, so a second row with another ref is accepted by the schema;
+  if its id sorts first it replaces a `paused`, `disconnected` or `mapping_required` binding as the one the wizard,
+  the CLI and the worker act on, and pause, disconnect and continuity review are bypassed for fetching (the
+  snapshot publisher reads every row's state, so publication stays fenced). **Guard:** the step refuses when any row exists for the owner and provider, in any state
+  (locking read + `NOT EXISTS` in the same transaction). A replacement credential is always a reconnect (new
+  `secret_ref` on the existing row, #1579), never a new row. Defence in depth needs a trigger (follow-up below).
+- **T2, binding after erasure.** Tombstones are per binding id; a new row has a new id, so the worker's
+  `connector_erased` check would not match it (the publishers still refuse every binding of the provider once any
+  tombstone exists, and `credential_erased` still matches a reused name). **Guard:** the step refuses when `erasure_tombstones` has any row for the owner and provider, and the
+  operator checks the ledger fence (`erasure_ledger --owner <uuid>`: `fence: open`) first. Reconnecting after an erasure
+  stays the open owner decision under "Erasure (#1580)".
+- **T3, reuse of a locked or erased credential name.** `trg_connector_bindings_bi` (#1630) refuses a ref that a
+  disconnect locked for the same owner and provider (needs the migrator's phase-2 column SELECT from
+  `migrate_connector_guards`, or every insert fails 1143). The step also requires a ref that matches the control
+  plane's pattern, written `^[A-Za-z0-9._-]{1,64}\z` in the SQL (MySQL's `$` also matches before a trailing
+  newline, so `$` would admit `name\n`; `_SECRET_REF_RE` in `connector_control.py` uses `$` and Python's `re.match`
+  has the same trailing-newline behaviour, pre-existing and not changed here), so it never starts with `locked:`, and equals the worker's
+  `SNAPTRADE_WORKER_CREDENTIAL_REF` (the worker refuses any other ref, `credential_erased` covers erased names).
+- **T4, skipping consent.** The row is created in state `consent_required`, never `ready`: the owner's consent
+  approval in the wizard is what moves it to `ready` (`ConnectorControl.approve_consent`), and the worker and publisher
+  gates also refuse without active consent. `unconfigured` is not used: approval only promotes `consent_required`.
+- **T5, wrong owner.** `owner_id` must equal `IMPORT_WIZARD_OWNER_ID` (the same rule as the connector CLI, #1646) and
+  exist in `owners` (FK). A binding of another owner would be invisible to the wizard and the CLI, which refuse
+  other owners, but the worker would still read it.
+- **T6, secrets in transit.** `secret_ref` is a secret-store **name**; the step never handles the key pair. The
+  statement and its output contain the name and the owner UUID only; keep them out of tickets and shell history like
+  the other placeholders.
+
+**Grants.** None. The admin account needs `SELECT, INSERT` on `openbb_portfolio.connector_bindings` and `SELECT` on
+`owners` and `erasure_tombstones` (any account that applies the `--emit-grants` text already has them). No role
+gains anything; `pdp_owner_control` keeps `SELECT` and `UPDATE (state, secret_ref, disconnected_at)` on bindings.
+
+**Fit with the connector CLI (#1646).** Creation is not a `connector_cli` subcommand: the CLI runs as
+`pdp_owner_control`, which has no INSERT, and adding one would undo #1678. The step reuses the CLI's owner rule
+(`--owner` = `IMPORT_WIZARD_OWNER_ID`) and ends with `connector_cli status --owner <uuid>`, which must answer
+`connection_state` `consent_required` (proof that the wizard and the CLI see the new row). After that, every change
+goes through the existing paths: consent approval and reconnect (wizard), pause, resume, disconnect (wizard or CLI).
+
+**OWNER DECISION (1): keep the operator step, or add an in-app creation path later.** Recommended default: keep the
+operator step for D1 (one owner). Revisit only when the wizard connect flow is built; then prefer a short-lived
+credential (like `PDP_ERASER_DB_*`, set only during an onboarding window) for a dedicated role over a standing grant
+in the wizard process.
+
+**OWNER DECISION (2): DB-enforced one-binding rule.** Recommended default: yes, as a follow-up migration that extends
+`trg_connector_bindings_bi` to refuse a second row for the same `(owner_id, provider)` and any state other than
+`consent_required`, so T1 and T4 hold even for an admin who skips the runbook checks. The demo seeder already inserts
+one `consent_required` row per owner, so it is compatible.
+
 ### Erasure (#1580)
 
 Local erasure (PRD 15.5 item 4, FS-039) is the one place rows are deleted. `migrate_erasure` (openbb_portfolio) and

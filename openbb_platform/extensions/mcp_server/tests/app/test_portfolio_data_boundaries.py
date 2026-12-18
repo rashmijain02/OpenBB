@@ -23,6 +23,31 @@ def _client() -> TestClient:
     return TestClient(compose_portfolio_app(FastAPI()))
 
 
+def _router_client() -> TestClient:
+    """Return a client for the Workspace router (MCP no longer composes it)."""
+    app = FastAPI()
+    app.include_router(portfolio_router.router)
+    return TestClient(app)
+
+
+PRIVATE_PATHS = (
+    "/portfolio/positions",
+    "/portfolio/allocation",
+    "/portfolio/cost_basis",
+    "/portfolio/tax_summary",
+    "/portfolio/summary",
+    "/portfolio/performance",
+    "/portfolio/snapshots",
+    "/espp/purchases",
+)
+
+
+@pytest.mark.parametrize("path", PRIVATE_PATHS)
+def test_private_routes_are_not_composed_for_mcp(path):
+    """#1689: Fidelity facts are not routable in the MCP composition at all."""
+    assert _client().get(path).status_code == 404
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -34,7 +59,7 @@ def _client() -> TestClient:
 )
 def test_raw_private_operations_remain_explicitly_blocked(path):
     """Raw lot, owner, account, cost, and tax operations never return data."""
-    response = _client().get(
+    response = _router_client().get(
         path,
         params={"owner": "PRIVATE", "account": "PRIVATE", "symbol": "SYNTH"},
     )
@@ -66,7 +91,7 @@ def test_private_direct_operations_omit_owner_and_account_fields(path, patch_nam
         ]
     )
     with patch.object(portfolio_router, patch_name, return_value=frame):
-        response = _client().get(path)
+        response = _router_client().get(path)
     assert response.status_code == 200
     assert response.json()
     assert {
@@ -94,12 +119,12 @@ def test_database_unavailability_is_not_reported_as_empty_success(path, patch_na
         patch_name,
         side_effect=ValueError("Missing MySQL credential(s): MYSQL_USER"),
     ), pytest.raises(ValueError, match="Missing MySQL credential"):
-        _client().get(path)
+        (_client() if path.startswith("/equity/") else _router_client()).get(path)
 
 
 @pytest.mark.asyncio
-async def test_sanitized_portfolio_summary_invokes_through_mcp():
-    """An admitted private read completes MCP conversion without leaking identifiers."""
+async def test_portfolio_summary_is_refused_through_mcp():
+    """#1689: the basket summary is not an MCP tool; a call never runs it."""
     frame = pd.DataFrame(
         [
             {
@@ -127,11 +152,11 @@ async def test_sanitized_portfolio_summary_invokes_through_mcp():
         portfolio_router,
         "get_portfolio_basket_df",
         return_value=frame,
-    ):
-        result = await mcp.call_tool("portfolio_portfolio_summary", {})
-    payload = str(result)
-    assert "SYNTH" in payload
-    assert "PRIVATE" not in payload
+    ) as basket, pytest.raises(Exception) as caught:
+        await mcp.call_tool("portfolio_portfolio_summary", {})
+    basket.assert_not_called()
+    assert "SYNTH" not in str(caught.value)
+    assert "PRIVATE" not in str(caught.value)
 
 
 def test_espp_widget_does_not_request_private_deposit_account():

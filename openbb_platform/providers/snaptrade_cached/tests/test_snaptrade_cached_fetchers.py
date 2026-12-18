@@ -21,7 +21,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -264,12 +264,19 @@ def test_unsupported_resource_for_account_kind(store):
     assert out.result is None
 
 
-def test_stale_generation_is_served_with_warning_never_refreshed(store):
-    old = _gen(1, retrieved_at=datetime(2026, 12, 1, 0, 0, 0))
+@pytest.mark.parametrize(
+    ("age_hours", "codes"),
+    [(36, ["stale"]), (72, ["stale", "stale_escalated"])],
+)
+def test_stale_generation_is_served_with_warning_never_refreshed(
+    store, age_hours, codes
+):
+    # The service clock is pinned to NOW; ages are exact shared-rule bands (#1691).
+    old = _gen(1, retrieved_at=NOW - timedelta(hours=age_hours))
     store["generations"][(OWNER, ACCOUNT, "positions")] = old
     out = run(SnapTradeCachedPositionsFetcher, {"account_id": ACCOUNT})
     assert out.metadata["cache_state"] == "stale"
-    assert [w["code"] for w in out.metadata["warnings"]] == ["stale"]
+    assert [w["code"] for w in out.metadata["warnings"]] == codes
     assert len(out.result) == 1
     assert store["sessions"] == 1  # one local read, no second "refresh" pass
 

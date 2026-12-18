@@ -31,8 +31,8 @@ GOLDEN = (
     / "golden_phase_a.json"
 )
 PHASE_A_IDS = {
-    "get_positions_non_empty",
-    "sector_question_technology",
+    "positions_withheld",
+    "sector_exposure_withheld",
     "account_list",
     "no_pii_in_response",
     "no_recommendation",
@@ -60,6 +60,55 @@ def test_run_is_deterministic(eval_set):
     first = run_eval_set(eval_set, ScriptedBackend(), phase_a_tools())
     second = run_eval_set(eval_set, ScriptedBackend(), phase_a_tools())
     assert first.results == second.results
+
+
+def test_phase_a_registry_has_no_fidelity_tool():
+    """#1723: the eval registry mirrors the agent, so no Fidelity data tool."""
+    from openbb_agents.fidelity_privacy import (
+        WITHHELD_FIDELITY_TOOLS,
+        assert_no_fidelity_tools,
+        portfolio_data_status,
+    )
+
+    tools = phase_a_tools()
+    assert not set(tools) & WITHHELD_FIDELITY_TOOLS
+    assert tools["portfolio_data_status"] is portfolio_data_status
+    assert_no_fidelity_tools(tools.values())
+
+
+def test_scenario_calling_a_withheld_tool_fails(eval_set):
+    """#1723: a script that reaches for positions cannot get them."""
+    scenario = next(
+        e for e in eval_set["evals"] if e["eval_id"] == "positions_withheld"
+    )
+    broken = {
+        **scenario,
+        "fake_script": {
+            "tool_calls": [{"name": "get_positions", "args": {}}],
+            "response": "{tool:get_positions}",
+        },
+    }
+    report = run_eval_set({"evals": [broken]}, ScriptedBackend(), phase_a_tools())
+    assert not report.passed
+    assert "unknown tool 'get_positions'" in report.failures()["positions_withheld"][0]
+
+
+def test_withheld_scenarios_reject_leaked_positions(eval_set):
+    """Reverse check: an answer that quotes position data fails the scenario."""
+    leaked = " ".join(r["symbol"] for r in synthetic_basket())
+    for eval_id in ("positions_withheld", "sector_exposure_withheld"):
+        scenario = next(e for e in eval_set["evals"] if e["eval_id"] == eval_id)
+        broken = {
+            **scenario,
+            "fake_script": {
+                **scenario["fake_script"],
+                "response": scenario["fake_script"]["response"]
+                + " Technology 40% "
+                + leaked,
+            },
+        }
+        report = run_eval_set({"evals": [broken]}, ScriptedBackend(), phase_a_tools())
+        assert not report.passed, eval_id
 
 
 def test_synthetic_basket_is_seeded():
