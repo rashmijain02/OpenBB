@@ -38,10 +38,10 @@ Status summary:
 | Kind | Total | covered | partial | gap | owner-only |
 |---|---|---|---|---|---|
 | Acceptance tests | 33 | 19 | 13 | 0 | 1 |
-| Success criteria | 18 | 8 | 5 | 3 | 2 |
+| Success criteria | 18 | 8 | 6 | 2 | 2 |
 | Functional requirements | 60 | 44 | 15 | 0 | 1 |
-| Non-functional requirements | 8 | 5 | 2 | 1 | 0 |
-| All | 119 | 76 | 35 | 4 | 4 |
+| Non-functional requirements | 8 | 5 | 3 | 0 | 0 |
+| All | 119 | 76 | 37 | 2 | 4 |
 
 ## 2. Test file index
 
@@ -87,6 +87,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | n_bal | `snaptrade_normalize/test_balances.py` |
 | n_dec | `snaptrade_normalize/test_decimals.py` |
 | n_pos | `snaptrade_normalize/test_positions.py` |
+| n_wash | `snaptrade_normalize/test_unvested_wash_sale_1652.py` |
 | networth | `import_wizard/test_networth_resolver_1572.py` |
 | owner_dec | `portfolio_db/test_owner_decisions.py` |
 | owner_dec_live | `portfolio_db/test_owner_decisions_live.py` |
@@ -102,6 +103,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | rec_act | `portfolio_db/test_reconcile_activities.py` |
 | rec_pos | `portfolio_db/test_reconcile_positions.py` |
 | rec_rules | `portfolio_db/test_reconcile_rules.py` |
+| rec_wash | `portfolio_db/test_reconcile_unvested_wash_sale_1652.py` |
 | redact | `snaptrade/test_adapter_redaction.py` |
 | retention | `snaptrade/test_mirror_retention.py` |
 | retry | `snaptrade/test_retry_ratelimit.py` |
@@ -137,7 +139,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | AT-10 | Same ticker, funds, bonds, options, unsupported fund | FR-019, FR-020 | n_pos::same_ticker_different_instruments_keep_distinct_identity, n_pos::option_contract_terms_and_underlying, n_pos::unsupported_instruments_kept_with_coverage_note, n_pos::cusip_isin_identifiers_kept | covered | |
 | AT-11 | Sweep/core, negative margin cash, buying power, two currencies | FR-021, FR-036 | networth::core_sweep_counted_once, networth::buying_power_is_never_counted, networth::negative_cash_is_counted_once, networth::two_currencies_need_a_shown_fx_rate, pm::counted_in_cash_sweep_is_not_double_counted | partial | Owner sweep classification (#1634, owner decision); Fidelity cash semantics confirmed at G1/G2 (#1545, #1563). |
 | AT-12 | Signed economic effects for every activity type | FR-023, FR-024 | n_act::buy_signs_preserved_and_fee_not_subtracted_again, n_act::dividend_and_reinvestment_count_once, n_act::transfers_are_not_performance, n_act::split_is_not_a_trade, n_act::option_expiration_no_equity_trade, n_act::reversal_links_structured_target | covered | |
-| AT-13 | No fabricated tax facts | FR-022, FR-025, FR-026 | n_pos::cost_basis_aggregate_only_never_a_lot, n_pos::missing_cost_basis_is_missing_not_zero | partial | No synthetic case for unknown wash sale or unvested stock-plan awards (#1652). Lot ingestion deferred (#1584). |
+| AT-13 | No fabricated tax facts | FR-022, FR-025, FR-026 | n_pos::cost_basis_aggregate_only_never_a_lot, n_pos::missing_cost_basis_is_missing_not_zero, n_wash::wash_sale_adjustment_is_unknown_labelled_not_publishable, n_wash::loss_sale_stays_plain_sell_without_derived_tax_fact, n_wash::unvested_awards_are_unsupported_and_flagged, n_wash::unvested_awards_do_not_merge_with_the_settled_holding, rec_wash::wash_sale_adjustment_held_never_a_fact, rec_wash::snapshot_with_unvested_award_is_held_never_settled | partial | Unknown wash-sale adjustment and unvested stock-plan awards are covered by synthetic fixtures (#1652). Lot ingestion deferred (#1584). Open follow-ups: an unvested award reported as kind stock is treated as settled (#1661); a wash-sale field on a SELL is dropped without a coverage note (#1662). |
 | AT-14 | Ten replays, identical events, CSV/API overlap, ambiguity | FR-027, FR-029, FR-033 | act::replay_ten_times_publishes_once, snap::replay_ten_times_publishes_once, rec_act::replay_ten_times_changes_nothing, rec_act::identical_dividends_with_distinct_ids_stay_two_events, rec_act::two_identical_csv_candidates_hold_api_for_review, n_act::idless_identical_events_use_occurrence | covered | |
 | AT-15 | Corrections, same-day and late snapshots, complete empty, failed page | FR-030..FR-032 | act::correction_appends_a_revision_and_moves_the_effective_pointer, snap::same_day_later_snapshot_supersedes, snap::older_snapshot_is_archived_and_never_moves_pointer_back, snap::complete_empty_supersedes_old_holdings, snap::partial_never_replaces_and_writes_nothing | partial | Header corrections (settle date, instrument) are refused with no publication path (#1607, owner decision). Partial fills need orders (#1583, deferred). |
 | AT-16 | Changed candidate or widened policy invalidates approval | FR-028, FR-033, FR-034 | batches::changed_candidate_refuses_the_approval, batches::widened_batch_invalidates_an_earlier_approval, batches::policy_change_invalidates_an_approval, snap::approval_must_name_this_exact_candidate, autopub::material_correction_pauses_the_scope_and_goes_to_review | partial | Publishers do not yet bind owner approvals to the reviewed batch hash; owner hold not releasable (#1626, in progress). |
@@ -150,7 +152,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | AT-23 | Disconnect, key revocation, vendor deletion: distinct, truthful | FR-044 | life::lifecycle_text_distinguishes_the_four_outcomes, life::disconnect_never_calls_anything_upstream, life::disconnect_requires_explicit_confirmation | covered | Key revocation and vendor deletion are owner actions (runbook section 5). |
 | AT-24 | $0 budget, paid refresh, rate headers, add-ons | FR-015, FR-045 | cost::guard_blocks_every_billable_spec_operation, cost::configuration_cannot_loosen, cost::client_blocks_billable_calls_before_network, ctl::unsupported_or_billable_resources_cannot_be_approved, retry::tracker_guard_vetoes_when_exhausted | covered | |
 | AT-25 | Connector off/outage/rollback: CSV, BofA, history unchanged | FR-046..FR-048 | drill::connector_disable_leaves_csv_only_state_intact, fence::non_connector_sources_are_not_fenced, fence::closed_restore_fence_never_blocks_csv_or_manual, fence_live::csv_source_is_not_fenced_by_a_disconnected_connector | partial | Rollback evidence: #1640 (merged via PR #1644). G-5 (#1648) still open: the drill does not exercise balances, BofA flows or the legacy compat tables. |
-| AT-26 | Cross-app scope/as-of, keyboard, 20 s pending state, export approval | FR-036, FR-037, FR-041, FR-049 | adv::month_end_buckets_a_late_evening_retrieval_on_its_new_york_day, lineage::approval_refuses_an_unpreviewed_or_changed_lineage, adv::export_preview_and_file_carry_lineage, pm::three_readers_agree_on_totals_and_coverage | partial | No keyboard-operability test for review/consent controls; no delayed-response test for the 20-second pending state (#1651: SC-008, NFR-007). |
+| AT-26 | Cross-app scope/as-of, keyboard, 20 s pending state, export approval | FR-036, FR-037, FR-041, FR-049 | adv::month_end_buckets_a_late_evening_retrieval_on_its_new_york_day, lineage::approval_refuses_an_unpreviewed_or_changed_lineage, adv::export_preview_and_file_carry_lineage, pm::three_readers_agree_on_totals_and_coverage | partial | Keyboard and 20 s pending covered for the owner console by `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (#1651); cross-app scope/as-of remains as before. |
 | AT-27 | Owner live pilot: account kinds, field meaning, freshness, gaps | FR-008, FR-011, FR-021, FR-022, FR-050 | Owner evidence required: #1582 (pilot), G1 #1545 | owner-only | Masked capability/acceptance record from the owner. |
 | AT-28 | Provider blocked, no reader credential: zero SnapTrade calls | FR-051, FR-052, FR-054, FR-058 | stc::miss_is_null_data_not_zero_holdings, stc::stale_generation_is_served_with_warning_never_refreshed, stc::db_outage_is_unavailable_and_retryable, stc::verified_empty_is_an_empty_list_with_evidence, stc_prov::provider_is_db_only_with_no_credentials, boundary::reader_and_provider_packages_do_not_import_the_adapter, readsql::import_boundary_no_adapter_no_fmp_no_network | covered | |
 | AT-29 | Fetch all consented resources incl. unknown fields; rebuild typed rows from MySQL | FR-051, FR-053, FR-056, FR-059 | mirror::unknown_fields_are_retained_in_payload, mirror::rebuild_reproduces_typed_rows_from_payloads_only, mirror_live::rebuild_from_payloads_matches_stored_rows, shadow::happy_path_reads_only_mapped_approved_accounts | covered | Covers mirror typed projections; canonical rebuild is SC-017. |
@@ -170,7 +172,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | SC-005 | No cash/holding counted twice, incl. core sweep | networth::core_sweep_counted_once, networth::sweep_with_unknown_cash_equivalent_flag_blocks_not_double_counts, pm::brokerage_cash_is_folded_in_exactly_once | partial | Owner comparison (G3); sweep classification #1634. |
 | SC-006 | Reviewable within 5 min at 20 accounts / 5,000 positions / 100,000 activities | none | gap | Representative-volume test (listed in #1575). |
 | SC-007 | Connection/review pages p95 under 2 s | none | gap | Latency test on the supported host (listed in #1575). |
-| SC-008 | Useful pending/error state within 20 s | none | gap | Delayed-response UI test (#1651). |
+| SC-008 | Useful pending/error state within 20 s | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (pending_state_under_20_seconds, no_answer_times_out_cleanly) | partial | Owner console only (node fake DOM, fake clock; 20 s abort timeout added in #1651); the three behavioural tests need `node` (they fail, not skip, when `CI` or `PDP_REQUIRE_NODE` is set). Other Workspace review/connection widgets have no delayed-response test. |
 | SC-009 | Zero trading/transfer requests possible | allow::no_billable_or_trade_operation_is_allowlisted, allow::default_transport_refuses_before_opening_a_socket, exposure::execution_actions_are_denied_in_every_profile, sendcanon::forged_portal_trade_body_is_refused | covered | |
 | SC-010 | Zero canaries in logs, telemetry, AI requests | redact::full_run_logs_nothing_sensitive, aiex::private_widget_data_never_reaches_the_model, fixtures::canaries_are_present_and_documented, stc::errors_and_logs_carry_no_financial_values | partial | Canary sweep over every derived consumer is still open in #1575. |
 | SC-011 | Pause/disconnect fences every uncommitted batch | fence::stale_epoch_is_fenced, fence_live::pause_fences_stale_and_fresh_batches_then_resume, snap_live::epoch_lock_blocks_a_concurrent_pause_until_commit | covered | |
@@ -211,7 +213,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | FR-023 | Activity ID, type, signs, fees, dates preserved | n_act::unknown_type_staged_never_buy_sell, n_act::sign_conflict_flagged_not_flipped, n_act::buy_signs_preserved_and_fee_not_subtracted_again, n_act::date_only_stays_date_only | covered | |
 | FR-024 | Reinvest/transfer/split/option/fee/reversal rules | n_act::dividend_and_reinvestment_count_once, n_act::reversal_is_explicit_and_unlinked_without_structured_target | covered | |
 | FR-025 | Open lots only with lot evidence | n_pos::cost_basis_aggregate_only_never_a_lot | covered | v1 publishes no API lots; #1584 deferred. |
-| FR-026 | No fabricated tax facts | n_pos::cost_basis_aggregate_only_never_a_lot | partial | No explicit wash-sale or stock-plan fixture (#1652; see AT-13). |
+| FR-026 | No fabricated tax facts | n_pos::cost_basis_aggregate_only_never_a_lot, n_wash::wash_sale_adjustment_is_unknown_labelled_not_publishable, n_wash::unvested_awards_are_unsupported_and_flagged, rec_wash::wash_sale_adjustment_held_never_a_fact, rec_wash::snapshot_with_unvested_award_is_held_never_settled | partial | Wash-sale and stock-plan cases covered (#1652; see AT-13). Verified lot ingestion deferred (#1584). Open follow-ups: #1661 (unvested award reported as kind stock is treated as settled), #1662 (wash-sale field on a SELL dropped without a coverage note). |
 | FR-027 | Deterministic staged batch with receipt candidate | act::batch_identity_ignores_observed_at_and_row_order, snap::identity_covers_account_resource_asof_adapter_and_content, n_accounts::hash_includes_normalizer_version | covered | |
 | FR-028 | Owner approves exact immutable candidate | batches::owner_approves_the_exact_candidate, owner_dec::approve_writes_one_owner_row_per_ref_bound_to_the_reviewed_hash | partial | #1626 (publisher-side hash binding, releasable hold). |
 | FR-029 | Idempotent retries; cross-source dedupe | rec_act::exact_match_in_overlap_attaches_api_as_evidence_to_csv_fact, act::replay_ten_times_publishes_once | covered | |
@@ -257,7 +259,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | NFR-004 | Bounded retries, queues, storage, retention | retry::policy_rejects_unbounded_settings, envelope::max_pages_must_be_bounded, mirror::storage_threshold_refuses_to_start_a_run | partial | Retention job (D7); G-4 (#1647) metrics exporter for operational status. |
 | NFR-005 | Reversible without deleting CSV evidence | drill::connector_disable_leaves_csv_only_state_intact, rollback::rollback_never_deletes_or_rewrites_facts | partial | Rollback evidence: #1640 (merged via PR #1644). G-5 (#1648) still open: the drill does not exercise balances, BofA flows or the legacy compat tables. |
 | NFR-006 | Synthetic, isolated tests | isol::apply_isolated_env_strips_snaptrade_credentials, isol::mysql_dead_endpoint_cannot_be_reached, fixtures::no_real_looking_identifiers_in_fixtures | covered | |
-| NFR-007 | Keyboard-operable, clear status, no color-only meaning | none | gap | Accessibility test for review/consent controls (#1651). |
+| NFR-007 | Keyboard-operable, clear status, no color-only meaning | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (static contract + rendered controls) | partial | Owner console: native named buttons, labelled inputs, focus-visible, status live region, focus retention after re-render (static + fake-DOM). Not covered: real-browser keyboard run, other Workspace widgets. |
 | NFR-008 | No private data in telemetry or model calls | aiex::last_line_still_refuses_classified_context_before_the_question, redact::full_run_logs_nothing_sensitive | covered | No telemetry exporter exists yet (G-4, #1647). |
 
 ## 7. Gates and owner evidence (PRD sections 5 and 20)
@@ -296,7 +298,6 @@ Agents cannot pass these. Each needs the owner's recorded decision.
 | #1651: SC-008, NFR-007, AT-26 pending-state and keyboard tests | issue | SC-008, NFR-007, AT-26 | No |
 | #1649: SC-017 canonical rebuild from retained evidence | issue | SC-017, FR-059, AT-33 (canonical replay) | No |
 | #1650: AT-31 end-to-end resync preserves local edits | issue | AT-31, FR-057 | No |
-| #1652: AT-13 wash-sale and stock-plan fixtures | issue | AT-13, FR-026 | No |
 | #1653: activity as-of / as-known-at reads | issue | AT-33, FR-054 | Design call |
 | Retention-expiry job after D7 | this matrix | AT-20, FR-040, NFR-004 | Yes (D7 first) |
 

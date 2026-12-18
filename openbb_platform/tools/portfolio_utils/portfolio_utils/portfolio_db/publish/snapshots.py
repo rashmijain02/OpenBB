@@ -56,8 +56,12 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
   committed before an erasure, or against a tampered ledger, is refused rather
   than reported as ``already_published``. The duplicate-key replay path runs
   it too.
+* **In-force history** (#1643): the chain's open interval in
+  ``canonical_generation_intervals`` is closed and the new generation's opened
+  at the publish instant, in the same transaction (:mod:`..intervals`).
 * Runs as ``pdp_publisher``: SELECT/INSERT on facts, receipts, generations, lineage
   and privacy; column UPDATE ``(effective_marker, superseded_at)`` on generations;
+  SELECT/INSERT and column UPDATE ``(in_force_to)`` on the intervals;
   SELECT on decisions and (``migrate_compat`` phase 2) ``policy_epochs`` plus
   the fence columns of ``connector_bindings`` and ``consent_policies``, and
   (``migrate_connector_guards`` phase 2) the link columns of
@@ -89,6 +93,7 @@ from portfolio_utils.snaptrade_normalize.types import (
     ScaleSpec,
 )
 
+from .. import intervals as _intervals
 from .._migrate import default_connect
 from ..connector_control import CONSENT_MAX_AGE, LedgerAnchor
 from ..erasure_ledger import (
@@ -1045,6 +1050,15 @@ def _publish_txn(  # pylint: disable=too-many-locals
                 stamp,
                 1,
             ),
+        )
+        # #1643: the chain's in-force history, same transaction
+        _intervals.move(
+            cur,
+            (owner, c.account_id, c.resource),
+            stamp,
+            "publish",
+            (generation_id, generation_no),
+            PublishFailed,
         )
         fault("generation")
     # 8. lineage and the default AI-exclusion class (D5, PRD 15.3)

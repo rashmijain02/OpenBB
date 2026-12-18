@@ -51,6 +51,8 @@ from portfolio_utils.portfolio_db import (
     migrate_erasure,
     migrate_erasure_hardening,
     migrate_facts,
+    migrate_generation_intervals,
+    migrate_pointer_rollback,
     migrate_publication,
 )
 from portfolio_utils.snaptrade_cache import (
@@ -284,6 +286,9 @@ PORTFOLIO = (
     migrate_publication.MIGRATION,
     migrate_erasure.MIGRATION,
     migrate_erasure_hardening.MIGRATION,
+    # #1643: every publisher, rollback and erasure writes the in-force intervals
+    migrate_pointer_rollback.MIGRATION,
+    migrate_generation_intervals.MIGRATION,
 )
 
 
@@ -415,6 +420,9 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_publication.NEW_TABLE_NAMES)
         + len(migrate_erasure.TABLES)
         + len(migrate_erasure_hardening.TABLES)
+        + 1  # pointer_rollback_decisions
+        # canonical_generation_intervals and the two backfill gate tables
+        + len(migrate_generation_intervals.TABLE_NAMES)
         + 1
     )
     core_triggers = _count(
@@ -429,6 +437,10 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_erasure.TRIGGERS)
         + len(migrate_erasure_hardening.TRIGGERS)
         - len(migrate_erasure_hardening.REPLACED_GUARDS)  # #1637 v2 replace v1
+        + len(migrate_pointer_rollback.TABLES)
+        - 1  # its two append-only triggers
+        + len(migrate_generation_intervals.TABLES)
+        - len(migrate_generation_intervals.TABLE_NAMES)  # #1643: triggers only
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(
