@@ -28,6 +28,10 @@ open a PR, or merge to a repository under any other owner (including
 - The tracking board is
   [Portfolio Intelligence Engine](https://github.com/users/rashmijain02/projects/1/views/1)
   (Project 1, owner `rashmijain02`). It is the single source of truth for status.
+- When creating, splitting, updating or closing issues, follow
+  [the project grouping rule](rules/PROJECT_GROUPING_RULES.md): exactly one
+  primary `program:*` label per issue, and `tracking:container` for parent
+  trackers excluded from execution charts.
 
 ## Development strategy and model policy
 

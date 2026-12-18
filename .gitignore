@@ -224,3 +224,5 @@ _tmp_*.py
 
 # Agent worktrees (Dev Strategy v4, Phase 2)
 .worktrees/
+# Local credential backups (never commit)
+.env.bak*

@@ -1,0 +1,84 @@
+FMP quote timestamp 1795554000 -> 2026-11-24T21:00:00+00:00
+
+===== USAR =====
+par-derived shares 9/30: 380.0M
+vendor shares vs cover: -64.7%  (float 193.5 > outstanding 132.6: True)
+vendor float / cover shares: 51.6%
+market cap (cover shares): 2,507.1  vendor 886.0  understatement x2.83
+EV = 2,507.1 - 1090.877 + 325.0 + 362.229 + 0.844 + 11.1 = 2,115.4
+cash/share = 2.91  (43.5% of price)
+BVPS 12.84  P/B 0.52x;  TBVPS 11.86 P/TB 0.56x;  TBV ex deferred arrangement costs 3,516.6 -> 9.38/sh, P/adjTB 0.71x
+mineral interests share of total assets: 49.8%
+Serra Verde deal price $17.85 vs now: -62.6%
+shares 12/31/25 148.055 + named issuances 226.7 = 374.7 vs 9/30/26 375.078
+YoY share growth 9/30/25 (par-derived 110.0) -> 9/30/26: 241%
+YTD share growth: 153%
+weighted basic shares: {'Q2-25': 92.769, 'Q3-25': 102.589, 'Q4-25': 148.055, 'Q1-26': 217.976, 'Q2-26': 230.081, 'Q3-26': 284.921} -> x3.07 over 5 quarters
+Carester shares at current px: 1.98M
+CHIPS equity-raise requirement >= 1,550 (by 3/31/27 >= 675; by 12/31/27 875)
+  at $6.68 = 232M new shares = 62% of cover count (up to $300M may be convertible notes instead)
+  excluding the assumed $300M: 187M shares = 50%
+listed instrument overhang 24.5M = 6.5% (gov warrants OTM at $17.17)
+FCF: {'Q2-25': -11.156, 'Q3-25': -9.95, 'Q4-25': -51.859, 'Q1-26': -57.097, 'Q2-26': -126.615, 'Q3-26': -226.218}
+Q3 FCF ex acquisition costs: -157.0
+runway on unrestricted cash 1090.877: 4.8-8.6 quarters (burn 127-226/qtr); ex-deal-cost burn 157 -> 6.9 qtrs
+  less Carester cash ($32.1M): 4.7-8.4 quarters
+GM Q4-25: -47%
+GM Q1-26: -35%
+GM Q2-26: -70%
+GM Q3-26: -662%
+GM Q3-26 ex $17.4M inventory charge: -83%
+Q3 warrant FV gains 136.6 (XBRL marketable-securities-gain tag 136.567) vs net income 11.706 -> NI ex FV gains -124.9
+Q3 op loss ex acquisition costs: -72.2; op loss / revenue: 47x
+EV/FY27 consensus sales: 3.97x;  EV / annualised 9M revenue (19.4): 109x
+FY27 consensus revenue / annualised 9M revenue: 28x
+drawdown from 52w high -79.6%; vs 50d -39.8%; vs 200d -62.3%; above 52w low 8.1%
+volume/avg: 1.03
+Blitzer open-market buys: 450,000 sh, $3.00M, avg $6.66 vs px 6.68 (0.3%)
+Humpton (former CEO) sale 88,391 @ 13.75 = $1.22M
+
+===== MP =====
+vendor vs cover: 0.00%; float 81.0% of outstanding
+market cap 6,401.6 (FMP 6,401.6)
+EV (book) = 6,401.6 - 1337.911 + 862.793 + 150.0 + 30.34 + 435.58 = 6,542.4
+notes conv value 1,425 vs principal 862.793 -> in the money: True
+pref as-converted value 478 vs floor 435.58 -> converts: True
+FD shares (if-converted, TSM warrant 1.83M) = 235.26M (+32.0%); capped call worth 321 = 8.9M sh
+FD mcap 8,448; FD EV 7,291; FD shares net of capped call 226.3M
+potential-share overhang (10-Q table) 66.357732M = 37.2% of basic
+cash+STI/share 7.51 (20.9% of price)
+BVPS 10.94 P/B 3.28x; ex PPA upfront asset 9.95 -> 3.61x
+NOTE vendor BS equity 2,363.7 includes the 413.6 pref -> vendor P/B understated
+GM (vendor cost basis) Q2-25: -24.1%
+GM (vendor cost basis) Q3-25: -32.5%
+GM (vendor cost basis) Q4-25: -32.2%
+GM (vendor cost basis) Q1-26: -17.4%
+GM (vendor cost basis) Q2-26: 33.4%
+GM (vendor cost basis) Q3-26: 42.0%
+revenue YoY Q3: 176%
+bill-and-hold share of Q3 revenue: 56%; revenue ex $31.6M one-off heavy-RE sale: 116.1
+Adj EBITDA proxy (segment - corporate - elim) 41.1; PPA income in it 8.1
+FCF: {'Q2-25': -32.661, 'Q3-25': -92.544, 'Q4-25': -109.26, 'Q1-26': -79.285, 'Q2-26': -223.487, 'Q3-26': -125.235} 9M-26 -428.0
+usable above $500M covenant: 837.9; runway 3.7-10.6 qtrs; with revolver 4.7-13.1
+gross cash runway 6.0-16.9 qtrs
+wtd shares YoY 2.0%; over 5 qtrs 9.0%
+EV/FY27 sales 9.4x; EV/FY27 EBITDA 22.0x; FD EV/FY27 EBITDA 24.5x
+FY27 rev consensus vs Q3-26 annualised (591): 17%; vs ex-one-off annualised (464): 49%
+drawdown -53.2%; vs 50d -14.2%; vs 200d -32.2%; above 52w low 12.6%
+volume/avg: 1.00
+Nov-26 open-market buys: 98,603 sh, $3.57M, avg $36.24 vs px (-0.9%)
+Litinsky sales in FMP window (May12-Jun3, 40-row limit; may be incomplete): 605,011 sh, $40.4M, avg $66.71
+  as % of his post-sale indirect holding 11.794M: 5.1%
+Rosenthal May/Jun buys: 17,000@56.62 + 10,000@54.30 = $1.51M
+
+===== FY2026 consensus vs 9M actual =====
+USAR: FY26 cons 57.0 (5; 50.8-62.9) - 9M 14.521 = implied Q4 42.4 (36.3-48.4) = 14.13x Q3
+MP: FY26 cons 464.8 (9; 460.4-471.7) - 9M 346.794 = implied Q4 118.0 (113.7-124.9) = 0.80x Q3
+MP implied Q4 vs Q3 ex $31.6M one-off (116.1): +1.7%
+MP Q1-26 XBRL: GM ex-D&A 18.1%; PPA income 42.273; op income -24.122; op income ex PPA -66.4
+MP Q2-26 XBRL: GM ex-D&A 33.4%; PPA income 17.58; op income -32.029; op income ex PPA -49.6
+MP Q3-26 XBRL: GM ex-D&A 42.0%; PPA income 8.1; op income -22.058; op income ex PPA -30.2
+MP 9M PPA income: 68.0 (10-Q note: 68.0)
+
+===== Comparison =====
+USAR EV / MP EV (book): 0.32
