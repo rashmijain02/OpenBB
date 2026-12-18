@@ -390,6 +390,9 @@ def test_writer_cannot_write_local_label_note_or_grouping_tables(portfolio_db, c
             f"INSERT INTO {PDB}.account_mapping_decisions (id) VALUES ('x')",  # noqa: S608
             f"UPDATE {PDB}.account_review_items SET status = 'x' WHERE 1 = 0",  # noqa: S608
             f"INSERT INTO {PDB}.account_review_items (id) VALUES ('x')",  # noqa: S608
+            f"UPDATE {PDB}.account_mapping_profiles SET account_type = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_mapping_profiles (account_id) VALUES ('x')",  # noqa: S608
+            f"INSERT INTO {PDB}.accounts (id) VALUES ('x')",  # noqa: S608
         ]
         statements += [
             f"DELETE FROM {PDB}.{t} WHERE 1 = 0" for t in LOCAL_TABLES  # noqa: S608
