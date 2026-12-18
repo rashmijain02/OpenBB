@@ -106,7 +106,9 @@ def test_partial_pdp_settings_fail_closed_never_a_fallback() -> None:
 
 
 @pytest.mark.parametrize("value", ["onn", " ON ", "TRUE"])
-def test_unrecognised_or_padded_flag_fails_closed(value, household, monkeypatch) -> None:
+def test_unrecognised_or_padded_flag_fails_closed(
+    value, household, monkeypatch
+) -> None:
     # an unknown value is "on", never the unlabelled legacy fallback
     assert ac.mode({ac.ENABLE_ENV: value}) == ac.MODE_ON
     monkeypatch.setenv(ac.ENABLE_ENV, value)
