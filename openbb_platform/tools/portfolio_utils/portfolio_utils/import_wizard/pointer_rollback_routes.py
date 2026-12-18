@@ -22,11 +22,15 @@ as ``pdp_pointer_rollback``; without its settings both routes answer 503.
 Every path is restricted for every MCP profile in ``capability_policy.json``
 (``deny-snaptrade-connector-panel``, explicit paths plus the ``/owner/``
 prefix): no agent can list or move a pointer. Logs carry codes and ids only,
-never the reason text.
+never the reason text. The reason is checked as text, then only
+``sha256:<hex>`` of its normalised form is passed to the store and kept in the
+decision's ``reason`` column, the same value the operator CLI stores for the
+same reason file (#1714).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from collections.abc import Callable
@@ -34,6 +38,7 @@ from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
 
+from portfolio_utils.portfolio_db.operator_auth import Refused, reason_text_digest
 from portfolio_utils.portfolio_db.publish import pointer_rollback as pr
 
 from . import owner_auth
@@ -96,11 +101,13 @@ def _request(owner: str, body: dict[str, Any]) -> pr.RollbackRequest:
     req = pr.RollbackRequest(owner_id=owner, channel="owner_session", **values)
     try:
         pr.validate(req)
-    except pr.RollbackRefused as exc:
+        # hash only, like the operator CLI's --reason-file (#1714)
+        digest = reason_text_digest(req.reason)
+    except (pr.RollbackRefused, Refused) as exc:
         raise HTTPException(
             422, {"message": "invalid rollback request", "reason": exc.code}
         ) from exc
-    return req
+    return dataclasses.replace(req, reason=f"sha256:{digest}")
 
 
 def register(
