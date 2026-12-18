@@ -32,6 +32,13 @@ Scope, never widened:
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
+* A kept revision whose ``supersedes_revision_id`` names an erased revision
+  (#1673) is re-pointed to its nearest surviving predecessor (NULL when none
+  survives) before the delete, each re-point recorded in
+  ``erasure_revision_repoints`` with the tombstone id (ids only), so the
+  RESTRICT FK never fails the erasure. Erased revisions are deleted newest
+  ``revision_no`` first, so a link between two erased revisions never blocks
+  the delete either (``migrate_erasure_repoint``).
 * Each activity to delete is first marked in ``erasure_activity_marks`` while
   its SnapTrade link still exists (#1637): the ``activities`` delete guard
   requires the mark, so an activity with no source link is never deletable.
@@ -128,6 +135,33 @@ class Plan:
     receipts_to_mark: int = 0
     shared_effective: int = 0
     shared_activities: int = 0
+    # (activity, kept revision, erased predecessor, new link or None), #1673
+    repoints: list[tuple[Any, Any, Any, Any]] = field(default_factory=list)
+
+
+def nearest_survivors(
+    erased: dict[Any, Any], referrers: Iterable[tuple[Any, Any, Any]]
+) -> list[tuple[Any, Any, Any, Any]]:
+    """Re-points for kept revisions that supersede an erased one (#1673).
+
+    ``erased`` maps each erased revision id to its own ``supersedes_revision_id``;
+    ``referrers`` are ``(activity_id, revision_id, supersedes_revision_id)`` rows
+    that name an erased revision. Kept referrers (not erased themselves) get the
+    nearest predecessor up the chain that is not erased, or ``None`` when every
+    predecessor is erased. Returns ``(activity, revision, from, to)`` sorted.
+    """
+    out = []
+    for activity, rev, sup in referrers:
+        if rev in erased or sup not in erased:
+            continue
+        to, seen = sup, set()
+        while to is not None and to in erased:
+            if to in seen:  # a cycle cannot be written; refuse rather than loop
+                raise RuntimeError("supersedes chain cycle")
+            seen.add(to)
+            to = erased[to]
+        out.append((activity, rev, sup, to))
+    return sorted(out, key=lambda r: (str(r[0]), str(r[1])))
 
 
 def _ids(cur: Any, sql: str, params: Sequence[Any]) -> list[Any]:
@@ -303,7 +337,30 @@ class MySqlErasureStore:
             )
         }
         revs |= {r[2] for r in links if r[1] in shared and r[2] not in kept_revs}
-        c["activity_revisions"] = sorted(r for r in revs if r is not None)
+        revs.discard(None)
+        # #1673: links into the erased set; delete newest revision_no first
+        chain = {
+            r[0]: (r[1], int(r[2]))
+            for r in _ids_in(
+                cur,
+                "SELECT id, supersedes_revision_id, revision_no FROM "
+                "activity_revisions WHERE owner_id = %s AND id IN ({marks})",
+                o,
+                sorted(revs),
+            )
+        }
+        c["activity_revisions"] = sorted(chain, key=lambda r: (-chain[r][1], r))
+        p.repoints = nearest_survivors(
+            {r: v[0] for r, v in chain.items()},
+            _ids_in(
+                cur,
+                "SELECT activity_id, id, supersedes_revision_id FROM "
+                "activity_revisions WHERE owner_id = %s AND "
+                "supersedes_revision_id IN ({marks})",
+                o,
+                sorted(chain),
+            ),
+        )
         c["activities"] = exclusive
         p.shared_activities = len(shared)
         effective = _ids_in(
@@ -411,6 +468,8 @@ class MySqlErasureStore:
             derived["ingest_receipts_marked_erased"] = p.receipts_to_mark
         if p.shared_effective:
             derived["blocked_shared_activities"] = p.shared_effective
+        if p.repoints:
+            derived["activity_revisions_repointed"] = len(p.repoints)
         return ErasureScope(
             accounts=tuple(AccountRef(a, str(labels.get(a) or "")) for a in p.accounts),
             evidence=evidence,
@@ -610,6 +669,9 @@ class MySqlErasureStore:
         # before the delete (the owner-scoped FK refuses it otherwise)
         for part in _chunks(p.canonical.get("canonical_generations", [])):
             cur.execute(_intervals.erase_sql(len(part)), (owner, *part))
+        n = self._repoint(cur, t, owner, p.repoints, now)
+        if n:
+            counts["activity_revisions_repointed"] = n
         for table in (
             "privacy_classifications",
             "source_lineage",
@@ -671,7 +733,43 @@ class MySqlErasureStore:
             cur.fetchall()
 
     @staticmethod
+    def _repoint(
+        cur: Any,
+        t: Tombstone,
+        owner: str,
+        repoints: Sequence[tuple[Any, Any, Any, Any]],
+        now: datetime,
+    ) -> int:
+        """Re-point kept links off erased revisions, ledger row first (#1673).
+
+        The ``erasure_revision_repoints`` row (ids only) must exist before the
+        UPDATE: ``trg_activity_revisions_bu_v2`` accepts only an update of
+        ``supersedes_revision_id`` alone to exactly a recorded target. The
+        compare-and-set on the old link makes a changed row fail closed.
+        """
+        n = 0
+        for activity, rev, old, new in repoints:
+            cur.execute(
+                "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id, "
+                "activity_id, revision_id, from_revision_id, to_revision_id, "
+                "repointed_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (str(uuid.uuid4()), owner, t.id, activity, rev, old, new, now),
+            )
+            cur.execute(
+                "UPDATE activity_revisions SET supersedes_revision_id = %s "
+                "WHERE owner_id = %s AND id = %s AND supersedes_revision_id = %s",
+                (new, owner, rev, old),
+            )
+            if int(cur.rowcount or 0) != 1:
+                raise RuntimeError("activity revision link changed during erasure")
+            n += 1
+        return n
+
+    @staticmethod
     def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
+        # activity_revisions ids come newest revision_no first (#1673): a
+        # revision is deleted before the one it supersedes
+        order = " ORDER BY revision_no DESC" if table == "activity_revisions" else ""
         n = 0
         for part in _chunks(list(ids)):
             if owner is None:  # mirror: ids were selected by binding
@@ -682,7 +780,7 @@ class MySqlErasureStore:
             else:
                 cur.execute(
                     f"DELETE FROM {table} WHERE owner_id = %s "  # noqa: S608
-                    f"AND id IN ({_marks(len(part))})",
+                    f"AND id IN ({_marks(len(part))}){order}",
                     (owner, *part),
                 )
             n += int(cur.rowcount or 0)

@@ -415,6 +415,49 @@ FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--ap
 parses it and asserts: no `DELETE` (except the `pdp_eraser` grants of #1580 above), no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
 the SELECT lines above, and no grant at all to the FMP/AI/widget principals.
 
+### Erasure re-point (#1673)
+
+`activity_revisions.supersedes_revision_id` is an owner-scoped FK with no `ON DELETE` clause (RESTRICT). When erasure
+deleted a SnapTrade-only revision of a shared activity that a kept revision superseded, the whole erasure failed with
+1451. Owner decision (2026-12-17): the eraser re-points the kept link to the nearest surviving predecessor (NULL when
+none survives) and records it; erasure always succeeds for this case. `migrate_erasure_repoint` (openbb_portfolio,
+after `portfolio_erasure_hardening`; dry run by default, `--apply` opt-in, owner, after a backup; two-phase grant text).
+
+- **Mechanism: a narrow trigger exception, not a new FK action.** `trg_activity_revisions_bu` (`migrate_facts`,
+  refuses every UPDATE) is replaced by `trg_activity_revisions_bu_v2` (created first, then the old one dropped with
+  `DROP TRIGGER IF EXISTS`, so the table is never unguarded). It still refuses every UPDATE, for every account
+  including the administrator, except one that changes `supersedes_revision_id` alone (every other column compared
+  NULL-safe) from exactly the `from_revision_id` to exactly the `to_revision_id` of a matching
+  `erasure_revision_repoints` row. `ON DELETE SET NULL` was not used: it cannot pick the nearest survivor, it fires no
+  trigger (no audit row) and changing the FK copies the table.
+- **Ledger record.** `erasure_revision_repoints` (owner, tombstone id, activity id, kept revision, erased
+  `from_revision_id`, new `to_revision_id` or NULL, time): ids only, never amounts, content hashes or descriptions; no
+  FK to revisions or activities, so it outlives them and never blocks a later erasure. `BEFORE UPDATE` and `BEFORE
+  DELETE` refuse (append-only). A `BEFORE INSERT` trigger accepts a row only when the kept revision currently
+  supersedes `from_revision_id` (same owner and activity) and the walk up the chain from `from_revision_id` reaches
+  `to_revision_id` (or the root) through SnapTrade-derived revisions only. The eraser writes the row, then the
+  compare-and-set UPDATE, in the erasure transaction (atomic with the deletes and the tombstone row); the tombstone's
+  `erased_counts` and the preview (hashed into `preview_sha256`, which the file ledger line carries) include
+  `activity_revisions_repointed`. The out-of-band ledger file keeps its tombstone-only line format: it is written
+  before the transaction, so it cannot know the re-points, and a new line kind would make deployed readers fail
+  closed (`ledger_corrupt`).
+- **Hashes.** `content_sha256` never covered `supersedes_revision_id` (it is the revision's own content), so a
+  re-pointed revision keeps its hash and the #1649 rebuild verifier, which does not read the link, still matches.
+- **Delete order.** Erased revisions are deleted newest `revision_no` first (`DELETE ... ORDER BY revision_no DESC`):
+  InnoDB checks the FK row by row, so one multi-row DELETE of a correction chain (both revisions erased) failed with
+  1451 whenever the older revision's id sorted first.
+- **Grants.** `pdp_eraser`: column `SELECT (supersedes_revision_id, revision_no)` and column `UPDATE
+  (supersedes_revision_id)` on `activity_revisions` (keys only, no amounts); `INSERT` on `erasure_revision_repoints`
+  (no SELECT, UPDATE or DELETE). `pdp_migrator` (definer): column SELECT on every `activity_revisions` column (the v2
+  trigger compares OLD and NEW of each; the migrator is a locked account, the `source_payloads` precedent of #1580),
+  on the re-point columns and on the generation/receipt/snapshot source columns the SnapTrade check reads
+  (`MIGRATOR_GUARD_COLUMNS` in `migrate_erasure_repoint`). No DELETE, no `GRANT OPTION`, no `*.*`.
+- **Order.** Phase 1, `--apply`, phase 2, then deploy the eraser code. That code reads `supersedes_revision_id` for
+  every erasure that touches an activity revision, so deployed before phase 2 it fails closed (1143, `incomplete`;
+  `erasure_ledger --reapply --apply` finishes it). Old code keeps working after `--apply`.
+- Tests: `tests/portfolio_db/test_erasure_repoint_1673.py` (offline), `test_erasure_repoint_live_1673.py` (live,
+  restricted users, throwaway MySQL 8.4).
+
 ### Generation in-force intervals (#1643)
 
 `migrate_generation_intervals` (openbb_portfolio, after `portfolio_pointer_rollback`; dry run by default, `--apply`

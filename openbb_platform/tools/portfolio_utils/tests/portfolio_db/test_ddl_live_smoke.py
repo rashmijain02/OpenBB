@@ -50,6 +50,7 @@ from portfolio_utils.portfolio_db import (
     migrate_core,
     migrate_erasure,
     migrate_erasure_hardening,
+    migrate_erasure_repoint,
     migrate_facts,
     migrate_generation_intervals,
     migrate_pointer_rollback,
@@ -289,6 +290,8 @@ PORTFOLIO = (
     # #1643: every publisher, rollback and erasure writes the in-force intervals
     migrate_pointer_rollback.MIGRATION,
     migrate_generation_intervals.MIGRATION,
+    # #1673: erasure re-points kept revision links (eraser column grants)
+    migrate_erasure_repoint.MIGRATION,
 )
 
 
@@ -424,6 +427,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         # canonical_generation_intervals and the two backfill gate tables
         + len(migrate_generation_intervals.TABLE_NAMES)
         + 1
+        + len(migrate_erasure_repoint.TABLES)
     )
     core_triggers = _count(
         conn,
@@ -441,6 +445,8 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         - 1  # its two append-only triggers
         + len(migrate_generation_intervals.TABLES)
         - len(migrate_generation_intervals.TABLE_NAMES)  # #1643: triggers only
+        + len(migrate_erasure_repoint.TRIGGERS)
+        - 2  # #1673: one entry is a DROP, and it drops trg_activity_revisions_bu
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(
