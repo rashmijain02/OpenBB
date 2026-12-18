@@ -732,7 +732,9 @@ def _parser() -> argparse.ArgumentParser:
             s.add_argument(
                 "--reason-file",
                 required=True,
-                help="file with the reason (only its SHA-256 is stored)",
+                help="file with a one-line reason; only its unsalted SHA-256 "
+                "is stored, which a dictionary can guess, so never put secrets, "
+                "credentials, account numbers or personal data in it",
             )
             s.add_argument("--apply", action="store_true")
     return p

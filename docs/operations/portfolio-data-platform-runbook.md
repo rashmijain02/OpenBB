@@ -340,7 +340,10 @@ argument error (a mistyped flag, a bad choice) prints only
 `{"refused": "arguments_invalid"}` on stderr, here and in `connector_cli`
 (#1740). A reason is one line on every channel: the route and every reason
 file refuse an interior line break or other control character
-(`reason_invalid`; a final newline is fine) (#1740):
+(`reason_invalid`; a final newline is fine) (#1740). **Rule:** the reason is
+stored as an unsalted SHA-256 digest, which can be guessed with a dictionary, so
+a reason must never contain secrets, credentials, account numbers or personal
+data (owner decision, #1740):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
