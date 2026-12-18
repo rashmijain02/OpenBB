@@ -29,6 +29,12 @@ Scope, never widened:
   locked ``FOR UPDATE`` (chains in sorted order) before any activity mark or
   interval row, the
   same order as the publishers and the rollback, so they never deadlock.
+* **Erasure era** (#1751, ``migrate_erasure_era``): the tombstone records
+  ``erasure_era = 'intervals'`` only when every generation the erasure
+  deletes had an in-force interval (checked before the ids are cleared), so
+  the read API's pre-#1643 flag ``p`` can ignore it even when no
+  ``erasure_restore`` interval was written (no generation left); otherwise
+  ``'unproven'`` and ``p`` keeps the interval-timing rule (fail-closed).
 * **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
   lifecycle row of each revision it deletes goes with that revision. Since
   #1704 the eraser no longer deletes them itself: the lifecycle FK cascades
@@ -103,6 +109,11 @@ from .erasure_ledger import (
     anchor_refusal,
     tail_anchor,
 )
+from .migrate_erasure_era import (
+    COLUMN as ERA_COLUMN,
+    DEFAULT as ERA_UNPROVEN,
+    PROVEN as ERA_PROVEN,
+)
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure_mysql")
 
@@ -120,6 +131,13 @@ PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
 LIFECYCLES = "activity_revision_lifecycles"
 DELETE_KEYS = {LIFECYCLES: "revision_id"}
 SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
+# #1751: the tombstone row; ``erasure_era`` (``migrate_erasure_era``) is fixed
+# at INSERT (the table's BEFORE UPDATE trigger refuses every change).
+SQL_INSERT_TOMBSTONE = (
+    "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id, "
+    "secret_ref_sha256, preview_sha256, erased_counts, erased_at, "
+    f"{ERA_COLUMN}) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
 
 
 def _db_ts(value: datetime) -> datetime:
@@ -133,6 +151,33 @@ def _chunks(ids: Sequence[Any]) -> Iterable[Sequence[Any]]:
 
 def _marks(n: int) -> str:
     return ", ".join(["%s"] * n)
+
+
+def erasure_era(
+    cur: Any, owner: str, generations: Sequence[Any], revisions: Sequence[Any]
+) -> str:
+    """Return the tombstone's ``erasure_era`` (#1751), before the intervals change.
+
+    ``intervals`` only when every generation this erasure deletes has at least
+    one in-force interval (each is kept, as an *erased* interval, so as-known-at
+    reads see the erasure without the pre-#1643 flag ``p``); ``unproven``
+    otherwise, and when revisions are erased with no generation (fail-closed).
+    Reads only ``generation_id`` of ``canonical_generation_intervals`` (the
+    eraser's existing SELECT); runs before ``intervals.erase_sql`` clears it.
+    """
+    if revisions and not generations:
+        return ERA_UNPROVEN
+    placed = 0
+    for part in _chunks(list(generations)):
+        cur.execute(
+            "SELECT COUNT(DISTINCT generation_id) FROM "  # noqa: S608
+            f"{_intervals.TABLE} WHERE owner_id = %s "
+            f"AND generation_id IN ({_marks(len(part))})",
+            (owner, *part),
+        )
+        row = cur.fetchone()
+        placed += int(row[0]) if row and row[0] is not None else 0
+    return ERA_PROVEN if placed == len(set(generations)) else ERA_UNPROVEN
 
 
 @dataclass
@@ -692,6 +737,14 @@ class MySqlErasureStore:
         # an interval lock that a publisher of the chain waits for
         self._lock_chain_heads(cur, owner, p.chains)
         self._mark_activities(cur, owner, p.canonical.get("activities", []))
+        # #1751: whether every erased generation's period is recorded, read
+        # before the erase below clears the generation ids
+        era = erasure_era(
+            cur,
+            owner,
+            p.canonical.get("canonical_generations", []),
+            p.canonical.get("activity_revisions", []),
+        )
         # #1643: the erased generations' in-force intervals keep their bounds
         # but lose the generation id (an as-of read there answers "erased"),
         # before the delete (the owner-scoped FK refuses it otherwise)
@@ -742,9 +795,7 @@ class MySqlErasureStore:
         )
         if cur.fetchone() is None:
             cur.execute(
-                "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id, "
-                "secret_ref_sha256, preview_sha256, erased_counts, erased_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                SQL_INSERT_TOMBSTONE,
                 (
                     t.id,
                     owner,
@@ -754,6 +805,7 @@ class MySqlErasureStore:
                     t.preview_sha256,
                     json.dumps(dict(sorted(counts.items()))),
                     _db_ts(t.erased_at),
+                    era,
                 ),
             )
         return counts
