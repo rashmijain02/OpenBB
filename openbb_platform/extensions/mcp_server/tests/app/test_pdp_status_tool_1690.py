@@ -86,12 +86,9 @@ def _available_summary(**overrides):
         connection_state="ready",
         blocked=False,
         blocked_reason=None,
-        policy_epoch=4,
         consent_state="active",
-        pending_approvals=0,
+        pending_approvals="0",
         freshness="warn",
-        last_successful_retrieval_at="2026-12-16T00:00:00Z",
-        last_publication_at="2026-12-16T00:00:00Z",
         rolled_back=False,
         erasure_fence="none",
         coverage=[
@@ -169,6 +166,18 @@ def test_model_forbids_extra_keys_and_free_text():
         ),
         # #1736 L3: the exact erasure count is gone
         pytest.param(_available_summary(erased_bindings=0), id="erased_bindings"),
+        # owner decision 2026-12-18: no epoch, no instants, pending as a bucket
+        pytest.param(_available_summary(policy_epoch=4), id="policy_epoch"),
+        pytest.param(
+            _available_summary(last_successful_retrieval_at="2026-12-16T00:00:00Z"),
+            id="last_successful_retrieval_at",
+        ),
+        pytest.param(
+            _available_summary(last_publication_at="2026-12-16T00:00:00Z"),
+            id="last_publication_at",
+        ),
+        pytest.param(_available_summary(pending_approvals=1), id="pending-int"),
+        pytest.param(_available_summary(pending_approvals="3"), id="pending-str"),
         # #1736 L2: exact counts and the dropped keys are refused
         pytest.param(_with_coverage(accounts=2), id="accounts-int"),
         pytest.param(_with_coverage(accounts="2"), id="accounts-str"),
@@ -205,7 +214,19 @@ def test_schema_pins_closed_enums_and_buckets():
     """Contract (#1736): fails if any of these fields is widened again."""
     schema = adapter.PdpStatus.model_json_schema(by_alias=True)
     top, defs = schema["properties"], schema["$defs"]
-    assert "erased_bindings" not in _property_names(schema)
+    names = _property_names(schema)
+    for dropped in (
+        "erased_bindings",
+        "policy_epoch",
+        "last_successful_retrieval_at",
+        "last_publication_at",
+    ):
+        assert dropped not in names
+    assert tuple(_enum(top["pending_approvals"])) == pdp_status.COUNT_BUCKETS
+    assert tuple(_enum(top["freshness"])) == freshness.STATES
+    for key, prop in top.items():
+        assert prop.get("type") != "integer", key
+        assert "pattern" not in json.dumps(prop), key
     assert tuple(_enum(top["blocked_reason"])) == pdp_status.BLOCKED_REASONS
     warning = defs["PdpWarning"]["properties"]
     assert tuple(_enum(warning["message"])) == pdp_status.WARNING_MESSAGES

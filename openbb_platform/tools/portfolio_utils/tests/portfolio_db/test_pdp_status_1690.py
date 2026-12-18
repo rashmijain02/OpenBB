@@ -123,9 +123,8 @@ def test_available_status_reports_connector_freshness_coverage_and_flags():
     assert out["configured"] is True
     assert out["connection_state"] == "ready"
     assert out["blocked"] is False and out["blocked_reason"] is None
-    assert out["policy_epoch"] == 7
     assert out["consent_state"] == "active"
-    assert out["pending_approvals"] == 0
+    assert out["pending_approvals"] == "0"
     assert out["erasure_fence"] == "none"
     # #1736 L3: the exact erasure count is not reported; the fence covers it
     assert "erased_bindings" not in out
@@ -133,9 +132,9 @@ def test_available_status_reports_connector_freshness_coverage_and_flags():
     assert out["rolled_back"] is True
     # worst class across generations, from the shared rule (80 h escalates)
     assert out["freshness"] == freshness.ESCALATE
-    # newest instants across generations (the deposit balance, 1 h old)
-    assert out["last_successful_retrieval_at"] == "2026-12-17T11:00:00Z"
-    assert out["last_publication_at"] == "2026-12-17T11:00:00Z"
+    # owner decision 2026-12-18 (#1736): no epoch and no instants, only classes
+    for dropped in DROPPED_FIELDS:
+        assert dropped not in out
     codes = [w["code"] for w in out["warnings"]]
     # the read API envelope's warning codes, in its order
     assert codes == [
@@ -212,7 +211,6 @@ def test_verified_empty_generation_is_not_distinguishable_from_a_hit():
 def test_no_generation_reads_unknown_freshness_not_fresh():
     out = _status(_data(generations=[]))
     assert out["freshness"] == freshness.UNKNOWN
-    assert out["last_successful_retrieval_at"] is None
     assert out["rolled_back"] is False
     assert all(c["freshness"] == freshness.UNKNOWN for c in out["coverage"])
 
@@ -309,11 +307,34 @@ def test_unconfigured_connector():
 
 def test_pending_approvals_and_erasure_fence():
     out = _status(_data(pending_bindings=1, erasure_tombstones=2))
-    assert out["pending_approvals"] == 1
+    assert out["pending_approvals"] == "1+"
     assert out["erasure_fence"] == "active"
     assert "erased_bindings" not in out
     # one tombstone or many reads the same
     assert out == _status(_data(pending_bindings=1, erasure_tombstones=1))
+
+
+@pytest.mark.parametrize("pending", [1, 2, 9])
+def test_pending_approvals_is_a_bucket_never_a_count(pending):
+    out = _status(_data(pending_bindings=pending))
+    assert out["pending_approvals"] == "1+"
+    assert _status(_data(pending_bindings=0))["pending_approvals"] == "0"
+
+
+def test_policy_epoch_is_not_revealed():
+    """#1736 owner decision: no epoch value, count or ordering is reported."""
+    assert _status(_data(policy_epoch=7)) == _status(_data(policy_epoch=8))
+    assert _status(_data(policy_epoch=0)) == _status(_data(policy_epoch=10**6))
+    assert "epoch" not in status_mod.STATUS_QUERIES
+
+
+def test_retrieval_and_publication_instants_are_not_revealed():
+    """Only the freshness class is reported, never an instant."""
+    a = _data(generations=[_gen("investment", "positions", "complete", 1)])
+    b = _data(generations=[_gen("investment", "positions", "complete", 20)])
+    assert _status(a) == _status(b)
+    text = json.dumps(_status(a), default=str)
+    assert not re.search(r"\d{4}-\d{2}-\d{2}", text)
 
 
 def test_unreadable_tombstones_report_unknown_fence_not_none():
@@ -388,6 +409,13 @@ def test_owner_env_name_is_the_read_api_binding():
 
 # -- privacy contract ---------------------------------------------------------
 
+DROPPED_FIELDS = (
+    "policy_epoch",
+    "last_successful_retrieval_at",
+    "last_publication_at",
+    "erased_bindings",
+)
+
 FACT_KEY = re.compile(
     r"amount|price|value|units|quantity|quantities|symbol|cost|balance_|market|"
     r"account_id|account_ref|owner|label|institution|description|^id$|_id$",
@@ -408,6 +436,7 @@ def _keys(obj):
 def test_output_has_only_status_keys_and_no_identifiers():
     out = _status(_data(pending_bindings=1, erasure_tombstones=1))
     assert set(out) == set(status_mod.STATUS_FIELDS)
+    assert set(DROPPED_FIELDS).isdisjoint(status_mod.STATUS_FIELDS)
     assert [k for k in _keys(out) if FACT_KEY.search(k)] == []
     text = json.dumps(out)
     assert OWNER not in text and ACCOUNT not in text
@@ -464,7 +493,6 @@ def test_sql_session_maps_rows_and_isolates_a_tombstone_privilege_error():
             q["owner"]: (("status",), [("active",)]),
             q["binding"]: (("state",), [("ready",)]),
             q["consent"]: (("approved_at", "revoked_at"), [(NOW, None)]),
-            q["epoch"]: (("epoch",), [(3,)]),
             q["pending_bindings"]: (("n",), [(1,)]),
             q["accounts"]: (("account_kind", "n"), [("investment", 2)]),
             q["generations"]: (
@@ -485,7 +513,6 @@ def test_sql_session_maps_rows_and_isolates_a_tombstone_privilege_error():
     assert s.owner_active(OWNER) is True
     assert s.binding_state(OWNER, "snaptrade") == "ready"
     assert s.consent(OWNER, "snaptrade") == (NOW, None)
-    assert s.policy_epoch(OWNER) == 3
     assert s.pending_bindings(OWNER) == 1
     assert s.account_kinds(OWNER) == {"investment": 2}
     assert s.generations(OWNER)[0]["resource"] == "positions"

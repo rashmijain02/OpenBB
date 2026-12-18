@@ -4,7 +4,10 @@ Parity audit section 6 item 2; owner rule (#1689): MCP gets status only. This
 module answers "is the connector healthy, how fresh and how complete is the
 published data" with **no fact**: no amount, symbol, quantity, account or owner
 identifier, account label or institution, and no date of a consent. Derived
-analytics count as private and are not computed here either.
+analytics count as private and are not computed here either. By owner decision
+(2026-12-18, #1736) it also reports no policy epoch and no retrieval or
+publication instant: freshness is the class only, and the gate verdict needs
+no epoch, so the epoch is not read at all.
 
 It reads through the read API's own ``pdp_reader`` path
 (:class:`~.settings.ReaderSettings`, ``PDP_PORTFOLIO_DB_*``; owner bound by
@@ -39,8 +42,8 @@ the shared gate's verdict. A binding still in its DDL default state therefore
 reads ``configured=True``, ``connection_state="unconfigured"``, and is blocked
 only if the gate blocks it (with active consent it does not; #1736).
 
-``pending_approvals`` counts connector bindings waiting on an owner approval
-(consent or account mapping). Per-account mapping review items and
+``pending_approvals`` buckets (``"0"`` / ``"1+"``) the connector bindings
+waiting on an owner approval (consent or account mapping). Per-account mapping review items and
 reconciliation reviews live in tables ``pdp_reader`` cannot read, so they are
 not counted. ``erasure_fence`` is ``active`` when the owner has at least one
 erasure tombstone (publication and reconnect of an erased binding are refused)
@@ -70,7 +73,6 @@ from ..connector_control import (
     ConsentRecord,
     ControlSnapshot,
 )
-from . import codec
 from .errors import ReadApiError
 from .repository import PortfolioReadRepository
 from .service import SUPPORTED_KINDS
@@ -155,12 +157,9 @@ STATUS_FIELDS = (
     "connection_state",
     "blocked",
     "blocked_reason",
-    "policy_epoch",
     "consent_state",
     "pending_approvals",
     "freshness",
-    "last_successful_retrieval_at",
-    "last_publication_at",
     "rolled_back",
     "erasure_fence",
     "coverage",
@@ -178,8 +177,6 @@ STATUS_QUERIES: dict[str, str] = {
     "consent": "SELECT c.approved_at, c.revoked_at FROM consent_policies c "
     "WHERE c.owner_id = %s AND c.provider = %s "
     "ORDER BY (c.revoked_at IS NULL) DESC, c.approved_at DESC LIMIT 1",
-    "epoch": "SELECT COALESCE(MAX(e.epoch), 0) AS epoch FROM policy_epochs e "
-    "WHERE e.owner_id = %s",
     "pending_bindings": "SELECT COUNT(b.id) AS n FROM connector_bindings b "
     f"WHERE b.owner_id = %s AND b.state IN ({_PENDING_IN})",
     "accounts": "SELECT a.account_kind, COUNT(a.id) AS n FROM accounts a "
@@ -234,10 +231,6 @@ class StatusSession:
         """``(approved_at, revoked_at)`` of the deciding consent row, or None."""
         rows = self._rows("consent", (owner_id, provider))
         return (rows[0]["approved_at"], rows[0]["revoked_at"]) if rows else None
-
-    def policy_epoch(self, owner_id: str) -> int:
-        """Return the owner's current policy epoch (0 before any change)."""
-        return int(self._scalar("epoch", (owner_id,)) or 0)
 
     def pending_bindings(self, owner_id: str) -> int:
         """Bindings waiting on an owner approval."""
@@ -366,8 +359,8 @@ class StatusService:  # pylint: disable=too-few-public-methods
         now = self._clock()
         state = s.binding_state(owner_id, PROVIDER)
         consent = s.consent(owner_id, PROVIDER)
-        epoch = s.policy_epoch(owner_id)
-        gate = _gate(owner_id, state, consent, epoch, now)
+        # the gate's verdict does not depend on the epoch, which is not read
+        gate = _gate(owner_id, state, consent, 0, now)
         tombstones = s.erasure_tombstones(owner_id)
         coverage, overall, flags = self._coverage(
             s.account_kinds(owner_id), s.generations(owner_id), now
@@ -378,18 +371,15 @@ class StatusService:  # pylint: disable=too-few-public-methods
             connection_state=state if state is not None else "unconfigured",
             blocked=not gate.allowed,
             blocked_reason=gate.reason,
-            policy_epoch=epoch,
             consent_state=_consent_state(owner_id, consent, now),
-            pending_approvals=s.pending_bindings(owner_id),
-            freshness=overall["freshness"],
-            last_successful_retrieval_at=codec.instant(overall["retrieved_at"]),
-            last_publication_at=codec.instant(overall["published_at"]),
+            pending_approvals=_bucket(s.pending_bindings(owner_id)),
+            freshness=overall,
             rolled_back=flags["rolled_back"],
             erasure_fence=(
                 None if tombstones is None else ("active" if tombstones else "none")
             ),
             coverage=coverage,
-            warnings=self._warnings(flags, overall["freshness"]),
+            warnings=self._warnings(flags, overall),
         )
         return out
 
@@ -397,8 +387,6 @@ class StatusService:  # pylint: disable=too-few-public-methods
     def _coverage(kinds, generations, now):
         coverage = []
         all_classes: list[str] = []
-        retrieved = [g["retrieved_at"] for g in generations if g.get("retrieved_at")]
-        published = [g["published_at"] for g in generations if g.get("published_at")]
         flags = {"rolled_back": False, "partial": False, "legacy": False}
         for resource in RESOURCES:
             rows = [g for g in generations if g["resource"] == resource]
@@ -435,12 +423,7 @@ class StatusService:  # pylint: disable=too-few-public-methods
                     "rolled_back": rolled_back,
                 }
             )
-        overall = {
-            "freshness": _worst(all_classes),
-            "retrieved_at": max(retrieved, default=None),
-            "published_at": max(published, default=None),
-        }
-        return coverage, overall, flags
+        return coverage, _worst(all_classes), flags
 
     @staticmethod
     def _warnings(flags, overall_class) -> list[dict[str, str]]:

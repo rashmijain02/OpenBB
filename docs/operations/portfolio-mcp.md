@@ -85,10 +85,10 @@ public segment universes and an abstract account size.
 `pdp_status` (`GET /api/v1/pdp/status`, rule `pdp-status-only`) is the one
 portfolio data platform tool, in `portfolio-read` and `portfolio-ops`. It
 returns status only: availability, connection state, blocked reason (one of
-the shared gate's reason codes), policy epoch, consent state (`active`,
-`expired`, `invalid`, `revoked`, `none`; no dates or ids), pending approvals
-(bindings waiting on an owner consent or mapping decision), the freshness class
-of the shared rule (#1691), the last retrieval and publication instants,
+the shared gate's reason codes), consent state (`active`, `expired`, `invalid`,
+`revoked`, `none`; no dates or ids), pending approvals (`"0"` or `"1+"`
+bindings waiting on an owner consent or mapping decision), the freshness class
+of the shared rule (#1691: `fresh`, `warn`, `escalate`, `unknown`),
 per-resource coverage in the read API's `cache_state` words (`hit`, `stale`,
 `miss`), the erasure fence (`active` when a tombstone exists), the rolled-back
 flag and the read API's warning codes with their fixed messages. It never
@@ -104,6 +104,14 @@ accounts. A verified-empty generation is reported as `hit` (and
 no positions. The number of erasure tombstones is not reported; the erasure
 fence covers it. The blocked reason and warning messages are closed enums, and
 the contract test fails if any of these fields is widened again.
+
+By owner decision (2026-12-18, #1736) the tool also reports no policy epoch and
+no last retrieval or publication instant. Freshness is reported only as the
+shared class. The epoch is dropped rather than replaced by an opaque token: a
+token would need a server-held secret (an unkeyed hash of a small integer can
+be reversed by enumeration), and a per-process key would make the token change
+on every restart, so it would signal changes that did not happen. The tool does
+not read the epoch at all, because the gate's verdict does not depend on it.
 
 `configured` means a connector binding row exists, `connection_state` is that
 row's state, and `blocked` is the shared sync gate's verdict. A binding still

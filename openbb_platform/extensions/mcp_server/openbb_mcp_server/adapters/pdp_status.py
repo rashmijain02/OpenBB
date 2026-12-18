@@ -2,15 +2,16 @@
 
 Owner rule (#1689): MCP shows status, coverage and freshness only. The single
 tool ``pdp_status`` (``GET /api/v1/pdp/status``) reports connector state,
-blocked reason, policy epoch, consent state, pending approvals count, freshness
-class, last retrieval and publication instants, coverage per resource as
-``"0"`` / ``"1+"`` buckets, the erasure fence and the rolled-back flag, with
+blocked reason, consent state, pending approvals and coverage per resource as
+``"0"`` / ``"1+"`` buckets, the freshness class, the erasure fence and the
+rolled-back flag, with
 the read API envelope's vocabulary (``cache_state`` words, warning codes, the
 #1691 freshness classes).
 
 It never returns a fact: no amount, symbol, quantity, account or owner
-identifier, account label or institution, no exact account or erasure count,
-and no derived analytics. The response model forbids extra keys and every
+identifier, account label or institution, no exact account, approval or
+erasure count, no policy epoch and no retrieval or publication instant (owner
+decision 2026-12-18, #1736), and no derived analytics. The response model forbids extra keys and every
 string is a closed enum (#1736: the blocked reason and warning messages too),
 so a fact field or free text cannot pass through; a summary that does not validate
 is replaced by the ``unavailable`` summary instead of an error that might echo
@@ -116,15 +117,12 @@ class PdpStatus(BaseModel):
     blocked_reason: BlockedReason | None = Field(
         default=None, description="Gate reason code."
     )
-    policy_epoch: int | None = Field(default=None, ge=0)
     consent_state: ConsentState | None = None
-    pending_approvals: int | None = Field(default=None, ge=0)
-    freshness: FreshnessClass | None = None
-    last_successful_retrieval_at: str | None = Field(
-        default=None, pattern=r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$"
+    pending_approvals: CountBucket | None = Field(
+        default=None, description="Bindings waiting on an owner approval (0 or 1+)."
     )
-    last_publication_at: str | None = Field(
-        default=None, pattern=r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$"
+    freshness: FreshnessClass | None = Field(
+        default=None, description="Most severe freshness class (shared rule)."
     )
     rolled_back: bool | None = None
     erasure_fence: ErasureFence | None = None
