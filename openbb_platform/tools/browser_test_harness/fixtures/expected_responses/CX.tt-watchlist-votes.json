@@ -1,0 +1,17 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "eod-snapshot",
+      "data_state": "unavailable",
+      "note": "blocked: the server has no token configured",
+      "state": "unavailable",
+      "symbol": null
+    }
+  ],
+  "endpoint": "tt/watchlist/votes",
+  "params": {
+    "symbol": "AAPL"
+  },
+  "status_code": 200
+}

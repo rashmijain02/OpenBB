@@ -61,7 +61,15 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   ``(effective_marker, superseded_at)`` on generations; SELECT on decisions and
   ``policy_epochs``, plus the FS-038 connector-fence columns; SELECT/INSERT and
   column UPDATE ``(in_force_to)`` on ``canonical_generation_intervals`` (#1643:
-  the checkpoint's in-force interval is opened in the same transaction).
+  the checkpoint's in-force interval is opened in the same transaction), and
+  INSERT on ``activity_revision_lifecycles`` (#1683, ``migrate_activity_lifecycle``).
+* **Revision lifecycle** (#1653 I1, #1683): every new revision gets one
+  ``activity_revision_lifecycles`` row (``recorded_by='publisher'``) in the same
+  transaction, written **after** the pointer compare-and-set, so a reader can
+  tell a cancelled revision from an active one after a later correction. The
+  table's ``BEFORE INSERT`` trigger accepts a publisher row only for a revision
+  of the chain's newest generation that is its activity's effective revision,
+  with ``cancelled`` iff the status this transaction set is ``rejected``.
 * **Connector fence** (FS-038 #1579): a ``snaptrade`` candidate is refused when
   the binding is paused, disconnected or not ready, or its consent is revoked
   (shared with the snapshot publisher), or when the account has no open
@@ -143,6 +151,7 @@ FAULT_STAGES = (
     "revision",
     "link",
     "status",
+    "lifecycle",
     "lineage",
     "before_commit",
 )
@@ -272,6 +281,17 @@ PRIVACY_COLUMNS = _snap.PRIVACY_COLUMNS
 SQL_INSERT_ACTIVITY = _insert("activities", ACTIVITY_COLUMNS)
 SQL_INSERT_REVISION = _insert("activity_revisions", REVISION_COLUMNS)
 SQL_INSERT_LINK = _insert("activity_source_links", LINK_COLUMNS)
+# #1683: one lifecycle row per new revision, after the pointer compare-and-set
+LIFECYCLE_TABLE = "activity_revision_lifecycles"
+LIFECYCLE_COLUMNS = (
+    "revision_id",
+    "owner_id",
+    "lifecycle",
+    "recorded_by",
+    "recorded_at",
+)
+RECORDED_BY_PUBLISHER = "publisher"
+SQL_INSERT_LIFECYCLE = _insert(LIFECYCLE_TABLE, LIFECYCLE_COLUMNS)
 SQL_INSERT_RECEIPT = _snap.SQL_INSERT_RECEIPT
 SQL_INSERT_GENERATION = _snap.SQL_INSERT_GENERATION
 SQL_INSERT_LINEAGE = _snap.SQL_INSERT_LINEAGE
@@ -282,6 +302,42 @@ _ABSENT = Amount(FieldState.ABSENT)
 
 
 # ---- types -----------------------------------------------------------------------
+
+
+def revision_content_sha256(  # pylint: disable=too-many-arguments
+    *,
+    version: str,
+    header: tuple,
+    valid_as_of: datetime,
+    original_type: str,
+    amounts: tuple[Amount, ...],
+    currency: str,
+    description: str | None,
+    lifecycle: str,
+) -> str:
+    """``content_sha256`` of one revision (publisher and lifecycle backfill).
+
+    ``header`` is :meth:`ActivityRevisionRow.header` (``trade_at`` UTC naive),
+    ``amounts`` follow :data:`REVISION_AMOUNTS`. The lifecycle backfill
+    (``migrate_activity_lifecycle``, #1683) recomputes it from the stored
+    columns for every pinned ``version``, so it must stay a pure function of
+    values the tables hold.
+    """
+    return sha256_json(
+        {
+            "v": version,
+            "header": [
+                None if v is None else (v.isoformat() if hasattr(v, "isoformat") else v)
+                for v in header
+            ],
+            "valid_as_of": _db_ts(valid_as_of).isoformat(),
+            "type": original_type,
+            "amounts": [canon_amount(a) for a in amounts],
+            "ccy": currency,
+            "description": description,
+            "lifecycle": lifecycle,
+        }
+    )
 
 
 @dataclass(frozen=True)
@@ -331,24 +387,15 @@ class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
     @property
     def content_sha256(self) -> str:
         """Exact revision content (``activity_revisions.content_sha256``)."""
-        return sha256_json(
-            {
-                "v": PUBLISHER_VERSION,
-                "header": [
-                    (
-                        None
-                        if v is None
-                        else (v.isoformat() if hasattr(v, "isoformat") else v)
-                    )
-                    for v in self.header()
-                ],
-                "valid_as_of": _db_ts(self.valid_as_of).isoformat(),
-                "type": self.original_type,
-                "amounts": [canon_amount(getattr(self, n)) for n in REVISION_AMOUNTS],
-                "ccy": self.currency,
-                "description": self.description,
-                "lifecycle": self.lifecycle,
-            }
+        return revision_content_sha256(
+            version=PUBLISHER_VERSION,
+            header=self.header(),
+            valid_as_of=self.valid_as_of,
+            original_type=self.original_type,
+            amounts=tuple(getattr(self, n) for n in REVISION_AMOUNTS),
+            currency=self.currency,
+            description=self.description,
+            lifecycle=self.lifecycle,
         )
 
 
@@ -691,6 +738,7 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
     observed: datetime,
     generation_id: str,
     fault: Callable[[str], None],
+    stamp: datetime,
 ) -> None:
     owner, r = c.owner_id, p.row
     if p.action == ROW_CREATED:
@@ -736,6 +784,13 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
         if cur.rowcount != 1:
             raise PublishFailed("effective_revision_moved")
         fault("status")
+    # #1683: after the pointer compare-and-set (a created activity points at
+    # its revision 1 from its insert); the table's trigger checks both
+    cur.execute(
+        SQL_INSERT_LIFECYCLE,
+        (p.revision_id, owner, r.lifecycle, RECORDED_BY_PUBLISHER, stamp),
+    )
+    fault("lifecycle")
 
 
 def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
@@ -840,7 +895,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     # 6. facts: new activities, appended revisions, links, pointer moves
     written = [p for p in plans if p.action != ROW_UNCHANGED]
     for p in written:
-        _write_row(cur, c, p, observed, generation_id, fault)
+        _write_row(cur, c, p, observed, generation_id, fault, stamp)
     # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
     tag = json.dumps({"source_kind": c.source_kind})
     for p in written:

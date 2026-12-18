@@ -1,0 +1,16 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "rule": null,
+      "scope": null,
+      "state": "unavailable: blocked: the server has no token configured",
+      "until": null
+    }
+  ],
+  "endpoint": "tt/intraday/cooldowns",
+  "params": {},
+  "status_code": 200
+}

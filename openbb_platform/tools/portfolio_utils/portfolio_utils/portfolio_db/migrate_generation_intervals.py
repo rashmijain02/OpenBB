@@ -109,6 +109,14 @@ there. Periods of generations erased before this migration whose bounds were
 erased with them cannot be recovered: they are attributed to the generation
 that was in force before (exactly what the old window query returned).
 
+Zero-length intervals (#1683, #1653 design 3.5): two events at the same
+instant give the earlier one an interval with ``end == start``. Snapshot chains
+drop it (an as-of pick never lands on it). ``activities`` chains keep it: a
+generation is known to an as-known-at read from its first interval's start, so
+a surviving activities generation without any interval would make every later
+cut of its chain ``history_unavailable``; ``[t, t)`` reads like the
+same-microsecond close and open the writers produce.
+
 Known approximations (old rows do not hold more): erasure tombstones are
 owner-wide (``erasure_tombstones`` has no account or chain), so a restore is
 dated at the owner's first erasure at or after the last interval's start, which
@@ -172,6 +180,8 @@ MIGRATOR_ROLE = "pdp_migrator"
 CLOSED_TABLE = "generation_interval_backfill_closed"
 SESSIONS_TABLE = "generation_interval_backfill_sessions"
 TABLE_NAMES = (TABLE, CLOSED_TABLE, SESSIONS_TABLE)
+# Chains whose zero-length backfill intervals are kept (#1683, see the docstring).
+KEEP_EMPTY_RESOURCES = ("activities",)
 # Columns the INSERT trigger reads as its definer: the generation must be the
 # row's own chain (owner, account, resource) and number.
 TRIGGER_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -495,6 +505,7 @@ def plan_chain(
     rollbacks: Sequence[tuple[str, int, datetime]],
     erasures: Sequence[datetime],
     first_existing: datetime | None = None,
+    keep_empty: bool = False,
 ) -> list[Planned]:
     """Return the intervals of one chain (see the module docstring's rule).
 
@@ -502,6 +513,8 @@ def plan_chain(
     ``erasures`` the owner's tombstone instants. Intervals at or after
     ``first_existing`` (the chain's earliest interval already written) are
     dropped and the last kept one ends there, so a re-run writes nothing.
+    ``keep_empty`` keeps intervals with ``end == start`` (``activities``
+    chains, #1683); otherwise only ``end > start`` survive.
     """
     by_id = {g.id: g for g in gens}
     events = sorted(
@@ -535,7 +548,11 @@ def plan_chain(
                 out.append(Planned(eff[0].id, eff[0].generation_no, at, None))
             elif restored is not None:
                 out[-1] = replace(last, end=restored)
-    out = [p for p in out if p.end is None or p.end > p.start]
+    out = [
+        p
+        for p in out
+        if p.end is None or p.end > p.start or (keep_empty and p.end == p.start)
+    ]
     if first_existing is not None:
         out = [
             (
@@ -601,7 +618,13 @@ def backfill(conn: Any, apply: bool) -> dict[str, int]:
             cur.execute(SQL_FIRST_EXISTING, (owner, account, resource))
             row = cur.fetchone()
             first = row[0] if row else None
-            plan = plan_chain(gens, rollbacks, erasures, first)
+            plan = plan_chain(
+                gens,
+                rollbacks,
+                erasures,
+                first,
+                keep_empty=resource in KEEP_EMPTY_RESOURCES,
+            )
             if not plan:
                 counts["skipped"] += 1
             elif apply:
