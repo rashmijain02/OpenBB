@@ -140,6 +140,25 @@ def test_unknown_provider_is_refused() -> None:
         control(seeded()).approve_consent(OWNER, "plaid", "v1", ("positions",))
 
 
+@pytest.mark.parametrize(
+    ("version", "gate", "message"),
+    [
+        ("v1\n", None, "invalid policy version"),
+        ("v1", "gate-1\n", "invalid gate reference"),
+    ],
+)
+def test_trailing_newline_is_refused(version, gate, message) -> None:
+    """#1726: ``$`` matched before a final newline; the check must be whole-string."""
+    ctl = control(seeded())
+    with pytest.raises(cc.ControlError, match=message):
+        ctl.approve_consent(OWNER, "snaptrade", version, ("positions",), gate)
+
+
+def test_plain_version_and_gate_are_accepted() -> None:
+    ctl = control(seeded())
+    ctl.approve_consent(OWNER, "snaptrade", "v1.2_a-b", ("positions",), "gate-1")
+
+
 # -- enqueue only --------------------------------------------------------------
 
 

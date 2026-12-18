@@ -51,6 +51,7 @@ from portfolio_utils.portfolio_db import (
     migrate_core,
     migrate_erasure,
     migrate_erasure_hardening,
+    migrate_erasure_lifecycle_guard,
     migrate_erasure_repoint,
     migrate_facts,
     migrate_generation_intervals,
@@ -295,6 +296,8 @@ PORTFOLIO = (
     migrate_erasure_repoint.MIGRATION,
     # #1683: the activity publisher and the eraser write revision lifecycles
     migrate_activity_lifecycle.MIGRATION,
+    # #1703/#1704: lifecycle rows go only with their revisions
+    migrate_erasure_lifecycle_guard.MIGRATION,
 )
 
 
@@ -432,6 +435,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_activity_lifecycle.TABLE_NAMES)  # #1683 side + gate tables
         + 1
         + len(migrate_erasure_repoint.TABLES)
+        + len(migrate_erasure_lifecycle_guard.TABLES)
     )
     core_triggers = _count(
         conn,
@@ -453,6 +457,8 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         - 2  # #1673: one entry is a DROP, and it drops trg_activity_revisions_bu
         + len(migrate_activity_lifecycle.TABLES)
         - len(migrate_activity_lifecycle.TABLE_NAMES)  # #1683: triggers only
+        + len(migrate_erasure_lifecycle_guard.TRIGGERS)
+        - len(migrate_erasure_lifecycle_guard.DROPS)  # #1703/#1704: v2 replace v1
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(

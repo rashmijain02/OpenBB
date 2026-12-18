@@ -14,6 +14,7 @@ text (hosts, SQL and values never reach the error or the log).
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -136,6 +137,134 @@ QUERIES: dict[str, str] = {
     "ORDER BY a.trade_date, a.id LIMIT %s",
 }
 
+# ---- #1684 (#1653 I2): activities as known at K ------------------------------------
+#
+# Named placeholders (``%(k)s``) keep the long statements readable; they are
+# turned into positional ``%s`` below (:func:`_positional`), so the SQL text the
+# owner-predicate test reads is the one executed.
+#
+# KNOWN(x) (design D3): x's generation has an interval of this owner that
+# started at or before K. Interval starts are the knowledge timeline: never
+# ``published_at``, ``observed_at`` or ``generation_no`` (reused after a head
+# erasure). START(x): the first interval start of x's generation.
+
+
+def _known(alias: str, rev: str) -> str:
+    return (
+        f"EXISTS (SELECT 1 FROM canonical_generation_intervals {alias} "
+        f"WHERE {alias}.owner_id = %(owner)s AND {alias}.generation_id = "
+        f"{rev}.generation_id AND {alias}.in_force_from <= %(k)s)"
+    )
+
+
+def _start(alias: str, rev: str) -> str:
+    return (
+        f"(SELECT MIN({alias}.in_force_from) FROM canonical_generation_intervals "
+        f"{alias} WHERE {alias}.owner_id = %(owner)s AND {alias}.generation_id = "
+        f"{rev}.generation_id)"
+    )
+
+
+def _erased_between(alias: str, low: str, high: str) -> str:
+    """Return the test: an erased interval of the chain starts in ``[low, high]``."""
+    return (
+        f"EXISTS (SELECT 1 FROM canonical_generation_intervals {alias} "
+        f"WHERE {alias}.owner_id = %(owner)s AND {alias}.account_id = a.account_id "
+        f"AND {alias}.resource = %(resource)s AND {alias}.generation_id IS NULL "
+        f"AND {alias}.in_force_from >= {low} AND {alias}.in_force_from <= {high})"
+    )
+
+
+# 5.1: c(K), e(K), unplaced generations u, and the pre-#1643 erasure flag p.
+# R1: p compares tombstone times with the owner's earliest *written* interval
+# on any chain (once #1643 wrote one, later erasures leave erased intervals).
+# The reader holds only (owner_id, erased_at) of erasure_tombstones.
+_HORIZON = (
+    "SELECT (SELECT COUNT(*) FROM canonical_generation_intervals c "
+    "WHERE c.owner_id = %(owner)s AND c.account_id = %(account)s "
+    "AND c.resource = %(resource)s AND c.in_force_from <= %(k)s) AS intervals, "
+    "(SELECT COUNT(*) FROM canonical_generation_intervals e "
+    "WHERE e.owner_id = %(owner)s AND e.account_id = %(account)s "
+    "AND e.resource = %(resource)s AND e.in_force_from <= %(k)s "
+    "AND e.generation_id IS NULL) AS erased, "
+    "(SELECT COUNT(*) FROM canonical_generations g "
+    "WHERE g.owner_id = %(owner)s AND g.account_id = %(account)s "
+    "AND g.resource = %(resource)s AND NOT EXISTS (SELECT 1 FROM "
+    "canonical_generation_intervals u WHERE u.owner_id = %(owner)s "
+    "AND u.owner_id = g.owner_id AND u.generation_id = g.id)) AS unplaced, "
+    "EXISTS (SELECT 1 FROM erasure_tombstones t WHERE t.owner_id = %(owner)s "
+    "AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals w "
+    "WHERE w.owner_id = %(owner)s AND w.opened_by <> 'backfill' "
+    "AND w.in_force_from <= t.erased_at)) AS erased_before"
+)
+# 5.2: one page at K. r = the newest revision of the activity known at K (D4),
+# of a generation of this chain; n = the next surviving revision above r. A
+# gap (n > r + 1) means erasure: the activity is omitted when an erased
+# interval of the chain starts in [START(r), min(K, START(n))] (the missing
+# revision may have been known at K); a gap with no erased interval in
+# [START(r), START(n)] at all is returned flagged ``unexplained_gap`` and the
+# service refuses the request. ``a.status`` is deliberately not read (3.3).
+# A cancelled pick is not returned, except when its gap must fail the request
+# (unexplained, or any gap when the pre-#1643 flag p is set, R2): dropping it
+# would answer ``hit`` with the activity silently absent (fail-open).
+_GAP = "(n.id IS NOT NULL AND n.revision_no > r.revision_no + 1)"
+
+
+def _unexplained(x: str, sr: str, sn: str) -> str:
+    """Return the test: a gap with no erased interval in [START(r), START(n)]."""
+    return f"({_GAP} AND NOT {_erased_between(x, _start(sr, 'r'), _start(sn, 'n'))})"
+
+
+_KNOWN_ACTIVITIES = (
+    # A18 (#1685): drive the page from the account's trade-date index. Without the
+    # hint MySQL 8.4 starts from the intervals known at K (semi-join LooseScan)
+    # and sorts every known revision: ~450 ms instead of ~10 ms per 100-row
+    # page on 20k activities x 3 revisions.
+    "SELECT /*+ JOIN_PREFIX(a) */ a.id, a.activity_class, a.trade_date, "
+    "a.trade_at, a.time_precision, a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
+    f"r.original_type, {_VSTATE_ACTIVITY}, r.currency, r.description, "
+    f"l.lifecycle, {_GAP} AS revision_gap, "
+    f"{_unexplained('x', 's1', 's2')} AS unexplained_gap "
+    "FROM activities a JOIN activity_revisions r "
+    "ON r.owner_id = %(owner)s AND r.owner_id = a.owner_id AND r.activity_id = a.id "
+    "JOIN canonical_generations g "
+    "ON g.owner_id = %(owner)s AND g.owner_id = r.owner_id AND g.id = r.generation_id "
+    "AND g.account_id = a.account_id AND g.resource = %(resource)s "
+    "LEFT JOIN activity_revision_lifecycles l "
+    "ON l.owner_id = %(owner)s AND l.owner_id = r.owner_id AND l.revision_id = r.id "
+    "LEFT JOIN activity_revisions n "
+    "ON n.owner_id = %(owner)s AND n.activity_id = a.id "
+    "AND n.revision_no = (SELECT MIN(m.revision_no) FROM activity_revisions m "
+    "WHERE m.owner_id = %(owner)s AND m.activity_id = a.id "
+    "AND m.revision_no > r.revision_no) "
+    "WHERE a.owner_id = %(owner)s AND a.account_id = %(account)s "
+    "AND a.trade_date >= %(lo)s AND a.trade_date <= %(hi)s "
+    "AND (a.trade_date, a.id) > (%(after_date)s, %(after_id)s) "
+    f"AND {_known('k1', 'r')} "
+    "AND NOT EXISTS (SELECT 1 FROM activity_revisions q "
+    "WHERE q.owner_id = %(owner)s AND q.activity_id = a.id "
+    f"AND q.revision_no > r.revision_no AND {_known('k2', 'q')}) "
+    f"AND NOT ({_GAP} AND "
+    f"{_erased_between('y', _start('s3', 'r'), 'LEAST(%(k)s, ' + _start('s4', 'n') + ')')}) "
+    "AND (l.lifecycle IS NULL OR l.lifecycle = 'active' "
+    f"OR ({_GAP} AND (%(p)s = 1 OR {_unexplained('z', 's5', 's6')}))) "
+    "ORDER BY a.trade_date, a.id LIMIT %(limit)s"
+)
+_NAMED = re.compile(r"%\((\w+)\)s")
+
+
+def _positional(sql: str) -> tuple[str, tuple[str, ...]]:
+    """Return ``sql`` with ``%(name)s`` turned into ``%s`` and the name order."""
+    return _NAMED.sub("%s", sql), tuple(_NAMED.findall(sql))
+
+
+ARGS: dict[str, tuple[str, ...]] = {}
+for _name, _sql in (
+    ("activity_horizon", _HORIZON),
+    ("activities_known", _KNOWN_ACTIVITIES),
+):
+    QUERIES[_name], ARGS[_name] = _positional(_sql)
+
 # Keyset floors: every real key sorts after these (ids are ASCII UUIDs).
 _MIN_KEY = ""
 _MIN_DATE = date(1, 1, 1)
@@ -149,6 +278,9 @@ class SqlSession:
     def __init__(self, cursor: Any) -> None:
         """Bind the DB-API cursor of the open transaction."""
         self._cur = cursor
+
+    def _named(self, name: str, values: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._rows(name, [values[n] for n in ARGS[name]])
 
     def _rows(self, name: str, args: Sequence[Any]) -> list[dict[str, Any]]:
         self._cur.execute(QUERIES[name], tuple(args))
@@ -235,6 +367,51 @@ class SqlSession:
             limit + 1,
         )
         return self._rows("activities", args)
+
+    def activity_horizon(
+        self, owner_id: str, account_id: str, k: datetime
+    ) -> dict[str, Any]:
+        """``c(K)``, ``e(K)``, unplaced generations and the flag ``p`` (5.1)."""
+        values = {
+            "owner": owner_id,
+            "account": account_id,
+            "resource": "activities",
+            "k": k,
+        }
+        return self._named("activity_horizon", values)[0]
+
+    def activities_known(  # pylint: disable=too-many-arguments
+        self,
+        owner_id: str,
+        account_id: str,
+        k: datetime,
+        start: date | None,
+        end: date | None,
+        after: list[str] | None,
+        limit: int,
+        *,
+        flagged: bool,
+    ):
+        """Activities at their revision known at ``k``, keyset by date/id (5.2).
+
+        ``flagged`` is the pre-#1643 erasure flag ``p`` of 5.1: with it, a
+        cancelled pick with any revision gap is returned so the service can
+        refuse it (R2).
+        """
+        key = after or [_MIN_DATE.isoformat(), _MIN_KEY]
+        values = {
+            "owner": owner_id,
+            "account": account_id,
+            "resource": "activities",
+            "k": k,
+            "lo": start or _MIN_DATE,
+            "hi": end or _MAX_DATE,
+            "after_date": key[0],
+            "after_id": key[1],
+            "limit": limit + 1,
+            "p": int(flagged),
+        }
+        return self._named("activities_known", values)
 
 
 def _quiet(action: Callable[[], Any]) -> None:
