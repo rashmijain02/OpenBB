@@ -882,7 +882,7 @@ _COVERAGE_STEPS: tuple[Step, ...] = (
         "CX.etf-overlap",
         "xray",
         "pi/etf_overlap",
-        {},
+        {"owner": "synthetic-household"},
         "notebooks/portfolio/03-basket-xray-and-risk.ipynb",
         Persona.PM,
         "Coverage — pi_etf_overlap",

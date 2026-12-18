@@ -372,7 +372,15 @@ environment, never on the command line). Like `connector_cli`, it refuses unless
 `--owner` equals `IMPORT_WIZARD_OWNER_ID` (so do `erasure_ledger --owner` and
 `rebuild_verifier`). The reason is read from a file and only its SHA-256 is
 stored (#1696). The removed inline `--reason` is refused with
-`{"refused": "reason_flag_removed"}` without echoing its text (#1714):
+`{"refused": "reason_flag_removed"}` without echoing its text (#1714). Any other
+argument error (a mistyped flag, a bad choice) prints only
+`{"refused": "arguments_invalid"}` on stderr, here and in `connector_cli`
+(#1740). A reason is one line on every channel: the route and every reason
+file refuse an interior line break or other control character
+(`reason_invalid`; a final newline is fine) (#1740). **Rule:** the reason is
+stored as an unsalted SHA-256 digest, which can be guessed with a dictionary, so
+a reason must never contain secrets, credentials, account numbers or personal
+data (owner decision, #1740):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
@@ -380,6 +388,32 @@ python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback rollback \
     --owner <owner-uuid> --account "$A" --resource "$RES" \
     --to "$TO" --expect-current "$CUR" --reason-file reason.txt       # add --apply
+```
+
+**Redacting pre-#1714 raw reasons (#1740, one-off, owner).** Decisions the
+owner route wrote before #1714 (and older operator CLI rows) may hold the reason
+text. `redact_rollback_reasons` rewrites each reason that is not already
+`sha256:<hex>` to the hash the CLI and route store today, printing counts only.
+It is an owner-approved exception to the append-only rule: as the migrator
+(`PDP_PORTFOLIO_DB_*`, the trigger's definer) it checks
+`trg_pointer_rollback_decisions_bu` is exactly the migration's, drops it,
+updates `reason` only in one transaction, and re-creates and re-verifies the
+same trigger (`trigger_restore_failed`, exit 1, if it cannot: recreate it from
+the `migrate_pointer_rollback` dry-run DDL at once). The rollback role has no
+UPDATE, but the trigger guards every owner's and account's decisions, so run
+the script with no other admin or root session open and the rollback route idle
+(wizard stopped, no operator CLI running); it takes no table lock. If a run is
+killed between the drop and the re-create, a re-run refuses `trigger_missing`;
+then run `redact_rollback_reasons --restore-trigger`, which re-creates and
+verifies the migration's exact trigger and refuses `trigger_present` if one
+exists. `decision_sha256` is left as written: it still commits to the original
+decision but can no longer be recomputed from a redacted row. Take a backup
+first:
+
+```bash
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --emit-grants  # run the GRANT
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons               # counts only
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --apply       # then the REVOKE
 ```
 
 The rollback stays in place only while SnapTrade stays stopped for the account:

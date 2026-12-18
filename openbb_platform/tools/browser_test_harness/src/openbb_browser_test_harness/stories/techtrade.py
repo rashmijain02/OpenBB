@@ -271,7 +271,7 @@ _COVERAGE_STEPS: tuple[Step, ...] = (
         ),
         human_expected="Indicator vote rows for the ticker.",
         endpoint="tt/watchlist/votes",
-        params={"symbol": "AAPL"},
+        params={"symbol": "SYN1"},
         tags=("coverage",),
     ),
     Step(
