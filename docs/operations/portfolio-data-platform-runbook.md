@@ -130,19 +130,25 @@ Preconditions:
 - `IMPORT_WIZARD_OWNER_ID` is set; the owner UUID below must equal it and exist
   in `owners`.
 - `SNAPTRADE_WORKER_CREDENTIAL_REF` is set; the `secret_ref` below must equal it,
-  match `^[A-Za-z0-9._-]{1,64}$` and never have been used by this owner (a
+  match `^[A-Za-z0-9._-]{1,64}\z` and never have been used by this owner (a
   disconnect locks a name for good). It is a secret-store **name**, never the
   key.
 - The erasure fence is open: `python -m portfolio_utils.portfolio_db.erasure_ledger
-  --owner <owner-uuid>` answers `open`. If the ledger or the database holds any
+  --owner <owner-uuid>` answers `fence: open`. If the ledger or the database holds any
   SnapTrade tombstone for the owner, stop: reconnecting after an erasure is an
   open owner decision (privileges.md, "Erasure (#1580)").
 
-One transaction; every guard is in the `INSERT ... WHERE`, so a failed check
-inserts nothing:
+Three guards are operator preconditions that the SQL cannot check: the owner
+UUID equals `IMPORT_WIZARD_OWNER_ID`, `@ref` equals
+`SNAPTRADE_WORKER_CREDENTIAL_REF`, and the ledger fence is open (above). The
+other guards (owner exists, ref naming, no binding, no tombstone) are in the
+`INSERT ... WHERE` of one `REPEATABLE READ` transaction, so a failed check
+inserts nothing. Keep the isolation line: under `READ COMMITTED` the locking
+read takes no gap lock, and two concurrent runs can both insert.
 
 ```sql
 SET @owner = '<owner-uuid>', @ref = '<secret-store-name>', @id = UUID();
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 START TRANSACTION;
 SELECT COUNT(*) FROM openbb_portfolio.owners WHERE id = @owner;                 -- expect 1
 SELECT COUNT(*) FROM openbb_portfolio.connector_bindings
@@ -151,7 +157,7 @@ SELECT COUNT(*) FROM openbb_portfolio.erasure_tombstones
  WHERE owner_id = @owner AND provider = 'snaptrade';                            -- expect 0
 INSERT INTO openbb_portfolio.connector_bindings (id, owner_id, provider, secret_ref, state)
 SELECT @id, @owner, 'snaptrade', @ref, 'consent_required' FROM DUAL
- WHERE @ref REGEXP '^[A-Za-z0-9._-]{1,64}$'
+ WHERE @ref REGEXP '^[A-Za-z0-9._-]{1,64}\\z'                                -- \z, not $: $ also matches before a trailing newline
    AND EXISTS (SELECT 1 FROM openbb_portfolio.owners WHERE id = @owner)
    AND NOT EXISTS (SELECT 1 FROM openbb_portfolio.connector_bindings
                     WHERE owner_id = @owner AND provider = 'snaptrade')
@@ -169,6 +175,9 @@ Rules:
   can hide a paused or disconnected one.
 - State is always `consent_required`, never `ready`; the owner's consent
   approval in the wizard moves it to `ready`.
+- Known audit gap: the step writes no `connector_lifecycle_events` row (the
+  event ENUM has no creation event); only the binding's `created_at` records
+  it. Note the date in the owner's change log.
 - Never `UPDATE` or `DELETE` a binding by hand; every later change goes through
   the wizard or `connector_cli` (section 3, step 1; section 4, step 3).
 
@@ -675,4 +684,4 @@ class name only. Exit codes: 0 ok, 2 refused, 1 failure.
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
 | G-4 | A metrics exporter with an enforced label allowlist | Resolved by #1647: `python -m portfolio_utils.portfolio_db.metrics_exporter` (section 7, "Metrics exporter"). Label keys and values are limited in code to the allowlist; it binds to loopback only. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
-| G-7 | How a `connector_bindings` row is created | Documented by #1682: owner-run operator step (section 2, "Create the connector binding"). Not yet enforced by the database: a second binding per owner and provider, or a non-`consent_required` initial state, is refused only by the runbook's checks (follow-up trigger). |
+| G-7 | How a `connector_bindings` row is created | Documented by #1682: owner-run operator step (section 2, "Create the connector binding"). Not yet enforced by the database: a second binding per owner and provider, or a non-`consent_required` initial state, is refused only by the runbook's checks (follow-up trigger). Creation writes no `connector_lifecycle_events` row (known audit gap; only `created_at`). |

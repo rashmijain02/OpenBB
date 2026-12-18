@@ -326,7 +326,7 @@ created by an **owner-run operator step**, not by a role: runbook section 2, "Cr
 
 | Option | For | Against |
 |---|---|---|
-| A. Operator step: the owner runs one guarded `INSERT` as the admin account that already applies the `--emit-grants` text (**chosen**) | No new role or credential; nothing in a long-running process can create a binding; it happens once per owner and provider (D1: one owner, one provider), and every later credential change goes through reconnect, which already exists | Manual; correctness depends on the runbook's precondition checks (owner, no existing row, no tombstone, ref naming) rather than on code; no lifecycle row records it (`created_at` does) |
+| A. Operator step: the owner runs one guarded `INSERT` as the admin account that already applies the `--emit-grants` text (**chosen**) | No new role or credential; nothing in a long-running process can create a binding; it happens once per owner and provider (D1: one owner, one provider), and every later credential change goes through reconnect, which already exists | Manual; correctness depends on the runbook's precondition checks (owner, no existing row, no tombstone, ref naming) rather than on code; known audit gap: no `connector_lifecycle_events` row records the creation (the event ENUM has none); only `created_at` does |
 | B. Narrow role (`pdp_binding_creator`: column `INSERT (id, owner_id, provider, secret_ref, state)` plus the SELECTs its checks need) behind a wizard connect route | Checks live in code and tests; audit through the route | Brings back a standing binding INSERT in the wizard process, which #1678 just removed; a compromised wizard could add a binding; needs a connect flow that does not exist yet |
 
 Threat analysis (what a wrongly created binding could do, and what stops it):
@@ -342,12 +342,14 @@ Threat analysis (what a wrongly created binding could do, and what stops it):
 - **T2, binding after erasure.** Tombstones are per binding id; a new row has a new id, so the worker's
   `connector_erased` check would not match it (the publishers still refuse every binding of the provider once any
   tombstone exists, and `credential_erased` still matches a reused name). **Guard:** the step refuses when `erasure_tombstones` has any row for the owner and provider, and the
-  operator checks the ledger fence (`erasure_ledger --owner <uuid>`: `open`) first. Reconnecting after an erasure
+  operator checks the ledger fence (`erasure_ledger --owner <uuid>`: `fence: open`) first. Reconnecting after an erasure
   stays the open owner decision under "Erasure (#1580)".
 - **T3, reuse of a locked or erased credential name.** `trg_connector_bindings_bi` (#1630) refuses a ref that a
   disconnect locked for the same owner and provider (needs the migrator's phase-2 column SELECT from
   `migrate_connector_guards`, or every insert fails 1143). The step also requires a ref that matches the control
-  plane's `^[A-Za-z0-9._-]{1,64}$` (so it never starts with `locked:`) and equals the worker's
+  plane's pattern, written `^[A-Za-z0-9._-]{1,64}\z` in the SQL (MySQL's `$` also matches before a trailing
+  newline, so `$` would admit `name\n`; `_SECRET_REF_RE` in `connector_control.py` uses `$` and Python's `re.match`
+  has the same trailing-newline behaviour, pre-existing and not changed here), so it never starts with `locked:`, and equals the worker's
   `SNAPTRADE_WORKER_CREDENTIAL_REF` (the worker refuses any other ref, `credential_erased` covers erased names).
 - **T4, skipping consent.** The row is created in state `consent_required`, never `ready`: the owner's consent
   approval in the wizard is what moves it to `ready` (`ConnectorControl.approve_consent`), and the worker and publisher
