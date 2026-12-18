@@ -38,10 +38,10 @@ Status summary:
 | Kind | Total | covered | partial | gap | owner-only |
 |---|---|---|---|---|---|
 | Acceptance tests | 33 | 19 | 13 | 0 | 1 |
-| Success criteria | 18 | 8 | 5 | 3 | 2 |
+| Success criteria | 18 | 9 | 4 | 3 | 2 |
 | Functional requirements | 60 | 44 | 15 | 0 | 1 |
 | Non-functional requirements | 8 | 5 | 2 | 1 | 0 |
-| All | 119 | 76 | 35 | 4 | 4 |
+| All | 119 | 77 | 34 | 4 | 4 |
 
 ## 2. Test file index
 
@@ -118,6 +118,8 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | stc_prov | `openbb_platform/providers/snaptrade_cached/tests/test_snaptrade_cached_provider.py` |
 | syncsup | `snaptrade/test_mirror_sync_support.py` |
 | transport | `snaptrade/test_adapter_transport.py` |
+| verify | `portfolio_db/test_rebuild_verifier.py` |
+| verify_live | `portfolio_db/test_rebuild_verifier_live.py` |
 | widgets | `openbb_platform/extensions/portfolio/tests/test_canonical_widgets_1624.py` |
 | worker | `snaptrade/test_connector_worker.py` |
 
@@ -157,7 +159,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | AT-30 | Three apps, account kinds: identical facts, separate grants | FR-005, FR-036, FR-054, FR-055 | pm::three_readers_agree_on_totals_and_coverage, pm::readers_match_the_read_api_on_totals_and_coverage, readapi_live::live_owner_scoping_hides_other_owner, readapi::unknown_and_other_owners_accounts_are_identical_not_found | partial | Legacy-only accounts have no canonical generation and read as missing (#1625, owner decision). |
 | AT-31 | Local labels/grouping/mappings survive resync; no provider writes | FR-033, FR-053, FR-057 | allow::every_spec_operation_outside_allowlist_is_denied, m_core::local_notes_separate_from_provider_fields, m_mapping::refresh_columns_exclude_identity, mapping::rediscovery_is_idempotent | partial | No end-to-end test that edits local labels, grouping and mappings, resyncs, and checks they are unchanged (#1650). |
 | AT-32 | TTL, FMP pruning, storage quota, restore: history kept | FR-040, FR-051, FR-060 | prune::prune_refuses_brokerage_schema_before_any_sql, retention::refuse_brokerage_schema, mirror::repository_has_no_delete_statements, mirror::storage_threshold_pauses_sync_with_explicit_error, erasure::restore_reapplies_tombstones_before_jobs_and_never_resurrects | partial | No test shows a freshness TTL elapsing while data is kept; freshness tests only label status. Archival policy D7 (#1542). |
-| AT-33 | As-of / as-known-at around a correction; replay; paging | FR-030, FR-031, FR-054, FR-058, FR-059 | readapi::as_of_reads_the_generation_effective_then, readapi::generation_switch_mid_pagination_is_refused_never_mixed, readapi_live::live_generation_switch_refused_and_as_of_stable, readapi::activity_correction_mid_pagination_is_refused | partial | As-of reads can return the wrong generation after an erasure restore (#1643). Activity as-of is refused, not answered (readapi::activities_as_of_is_refused_not_answered_with_todays_revisions; design call #1653). No canonical replay from evidence (#1649). |
+| AT-33 | As-of / as-known-at around a correction; replay; paging | FR-030, FR-031, FR-054, FR-058, FR-059 | readapi::as_of_reads_the_generation_effective_then, readapi::generation_switch_mid_pagination_is_refused_never_mixed, readapi_live::live_generation_switch_refused_and_as_of_stable, readapi::activity_correction_mid_pagination_is_refused | partial | As-of reads can return the wrong generation after an erasure restore (#1643). Activity as-of is refused, not answered (readapi::activities_as_of_is_refused_not_answered_with_todays_revisions; design call #1653). Canonical rebuild from evidence: verify_live::live_published_generations_rebuild_and_match (#1649). |
 
 ## 4. Success criteria (PRD section 17)
 
@@ -179,7 +181,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | SC-014 | CSV-only and rollback pass regressions with connector off | drill::connector_disable_leaves_csv_only_state_intact, fence_live::csv_source_is_not_fenced_by_a_disconnected_connector, rollback::rollback_never_deletes_or_rewrites_facts | partial | Rollback evidence: #1640 (merged via PR #1644). G-5 (#1648) still open: the drill does not exercise balances, BofA flows or the legacy compat tables. |
 | SC-015 | Egress blocked, no reader credential: 100% DB reads | stc::bypass_flags_are_rejected_before_any_read, stc::db_outage_is_unavailable_and_retryable, stc_prov::provider_is_db_only_with_no_credentials, readsql::every_setting_required_and_no_db_fallback | covered | |
 | SC-016 | Every consented resource has typed cache, lineage, coverage; no passthrough | m_facts::exact_fact_table_set_in_dependency_order, mread::coverage_newest_first_sentinel_windows_are_null, stc_prov::fetchers_are_not_fmp_base_cached_subclasses, mirror::rebuild_reproduces_typed_rows_from_payloads_only | covered | v1 resources only; orders and lots are explicitly unsupported (#1583, #1584). |
-| SC-017 | Rebuild of accepted canonical generation matches | mirror::rebuild_reproduces_typed_rows_from_payloads_only (mirror only) | partial | No rebuild of a canonical generation from retained mirror evidence with receipt/hash comparison (#1649). |
+| SC-017 | Rebuild of accepted canonical generation matches | mirror::rebuild_reproduces_typed_rows_from_payloads_only, verify::positions_generation_rebuilds_and_matches_receipt_and_mirror, verify::tampered_mirror_carried_fact_is_a_mismatch_named_by_field, verify::mirror_batch_past_retention_is_evidence_missing, verify::erased_generation_answers_erased_not_a_crash, verify_live::live_published_generations_rebuild_and_match, verify_live::live_erased_generation_answers_erased | covered | Read-only verifier `rebuild_verifier` (#1649, runbook section 4). Fields the mirror does not carry (market value, cash classification, sign convention, cost basis of unknown semantics) are checked against the receipt hash only. Activity batch hashes are not rebuildable; each revision is. The SnapTrade instrument aliases the mirror projection needs have no production writer yet. |
 | SC-018 | Three apps read identical canonical data | pm::three_readers_agree_on_totals_and_coverage, pm::readers_match_the_read_api_on_totals_and_coverage | covered | #1625 for legacy-only accounts. |
 
 ## 5. Functional requirements (PRD section 7)
@@ -244,7 +246,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | FR-056 | Cache all returned fields in scope only | mirror::unknown_fields_are_retained_in_payload, shadow::resources_not_in_the_job_are_never_fetched | covered | |
 | FR-057 | Local edits never written upstream or overwritten | allow::every_spec_operation_outside_allowlist_is_denied, m_mapping::refresh_columns_exclude_identity | partial | End-to-end resync test (#1650; AT-31). |
 | FR-058 | Completeness by account/resource/window/generation | mread::coverage_newest_first_sentinel_windows_are_null, readapi::empty_date_window_is_not_claimed_verified_empty, panel::coverage_beyond_the_page_cap_is_unknown | covered | |
-| FR-059 | Canonical rebuildable; stable historical reads | mirror::rebuild_reproduces_typed_rows_from_payloads_only, readapi_live::live_generation_switch_refused_and_as_of_stable | partial | Canonical rebuild (#1649, SC-017); #1643 as-of after restore. |
+| FR-059 | Canonical rebuildable; stable historical reads | mirror::rebuild_reproduces_typed_rows_from_payloads_only, verify_live::live_published_generations_rebuild_and_match, readapi_live::live_generation_switch_refused_and_as_of_stable | partial | #1643 as-of after restore. Canonical rebuild is covered (SC-017, #1649). |
 | FR-060 | No TTL/prune deletion of brokerage history | prune::prune_refuses_brokerage_schema_before_any_sql, mirror::repository_has_no_delete_statements | covered | Archival policy D7 (#1542). |
 
 ## 6. Non-functional requirements (PRD section 17)
@@ -294,7 +296,7 @@ Agents cannot pass these. Each needs the owner's recorded decision.
 | #1584: verified tax-lot ingestion | deferred (D6) | AT-13, FR-025, FR-026 | Yes (separate acceptance) |
 | SC-006, SC-007 representative-volume and latency tests | this matrix | SC-006, SC-007 | No (already in #1575) |
 | #1651: SC-008, NFR-007, AT-26 pending-state and keyboard tests | issue | SC-008, NFR-007, AT-26 | No |
-| #1649: SC-017 canonical rebuild from retained evidence | issue | SC-017, FR-059, AT-33 (canonical replay) | No |
+| #1649: SC-017 canonical rebuild from retained evidence (implemented: `rebuild_verifier`) | issue | SC-017, FR-059, AT-33 (canonical replay) | No |
 | #1650: AT-31 end-to-end resync preserves local edits | issue | AT-31, FR-057 | No |
 | #1652: AT-13 wash-sale and stock-plan fixtures | issue | AT-13, FR-026 | No |
 | #1653: activity as-of / as-known-at reads | issue | AT-33, FR-054 | Design call |
