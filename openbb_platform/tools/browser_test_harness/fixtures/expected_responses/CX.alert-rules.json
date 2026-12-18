@@ -1,0 +1,15 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "pi-alert-engine",
+      "data_state": "unavailable",
+      "note": "blocked: the server has no token configured",
+      "rule_id": null,
+      "state": "unavailable"
+    }
+  ],
+  "endpoint": "pi/alert_rules",
+  "params": {},
+  "status_code": 200
+}
