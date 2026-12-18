@@ -1,10 +1,19 @@
 """Advisor readers over the effective canonical generations (#1573, FS-032).
 
-Opt-in (``IMPORT_WIZARD_ADVISOR_CANONICAL``, off by default; same
-``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID`` settings as the PM reader).
-Off: every advisor route answers exactly as before, byte for byte.
+**Canonical by default (#1692).** ``IMPORT_WIZARD_ADVISOR_CANONICAL`` (same
+``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID`` settings as the PM reader
+and the canonical read API, read as the restricted ``pdp_reader``):
 
-On, the advisor readers ``adv_ov_kpis``, ``adv_ov_networth``,
+* unset or ``auto`` (the default): canonical whenever any of those settings is
+  present. Present but incomplete is a 503 (names only), never a fallback.
+  None present: the legacy register answers, **labelled** ``cache_state``
+  ``not_configured`` with the warning ``canonical_not_configured`` and the
+  shared status message, so the widget says it is not on canonical data;
+* ``1``/``true``/``on``: canonical required (missing settings are a 503);
+* ``0``/``false``/``off``/``legacy``: the documented legacy fallback. Every
+  advisor route answers exactly as before #1573, byte for byte.
+
+Canonical, the advisor readers ``adv_ov_kpis``, ``adv_ov_networth``,
 ``adv_ov_coverage`` and ``adv_acct_kpis`` (PRD 12.2 Advisor rows, FR-036,
 FR-049, US-04, SC-004):
 
@@ -26,7 +35,13 @@ FR-049, US-04, SC-004):
   advisor agent excludes the values (PRD 15.3). An as-of before the first
   accepted snapshot is ``no_historical_snapshot``, never today's holdings;
 * :func:`ai_context` is the only AI-facing projection: status and coverage
-  counts, no labels, no amounts.
+  counts, no labels, no amounts (#1692 adds nothing to it);
+* carry the shared freshness class (#1691, :mod:`portfolio_db.freshness`) and
+  the canonical read API's ``warnings[]`` codes (``rolled_back``,
+  ``incomplete_generation``, ``legacy_unverified``, ``stale``,
+  ``stale_escalated``, plus ``unmapped_accounts``), and one status message per
+  empty state (:func:`status_message`: miss, verified-empty, unsupported, not
+  configured, ...).
 
 Precedence comes from the owner's ``source_precedence`` rows (configuration
 only; ``pdp_reader`` holds SELECT on it, emitted by ``migrate_publication``).
@@ -49,6 +64,8 @@ from typing import Any
 
 from portfolio_utils import ai_privacy
 from portfolio_utils.pm import canonical as pm_canonical
+from portfolio_utils.portfolio_db import freshness
+from portfolio_utils.portfolio_db.read_api.settings import ENV_PREFIX, SETTING_NAMES
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from . import account_value
@@ -57,6 +74,32 @@ from .networth import AccountSources, PrecedenceLookup, PrecedenceUnresolved
 LOG = logging.getLogger("portfolio_utils.import_wizard")
 
 ENABLE_ENV = "IMPORT_WIZARD_ADVISOR_CANONICAL"
+MODE_AUTO, MODE_ON, MODE_LEGACY = "auto", "on", "legacy"
+_ON = frozenset({"1", "true", "yes", "on"})
+_LEGACY = frozenset({"0", "false", "no", "off", "legacy"})
+#: Settings whose presence turns the default (``auto``) mode canonical.
+CONFIG_ENVS = (pm_canonical.OWNER_ENV, *(ENV_PREFIX + n for n in SETTING_NAMES))
+#: ``cache_state`` of the labelled legacy fallback (no canonical settings).
+NOT_CONFIGURED = "not_configured"
+#: One status message per empty or refused state (#1692); served states
+#: (hit, stale, partial) have none.
+STATUS_MESSAGES = {
+    "miss": "No accepted canonical data yet.",
+    "verified-empty": "Verified empty: the source reported no rows.",
+    "unsupported": "Not supported for this account kind.",
+    NOT_CONFIGURED: "Canonical source not configured: showing the legacy register.",
+    "no_historical_snapshot": "No accepted snapshot on or before this date.",
+    "unavailable": "Canonical store unavailable: no values shown from it.",
+    "conflict": "Canonical data changed during the read: refused, try again.",
+    "mixed_currency": "More than one currency: totals are not summed.",
+}
+_WARNING_TEXT = {
+    "rolled_back": "owner rollback: an earlier accepted generation is in force",
+    "incomplete_generation": "a generation is partial and is not valued",
+    "legacy_unverified": "legacy import, unverified",
+    "unmapped_accounts": "accounts without an approved mapping are not valued",
+    "canonical_not_configured": "canonical source not configured; legacy register",
+}
 SOURCE = pm_canonical.PRIVATE_SOURCE
 NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"
 #: Advisor widgets served from canonical facts when the flag is on.
@@ -180,6 +223,33 @@ class AdvisorRead:
         return prov.cache_state
 
     @property
+    def freshness(self) -> str | None:
+        """The shared class of the read (None for a historical read)."""
+        return self.provenance.freshness
+
+    @property
+    def warnings(self) -> list[dict[str, str]]:
+        """The read API's ``warnings[]`` (``{code, message}``) for this read."""
+        cov = self.provenance.coverage
+        found: list[str] = []
+        if any(c.get("rolled_back") or c.get("balances_rolled_back") for c in cov):
+            found.append("rolled_back")
+        states = {
+            c.get(k) for c in cov for k in ("completeness", "balances_completeness")
+        }
+        if "partial" in states:
+            found.append("incomplete_generation")
+        if "legacy_unverified" in states or self.register_backed:
+            found.append("legacy_unverified")
+        if self.unmapped:
+            found.append("unmapped_accounts")
+        out = [{"code": c, "message": _WARNING_TEXT[c]} for c in found]
+        out += freshness.stale_warnings(
+            self.freshness or freshness.UNKNOWN, subject="accepted generation"
+        )
+        return out
+
+    @property
     def uncovered(self) -> dict[str, int]:
         """Accepted accounts not handed to the resolver, by reason (counts)."""
         backed = sum(self.register_backed.values())
@@ -197,6 +267,9 @@ class AdvisorRead:
             "unverified_generations": self.unverified,
             "register_backed_generations": sum(self.register_backed.values()),
             "generation_ids": list(self.generation_ids),
+            "freshness": self.freshness,
+            "warnings": self.warnings,
+            "state_message": status_message(self.cache_state),
             ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
         }
 
@@ -366,14 +439,49 @@ class AdvisorCanonical:
         }
 
 
-def enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when the opt-in flag is set."""
+def mode(env: Mapping[str, str] | None = None) -> str:
+    """Return ``auto`` (unset, the default), ``on`` or ``legacy``.
+
+    An unrecognised value is ``on``: fail closed (503 if not configured),
+    never a silent legacy answer.
+    """
     env = os.environ if env is None else env
-    return (env.get(ENABLE_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    value = (env.get(ENABLE_ENV) or "").strip().lower()
+    if value in ("", MODE_AUTO):
+        return MODE_AUTO
+    return MODE_LEGACY if value in _LEGACY else MODE_ON
+
+
+def configured(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when any canonical setting is present (names only)."""
+    env = os.environ if env is None else env
+    return any((env.get(name) or "").strip() for name in CONFIG_ENVS)
+
+
+def enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the advisor readers serve canonical facts (#1692)."""
+    env = os.environ if env is None else env
+    found = mode(env)
+    return found == MODE_ON or (found == MODE_AUTO and configured(env))
+
+
+def fallback_state(env: Mapping[str, str] | None = None) -> str | None:
+    """``not_configured`` for the labelled default fallback, else None.
+
+    None also for the explicit ``legacy`` mode (answers byte for byte) and
+    whenever canonical is in force.
+    """
+    env = os.environ if env is None else env
+    return NOT_CONFIGURED if mode(env) == MODE_AUTO and not configured(env) else None
+
+
+def status_message(cache_state: str | None) -> str | None:
+    """Return the empty-state message for a ``cache_state`` (None when served)."""
+    return STATUS_MESSAGES.get(str(cache_state)) if cache_state else None
 
 
 def from_env(env: Mapping[str, str] | None = None) -> AdvisorCanonical | None:
-    """Return the opt-in advisor source, or None when the flag is off.
+    """Return the advisor source, or None when it is not in force (#1692).
 
     Enabled but misconfigured raises
     :class:`~portfolio_utils.pm.canonical.CanonicalConfigError` (names only).
@@ -387,13 +495,23 @@ def from_env(env: Mapping[str, str] | None = None) -> AdvisorCanonical | None:
 
 
 # -- payload lineage -------------------------------------------------------------------
+def _codes(warnings: list[dict[str, str]]) -> str:
+    return ", ".join(w["code"] for w in warnings)
+
+
 def _row_lineage(read: AdvisorRead) -> dict[str, Any]:
-    return {
+    out = {
         "source": read.provenance.source,
         "as_of": read.provenance.as_of,
         "cache_state": read.cache_state,
+        "freshness": read.freshness,
+        "warnings": _codes(read.warnings),
         ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
     }
+    message = status_message(read.cache_state)
+    if message:
+        out["state_message"] = message
+    return out
 
 
 def label_rows(rows: list[dict[str, Any]], read: AdvisorRead) -> list[dict[str, Any]]:
@@ -417,8 +535,14 @@ def label_markdown(text: str, read: AdvisorRead) -> str:
         "",
         f"**Connected source:** {read.provenance.source} · "
         f"**As of:** {read.provenance.as_of or 'unknown'} · "
-        f"**State:** {read.cache_state}",
+        f"**State:** {read.cache_state} · "
+        f"**Freshness:** {read.freshness or 'n/a'}",
     ]
+    message = status_message(read.cache_state)
+    if message:
+        lines.append(f"- {message}")
+    for warning in read.warnings:
+        lines.append(f"- Warning ({warning['code']}): {warning['message']}")
     for c in read.provenance.coverage:
         parts = [f"{k}: {v}" for k, v in sorted(c.items()) if k != "account"]
         lines.append(f"- {c.get('account', '')}: " + ", ".join(parts))
@@ -433,6 +557,46 @@ def label_markdown(text: str, read: AdvisorRead) -> str:
             "register values those accounts, or they count as unverified"
         )
     return "\n".join(lines)
+
+
+# -- labelled legacy fallback (#1692) ---------------------------------------------------
+def _fallback(env: Mapping[str, str] | None) -> dict[str, Any] | None:
+    state = fallback_state(env)
+    if state is None:
+        return None
+    return {
+        "cache_state": state,
+        "warnings": "canonical_not_configured",
+        "state_message": status_message(state),
+    }
+
+
+def fallback_rows(
+    rows: list[dict[str, Any]], env: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """Label legacy rows ``not_configured`` (default mode only; else unchanged).
+
+    Not stamped ``private_no_model``: these are the legacy register's rows,
+    exactly as before, with the state the widget shows beside them.
+    """
+    label = _fallback(env)
+    return rows if label is None else [{**row, **label} for row in rows]
+
+
+def fallback_figure(
+    figure: dict[str, Any], env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Label a legacy chart payload ``not_configured`` (default mode only)."""
+    label = _fallback(env)
+    return figure if label is None else {**figure, **label}
+
+
+def fallback_markdown(text: str, env: Mapping[str, str] | None = None) -> str:
+    """Append the not-configured state to legacy markdown (default mode only)."""
+    label = _fallback(env)
+    if label is None:
+        return text
+    return f"{text}\n\n**Source:** legacy register · {label['state_message']}"
 
 
 def ai_context(read: AdvisorRead) -> dict[str, Any]:
@@ -463,16 +627,29 @@ def ai_context(read: AdvisorRead) -> dict[str, Any]:
 
 
 __all__ = [
+    "CONFIG_ENVS",
     "ENABLE_ENV",
+    "MODE_AUTO",
+    "MODE_LEGACY",
+    "MODE_ON",
+    "NOT_CONFIGURED",
     "NO_HISTORICAL_SNAPSHOT",
+    "STATUS_MESSAGES",
     "WIDGET_IDS",
     "AdvisorCanonical",
     "AdvisorRead",
     "StoredPrecedence",
     "ai_context",
+    "configured",
     "enabled",
+    "fallback_figure",
+    "fallback_markdown",
+    "fallback_rows",
+    "fallback_state",
     "from_env",
     "label_figure",
     "label_markdown",
     "label_rows",
+    "mode",
+    "status_message",
 ]

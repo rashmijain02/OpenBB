@@ -201,11 +201,13 @@ def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
 
 
 def advisor_source(as_of: Any) -> advisor_canonical.AdvisorRead | None:
-    """Return the opt-in canonical advisor read at ``as_of`` (#1573), or None.
+    """Return the canonical advisor read at ``as_of`` (#1573), or None.
 
-    Off by default (``IMPORT_WIZARD_ADVISOR_CANONICAL``): every advisor route
-    then answers exactly as before. On, but missing ``PDP_PORTFOLIO_DB_*`` /
-    ``PDP_READ_API_OWNER_ID``: 503 (names only), never a silent CSV fallback.
+    Canonical by default (#1692, ``IMPORT_WIZARD_ADVISOR_CANONICAL`` unset):
+    in force whenever a ``PDP_PORTFOLIO_DB_*`` / ``PDP_READ_API_OWNER_ID``
+    setting is present; incomplete settings are a 503 (names only), never a
+    silent CSV fallback. None: the legacy register answers, labelled
+    ``not_configured`` unless the flag explicitly selects ``legacy``.
     """
     try:
         source = advisor_canonical.from_env()
@@ -448,7 +450,7 @@ def create_app(
             snap, None if rows is None else advisor_accounts.break_count(rows)
         )
         if canonical is None:
-            return cards
+            return advisor_canonical.fallback_rows(cards)
         return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/accounts/coverage")
@@ -480,7 +482,7 @@ def create_app(
         canonical = advisor_source(snap.as_of)
         text = advisor_accounts.coverage_markdown(snap)
         if canonical is None:
-            return text
+            return advisor_canonical.fallback_markdown(text)
         return advisor_canonical.label_markdown(text, canonical)
 
     @app.get("/advisor/accounts/reconciliation")
@@ -523,7 +525,7 @@ def create_app(
             raise HTTPException(422, {"message": str(exc)}) from exc
         cards = networth.kpi_cards(result)
         if canonical is None:
-            return cards
+            return advisor_canonical.fallback_rows(cards)
         return advisor_canonical.label_rows(cards, canonical)
 
     @app.get("/advisor/networth/history")
@@ -554,7 +556,7 @@ def create_app(
             raise HTTPException(422, {"message": str(exc)}) from exc
         figure = networth.history_figure(results)
         if canonical is None:
-            return figure
+            return advisor_canonical.fallback_figure(figure)
         return advisor_canonical.label_figure(figure, canonical)
 
     @app.get("/w/quarantine")
