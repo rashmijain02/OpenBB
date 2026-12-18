@@ -178,7 +178,11 @@ def _erased_between(alias: str, low: str, high: str) -> str:
 # 5.1: c(K), e(K), unplaced generations u, and the pre-#1643 erasure flag p.
 # R1: p compares tombstone times with the owner's earliest *written* interval
 # on any chain (once #1643 wrote one, later erasures leave erased intervals).
-# The reader holds only (owner_id, erased_at) of erasure_tombstones.
+# #1751: a tombstone whose erasure_era is 'intervals' is skipped: the eraser
+# proved every generation it deleted kept an erased interval, so p does not
+# need a restore interval (none is written when no generation is left).
+# Every other tombstone (old rows, 'unproven') keeps the timing rule.
+# The reader holds only (owner_id, erased_at, erasure_era) of erasure_tombstones.
 _HORIZON = (
     "SELECT (SELECT COUNT(*) FROM canonical_generation_intervals c "
     "WHERE c.owner_id = %(owner)s AND c.account_id = %(account)s "
@@ -193,7 +197,7 @@ _HORIZON = (
     "canonical_generation_intervals u WHERE u.owner_id = %(owner)s "
     "AND u.owner_id = g.owner_id AND u.generation_id = g.id)) AS unplaced, "
     "EXISTS (SELECT 1 FROM erasure_tombstones t WHERE t.owner_id = %(owner)s "
-    "AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals w "
+    "AND t.erasure_era <> 'intervals' AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals w "
     "WHERE w.owner_id = %(owner)s AND w.opened_by <> 'backfill' "
     "AND w.in_force_from <= t.erased_at)) AS erased_before"
 )
