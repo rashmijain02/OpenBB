@@ -432,3 +432,17 @@ def test_stale_continuity_result_cannot_complete_a_newer_reconnect() -> None:
     assert repo.binding(OWNER, "snaptrade").state == "verifying"
     control.complete_reconnect(OWNER, "snaptrade", BIND, ok, newer)
     assert repo.binding(OWNER, "snaptrade").state == "ready"
+
+
+@pytest.mark.parametrize(
+    "bad", ["snaptrade-key-2\n", "snaptrade-key-2\r\n", "\nsnaptrade-key-2"]
+)
+def test_reconnect_refuses_a_secret_ref_with_a_line_break(bad) -> None:
+    """#1710: ``$`` matched before a trailing newline; the pattern is a fullmatch."""
+    control, repo, _ = world()
+    control.disconnect(OWNER, "snaptrade", confirm="disconnect")
+    control.approve_consent(OWNER, "snaptrade", "v2", ["accounts", "positions"])
+    with pytest.raises(cc.ControlError) as exc:
+        control.reconnect(OWNER, "snaptrade", secret_ref=bad)
+    assert str(exc.value) == "invalid secret reference"
+    assert repo.binding(OWNER, "snaptrade").state == "disconnected"

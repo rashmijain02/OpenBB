@@ -45,6 +45,14 @@ def test_all_three_profiles_have_explicit_install_app_and_policy():
     assert ops.maintenance_enabled is True
     assert "openbb-portfolio-utils" in ops.required_distributions
     assert "portfolio_utils" in ops.required_modules
+    # #1690: both profiles compose pdp_status, which fails closed without it.
+    assert "openbb-portfolio-utils" in read.required_distributions
+    assert "portfolio_utils" in read.required_modules
+    assert (
+        read.distribution_sources["openbb-portfolio-utils"]
+        == read.module_sources["portfolio_utils"]
+        == "openbb_platform/tools/portfolio_utils"
+    )
 
 
 def test_profile_json_points_to_runtime_manifest():

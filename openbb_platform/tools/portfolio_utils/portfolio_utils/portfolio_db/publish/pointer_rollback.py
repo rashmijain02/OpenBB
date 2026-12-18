@@ -57,7 +57,10 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   any connection. The reason comes from ``--reason-file`` and only
   ``sha256:<hex>`` of its normalised text is stored in the decision's
   ``reason`` column; the text never reaches the row, the output or the logs
-  (an unsalted hash can still confirm a guessed reason).
+  (an unsalted hash can still confirm a guessed reason). The removed inline
+  ``--reason`` is refused (``reason_flag_removed``) before parsing, so its
+  text is never echoed by an argparse error (#1714). The owner route stores
+  the same ``sha256:<hex>`` for the same reason.
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -180,6 +183,15 @@ SQL_LIST_DECISIONS = (
     "SELECT id, from_generation_no, to_generation_no, to_source_kind, channel, "
     "decided_at FROM pointer_rollback_decisions WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s ORDER BY decided_at DESC, id LIMIT 50"
+)
+# The owner's rollback account picker (#1716): ids and masked labels only, of
+# accounts that have a positions or balances chain.
+SQL_LIST_ACCOUNTS = (
+    "SELECT a.id, a.masked_label FROM accounts a "
+    "WHERE a.owner_id = %s AND EXISTS (SELECT 1 FROM canonical_generations g "
+    "WHERE g.owner_id = a.owner_id AND g.account_id = a.id "
+    "AND g.resource IN ('positions', 'balances')) "
+    "ORDER BY a.masked_label, a.id LIMIT 200"
 )
 
 
@@ -587,6 +599,18 @@ def list_chain(
     }
 
 
+def list_accounts(conn: Any, owner_id: str) -> list[dict[str, Any]]:
+    """Return the owner's accounts that have a chain: id and masked label only."""
+    if not _is_id(owner_id):
+        raise RollbackRefused("invalid_id")
+    cur = conn.cursor()
+    cur.execute(SQL_LIST_ACCOUNTS, (owner_id,))
+    return [
+        {"account_id": r[0], "label": "" if r[1] is None else str(r[1])}
+        for r in cur.fetchall()
+    ]
+
+
 def connect_rollback(
     database: str = PORTFOLIO_DATABASE,
     connect: Callable[..., Any] = default_connect,
@@ -625,6 +649,18 @@ class MySqlPointerRollbackStore:
                 except Exception:  # noqa: BLE001  # pylint: disable=broad-except
                     logger.debug("rollback store cleanup failed")
 
+    def accounts(self, owner_id: str) -> list[dict[str, Any]]:
+        """See :func:`list_accounts`."""
+        conn = self._connect()
+        try:
+            return list_accounts(conn, owner_id)
+        finally:
+            for action in ("rollback", "close"):
+                try:
+                    getattr(conn, action)()
+                except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+                    logger.debug("rollback store cleanup failed")
+
     def rollback(self, req: RollbackRequest, *, apply: bool) -> RollbackResult:
         """See :func:`rollback_pointer`."""
         conn = self._connect()
@@ -645,6 +681,16 @@ def store_from_env() -> MySqlPointerRollbackStore | None:
 
 
 # ---- operator CLI -------------------------------------------------------------
+
+LEGACY_REASON_FLAG = "--reason"
+
+
+def _has_legacy_reason(argv: Sequence[str]) -> bool:
+    """Return True when argv carries the removed inline ``--reason`` anywhere."""
+    return any(
+        arg == LEGACY_REASON_FLAG or arg.startswith(f"{LEGACY_REASON_FLAG}=")
+        for arg in argv
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -695,6 +741,11 @@ def main(
     (``IMPORT_WIZARD_OWNER_ID``) and, for ``rollback``, the reason file is
     readable and valid. ``environ`` defaults to ``os.environ``.
     """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _has_legacy_reason(argv):
+        # before argparse: its errors would echo the reason text (#1714)
+        out(json.dumps({"refused": "reason_flag_removed"}))
+        return 2
     args = _parser().parse_args(argv)
     env = os.environ if environ is None else environ
     reason: str | None = None

@@ -198,8 +198,8 @@ def _role_grants() -> list[str]:
 
 # What the new trigger bodies read as their definer (pdp_migrator): binding and
 # batch/run keys only, plus every source_payloads column, which the existing
-# payload-erasure UPDATE trigger compares (privileges.md G2 item: the migrator is
-# a locked account; ciphertext is encrypted).
+# payload-erasure UPDATE trigger compares (privileges.md G2 item: the migrator
+# account is owner-operated, used only for applies, #1703; ciphertext is encrypted).
 MIGRATOR_COLUMNS: dict[str, tuple[str, ...]] = {
     ERASURES: ("binding_id",),
     "source_sync_runs": ("id", "binding_id"),

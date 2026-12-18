@@ -8,6 +8,7 @@ Synthetic data only; the store is an in-memory fake of the MySQL store.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ G1, G2 = str(uuid.UUID(int=1)), str(uuid.UUID(int=2))
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
 REASON = "synthetic reason text canary-7731"
+REASON_HASH = "sha256:" + hashlib.sha256(REASON.encode("utf-8")).hexdigest()
 
 
 class Store:
@@ -149,7 +151,8 @@ def test_rollback_binds_the_session_owner_and_applies(h, caplog):
     assert out["applied"] is True and out["to_generation_no"] == 1
     ((_, req, apply),) = h.store.calls
     assert apply is True and req.owner_id == OWNER
-    assert req.channel == "owner_session" and req.reason == REASON
+    # #1714: the route stores only the hash, like the operator CLI
+    assert req.channel == "owner_session" and req.reason == REASON_HASH
     assert REASON not in caplog.text
 
 
@@ -193,3 +196,43 @@ def test_unconfigured_store_answers_503(tmp_path, h):
     q = f"{prr.PATH}?account_id={ACCOUNT}&resource=positions"
     assert bare.client.get(q, headers=AUTH).status_code == 403  # session first
     assert bare.client.get(q, headers=bare.login()).status_code == 503
+
+
+# ---- #1714: the owner route keeps only the reason's hash ------------------------
+
+
+def test_owner_route_never_passes_the_reason_text_on(h, caplog):
+    with caplog.at_level(logging.DEBUG):
+        res = h.client.post(
+            prr.PATH, json={**BODY, "reason": f"  {REASON}  "}, headers=h.login()
+        )
+    assert res.status_code == 200, res.text
+    ((_, req, _),) = h.store.calls
+    # surrounding whitespace is stripped before hashing, as in reason_digest
+    assert req.reason == REASON_HASH
+    assert "canary-7731" not in repr(req)
+    assert "canary-7731" not in res.text
+    assert "canary-7731" not in caplog.text
+
+
+def test_owner_route_hash_matches_the_cli_reason_file_hash(h, tmp_path):
+    from portfolio_utils.portfolio_db.operator_auth import reason_digest
+
+    path = tmp_path / "reason.txt"
+    path.write_text(REASON + "\r\n", encoding="utf-8")
+    res = h.client.post(prr.PATH, json=BODY, headers=h.login())
+    assert res.status_code == 200, res.text
+    ((_, req, _),) = h.store.calls
+    assert req.reason == f"sha256:{reason_digest(str(path))}"
+
+
+def test_owner_route_refusals_do_not_echo_the_reason(h, caplog):
+    h.store.refuse = "stale_pointer"
+    with caplog.at_level(logging.DEBUG):
+        res = h.client.post(prr.PATH, json=BODY, headers=h.login())
+        bad = h.client.post(
+            prr.PATH, json={**BODY, "reason": REASON + "\x01"}, headers=h.login()
+        )
+    assert res.status_code == 409 and bad.status_code == 422
+    for text in (res.text, bad.text, caplog.text):
+        assert "canary-7731" not in text

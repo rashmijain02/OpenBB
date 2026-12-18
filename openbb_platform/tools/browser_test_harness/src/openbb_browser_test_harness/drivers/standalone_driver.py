@@ -11,6 +11,10 @@ Key invariants (all P0/P1 fixes from the code review):
   process-group cleanup, crash-during-setup detection.
 - **P0-3 auth-mode env safety:** subprocess env only (never os.environ), refuse
   to run if parent has conflicting PI_WIDGET_BACKEND_* set, only bind 127.0.0.1.
+- **#1721 data path:** the child gets a random per-run bearer token, the
+  synthetic demo account (``PI_ALLOW_DEMO_ACCOUNT``) and synthetic seeded
+  stores, all behind the explicit child-only test switch; fixtures record the
+  authorised paths with synthetic data.
 - **P2-9 n/a sentinel:** "widget_visible" and "not_blank" observations are the
   string ``"n/a"`` in standalone mode, never ``True``.
 - **§10 silent-failure guard:** ``run_step`` checks ``Popen.poll()`` on every
@@ -22,16 +26,68 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
+from .. import seeded_backend
 from ..steps import ActionKind, Step, StepResult
+
+#: ``<repo>/openbb_platform`` when the harness runs from a checkout.
+_PLATFORM_ROOT = Path(__file__).resolve().parents[5]
+#: Extension packages the backend imports; the child must load the checkout's
+#: copy, not an editable install of another checkout (#1721).
+_CHECKOUT_PACKAGES = ("portfolio_intel", "techtrade", "backtest")
+
+
+#: OS plumbing a data-path child keeps from the parent (compared upper-case).
+#: Everything else (home, credentials, provider keys, data roots) is dropped.
+_CHILD_ENV_ALLOW = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "PYTHONHASHSEED",
+    }
+)
+#: Every MySQL client setting the backend reads points at a closed port.
+_DEAD_DATABASE_ENV = {
+    "DB_HOST": "127.0.0.1",
+    "DB_PORT": "1",
+    "DB_USER": "nobody",
+    "DB_PASSWORD": "x",
+    "DB_NAME": "nonexistent",
+    "MYSQL_HOST": "127.0.0.1",
+    "MYSQL_PORT": "1",
+    "MYSQL_USER": "nobody",
+    "MYSQL_PASSWORD": "x",
+    "MYSQL_DATABASE": "nonexistent",
+}
 
 
 class HarnessSetupError(RuntimeError):
@@ -63,6 +119,7 @@ def _parent_auth_env_ok() -> tuple[bool, str]:
     """
     parent_mode = os.environ.get("PI_WIDGET_BACKEND_AUTH_MODE", "").strip()
     parent_token = os.environ.get("PI_WIDGET_BACKEND_TOKEN", "").strip()
+    parent_demo = os.environ.get("PI_ALLOW_DEMO_ACCOUNT", "").strip()
 
     if parent_mode and parent_mode != "loopback-dev":
         return False, (
@@ -75,7 +132,118 @@ def _parent_auth_env_ok() -> tuple[bool, str]:
             "loopback-dev backend and must not run in a shell that has a "
             "production token loaded. Unset PI_WIDGET_BACKEND_TOKEN first."
         )
+    if parent_demo:
+        return False, (
+            "parent PI_ALLOW_DEMO_ACCOUNT is set. The harness enables the "
+            "synthetic demo account on its own child only; unset it first."
+        )
+    if os.environ.get(seeded_backend.TEST_SWITCH_ENV, "").strip():
+        return False, (
+            f"parent {seeded_backend.TEST_SWITCH_ENV} is set. The test switch is "
+            "set on the harness child only; unset it first."
+        )
     return True, ""
+
+
+def checkout_pythonpath(existing: str = "") -> str:
+    """Return PYTHONPATH putting this checkout's extension sources first."""
+    roots = [
+        str(_PLATFORM_ROOT / "extensions" / name)
+        for name in _CHECKOUT_PACKAGES
+        if (_PLATFORM_ROOT / "extensions" / name).is_dir()
+    ]
+    if existing:
+        roots.append(existing)
+    return os.pathsep.join(roots)
+
+
+def sandbox_env(parent: dict[str, str], scratch: Path) -> dict[str, str]:
+    """Return the data-path child's base env: OS plumbing only, home in scratch.
+
+    The test token unlocks routes (intraday journals, paper sizer, execution
+    audit, account scope) that read the user's home, MySQL or portfolio-api.
+    A recorded fixture must never hold personal data, so the child gets no
+    parent home, credentials, provider API keys or data-root overrides: home
+    and every home-derived root live in ``scratch`` and the databases point
+    at a closed port. Fixtures are synthetic and need no network data.
+    """
+    home = scratch / "home"
+    env = {k: v for k, v in parent.items() if k.upper() in _CHILD_ENV_ALLOW}
+    roots = {
+        "HOME": home,
+        "USERPROFILE": home,
+        "APPDATA": home / "AppData" / "Roaming",
+        "LOCALAPPDATA": home / "AppData" / "Local",
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "XDG_STATE_HOME": home / ".local" / "state",
+        "XDG_CACHE_HOME": home / ".cache",
+        "PI_INTRADAY_JOURNAL_ROOT": scratch / "journals",
+        "PI_T5_EXECUTE_OUTPUT_DIR": scratch / "order_batches",
+    }
+    for path in roots.values():
+        path.mkdir(parents=True, exist_ok=True)
+    env.update({key: str(path) for key, path in roots.items()})
+    # Paper account: an empty sqlite path reads as "no paper account yet".
+    env["PI_PAPER_ENGINE"] = "sqlite"
+    env["PI_PAPER_DB"] = str(scratch / "paper" / "paper.db")
+    env["PI_T5_EXECUTION_AUDIT_DB"] = str(scratch / "execution-audit" / "audit.db")
+    env["PI_OPS_JOBS_DB"] = str(scratch / "jobs.db")
+    env.update(_DEAD_DATABASE_ENV)
+    return env
+
+
+def build_child_env(
+    parent: dict[str, str],
+    *,
+    test_switch: bool,
+    token: str = "",
+    store_dir: Path | None = None,
+) -> dict[str, str]:
+    """Build the child backend env (never mutates ``parent`` or os.environ).
+
+    The throwaway bearer token, the synthetic demo account and the seeded
+    stores are test-only: they are granted only with ``test_switch=True`` and
+    exist only in the returned child env. Without the switch the child is the
+    plain loopback-dev backend, with the token and demo account off.
+
+    With the switch the child env is built by :func:`sandbox_env` from OS
+    plumbing only, so the token never reaches the parent's home, databases,
+    provider keys or data roots.
+
+    Raises:
+        HarnessSetupError: a token or store directory without the switch, or
+            the switch without a scratch ``store_dir``.
+    """
+    if (token or store_dir) and not test_switch:
+        raise HarnessSetupError(
+            "a harness test token or seeded stores need the explicit test "
+            f"switch ({seeded_backend.TEST_SWITCH_ENV}=1); refusing"
+        )
+    if test_switch and store_dir is None:
+        raise HarnessSetupError(
+            "the data-path child needs a scratch store_dir for its home and "
+            "data roots; refusing to inherit the parent's"
+        )
+    env = sandbox_env(parent, store_dir) if store_dir is not None else dict(parent)
+    env["PI_WIDGET_BACKEND_AUTH_MODE"] = "loopback-dev"
+    # Demo data is explicit (#1269).
+    env["PI_DEMO_MODE"] = "fallback"
+    env["PYTHONPATH"] = checkout_pythonpath(env.get("PYTHONPATH", ""))
+    for key in (
+        "PI_WIDGET_BACKEND_TOKEN",
+        "PI_ALLOW_DEMO_ACCOUNT",
+        "PI_HARNESS_TEST_MODE",
+    ):
+        env.pop(key, None)
+    if test_switch:
+        env[seeded_backend.TEST_SWITCH_ENV] = "1"
+        env["PI_ALLOW_DEMO_ACCOUNT"] = "1"
+        if token:
+            env["PI_WIDGET_BACKEND_TOKEN"] = token
+        if store_dir is not None:
+            env.update(seeded_backend.seed_stores(store_dir))
+    return env
 
 
 @dataclass
@@ -104,6 +272,11 @@ class StandaloneDriver:
     step_timeout_s: float = 5.0
     #: Subprocess handle (populated in setup())
     proc: subprocess.Popen[bytes] | None = field(default=None, repr=False)
+    #: Serve synthetic seeded stores behind a throwaway test token and the
+    #: synthetic demo account (child env only). Off = plain loopback-dev.
+    data_path: bool = True
+    #: Scratch dir holding the seeded stores (populated in setup())
+    _scratch: tempfile.TemporaryDirectory[str] | None = field(default=None, repr=False)
     #: Client (populated in setup())
     client: httpx.AsyncClient | None = field(default=None, repr=False)
 
@@ -124,11 +297,18 @@ class StandaloneDriver:
 
         # Subprocess env only — NEVER os.environ[...] = ... in parent.
         # This is the P0-3 fix: mutation is scoped to the child.
-        child_env = os.environ.copy()
-        child_env["PI_WIDGET_BACKEND_AUTH_MODE"] = "loopback-dev"
-        # Demo data is explicit (#1269): the harness fixtures are recorded
-        # from the labelled stub fallback, so select it for the child.
-        child_env["PI_DEMO_MODE"] = "fallback"
+        # With ``data_path`` the child gets a per-run random bearer token (sent
+        # by the client below), the synthetic demo account and synthetic seeded
+        # stores, so the authorised paths return data (#1721).
+        token = secrets.token_urlsafe(24) if self.data_path else ""
+        if self.data_path:
+            self._scratch = tempfile.TemporaryDirectory(prefix="harness-seed-")
+        child_env = build_child_env(
+            dict(os.environ),
+            test_switch=self.data_path,
+            token=token,
+            store_dir=Path(self._scratch.name) if self._scratch else None,
+        )
 
         # Process-group flags per OS.
         popen_kwargs: dict[str, object] = {
@@ -147,7 +327,11 @@ class StandaloneDriver:
                 sys.executable,
                 "-m",
                 "uvicorn",
-                "openbb_portfolio_intel.widget_backend.main:app",
+                (
+                    seeded_backend.APP_PATH
+                    if self.data_path
+                    else "openbb_portfolio_intel.widget_backend.main:app"
+                ),
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -164,7 +348,9 @@ class StandaloneDriver:
         deadline = time.monotonic() + self.readiness_timeout_s
         interval_s = 0.1
         self.client = httpx.AsyncClient(
-            base_url=self.base_url, timeout=self.step_timeout_s
+            base_url=self.base_url,
+            timeout=self.step_timeout_s,
+            headers={"Authorization": f"Bearer {token}"} if token else None,
         )
         last_error: Exception | None = None
         last_status: int | None = None
@@ -219,6 +405,9 @@ class StandaloneDriver:
                 self.proc.kill()
                 self.proc.wait(timeout=2.0)
         self.proc = None
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
 
     async def run_step(self, step: Step) -> StepResult:
         """Execute one step and return the observation.

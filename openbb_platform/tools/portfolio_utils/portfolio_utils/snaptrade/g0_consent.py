@@ -2,7 +2,8 @@
 
 The probe's ``--g0-consent POLICY_VERSION`` names the owner's approval: the
 ``consent_policies`` row (the store the import-wizard consent routes write,
-#1558) for the configured owner (``IMPORT_WIZARD_OWNER_ID``), provider
+#1558) for the configured owner (``IMPORT_WIZARD_OWNER_ID``, read and checked
+by :mod:`..portfolio_db.operator_auth` as for the operator CLIs, #1719), provider
 ``snaptrade`` and that policy version, which is unique per owner and provider.
 Record ids are never asked for or shown. A live run is refused unless the
 owner is configured, the version equals :data:`G0_POLICY_VERSION`, and the row:
@@ -29,13 +30,16 @@ Decline convention: the store has no decision column and only an approval
 creates a row. A revoked row, or a row with any other ``gate_ref``, is
 treated as a decline (or withdrawal) and refused.
 
+The owner must match operator_auth's UUID pattern. A missing or malformed
+owner refuses as ``owner_unconfigured`` before the store is asked; a row whose
+owner is not the configured one refuses as ``unknown_record``.
+
 Refusals carry a fixed reason token only. The record id, owner id and every
 other stored value are never put into a message.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -47,6 +51,12 @@ from ..portfolio_db.connector_control import (
     CONSENT_MAX_AGE,
     ConsentRecord,
     InMemoryControlRepository,
+)
+from ..portfolio_db.operator_auth import (
+    OWNER_ID_ENV,
+    Refused,
+    check_owner,
+    configured_owner_id,
 )
 
 __all__ = [
@@ -63,10 +73,6 @@ __all__ = [
 
 #: Same switch as the import-wizard routes; anything but ``mysql`` is memory.
 CONTROL_STORE_ENV = "IMPORT_WIZARD_CONTROL_STORE"
-#: The wizard's single configured owner (``import_wizard.owner_auth``).
-OWNER_ID_ENV = "IMPORT_WIZARD_OWNER_ID"
-# Minimal owner-id check until ``portfolio_db/operator_auth.py`` (#1696) lands.
-_OWNER_RE = re.compile(r"[A-Za-z0-9._-]{1,36}")
 G0_PROVIDER = "snaptrade"
 G0_GATE_REF = "G0-1543"
 G0_MODE = "personal_key_read_only"
@@ -123,6 +129,17 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def _owner_matches(owner: object, configured: str) -> bool:
+    """Return whether ``owner`` is a UUID equal to ``configured`` (operator_auth)."""
+    if not isinstance(owner, str):
+        return False
+    try:
+        check_owner(owner, {OWNER_ID_ENV: configured})
+    except Refused:
+        return False
+    return True
+
+
 def verify_g0_consent(
     store: object | None,
     owner_id: str | None,
@@ -133,8 +150,10 @@ def verify_g0_consent(
     policy_version: str = G0_POLICY_VERSION,
 ) -> G0Consent:
     """Return the verified approval or raise :class:`G0ConsentRefused`."""
-    owner_id = (owner_id or "").strip()
-    if not _OWNER_RE.fullmatch(owner_id):
+    # operator_auth's codes map onto this module's existing tokens; none of
+    # them, nor any message here, carries the owner id.
+    owner_id = configured_owner_id({OWNER_ID_ENV: owner_id or ""})
+    if not _owner_matches(owner_id, owner_id):
         raise G0ConsentRefused("owner_unconfigured")
     if version != policy_version:
         raise G0ConsentRefused("stale_policy_version")
@@ -153,7 +172,7 @@ def verify_g0_consent(
         raise G0ConsentRefused("store_unreachable") from None
     if (
         not isinstance(record, ConsentRecord)
-        or record.owner_id != owner_id
+        or not _owner_matches(record.owner_id, owner_id)
         or record.policy_version != version
     ):
         raise G0ConsentRefused("unknown_record")
