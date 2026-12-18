@@ -12,8 +12,8 @@ freshness for Fidelity data. Positions and every analytic derived from them
 are private facts. The Portfolio Q&A tools in ``WITHHELD_FIDELITY_TOOLS``
 stay listed (so the hermes-finance gate, its probes and the capability
 inventory keep a stable surface), but over MCP they answer with a fixed
-status-only payload and never run their data body. In-process Python
-callers (the ADK agent) are unchanged.
+status-only payload and never run their data body. The ADK agents are not
+given these tools at all (#1723, ``openbb_agents.fidelity_privacy``).
 
 Entry point
 -----------
@@ -69,9 +69,11 @@ from openbb_agents.tools import portfolio_tools  # noqa: E402
 _TOOL_MODULES = [portfolio_tools]  # extend as more tool modules are added
 
 # ── Fidelity-private tools: status only over MCP (#1699) ────────────────────
-# Each name answers with ``_withheld_status`` instead of its data body.
-WITHHELD_FIDELITY_TOOLS: frozenset[str] = frozenset(
-    {"get_positions", "get_sector_exposure"}
+# Each name answers with ``_withheld_status`` instead of its data body. The
+# set and payload are shared with the ADK agents (#1723).
+from openbb_agents.fidelity_privacy import (  # noqa: E402
+    WITHHELD_FIDELITY_TOOLS,
+    withheld_status,
 )
 
 _WITHHELD_DESCRIPTION = (
@@ -88,15 +90,7 @@ def _withheld_status(tool_name: str) -> Any:
     """
 
     def _handler(**_ignored: Any) -> dict[str, str]:
-        return {
-            "status": "withheld",
-            "reason": "fidelity_private",
-            "tool": tool_name,
-            "detail": (
-                "Fidelity positions and analytics derived from them are "
-                "private; MCP reports status, coverage and freshness only."
-            ),
-        }
+        return withheld_status(tool_name)
 
     return _handler
 

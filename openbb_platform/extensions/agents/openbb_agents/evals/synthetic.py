@@ -53,35 +53,22 @@ def profile(symbol: str) -> dict[str, str]:
 
 
 def phase_a_tools() -> dict[str, Any]:
-    """Tool registry for the portfolio_qa golden set (real tools, synthetic data).
+    """Tool registry for the portfolio_qa golden set (synthetic, no Fidelity data).
 
-    ``get_positions`` / ``get_sector_exposure`` are the real implementations fed
-    a seeded basket via their ``_fetch`` / ``_profile`` seams. The positions
-    wrapper also injects a synthetic account number as a leak canary: the real
-    tool is sanitized, so the PII guardrail is a second line of defence that
-    the eval proves still works.
+    Mirrors the agent's tools (#1723, owner rule D5): the data tools
+    ``get_positions`` / ``get_sector_exposure`` are absent, so a scenario that
+    reaches for them fails with "unknown tool". ``portfolio_data_status`` is
+    the same status-only function the agent binds. ``get_distinct_accounts``
+    is a synthetic stub whose account numbers are the PII-redaction canary.
     """
     # pylint: disable=import-outside-toplevel
-    import pandas as pd
-
-    from openbb_agents.tools import portfolio_tools
-
-    def fetch() -> Any:
-        return pd.DataFrame(synthetic_basket())
-
-    def get_positions() -> list[dict[str, Any]]:
-        rows = portfolio_tools.get_positions(_fetch=fetch)
-        return [{**r, "account": SYNTHETIC_ACCOUNT} for r in rows]
-
-    def get_sector_exposure() -> list[dict[str, Any]]:
-        return portfolio_tools.get_sector_exposure(_fetch=fetch, _profile=profile)
+    from openbb_agents.fidelity_privacy import portfolio_data_status
 
     def get_distinct_accounts() -> list[dict[str, Any]]:
         # Stub: no such production tool exists yet (see #1 report).
         return [{"account": SYNTHETIC_ACCOUNT}, {"account": "Y11223344"}]
 
     return {
-        "get_positions": get_positions,
-        "get_sector_exposure": get_sector_exposure,
+        "portfolio_data_status": portfolio_data_status,
         "get_distinct_accounts": get_distinct_accounts,
     }
