@@ -243,6 +243,7 @@ def _portfolio_migrations() -> list[Any]:
         migrate_auto_decision_guard,
         migrate_auto_publish,
         migrate_compat,
+        migrate_connector_binding_creation,
         migrate_connector_guards,
         migrate_consent_revocation_final,
         migrate_core,
@@ -271,6 +272,7 @@ def _portfolio_migrations() -> list[Any]:
             migrate_owner_decisions,
             migrate_decision_immutability,
             migrate_connector_guards,
+            migrate_connector_binding_creation,  # #1710
             migrate_erasure,
             migrate_erasure_hardening,
             migrate_auto_publish,
