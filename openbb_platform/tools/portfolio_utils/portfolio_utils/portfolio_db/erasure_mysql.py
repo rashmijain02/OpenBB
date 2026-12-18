@@ -154,8 +154,11 @@ class MySqlErasureStore:
         mirror_database: str = MIRROR_DATABASE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         ledger: TombstoneLedger | None = None,
+        *,
+        allowed: str = PORTFOLIO_DATABASE,
     ) -> None:
-        self.database = resolve_target(database)
+        # ``allowed`` lets the #1686 demo seeder name its synthetic schema up front.
+        self.database = resolve_target(database, allowed)
         self.ledger = ledger
         if not _IDENT.match(mirror_database):
             raise ValueError("invalid mirror database name")

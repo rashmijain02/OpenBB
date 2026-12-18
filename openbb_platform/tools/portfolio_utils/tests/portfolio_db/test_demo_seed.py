@@ -192,3 +192,81 @@ def test_mirror_repository_refuses_a_non_demo_target():
             mr.StoragePolicy(capacity_bytes=1),
             database="openbb_portfolio",
         )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["openbb_snaptrade_cache_other_demo", "x_demo", "openbb_snaptrade_cache_demo_demo"],
+)
+def test_mirror_repository_refuses_other_demo_names(name):
+    from portfolio_utils.snaptrade_cache import repository as mr  # noqa: PLC0415
+
+    with pytest.raises(mr.MirrorTargetError):
+        mr.MirrorRepository(
+            lambda: None,
+            ds._DemoKeys(),  # pylint: disable=protected-access
+            mr.StoragePolicy(capacity_bytes=1),
+            database=name,
+        )
+
+
+def test_mirror_repository_accepts_default_and_its_demo_copy():
+    from portfolio_utils.snaptrade_cache import repository as mr  # noqa: PLC0415
+
+    for name in (mr.TARGET_DATABASE, mr.TARGET_DATABASE + "_demo"):
+        mr.MirrorRepository(
+            lambda: None,
+            ds._DemoKeys(),  # pylint: disable=protected-access
+            mr.StoragePolicy(capacity_bytes=1),
+            database=name,
+        )
+
+
+def test_seeder_repositories_are_constructed_with_demo_names(tmp_path, monkeypatch):
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415
+        connector_control_mysql as ccm,
+        erasure_mysql as em,
+    )
+
+    target = ds.Target("127.0.0.1", 34999, "root", "x", "disabled")
+    seeder = ds.Seeder(
+        target, ds.DEFAULT_DATABASE, ds.DEFAULT_MIRROR_DATABASE, tmp_path / "e.demo.l"
+    )
+    repo = seeder.control().repo
+    assert isinstance(repo, ccm.MySqlControlRepository)
+    assert repo.database == ds.DEFAULT_DATABASE
+
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Spy:
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+            raise _Stop
+
+    class _Ctl:
+        def disconnect(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(em, "MySqlErasureStore", _Spy)
+    monkeypatch.setattr(seeder, "control", _Ctl)
+    with pytest.raises(_Stop):
+        seeder._erase(ds.Owner("o", "n"))  # pylint: disable=protected-access
+    assert seen["database"] == ds.DEFAULT_DATABASE
+    assert seen["mirror_database"] == ds.DEFAULT_MIRROR_DATABASE
+    assert seen["allowed"] == ds.DEFAULT_DATABASE
+
+
+def test_live_defaults_still_refuse_demo_names():
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415
+        connector_control_mysql as ccm,
+        erasure_mysql as em,
+    )
+    from portfolio_utils.portfolio_db._migrate import TargetRefused  # noqa: PLC0415
+
+    with pytest.raises(TargetRefused):
+        ccm.MySqlControlRepository(database=ds.DEFAULT_DATABASE)
+    with pytest.raises(TargetRefused):
+        em.MySqlErasureStore(database=ds.DEFAULT_DATABASE)

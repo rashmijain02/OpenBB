@@ -81,10 +81,12 @@ Point the Workspace backend at the demo schemas with a read-only demo user
 (never a live user or the live schema names):
 
 ```sql
-CREATE USER 'pdp_demo_reader'@'%' IDENTIFIED BY '<random>';
-GRANT SELECT ON openbb_portfolio_demo.* TO 'pdp_demo_reader'@'%';
-GRANT SELECT ON openbb_snaptrade_cache_demo.* TO 'pdp_demo_reader'@'%';
+CREATE USER 'pdp_demo_reader'@'<app-host>' IDENTIFIED BY '<random>';
+GRANT SELECT ON openbb_portfolio_demo.* TO 'pdp_demo_reader'@'<app-host>';
+GRANT SELECT ON openbb_snaptrade_cache_demo.* TO 'pdp_demo_reader'@'<app-host>';
 ```
+
+Use the specific host the Workspace backend connects from; never `%`.
 
 Then set `PDP_PORTFOLIO_DB_NAME=openbb_portfolio_demo` (and `HOST/PORT/USER/
 PASSWORD` for that user), `PDP_READ_API_OWNER_ID=<demo owner id>`,

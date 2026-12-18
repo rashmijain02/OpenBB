@@ -808,12 +808,12 @@ class MirrorRepository:
         """Bind a connection factory, the caller's keys and a storage policy.
 
         ``database`` is the schema every transaction must resolve to: the mirror,
-        or a synthetic ``*_demo`` copy (#1686 demo seed).
+        or exactly ``TARGET_DATABASE + "_demo"`` (#1686 demo seed).
         """
         if not isinstance(storage, StoragePolicy):
             raise TypeError("a StoragePolicy is required")
-        if database != TARGET_DATABASE and not database.endswith("_demo"):
-            raise MirrorTargetError("only the mirror or a *_demo schema is allowed")
+        if database not in (TARGET_DATABASE, TARGET_DATABASE + "_demo"):
+            raise MirrorTargetError("only the mirror or its _demo copy is allowed")
         self._database = database
         self._connect = connect
         self._cipher = PayloadCipher(keys)

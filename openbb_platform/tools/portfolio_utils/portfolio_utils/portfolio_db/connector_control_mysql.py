@@ -126,8 +126,11 @@ class MySqlControlRepository:
         self,
         connect: Callable[[str], Any] = default_connect,
         database: str = PORTFOLIO_DATABASE,
+        *,
+        allowed: str = PORTFOLIO_DATABASE,
     ) -> None:
-        self.database = resolve_target(database)
+        # ``allowed`` lets the #1686 demo seeder name its synthetic schema up front.
+        self.database = resolve_target(database, allowed)
         self._connect = connect
 
     def _open(self) -> Any:

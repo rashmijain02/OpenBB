@@ -553,8 +553,10 @@ class Seeder:  # pylint: disable=too-many-instance-attributes
         from .connector_control import ConnectorControl, InMemoryJobQueue
         from .connector_control_mysql import MySqlControlRepository
 
-        repo = MySqlControlRepository(connect=self.core)
-        repo.database = self.db  # demo schema; its SELECT DATABASE() check still runs
+        # Demo schema via constructor args; its SELECT DATABASE() check still runs.
+        repo = MySqlControlRepository(
+            connect=self.core, database=self.db, allowed=self.db
+        )
         return ConnectorControl(repo, InMemoryJobQueue(), channel=None)
 
     def _mirror_repo(self) -> Any:
@@ -885,9 +887,12 @@ class Seeder:  # pylint: disable=too-many-instance-attributes
 
         control = self.control()
         control.disconnect(o.id, "snaptrade", confirm="disconnect")
-        store = MySqlErasureStore(connect=self.core)
-        store.database = self.db  # demo schema; its SELECT DATABASE() check still runs
-        store.mirror = self.mirror
+        store = MySqlErasureStore(
+            connect=self.core,
+            database=self.db,
+            mirror_database=self.mirror,
+            allowed=self.db,
+        )
         service = ErasureService(control, store, TombstoneLedger(self.ledger_path))
         preview = service.preview(o.id, "snaptrade", "owner")
         result = service.confirm(
