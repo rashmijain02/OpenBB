@@ -98,6 +98,9 @@ def cand(w: World, rows, ref="batch:live", epoch=1) -> ap.ActivityCandidate:
     )
 
 
+AUTO_TOLERANCE = '{"quantity": "exact"}'
+
+
 def approve(  # pylint: disable=too-many-arguments
     w: World,
     c: ap.ActivityCandidate,
@@ -114,13 +117,16 @@ def approve(  # pylint: disable=too-many-arguments
         _exec(
             w.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
-            " compared_source_kind, discrepancy_class, outcome, decided_by,"
-            " approval_policy_id, decided_at, policy_epoch, owner_review_sha256)"
-            " VALUES (%s,%s,%s,'snaptrade',%s,%s,%s,%s,NOW(6),%s,%s)",
+            " compared_source_kind, tolerance, discrepancy_class, outcome,"
+            " decided_by, approval_policy_id, decided_at, policy_epoch,"
+            " owner_review_sha256)"
+            " VALUES (%s,%s,%s,'snaptrade',%s,%s,%s,%s,%s,NOW(6),%s,%s)",
             (
                 did,
                 w.owner,
                 c.revision_ref(r),
+                # an automatic row carries the reconciler's tolerance (#1645)
+                AUTO_TOLERANCE if decided_by == "auto_policy" else None,
                 klass,
                 outcome,
                 decided_by,
