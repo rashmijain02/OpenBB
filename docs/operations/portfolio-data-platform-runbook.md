@@ -61,6 +61,7 @@ Order and the special cases:
 | 5d | `migrate_erasure_hardening` (canonical, #1637) | Requires `migrate_erasure` (5b). Owner runs after a backup: `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, and only then deploy the code that reads the ledger anchor (earlier code fails closed at every fence). Do not run an erasure between `--apply` and the code deploy. Details: privileges.md, "Erasure hardening (#1637)". |
 | 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
+| 8 | `migrate_generation_intervals` (#1643) | Requires `migrate_pointer_rollback` (7). Owner runs after a backup: `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then `--backfill` (dry run: counts only) and `--backfill --apply`, and only then deploy the code that writes and reads the in-force intervals (earlier code ignores the table; the new code fails closed until phase 2: no publish, rollback or erasure commits). Re-running the backfill writes nothing. Details: privileges.md, "Generation in-force intervals (#1643)". |
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -176,7 +177,7 @@ body false | curl -s -b jar -H @hdr -H 'Content-Type: application/json' \
 
 A refusal is HTTP 409 with a `reason` code: `stale_pointer` (list again),
 `target_not_earlier`, `target_not_accepted`, `target_erased`,
-`connector_fence_open` (finish steps 1-2), `history_conflict` (see below),
+`connector_fence_open` (finish steps 1-2),
 `restore_fence_closed` / `connector_erased` (SnapTrade target behind the
 erasure fence). Without the wizard, the operator CLI does the same with channel
 `operator_cli` (dry run unless `--apply`; `PDP_POINTER_ROLLBACK_DB_*` in the
@@ -194,12 +195,12 @@ The rollback stays in place only while SnapTrade stays stopped for the account:
 a later accepted publish supersedes it once the connector resumes and the link
 is included. Read paths label the generation `rolled_back`.
 
-History caveat (#1643): re-activating a generation reopens its as-of window.
-A rollback to a generation older than one that was itself restored by an
-earlier rollback would make as-of reads in between return the wrong
-generation, so it is refused (`history_conflict`); pick the generation the
-earlier rollback restored, or wait for #1643. Erasure's restore of the previous
-generation reopens a window the same way.
+As-of history (#1643): every pointer move records the period each generation was
+in force (`canonical_generation_intervals`), so as-of reads stay exact after any
+sequence of rollbacks, publishes and erasure restores. A rollback to a
+generation older than one an earlier rollback restored is allowed (the #1640
+`history_conflict` refusal is gone). An as-of instant when an erased generation
+was in force answers `miss` with the warning `generation_erased`.
 
 **Step 4: keep historical receipts and source versions.** Nothing to run.
 Do not run erasure, `DELETE` or any prune on `openbb_portfolio` or
@@ -366,7 +367,7 @@ reason class), never a free-text or id-valued label.
 |---|---|---|
 | G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | Resolved by #1640: `/owner/pointer-rollback` and the `pointer_rollback` CLI (section 3, step 3). |
 | G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
-| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
+| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Resolved by #1643: in-force intervals (section 2, step 8); erased periods answer `generation_erased`. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Not implemented; pause, resume and disconnect are wizard HTTP routes only. |
 | G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Not covered by the drill; extend `test_rollback_drill_live.py`. |

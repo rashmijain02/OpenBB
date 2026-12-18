@@ -326,6 +326,30 @@ FS-010/011/012 ship the full grant script as a dry-run module (prints SQL; `--ap
 parses it and asserts: no `DELETE` (except the `pdp_eraser` grants of #1580 above), no `GRANT OPTION`, no `*.*`, no grant naming `openbb_fmp_cache_test` except
 the SELECT lines above, and no grant at all to the FMP/AI/widget principals.
 
+### Generation in-force intervals (#1643)
+
+`migrate_generation_intervals` (openbb_portfolio, after `portfolio_pointer_rollback`; dry run by default, `--apply`
+opt-in, owner, after a backup; two-phase grant text) adds `canonical_generation_intervals` (data-model 3.11,
+"In-force history"). **Order:** phase 1, `--apply`, phase 2, then `--backfill` (dry run prints counts only) and
+`--backfill --apply` as the migrator, then deploy the code that writes and reads the intervals. Until phase 2 is
+applied, that code fails closed: publishes, rollbacks and erasures roll back (1142/1146). Phase 2 grants:
+
+- `pdp_publisher`, `pdp_pointer_rollback`: SELECT, INSERT on the table; column UPDATE `(in_force_to)` (closing; the
+  `FOR UPDATE` read of the open interval needs it).
+- `pdp_eraser`: SELECT, INSERT; column UPDATE `(in_force_to, generation_id)` (clearing the id of an erased
+  generation before its delete; the owner-scoped FK refuses the delete otherwise, and the `BEFORE UPDATE` trigger
+  refuses clearing the id of a generation that is not SnapTrade-derived).
+- `pdp_reader`: SELECT (the read API's as-of query).
+- `pdp_migrator`: SELECT, INSERT on the table (trigger definer; the one-off backfill) and column SELECT on
+  `canonical_generations (id, owner_id, account_id, resource, generation_no, published_at, superseded_at,
+  effective_marker)`, `pointer_rollback_decisions (owner_id, account_id, resource, to_generation_id,
+  to_generation_no, decided_at)` and `erasure_tombstones (owner_id, erased_at)`. The owner may revoke the backfill
+  column SELECTs and the INSERT after the backfill.
+
+No role gets DELETE, table-level UPDATE, LOCK TABLES, GRANT OPTION or `*.*`. Triggers refuse every DELETE and every
+UPDATE except closing an open interval once and clearing `generation_id` of a SnapTrade-derived generation, for
+every account including the administrator.
+
 ## 4. Pre-apply audit (owner runs at G2/G3)
 
 Existing principals can reach new schemas through **global** or **wildcard** grants, which a new schema inherits

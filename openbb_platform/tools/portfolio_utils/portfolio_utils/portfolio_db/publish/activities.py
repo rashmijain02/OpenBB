@@ -56,7 +56,9 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   SELECT/INSERT on facts, lineage, receipts and generations; column UPDATE
   ``(status, effective_revision_id)`` on ``activities`` and
   ``(effective_marker, superseded_at)`` on generations; SELECT on decisions and
-  ``policy_epochs``, plus the FS-038 connector-fence columns.
+  ``policy_epochs``, plus the FS-038 connector-fence columns; SELECT/INSERT and
+  column UPDATE ``(in_force_to)`` on ``canonical_generation_intervals`` (#1643:
+  the checkpoint's in-force interval is opened in the same transaction).
 * **Connector fence** (FS-038 #1579): a ``snaptrade`` candidate is refused when
   the binding is paused, disconnected or not ready, or its consent is revoked
   (shared with the snapshot publisher), or when the account has no open
@@ -98,6 +100,7 @@ from portfolio_utils.snaptrade_normalize.types import (
     FieldState,
 )
 
+from .. import intervals as _intervals
 from ..reconciliation.types import CLASS_CANCELLED, canon_amount, sha256_json
 from . import snapshots as _snap
 
@@ -818,6 +821,15 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
             stamp,
             1,
         ),
+    )
+    # #1643: the chain's in-force history, same transaction
+    _intervals.move(
+        cur,
+        (owner, c.account_id, RESOURCE),
+        stamp,
+        "publish",
+        (generation_id, generation_no),
+        PublishFailed,
     )
     fault("generation")
     # 6. facts: new activities, appended revisions, links, pointer moves

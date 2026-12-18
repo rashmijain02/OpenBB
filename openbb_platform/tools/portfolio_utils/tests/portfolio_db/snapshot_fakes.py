@@ -18,6 +18,8 @@ from typing import Any
 
 from portfolio_utils.portfolio_db.publish import snapshots as sp
 
+from . import interval_fakes
+
 DEFAULT_POLICY = "auto-policy-open"
 
 
@@ -37,6 +39,7 @@ class State:
     balances: list[dict[str, Any]] = field(default_factory=list)
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     generations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    intervals: list[dict[str, Any]] = field(default_factory=list)  # #1643
     lineage: list[dict[str, Any]] = field(default_factory=list)
     privacy: list[dict[str, Any]] = field(default_factory=list)
     # FS-038 connector fence: the owner's SnapTrade binding states and consent.
@@ -83,6 +86,8 @@ class Cursor:
             conn.autocommitted.append(sql)
         self._rows, self.rowcount = [], 0
         s = self.s
+        if interval_fakes.handle(s, self, sql, params):  # #1643
+            return
         if sql == sp.SQL_DATABASE:
             self._rows = [(conn.database,)]
         elif sql == sp.SQL_SQL_MODE:
