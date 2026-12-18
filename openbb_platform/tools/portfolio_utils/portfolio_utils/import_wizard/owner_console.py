@@ -135,9 +135,12 @@ SCRIPT = """"use strict";
   var token = "";
   var csrf = "";
   var busy = false;
+  var TIMEOUT_MS = 20000;
   var $ = function (id) { return document.getElementById(id); };
 
   function say(text) { $("status").textContent = text; }
+  // list/loading text never overwrites the text of a decision that is pending
+  function sayIdle(text) { if (!busy) { say(text); } }
 
   function headers(extra) {
     var h = { "Authorization": "Bearer " + token };
@@ -149,7 +152,10 @@ SCRIPT = """"use strict";
     var extra = {};
     if (body !== null) { extra["Content-Type"] = "application/json"; }
     if (withCsrf) { extra["X-CSRF-Token"] = csrf; }
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, TIMEOUT_MS);
     return fetch(BASE + path, {
+      signal: ctl.signal,
       method: method,
       headers: headers(extra),
       body: body === null ? undefined : JSON.stringify(body),
@@ -160,7 +166,27 @@ SCRIPT = """"use strict";
       return res.json().catch(function () { return {}; }).then(function (data) {
         return { ok: res.ok, status: res.status, data: data };
       });
+    }).then(function (out) {
+      clearTimeout(timer);
+      return out;
+    }, function (err) {
+      clearTimeout(timer);
+      throw err;
     });
+  }
+
+  function neterr(err) {
+    return err && err.name === "AbortError"
+      ? "No answer within 20 seconds; the decision may or may not have been recorded. "
+        + "Reload to check before retrying."
+      : "Network error.";
+  }
+
+  var inflight = 0;
+  function pending(on) {
+    var r = $("review");
+    inflight = Math.max(0, inflight + (on ? 1 : -1));
+    if (inflight) { r.setAttribute("aria-busy", "true"); } else { r.removeAttribute("aria-busy"); }
   }
 
   function fail(res) {
@@ -180,6 +206,8 @@ SCRIPT = """"use strict";
     b.type = "button";
     b.textContent = label;
     b.setAttribute("aria-label", label + ": " + String(row.account));
+    b.dataset.ref = String(row.account_ref);
+    b.dataset.act = label;
     b.addEventListener("click", function () {
       var payload = Object.assign({}, body);
       if (needsHousehold) {
@@ -194,12 +222,31 @@ SCRIPT = """"use strict";
       decide(row, label, payload);
     });
     td.appendChild(b);
+    ctls.push(b);
+  }
+
+  var ctls = [];
+
+  function focusKey() {
+    var a = document.activeElement;
+    return a && a.dataset && a.dataset.ref ? { ref: a.dataset.ref, act: a.dataset.act } : null;
+  }
+
+  // Re-rendering destroys the focused button; put focus back on the same
+  // account's control (same action, else any), else on Reload.
+  function restoreFocus(key) {
+    if (!key) { return; }
+    var same = ctls.filter(function (b) { return b.dataset.ref === key.ref; });
+    var pick = same.filter(function (b) { return b.dataset.act === key.act; })[0] || same[0];
+    (pick || $("reload")).focus();
   }
 
   function render(rows) {
+    var key = focusKey();
+    ctls = [];
     var tbody = $("rows");
     while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); }
-    if (!rows.length) { say("No discovered accounts to review."); return; }
+    if (!rows.length) { sayIdle("No discovered accounts to review."); restoreFocus(key); return; }
     rows.forEach(function (row) {
       var tr = document.createElement("tr");
       cell(tr, row.account);
@@ -221,20 +268,25 @@ SCRIPT = """"use strict";
       tr.dataset.ref = row.account_ref;
       tbody.appendChild(tr);
     });
-    say(rows.length + " account(s) listed.");
+    sayIdle(rows.length + " account(s) listed.");
+    restoreFocus(key);
   }
 
   function load() {
+    pending(true);
+    sayIdle("Loading accounts ...");
     return call("GET", "advisor/connectors/snaptrade/accounts", null, false)
       .then(function (res) {
-        if (!res.ok || !Array.isArray(res.data)) { say(fail(res)); return; }
+        if (!res.ok || !Array.isArray(res.data)) { sayIdle(fail(res)); return; }
         render(res.data);
-      }).catch(function () { say("Network error."); });
+      }).catch(function (err) { sayIdle(neterr(err)); })
+      .finally(function () { pending(false); });
   }
 
   function decide(row, label, body) {
     if (busy || !/^acct_[0-9a-f]{24}$/.test(String(row.account_ref))) { return; }
     busy = true;
+    pending(true);
     say("Recording: " + label + " ...");
     call("POST", "connectors/snaptrade/accounts/" + row.account_ref + "/decision",
       body, true).then(function (res) {
@@ -242,7 +294,8 @@ SCRIPT = """"use strict";
       if (!res.ok) { say(fail(res)); return; }
       say("Recorded: " + label + ". Reloading.");
       return load();
-    }).catch(function () { busy = false; say("Network error."); });
+    }).catch(function (err) { busy = false; say(neterr(err)); })
+      .finally(function () { pending(false); });
   }
 
   $("login-form").addEventListener("submit", function (ev) {
@@ -250,6 +303,7 @@ SCRIPT = """"use strict";
     token = $("token").value;
     var secret = $("secret").value;
     $("secret").value = "";
+    say("Signing in ...");
     call("POST", "owner/session", { secret: secret }, false).then(function (res) {
       if (!res.ok || typeof res.data.csrf_token !== "string") {
         token = "";
@@ -262,7 +316,7 @@ SCRIPT = """"use strict";
       $("review").hidden = false;
       say("Signed in.");
       return load();
-    }).catch(function () { token = ""; say("Network error."); });
+    }).catch(function (err) { token = ""; say(neterr(err)); });
   });
 
   $("reload").addEventListener("click", function () { load(); });
@@ -274,7 +328,7 @@ SCRIPT = """"use strict";
       $("review").hidden = true;
       $("login").hidden = false;
       say("Signed out.");
-    }).catch(function () { say("Network error."); });
+    }).catch(function (err) { say(neterr(err)); });
   });
 })();
 """
