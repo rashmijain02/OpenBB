@@ -373,6 +373,9 @@ def assess_freshness_epoch(iso: str) -> float:
         (False, "garbage", 1, Freshness.UNKNOWN),
         (False, "2026-12-16T00:00:00Z", 1, Freshness.FRESH),
         (False, "2026-12-16T00:00:00Z", 40, Freshness.STALE_AGED),
+        # #1691: the shared inclusive boundary, exactly 36 h is stale.
+        (False, "2026-12-16T00:00:00Z", 36 - 1 / 3600, Freshness.FRESH),
+        (False, "2026-12-16T00:00:00Z", 36, Freshness.STALE_AGED),
         (False, "2026-12-16T00:00:00Z", -1, Freshness.UNKNOWN),
     ],
 )

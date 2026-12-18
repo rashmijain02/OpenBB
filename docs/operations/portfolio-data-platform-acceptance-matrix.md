@@ -97,6 +97,8 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | pm | `pm/test_canonical_readers.py` |
 | policies | `portfolio_db/test_owner_policies.py` |
 | probe | `snaptrade/test_probe_cli.py` |
+| probe_g0 | `snaptrade/test_probe_g0_consent.py` |
+| probe_g0_live | `portfolio_db/test_probe_g0_consent_live.py` |
 | prune | `openbb_platform/providers/fmp_cached/tests/test_prune_brokerage_guard.py` |
 | readapi | `portfolio_db/test_read_api_service.py` |
 | readapi_live | `portfolio_db/test_read_api_live.py` |
@@ -130,7 +132,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 
 | AT | Short title | Requirements | Evidence | Status | Missing |
 |---|---|---|---|---|---|
-| AT-01 | No/expired/wrong-owner consent blocks fetch, status readable | FR-001, FR-003, FR-041 | ctl::no_consent_blocks_enqueue_and_status_is_readable, ctl::expired_consent_blocks, ctl::consent_of_another_owner_does_not_authorize, routes1558::sync_without_consent_is_blocked_and_status_readable, probe::live_without_g0_consent_is_refused_before_any_call | covered | |
+| AT-01 | No/expired/wrong-owner consent blocks fetch, status readable | FR-001, FR-003, FR-041 | ctl::no_consent_blocks_enqueue_and_status_is_readable, ctl::expired_consent_blocks, ctl::consent_of_another_owner_does_not_authorize, routes1558::sync_without_consent_is_blocked_and_status_readable, probe::live_without_g0_consent_is_refused_before_any_call, probe_g0::well_formed_but_unknown_id_is_refused, probe_g0::declined_record_is_refused, probe_g0::expired_record_is_refused, probe_g0::stale_policy_version_is_refused, probe_g0::in_memory_store_is_refused_even_with_a_valid_row, probe_g0::include_orders_is_refused_with_any_approvable_consent, probe_g0_live::g0_check_against_real_consent_rows | covered | |
 | AT-02 | Personal key mode only, read-only portal | FR-002, FR-003, FR-004 | personal::credentials_have_no_user_registration_fields, personal::portal_session_always_requests_read_only, personal::portal_body_cannot_widen_scope, signing::personal_mode_sends_no_user_id_or_secret | covered | Owner sees the official login (G0 #1543). |
 | AT-03 | Trade/transfer attempts rejected before network on every seam | FR-004, FR-047 | allow::trade_transfer_and_mutations_get_the_trade_category, allow::every_spec_operation_outside_allowlist_is_denied, allow::client_exposes_no_trade_or_transfer_methods, sendcanon::forged_portal_trade_body_is_refused, exposure::execution_actions_are_denied_in_every_profile, exposure::snaptrade_cached_routes_are_denied_for_every_profile | covered | |
 | AT-04 | Multi-account, unrelated broker, joint duplicate, colliding last four | FR-005..FR-007, FR-036 | mapping::unrelated_broker_rejected_with_reason, mapping::joint_duplicate_never_auto_merged, mapping::last_four_match_is_weak_and_never_merges, n_accounts::colliding_last_four_not_merged, adv::account_without_an_approved_mapping_is_not_valued | covered | |
@@ -191,7 +193,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 
 | FR | Short title | Evidence | Status | Missing |
 |---|---|---|---|---|
-| FR-001 | Disabled until versioned owner consent | ctl::no_consent_blocks_enqueue_and_status_is_readable, ctl::revoked_consent_blocks | covered | Actual consent record: G0 #1543. |
+| FR-001 | Disabled until versioned owner consent | ctl::no_consent_blocks_enqueue_and_status_is_readable, ctl::revoked_consent_blocks, probe_g0::stale_policy_version_is_refused, probe_g0::declined_record_is_refused, probe_g0::record_missing_a_read_resource_is_refused, probe_g0_live::g0_check_against_real_consent_rows | covered | Actual consent record: G0 #1543. |
 | FR-002 | Owner logs in only in official UI | personal::portal_session_always_requests_read_only, personal::credentials_have_no_user_registration_fields | partial | No test proves OpenBB never collects brokerage credentials; tests show only the read-only portal request and no user-registration fields. The official-login step is owner evidence (G0 #1543). |
 | FR-003 | One auth mode; no commercial registration | personal::credentials_have_no_user_registration_fields, signing::personal_mode_sends_no_user_id_or_secret | covered | |
 | FR-004 | Read-only; deny trade/transfer everywhere | allow::trade_transfer_and_mutations_get_the_trade_category, sendcanon::forged_method_on_a_legit_path_is_refused, exposure::execution_actions_are_denied_in_every_profile | covered | |

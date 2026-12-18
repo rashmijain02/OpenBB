@@ -58,9 +58,11 @@ BASELINES = (
     ProfileBaseline(
         name="portfolio-read",
         profile="portfolio-read",
-        category="portfolio",
-        callable_tool="portfolio_portfolio_summary",
-        callable_arguments={},
+        category="equity",
+        # #1689: Fidelity basket tools are withheld; a public cached-price read
+        # is the profile's representative Portfolio tool.
+        callable_tool="portfolio_equity_historical",
+        callable_arguments={"symbol": "SYNTH"},
         expected_result=None,
         denied_tool="backtest_bundle_ingest",
     ),
@@ -189,18 +191,15 @@ async def test_profile_initialize_activate_list_call_and_deny(
             [
                 {
                     "symbol": "SYNTH",
-                    "total_current_value": 123.0,
-                    "pct_return": 0.1,
-                    "portfolio_weight_pct": 100.0,
-                    "owner": "PRIVATE",
-                    "account_name": "PRIVATE",
+                    "date": "2026-01-02",
+                    "close": 123.0,
                 }
             ]
         )
         backend = (
             patch.object(
                 portfolio_router,
-                "get_portfolio_basket_df",
+                "get_equity_historical_df",
                 return_value=frame,
             )
             if baseline.profile == "portfolio-read"
