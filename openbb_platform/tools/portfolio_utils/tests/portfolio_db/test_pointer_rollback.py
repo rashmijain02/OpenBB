@@ -665,13 +665,46 @@ def test_cli_stores_only_the_reason_hash(world, reason_file, caplog):
     assert "disputed" not in "".join(lines) and "disputed" not in caplog.text
 
 
-def test_cli_has_no_inline_reason_flag(world, capsys):
+LEGACY_REASON = "canary-1714 legacy inline reason text"
+
+
+def _legacy_argvs(g1: str, g2: str, reason_file: Any) -> list[list[str]]:
+    full = _cli_args(g1, g2, reason_file)
+    listing = full[:7]
+    return [
+        # #1714: with --reason-file present argparse used to echo the text
+        [*full, "--reason", LEGACY_REASON],
+        [*full, "--apply", f"--reason={LEGACY_REASON}"],
+        [*full[:-2], "--reason", LEGACY_REASON],  # without --reason-file
+        [*full[:-2], "--reason", LEGACY_REASON, *full[-2:]],  # before --reason-file
+        [*full, "--reason", *LEGACY_REASON.split()],  # unquoted: several tokens
+        ["--reason", LEGACY_REASON, *full],  # before the subcommand
+        [*listing, "--reason", LEGACY_REASON],
+    ]
+
+
+@pytest.mark.parametrize("which", range(7))
+def test_cli_refuses_legacy_inline_reason_without_echo(
+    world, reason_file, capsys, caplog, which
+):
     conn, g1, g2 = world
-    args = _cli_args(g1, g2, "unused")[:-2] + ["--reason", REASON]
-    with pytest.raises(SystemExit) as info:
-        pr.main(args, connect=lambda: conn, out=print, environ=ENV)
-    assert info.value.code == 2
-    assert conn.committed.rollbacks == []
+    argv = _legacy_argvs(g1, g2, reason_file)[which]
+    connects: list[int] = []
+    with caplog.at_level(logging.DEBUG):
+        code = pr.main(
+            argv,
+            connect=lambda: connects.append(1) or conn,
+            out=print,
+            environ=ENV,
+        )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert json.loads(captured.out) == {"refused": "reason_flag_removed"}
+    assert connects == [] and conn.committed.rollbacks == []
+    for word in ("canary-1714", "legacy", "inline"):
+        assert word not in captured.out
+        assert word not in captured.err
+        assert word not in caplog.text
 
 
 @pytest.mark.parametrize(

@@ -283,7 +283,7 @@ const posts = (part) => calls.filter((c) => c.method === "POST" && c.url.include
   // rollback: load chain, pick target, dry run, then apply the same request
   byId("rb-account").value = ACCOUNT; byId("rb-resource").value = "positions";
   byId("rb-load").click(); await tick();
-  out.rbGet = calls.filter((c) => c.method === "GET" && c.url.includes("pointer-rollback"))
+  out.rbGet = calls.filter((c) => c.method === "GET" && c.url.includes("pointer-rollback?"))
     .map((c) => c.url);
   const choose = buttons(byId("rb-rows")).filter((b) => b.dataset.gen === G1)[0];
   out.chooseButtons = buttons(byId("rb-rows")).map((b) => b.attrs["aria-label"]);

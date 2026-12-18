@@ -19,13 +19,17 @@ the owner's own session:
   confirm button stays disabled until a preview is shown, and the confirm body
   carries that preview's ``preview_sha256`` and ``confirm_token`` plus the
   typed word ``erase``; the token is dropped after one attempt;
+* ``GET /owner/pointer-rollback/accounts`` (owner session + CSRF) fills the
+  rollback account picker with the owner's accounts (masked label and id, #1716);
 * ``GET /owner/pointer-rollback`` lists a chain (owner session cookie, no
   amounts); ``POST /owner/pointer-rollback`` runs a ``dry_run`` first, and the
   apply is enabled only for that exact checked request, after the owner types
   ``rollback``. Any edit to the request disables it again.
 
 Nothing here decides anything: the routes keep every owner gate, fence and
-validation. The shell routes serve constant bytes (open like ``/health``,
+validation. Sign-out shows a refused or failed ``/owner/session/end`` and
+keeps the page (the server session would otherwise stay alive until its TTL,
+#1716). The shell routes serve constant bytes (open like ``/health``,
 because a browser navigation cannot send a bearer), with the console's
 hardening headers. The page renders with ``textContent`` only and shows only
 fields the routes already return to the owner, and from those only an
@@ -45,7 +49,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse, Response
 
 from .owner_console import SECURITY_HEADERS
 
@@ -53,7 +57,12 @@ PAGE_PATH = "/owner/controls"
 SCRIPT_PATH = "/owner/controls/controls.js"
 STYLE_PATH = "/owner/controls/controls.css"
 LINK_PATH = "/owner/controls/link"
-SHELL_PATHS = frozenset({PAGE_PATH, SCRIPT_PATH, STYLE_PATH})
+# ``/owner/controls/`` (trailing slash) would resolve the page's relative asset
+# and API paths one level too deep; it answers a constant relative redirect to
+# the page (#1716). Only this exact form is open: every other path, with or
+# without a slash, still meets the token gate.
+SLASH_PATH = PAGE_PATH + "/"
+SHELL_PATHS = frozenset({PAGE_PATH, SLASH_PATH, SCRIPT_PATH, STYLE_PATH})
 WIDGET_ID = "owner_controls"
 # Gateway mount of the import-wizard backend (#1488); the session cookie path
 # defaults to it too (owner_auth.cookie_path).
@@ -73,6 +82,7 @@ CALLED_ROUTES = (
     ("POST", "/connectors/{provider}/reconnect"),
     ("POST", "/connectors/{provider}/erasure/preview"),
     ("POST", "/connectors/{provider}/erasure/confirm"),
+    ("GET", "/owner/pointer-rollback/accounts"),
     ("GET", "/owner/pointer-rollback"),
     ("POST", "/owner/pointer-rollback"),
 )
@@ -158,8 +168,8 @@ that exact preview within its expiry.</p>
 
 <section id="rollback" aria-labelledby="rollback-h">
 <h2 id="rollback-h">Pointer rollback</h2>
-<label for="rb-account">Account id</label>
-<input id="rb-account" type="text" autocomplete="off" maxlength="36">
+<label for="rb-account">Account</label>
+<select id="rb-account"><option value="">Choose an account</option></select>
 <label for="rb-resource">Resource</label>
 <select id="rb-resource"><option value="positions">positions</option>
 <option value="balances">balances</option></select>
@@ -212,6 +222,7 @@ SCRIPT = r""""use strict";
   var BASE = "../";
   var C = "connectors/snaptrade/";
   var ROLLBACK = "owner/pointer-rollback";
+  var ACCOUNTS = ROLLBACK + "/accounts";
   var TIMEOUT_MS = 20000;
   var STATUS_FIELDS = ["provider", "read_only_mode", "configured", "connection_state",
     "blocked", "blocked_reason", "policy_epoch", "queued_jobs",
@@ -499,6 +510,33 @@ SCRIPT = r""""use strict";
     say(gens.length + " generation(s) listed" + (data.rolled_back ? "; rolled back." : "."));
   }
 
+  // -- account picker: the owner's accounts (masked label and id) -----------
+  function resetAccounts() {
+    var sel = $("rb-account");
+    clear(sel);
+    var none = document.createElement("option");
+    none.value = "";
+    none.textContent = "Choose an account";
+    sel.appendChild(none);
+    sel.value = "";
+  }
+
+  function loadAccounts() {
+    return call("GET", ACCOUNTS, null, true).then(function (res) {
+      resetAccounts();
+      if (!res.ok) { say("Accounts: " + fail(res)); return; }
+      var rows = Array.isArray(res.data.accounts) ? res.data.accounts : [];
+      rows.forEach(function (a) {
+        if (!a || typeof a.account_id !== "string" || !UUID.test(a.account_id)
+          || typeof a.label !== "string") { return; }
+        var o = document.createElement("option");
+        o.value = a.account_id;
+        o.textContent = (a.label || "-") + " (" + a.account_id + ")";
+        $("rb-account").appendChild(o);
+      });
+    }).catch(function (err) { say("Accounts: " + neterr(err)); });
+  }
+
   function resetChain() {
     chain = null;
     target = "";
@@ -511,7 +549,7 @@ SCRIPT = r""""use strict";
     var account = $("rb-account").value.trim();
     var resource = $("rb-resource").value;
     resetChain();
-    if (!UUID.test(account)) { say("Enter the account id (a UUID)."); return; }
+    if (!UUID.test(account)) { say("Choose an account first."); return; }
     say("Loading chain ...");
     call("GET", ROLLBACK + "?account_id=" + encodeURIComponent(account)
       + "&resource=" + encodeURIComponent(resource), null, false).then(function (res) {
@@ -587,22 +625,29 @@ SCRIPT = r""""use strict";
       $("login").hidden = true;
       $("controls").hidden = false;
       say("Signed in.");
-      return Promise.all([loadStatus(), loadLifecycle()]);
+      return Promise.all([loadStatus(), loadLifecycle(), loadAccounts()]);
     }).catch(function (err) { token = ""; say(neterr(err)); });
   });
 
   $("reload").addEventListener("click", function () { loadStatus(); });
 
+  // Sign out only when the server ended the session; otherwise say so and keep
+  // the page (and its CSRF token) so the owner can retry.
+  var STILL_ACTIVE = " The owner session may still be active until it expires; "
+    + "try again.";
   $("logout").addEventListener("click", function () {
-    call("POST", "owner/session/end", null, true).then(function () {
+    say("Signing out ...");
+    call("POST", "owner/session/end", null, true).then(function (res) {
+      if (!res.ok) { say("Sign out failed: " + fail(res) + "." + STILL_ACTIVE); return; }
       token = ""; csrf = "";
       resetErasure();
       resetChain();
+      resetAccounts();
       clear($("state-rows"));
       $("controls").hidden = true;
       $("login").hidden = false;
       say("Signed out.");
-    }).catch(function (err) { say(neterr(err)); });
+    }).catch(function (err) { say("Sign out failed: " + neterr(err) + STILL_ACTIVE); });
   });
 })();
 """
@@ -654,6 +699,14 @@ def register(app: FastAPI) -> None:
     @app.get(STYLE_PATH)
     def controls_style() -> Response:
         return serve(STYLE, "text/css; charset=utf-8")
+
+    @app.get(SLASH_PATH)
+    def controls_slash() -> Response:
+        # Constant and relative: under the gateway mount this resolves to
+        # /import/owner/controls, directly to /owner/controls.
+        return RedirectResponse(
+            "../controls", status_code=308, headers=SECURITY_HEADERS
+        )
 
     @app.get(LINK_PATH)
     def controls_link() -> str:
