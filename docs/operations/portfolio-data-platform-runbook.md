@@ -2,8 +2,9 @@
 
 Operator procedures for the SnapTrade/Fidelity connector and the canonical
 `openbb_portfolio` store (issue #1585, program `portfolio-data-platform`).
-Covers migration order, immediate rollback, recovery, the metrics allowlist,
-credential rotation/revocation and the rollback drill.
+Covers migration order, immediate rollback, recovery (including the read-only
+rebuild verifier), the metrics allowlist, credential rotation/revocation and the
+rollback drill.
 
 All data in examples is synthetic. Replace `<...>` placeholders; never paste
 real secrets, account numbers or balances into tickets, logs or shell history.
@@ -64,15 +65,18 @@ Order and the special cases:
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
 | 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (no grants). Two guarded `ALTER TABLE` statements, each a no-op on re-run: an INSTANT `ADD COLUMN` of `channel` and `reason_sha256` on `connector_lifecycle_events`, then `ADD CONSTRAINT chk_lifecycle_reason_sha256 CHECK`, which on MySQL 8.4 **copies the table** (`ALGORITHM=COPY`; INPLACE fails with 1845) and blocks writes to it while it runs. The table is small; run this step in the maintenance window. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
 | 9 | `migrate_generation_intervals` (#1643) | Requires `migrate_pointer_rollback` (7). Owner, after a backup, in this order only: (a) `--emit-grants=roles`; (b) `--apply`; (c) `--emit-grants=tables`; (d) deploy the code that writes and reads the in-force intervals, with every old publisher, rollback and erasure process stopped (the new code fails closed until (c): no publish, rollback or erasure commits); (e) `--backfill` (dry run: counts only); (f) `--backfill --apply`, immediately after (e); (g) **required, only after (f):** `--emit-revokes` and apply its text. It first sets the one-row closed flag (`generation_interval_backfill_closed`; from then on every `backfill` interval row is refused, by anyone, for good), then revokes the migrator's INSERT on `canonical_generation_intervals`, its INSERT and UPDATE on `generation_interval_backfill_sessions` and the backfill-only column SELECTs (SELECT on those tables and the trigger's chain columns stay, the INSERT trigger reads them as definer). Applied before (f), it closes the backfill without one. Until (g), only a migrator session can write a `backfill` row; no writer role has any grant on the gate tables. Never backfill before the deploy: old code moving a pointer after the backfill leaves a stale open interval that the new code closes late, and closed intervals cannot be corrected. The backfill only writes before each chain's first existing interval (the INSERT trigger refuses anything else), so re-running it writes nothing; until (f), as-of reads before a chain's first interval answer `miss`. Details: privileges.md, "Generation in-force intervals (#1643)". |
-| 10 | `migrate_publisher_decision_revoke` (#1670) | Requires `migrate_publication`. Owner applies `--emit-grants` (one `REVOKE IF EXISTS INSERT ON openbb_portfolio.reconciliation_decisions FROM 'pdp_publisher' IGNORE UNKNOWN USER`; warns and changes nothing on a database provisioned after #1606), then `--apply` as `pdp_migrator` records the version (no DDL). It removes the table-level INSERT the first `migrate_publication` granted, which let the publisher write `tolerance` and `owner_review_sha256`. Check below. Re-run is a no-op. |
+| 10 | `migrate_auto_decision_guard` (#1645) | Requires `migrate_owner_decisions` (3). `--emit-grants=roles` **before** `--apply` (it grants the trigger definer `SELECT (decided_by, tolerance)`; the column exists, so no 1143 window); no phase-2 grants. Adds a `BEFORE INSERT` trigger that refuses an `auto_policy` decision without the reconciler's `tolerance`, so the owner roles cannot insert a held automatic row that would block auto-publish. Before `--apply`, run the read-only preflight `SELECT COUNT(*) FROM reconciliation_decisions WHERE decided_by='auto_policy' AND (tolerance IS NULL OR JSON_TYPE(tolerance)<>'OBJECT')`; if it is non-zero, the owner reviews those refs (each such row holds auto-publish for its ref and cannot be deleted) and releases each with a hash-bound owner acceptance. Re-run is a no-op. |
+| 11 | `migrate_publisher_decision_revoke` (#1670) | Independent of rows 3-10 (needs only `migrate_publication`); apply before, or in the same window as, row 10 (#1645), because that guard relies on the publisher having no INSERT on `reconciliation_decisions`. Owner applies `--emit-grants` (one `REVOKE IF EXISTS INSERT ON openbb_portfolio.reconciliation_decisions FROM 'pdp_publisher' IGNORE UNKNOWN USER`; warns and changes nothing on a database provisioned after #1606), then `--apply` as `pdp_migrator` records the version (no DDL). It removes the table-level INSERT the first `migrate_publication` granted, which let the publisher write `tolerance` and `owner_review_sha256`. Check below. Re-run is a no-op. |
 
-Check the publisher's decision grants (after step 10, and after any restore):
+Check the publisher's decision grants (after step 11, and after any restore):
 
 ```sql
 SHOW GRANTS FOR 'pdp_publisher';
 ```
 
-The only line naming `reconciliation_decisions` must be `GRANT SELECT ON openbb_portfolio.reconciliation_decisions TO 'pdp_publisher'`. Any `INSERT` on that table means step 10 was not applied: apply it, then re-check. An `INSERT` by a `pdp_publisher` user then fails with 1142 (or 1143 naming columns).
+The publisher's `SHOW GRANTS` line for `reconciliation_decisions` must contain no `INSERT` (real output is like ``GRANT SELECT ON `openbb_portfolio`.`reconciliation_decisions` TO `pdp_publisher`@`%` ``). Any `INSERT` on that table means step 11 was not applied: apply it, then re-check. An `INSERT` by a `pdp_publisher` user then fails with 1142 (or 1143 naming columns).
+
+Owners of databases provisioned before #1606 should also re-review `decided_by='owner'` and tolerance decision rows created before the revoke, because decision rows cannot be attributed to a writer.
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -308,6 +312,92 @@ source dates and the last committed receipt/checkpoint.
    policy (#1578); revoke it (`POST /connectors/snaptrade/auto-publish-policies/revoke`)
    to keep every batch in review. A newer accepted publish supersedes a
    pointer rollback (section 3, step 3).
+
+### Verify a generation against its retained evidence (SC-017)
+
+Read-only. Use it after a restore, before trusting an old generation, or when a
+reader shows numbers you doubt. It rebuilds one accepted canonical generation
+from retained evidence with the publisher's own normalization and hash code and
+compares it with the stored receipt and hashes:
+
+```bash
+python -m portfolio_utils.portfolio_db.rebuild_verifier --emit-grants   # owner applies once
+python -m portfolio_utils.portfolio_db.rebuild_verifier --owner <owner-uuid> \
+  --account <account-uuid> --resource positions --generation <generation-id-or-number>
+```
+
+Settings: `PDP_VERIFIER_DB_*` (a user holding all of `pdp_reader` and
+`pdp_mirror_reader`, which include amount columns, plus the emitted
+`pdp_generation_verifier` column grants; see privileges.md).
+`--mirror-schema` names the mirror schema on the same server (default
+`openbb_snaptrade_cache`); `--no-mirror` skips the mirror rebuild.
+
+What it compares:
+
+- positions and balances: the snapshot rows rebuilt into a candidate, whose hash
+  must equal the snapshot's, the receipt's, the accepted decision's ref and the
+  owner's reviewed hash; row counts, receipt target/source/status, as-of and
+  lineage;
+- SnapTrade generations: the mirror batch named by `source_ref` (complete, same
+  adapter version and row count, linked to the account), with the fields the
+  mirror carries (units, price, currency, cash-equivalent flag, cost basis when
+  its semantics are stated; balance amounts) replacing the stored ones before
+  re-hashing; the other fields are listed as `carried_fields`;
+- activities: each revision of the checkpoint rebuilt and re-hashed; the batch
+  hash itself is `not_rebuildable` (unchanged rows write nothing).
+
+What a `match` does not prove (SC-017 is partial):
+
+- Only SnapTrade positions and balances are rebuilt from independent evidence
+  (the mirror), and only for the fields the mirror carries.
+- Fields the mirror does not carry (for example market value) are checked only
+  against the receipt hash. That hash is a plain SHA-256 over stored values, so
+  a consistent edit that recomputes the hashes passes.
+- CSV and legacy generations get internal-consistency checks only.
+- Activities: revision hashes are self-hashes and the batch hash is not
+  rebuildable, so deleting a revision while adjusting `record_counts` passes.
+- Typed mirror rows are trusted, not checked against their payloads here.
+- `source_ref` is not part of the publisher's hash; repointing it is caught only
+  through the snapshot's lineage row.
+- Deleting the account's `account_source_links` rows together with a
+  `source_kind` flip and a repointed `source_ref` (the same storage-level
+  tampering) returns a plain `match`.
+- No production writer yet produces SnapTrade `batch:` source refs or SnapTrade
+  instrument aliases, so on real data a SnapTrade positions generation currently
+  ends as `evidence_missing`.
+
+"Is SnapTrade" is read from the account's `account_source_links` as well as the
+stored `source_kind`. When the mirror rebuild is required (a SnapTrade-linked
+account) but does not run (`--no-mirror`, a SnapTrade activity checkpoint, or a
+non-SnapTrade generation with no mirror batch on a linked account), the answer is
+`match_without_mirror`, never `match`.
+
+Output is one JSON object with ids, counts, check states and 12-character hash
+prefixes, never amounts, symbols, account or instrument ids. Exit codes: `0`
+match, `7` match without the required mirror rebuild, `3` mismatch
+(`mismatches` and `field_mismatches` name the parts), `4` evidence missing
+(snapshot rows, alias or mirror batch no longer retained), `5` erased, `6` not
+found, `2` refused input, `1` failure (a database error prints the error class
+and errno only). A mismatch is an integrity incident: stop publication
+(section 3, step 1) and keep the evidence; do not "fix" rows by hand.
+
+`erased` needs account- and target-scoped evidence: the generation's own receipt
+is marked `erased`, or the generation row is gone, the account has a SnapTrade
+link to a binding with an erasure tombstone, and a SnapTrade receipt of that
+target is marked `erased`. Even then a generation that never existed on that
+account cannot be told apart, because erasure deletes the generation row and
+receipts carry no account id. With owner-level evidence only, the answer is
+`not_found` with `erasure_possible: true`. Generation numbers are reused after
+an erasure, so name an erased generation by its id.
+
+The run is one `READ ONLY` transaction. It holds shared metadata locks on every
+table it read until the rollback, so it can delay concurrent DDL or migrations;
+do not run it while a migration is being applied.
+
+Live test on a throwaway database: `scripts/pdp_rebuild_verifier_live.sh
+<python-executable>` (`mysql:8.4` on a free random `127.0.0.1` port, never 3306,
+`PDP_LIVE_PORT` overrides; synthetic data; the container and the password file
+are removed afterwards).
 
 ## 5. Credential rotation and revocation
 
