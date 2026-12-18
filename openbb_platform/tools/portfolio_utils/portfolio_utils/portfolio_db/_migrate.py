@@ -27,6 +27,12 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   migration puts triggers on carries a trigger that no portfolio_db migration
   declares for that table (:func:`declared_portfolio_triggers`), for example
   one ordered with ``FOLLOWS`` that rewrites ``NEW`` after the guard (#1727).
+  A declared name that a migration drops (``DROP TRIGGER IF EXISTS``, derived
+  from the DDL, :func:`retired_portfolio_triggers`) is admitted only while that
+  migration is not recorded in ``schema_migrations`` (#1754). Residual, by
+  design: an existing trigger that another, already applied migration owns is
+  checked by name only; its definition is verified when its own migration is
+  (re-)applied, not by this one.
 * ``requires``: ``(name, version)`` rows that must be in ``schema_migrations``;
   ``--apply`` aborts (exit 2) before any DDL when one is missing.
 * ``checks``: :class:`Check` ``(code, sql)`` preflights; ``sql`` returns one
@@ -150,6 +156,10 @@ _TRIGGER_DEFINITION = (
 )
 _SESSION_IDENTITY = "SELECT CURRENT_USER(), @@SESSION.sql_mode"
 _LINE_COMMENT_MARKERS = ("--", "#")
+# any case and spacing, optionally back-quoted; a test holds every migration to it
+_DROP_TRIGGER_DDL = re.compile(
+    r"DROP\s+TRIGGER\s+IF\s+EXISTS\s+(?P<q>`?)(?P<name>\w+)(?P=q)", re.IGNORECASE
+)
 _TRIGGER_DDL = re.compile(
     r"CREATE TRIGGER (\w+) (BEFORE|AFTER) (INSERT|UPDATE|DELETE) ON (\w+) "
     r"FOR EACH ROW\n(BEGIN\n.*\nEND)",
@@ -324,23 +334,85 @@ def declared_triggers(tables: Iterable[Table]) -> dict[str, frozenset[str]]:
 
 
 @functools.cache
-def declared_portfolio_triggers() -> dict[str, frozenset[str]]:
-    """Triggers every ``portfolio_db.migrate_*`` migration declares, per table."""
+def portfolio_migrations() -> tuple[Migration, ...]:
+    """Every :class:`Migration` defined in a ``portfolio_db.migrate_*`` module."""
     package = importlib.import_module(__package__ or "portfolio_utils.portfolio_db")
-    tables: list[Table] = []
+    found: list[Migration] = []
     for info in pkgutil.iter_modules(package.__path__):
         if info.name.startswith("migrate_"):
             module = importlib.import_module(f"{package.__name__}.{info.name}")
-            for value in vars(module).values():
-                if isinstance(value, Migration):
-                    tables.extend(value.tables)
-    return declared_triggers(tables)
+            found.extend(v for v in vars(module).values() if isinstance(v, Migration))
+    return tuple(found)
 
 
-def _allowed_triggers(migration: Migration) -> dict[str, frozenset[str]]:
-    own = declared_triggers(migration.tables)
+@functools.cache
+def declared_portfolio_triggers() -> dict[str, frozenset[str]]:
+    """Triggers every ``portfolio_db.migrate_*`` migration declares, per table."""
+    return declared_triggers(t for mig in portfolio_migrations() for t in mig.tables)
+
+
+def _retired_triggers(
+    migrations: Iterable[Migration],
+) -> dict[str, frozenset[tuple[str, str]]]:
+    """``{trigger name: {(migration, version)}}`` for every ``DROP TRIGGER``.
+
+    A drop retires a name unless the same migration also declares it (drop and
+    re-create in one migration).
+    """
+    out: dict[str, set[tuple[str, str]]] = {}
+    for mig in migrations:
+        own = {t.name for t in mig.tables if t.expect is not None}
+        for t in mig.tables:
+            found = _DROP_TRIGGER_DDL.fullmatch(t.ddl.strip())
+            if found and found.group("name") not in own:
+                out.setdefault(found.group("name"), set()).add((mig.name, mig.version))
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+@functools.cache
+def retired_portfolio_triggers() -> dict[str, frozenset[tuple[str, str]]]:
+    """Return the declared trigger names a later migration drops (#1754)."""
+    return _retired_triggers(portfolio_migrations())
+
+
+def _is_recorded(cur: Any, row: tuple[str, str]) -> bool:
+    cur.execute("SELECT 1 FROM schema_migrations WHERE name = %s AND version = %s", row)
+    return cur.fetchone() is not None
+
+
+def admitted_portfolio_triggers(
+    cur: Any, tables: Iterable[str]
+) -> dict[str, frozenset[str]]:
+    """Return declared triggers per table, minus names whose drop is recorded.
+
+    A name that a migration drops is admitted only while that migration is not
+    yet in ``schema_migrations``; afterwards a trigger under the retired name is
+    as unexpected as any other. One version lookup per dropping migration that
+    retires a name on ``tables``; none when no name there is retired.
+    """
     registry = declared_portfolio_triggers()
-    return {t: names | registry.get(t, frozenset()) for t, names in own.items()}
+    retired = retired_portfolio_triggers()
+    recorded: dict[tuple[str, str], bool] = {}
+
+    def dropped(name: str) -> bool:
+        for row in sorted(retired.get(name, ())):
+            if row not in recorded:
+                recorded[row] = _is_recorded(cur, row)
+            if recorded[row]:
+                return True
+        return False
+
+    return {
+        t: frozenset(n for n in registry.get(t, ()) if not dropped(n)) for t in tables
+    }
+
+
+def _allowed_triggers(cur: Any, migration: Migration) -> dict[str, frozenset[str]]:
+    own = declared_triggers(migration.tables)
+    if not own:
+        return {}
+    admitted = admitted_portfolio_triggers(cur, own)
+    return {t: names | admitted[t] for t, names in own.items()}
 
 
 def signal(message: str) -> str:
@@ -477,7 +549,7 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
             raise PreflightRefused(
                 f"{check.code}: {count} row(s); resolve them, then re-run"
             )
-    refuse_unexpected_triggers(cur, _allowed_triggers(migration))
+    refuse_unexpected_triggers(cur, _allowed_triggers(cur, migration))
     identity: tuple[str, str] | None = None
     for table in migration.tables:
         if table.guard is not None:

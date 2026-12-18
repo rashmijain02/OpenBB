@@ -250,6 +250,27 @@ def test_secret_ref_must_match_the_anchored_pattern(world: World, ref):
     assert not cc._SECRET_REF_RE.fullmatch(ref)  # pylint: disable=protected-access
 
 
+@pytest.mark.parametrize("ref", [None, ""])
+def test_null_or_empty_ref_is_refused_in_a_non_strict_session(world: World, ref):
+    """BI v2 is null-safe: ``NOT (REGEXP_LIKE(NULL, ...) <=> 1)`` is true."""
+    w = world
+    _apply(w)
+    admin = w.admin()
+    try:
+        _exec(admin, "SET SESSION sql_mode = ''")
+        other = _owner(admin, w.s.core_db, f"o1726n{w.s.tag}")
+        msg = _rejected(
+            admin,
+            INSERT,
+            (_uid(), other, "snaptrade", ref, "consent_required"),
+            ER_SIGNAL,
+        )
+        assert msg == "a new binding needs a valid secret_ref name"
+    finally:
+        admin.close()
+    assert _bindings(w, other) == 0
+
+
 def test_first_binding_is_accepted_and_only_one_per_provider(world: World):
     w = world
     _apply(w)
