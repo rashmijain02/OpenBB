@@ -5,12 +5,13 @@ holds the Personal API key::
 
     python -m portfolio_utils.snaptrade.probe                      # dry run
     python -m portfolio_utils.snaptrade.probe --live --include-orders
-    # plus: --g0-consent <record-id> --secret-file <path>
+    # plus: --g0-consent <policy-version> --secret-file <path>
 
 Without ``--live`` it is a dry run: it prints the planned operations and the
 credential *presence* (it does not read the secret) and makes no call. A live
-run needs a G0 consent record id and the typed confirmation phrase, both
-checked before the reader is built. The record is looked up in the durable
+run needs the approved G0 policy version and the typed confirmation phrase,
+both checked before the reader is built. The owner's consent row for that
+version (owner ``IMPORT_WIZARD_OWNER_ID``) is looked up in the durable
 consent store (``IMPORT_WIZARD_CONTROL_STORE=mysql``, the same
 ``consent_policies`` rows the import-wizard consent routes write) and must be
 an unrevoked G0 approval, unexpired, for the current policy version
@@ -34,7 +35,7 @@ Safety properties:
   only as counts, ages in hours and history depth in whole months.
 * Nothing is written: no database, no file (the consent store is only read).
   Errors print a category or an exception class name, never a message. The
-  consent record id is never printed.
+  consent record id is never asked for or printed.
 """
 
 from __future__ import annotations
@@ -53,7 +54,12 @@ from typing import Any, NoReturn, TextIO
 from .credentials import PersonalApiKey
 from .envelope import Freshness, IncompleteReason, ReadEnvelope, connection_disabled
 from .errors import SnapTradeAdapterError
-from .g0_consent import G0ConsentRefused, consent_store_from_env, verify_g0_consent
+from .g0_consent import (
+    OWNER_ID_ENV,
+    G0ConsentRefused,
+    consent_store_from_env,
+    verify_g0_consent,
+)
 from .operations import ALLOWLIST
 from .pagination import MAX_PAGES_CAP, fetch_snapshot, fetch_transactions
 from .retry import ResilientReader, build_reader
@@ -629,8 +635,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--g0-consent",
-        metavar="RECORD_ID",
-        help="G0 consent record id; required with --live (not printed)",
+        metavar="POLICY_VERSION",
+        help=(
+            "approved G0 policy version; required with --live (the consent "
+            "row of owner $IMPORT_WIZARD_OWNER_ID is looked up)"
+        ),
     )
     parser.add_argument(
         "--secret-file",
@@ -695,7 +704,13 @@ def _g0_refusal(
             *CONSENT_RESOURCES,
             *([ORDERS_RESOURCE] if args.include_orders else []),
         ]
-        verify_g0_consent(store, args.g0_consent, now=now, required_resources=resources)
+        verify_g0_consent(
+            store,
+            environ.get(OWNER_ID_ENV),
+            args.g0_consent,
+            now=now,
+            required_resources=resources,
+        )
     except G0ConsentRefused as exc:
         return exc.reason
     except Exception:  # pylint: disable=broad-exception-caught
@@ -723,7 +738,7 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
     """Run the probe CLI. Returns the process exit code.
 
     ``consent_store`` (tests) replaces the store built from the environment;
-    it needs a ``consent_record(record_id)`` method.
+    it needs a ``consent_record_for(owner_id, provider, version)`` method.
     """
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
@@ -752,7 +767,8 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
     if refusal is not None:
         stderr.write(
             f"Refused: the G0 consent record did not verify ({refusal}). "
-            "It must be an unrevoked G0 approval in the durable consent store, "
+            "It must be the configured owner's unrevoked G0 approval in the "
+            "durable consent store, "
             "unexpired, for the current policy version, approving every resource "
             "read (orders cannot be approved). No network call made.\n"
         )

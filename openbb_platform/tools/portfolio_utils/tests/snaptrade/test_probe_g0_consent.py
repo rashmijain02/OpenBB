@@ -33,6 +33,8 @@ from .test_probe_cli import (
     CONSENT,
     CONSENT_ID,
     NOW_DT,
+    OWNER,
+    OWNER_ENV,
     FakeConsentStore,
     RoutingTransport,
     approved_store,
@@ -55,6 +57,7 @@ def _refused(store: Any, argv: list[str] | None = None, **kw: Any) -> str:
     assert transport.calls == []  # never reached the HTTP layer
     assert "no network call" in err.lower()
     assert CONSENT_ID not in out + err  # the record id is never printed
+    assert OWNER not in out + err  # nor the owner id
     assert probe.CONFIRM_PHRASE not in err  # refused before the prompt
     return out + err
 
@@ -84,8 +87,32 @@ def test_probe_and_verifier_never_load_dotenv():
 def test_well_formed_but_unknown_id_is_refused():
     store = FakeConsentStore()  # durable, but holds no such row
     out = _refused(store)
-    assert store.lookups == [CONSENT_ID]
+    assert store.lookups == [(OWNER, "snaptrade", g0_consent.G0_POLICY_VERSION)]
     assert "unknown_record" in out
+
+
+def test_unknown_policy_version_is_refused_before_the_lookup():
+    store = FakeConsentStore({CONSENT_ID: g0_record()})
+    out = _refused(store, ["--live", "--g0-consent", "g0-pdp-2099-01-01.1"])
+    assert "stale_policy_version" in out
+    assert store.lookups == []
+
+
+def test_consent_of_another_owner_is_refused():
+    other = g0_record(owner_id="00000000-0000-4000-8000-0000000000bb")
+    assert "unknown_record" in _refused(FakeConsentStore({CONSENT_ID: other}))
+
+
+@pytest.mark.parametrize("owner", [None, "", "   ", "bad owner!", "x" * 40])
+def test_missing_or_invalid_owner_is_refused(owner):
+    env = {
+        **_cred_env(),
+        **({} if owner is None else {"IMPORT_WIZARD_OWNER_ID": owner}),
+    }
+    store = approved_store()
+    out = _refused(store, environ=env)
+    assert "owner_unconfigured" in out
+    assert store.lookups == []
 
 
 def test_declined_record_is_refused():
@@ -102,8 +129,10 @@ def test_expired_record_is_refused():
 
 
 def test_stale_policy_version_is_refused():
+    # the owner approved an older disclosure; that version is no longer current
     stale = g0_record(policy_version="g0-2025-01")
-    out = _refused(FakeConsentStore({CONSENT_ID: stale}))
+    store = FakeConsentStore({CONSENT_ID: stale})
+    out = _refused(store, ["--live", "--g0-consent", "g0-2025-01"])
     assert "stale_policy_version" in out
 
 
@@ -119,7 +148,13 @@ def test_record_for_another_gate_is_refused(gate_ref):
 
 def test_record_for_another_provider_is_refused():
     other = g0_record(provider="fidelity")
-    assert "not_a_g0_approval" in _refused(FakeConsentStore({CONSENT_ID: other}))
+
+    class Sloppy:  # ignores the key: the verifier must still check the provider
+        def consent_record_for(self, *_key: str) -> Any:
+            return other
+
+    assert "unknown_record" in _refused(FakeConsentStore({CONSENT_ID: other}))
+    assert "not_a_g0_approval" in _refused(Sloppy())
 
 
 def test_future_dated_record_is_refused():
@@ -127,9 +162,12 @@ def test_future_dated_record_is_refused():
     assert "consent_invalid" in _refused(FakeConsentStore({CONSENT_ID: future}))
 
 
-def test_store_returning_a_different_row_is_refused():
-    store = FakeConsentStore({CONSENT_ID: g0_record(record_id="G0-other-record")})
-    assert "unknown_record" in _refused(store)
+def test_store_returning_another_owners_row_is_refused():
+    class Sloppy:  # ignores the key: the verifier must still check the owner
+        def consent_record_for(self, *_key: str) -> Any:
+            return g0_record(owner_id="00000000-0000-4000-8000-0000000000bb")
+
+    assert "unknown_record" in _refused(Sloppy())
 
 
 def test_constants_match_the_g0_disclosure_packet():
@@ -180,14 +218,14 @@ def test_default_store_is_in_memory_and_refused():
 
 def test_mysql_store_without_settings_is_refused_as_unreachable():
     env = {g0_consent.CONTROL_STORE_ENV: "mysql"}
-    out = _refused(None, environ={**_cred_env(), **env})
+    out = _refused(None, environ={**_cred_env(), **OWNER_ENV, **env})
     assert "store_unreachable" in out
 
 
 def test_unreachable_store_fails_closed_without_leaking():
     class Down:
-        def consent_record(self, record_id: str) -> Any:
-            raise ConnectionError(f"cannot reach db for {record_id} pw=hunter2")
+        def consent_record_for(self, owner_id: str, *_rest: str) -> Any:
+            raise ConnectionError(f"cannot reach db for {owner_id} pw=hunter2")
 
     out = _refused(Down())
     assert "store_unreachable" in out
@@ -210,7 +248,7 @@ def test_mysql_store_from_env_is_the_durable_repository():
 
 def test_consent_is_checked_before_credentials():
     # no credentials either: the consent refusal comes first (exit 2, not 3)
-    _refused(FakeConsentStore(), environ={})
+    _refused(FakeConsentStore(), environ=OWNER_ENV)
 
 
 # -- the happy path still needs the typed phrase -----------------------------
@@ -222,7 +260,7 @@ def test_verified_record_reaches_the_typed_confirmation():
     code, out, err, _ = run(
         ["--live", *CONSENT], stdin="no\n", transport=transport, consent_store=store
     )
-    assert store.lookups == [CONSENT_ID]
+    assert store.lookups == [(OWNER, "snaptrade", g0_consent.G0_POLICY_VERSION)]
     assert probe.CONFIRM_PHRASE in err
     assert code == probe.EXIT_REFUSED
     assert transport.calls == []
@@ -244,7 +282,10 @@ def test_record_just_inside_the_365_day_window_is_accepted():
 def test_verifier_accepts_naive_utc_timestamps():
     naive = g0_record(approved_at=(NOW_DT - dt.timedelta(days=2)).replace(tzinfo=None))
     result = g0_consent.verify_g0_consent(
-        FakeConsentStore({CONSENT_ID: naive}), CONSENT_ID, now=NOW_DT
+        FakeConsentStore({CONSENT_ID: naive}),
+        OWNER,
+        g0_consent.G0_POLICY_VERSION,
+        now=NOW_DT,
     )
     assert result.policy_version == g0_consent.G0_POLICY_VERSION
     assert not hasattr(result, "id")

@@ -50,11 +50,11 @@ _CONSENT_SQL = (
     "WHERE owner_id = %s AND provider = %s AND revoked_at IS NULL "
     "ORDER BY approved_at DESC LIMIT 1"
 )
-# #1711: one row by id, revoked rows included (the probe's G0 check decides).
-CONSENT_BY_ID_SQL = (
+# #1711: one row by its unique key, revoked rows included (the probe decides).
+CONSENT_FOR_VERSION_SQL = (
     "SELECT id, owner_id, provider, policy_version, approved_resources, "
     "approved_at, revoked_at, gate_ref, mode FROM consent_policies "
-    "WHERE id = %s LIMIT 1"
+    "WHERE owner_id = %s AND provider = %s AND policy_version = %s LIMIT 1"
 )
 # FS-039 (#1580): DDL in ``migrate_erasure``; digests and ids only.
 TOMBSTONES_SQL = (
@@ -167,9 +167,13 @@ class MySqlControlRepository:
         """See :class:`ControlRepository`."""
         return _consent(self._one(_CONSENT_SQL, (owner_id, provider)))
 
-    def consent_record(self, record_id: str) -> ConsentRecord | None:
-        """Return the ``consent_policies`` row with ``record_id`` (#1711)."""
-        return _consent(self._one(CONSENT_BY_ID_SQL, (record_id,)))
+    def consent_record_for(
+        self, owner_id: str, provider: str, policy_version: str
+    ) -> ConsentRecord | None:
+        """Return the owner's row for ``provider`` and ``policy_version`` (#1711)."""
+        return _consent(
+            self._one(CONSENT_FOR_VERSION_SQL, (owner_id, provider, policy_version))
+        )
 
     def gate_snapshot(self, owner_id: str, provider: str) -> ControlSnapshot:
         """See :class:`ControlRepository` (one locking-read transaction)."""

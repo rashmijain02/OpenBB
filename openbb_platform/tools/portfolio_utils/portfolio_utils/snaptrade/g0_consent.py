@@ -1,8 +1,11 @@
 """Verify the G0 consent record before a live SnapTrade probe (#1711).
 
-The probe's ``--g0-consent RECORD_ID`` must name a real ``consent_policies``
-row (the store the import-wizard consent routes write, #1558). A live run is
-refused unless that row:
+The probe's ``--g0-consent POLICY_VERSION`` names the owner's approval: the
+``consent_policies`` row (the store the import-wizard consent routes write,
+#1558) for the configured owner (``IMPORT_WIZARD_OWNER_ID``), provider
+``snaptrade`` and that policy version, which is unique per owner and provider.
+Record ids are never asked for or shown. A live run is refused unless the
+owner is configured, the version equals :data:`G0_POLICY_VERSION`, and the row:
 
 * exists in a durable store (the MySQL control repository; an in-memory or
   unreachable store fails closed);
@@ -11,7 +14,6 @@ refused unless that row:
   owner to record it), the read-only personal-key mode, and not revoked;
 * is unexpired (:data:`~..portfolio_db.connector_control.CONSENT_MAX_AGE`,
   365 days) and not dated in the future;
-* is for :data:`G0_POLICY_VERSION`, the current policy version;
 * approves every resource the probe will read (orders can never be
   approved, so a probe with orders is always refused).
 
@@ -25,6 +27,7 @@ other stored value are never put into a message.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -40,6 +43,7 @@ __all__ = [
     "CONTROL_STORE_ENV",
     "G0_GATE_REF",
     "G0_POLICY_VERSION",
+    "OWNER_ID_ENV",
     "G0Consent",
     "G0ConsentRefused",
     "ConsentLookup",
@@ -49,6 +53,10 @@ __all__ = [
 
 #: Same switch as the import-wizard routes; anything but ``mysql`` is memory.
 CONTROL_STORE_ENV = "IMPORT_WIZARD_CONTROL_STORE"
+#: The wizard's single configured owner (``import_wizard.owner_auth``).
+OWNER_ID_ENV = "IMPORT_WIZARD_OWNER_ID"
+# Minimal owner-id check until ``portfolio_db/operator_auth.py`` (#1696) lands.
+_OWNER_RE = re.compile(r"[A-Za-z0-9._-]{1,36}")
 G0_PROVIDER = "snaptrade"
 G0_GATE_REF = "G0-1543"
 G0_MODE = "personal_key_read_only"
@@ -59,10 +67,12 @@ G0_POLICY_VERSION = "g0-pdp-2026-12-18.1"
 
 
 class ConsentLookup(Protocol):  # pylint: disable=too-few-public-methods
-    """A store that can read one consent row by id (revoked rows included)."""
+    """A store that reads one consent row by its natural key (revoked included)."""
 
-    def consent_record(self, record_id: str) -> ConsentRecord | None:
-        """Return the ``consent_policies`` row with this id, or ``None``."""
+    def consent_record_for(
+        self, owner_id: str, provider: str, policy_version: str
+    ) -> ConsentRecord | None:
+        """Return the row for owner, provider and policy version, or ``None``."""
 
 
 class G0ConsentRefused(Exception):
@@ -103,24 +113,34 @@ def _utc(value: datetime) -> datetime:
 
 def verify_g0_consent(
     store: object | None,
-    record_id: str,
+    owner_id: str | None,
+    version: str,
     *,
     now: datetime,
     required_resources: Iterable[str] = (),
     policy_version: str = G0_POLICY_VERSION,
 ) -> G0Consent:
     """Return the verified approval or raise :class:`G0ConsentRefused`."""
+    owner_id = (owner_id or "").strip()
+    if not _OWNER_RE.fullmatch(owner_id):
+        raise G0ConsentRefused("owner_unconfigured")
+    if version != policy_version:
+        raise G0ConsentRefused("stale_policy_version")
     if store is None or isinstance(store, InMemoryControlRepository):
         raise G0ConsentRefused("store_in_memory")
-    lookup = getattr(store, "consent_record", None)
+    lookup = getattr(store, "consent_record_for", None)
     if not callable(lookup):
         raise G0ConsentRefused("store_unavailable")
     try:
-        record = lookup(record_id)
+        record = lookup(owner_id, G0_PROVIDER, version)
     except Exception:  # pylint: disable=broad-exception-caught
         # driver errors may quote settings or SQL; never surface them
         raise G0ConsentRefused("store_unreachable") from None
-    if not isinstance(record, ConsentRecord) or record.id != record_id:
+    if (
+        not isinstance(record, ConsentRecord)
+        or record.owner_id != owner_id
+        or record.policy_version != version
+    ):
         raise G0ConsentRefused("unknown_record")
     if (
         record.provider != G0_PROVIDER
@@ -135,8 +155,6 @@ def verify_g0_consent(
         raise G0ConsentRefused("consent_invalid")
     if now - approved > CONSENT_MAX_AGE:
         raise G0ConsentRefused("consent_expired")
-    if record.policy_version != policy_version:
-        raise G0ConsentRefused("stale_policy_version")
     if not set(required_resources) <= set(record.approved_resources):
         raise G0ConsentRefused("resource_not_approved")
     return G0Consent(record.policy_version, tuple(record.approved_resources))

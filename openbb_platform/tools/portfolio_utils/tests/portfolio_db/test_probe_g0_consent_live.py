@@ -121,27 +121,34 @@ def test_g0_check_against_real_consent_rows(applied: Schemas):
     store = _store(s, user)
     probe_reads = ("accounts", "balances", "positions", "transactions")
 
+    other = _uid()
     result = g0_consent.verify_g0_consent(
-        store, ok, now=now + timedelta(seconds=1), required_resources=probe_reads
+        store,
+        owner,
+        current,
+        now=now + timedelta(seconds=1),
+        required_resources=probe_reads,
     )
     assert result.policy_version == current
-    cases = {
-        _uid(): "unknown_record",
-        declined: "declined_or_revoked",
-        expired: "consent_expired",
-        stale: "stale_policy_version",
-    }
-    with pytest.raises(g0_consent.G0ConsentRefused) as info:
-        g0_consent.verify_g0_consent(
-            store,
-            narrow,
-            now=now,
-            required_resources=probe_reads,
-            policy_version="g0-narrow",
-        )
-    assert info.value.reason == "resource_not_approved"
-    for record_id, reason in cases.items():
+    # (owner, version, policy version treated as current) -> reason
+    cases = [
+        (owner, "g0-missing", "g0-missing", "unknown_record"),
+        (other, current, current, "unknown_record"),  # another owner's lookup
+        (owner, "g0-declined", "g0-declined", "declined_or_revoked"),
+        (owner, "g0-old", "g0-old", "consent_expired"),
+        (owner, "g0-prev", current, "stale_policy_version"),
+        (owner, "g0-narrow", "g0-narrow", "resource_not_approved"),
+    ]
+    ids = {ok, declined, expired, stale, narrow}
+    for who, version, policy, reason in cases:
         with pytest.raises(g0_consent.G0ConsentRefused) as info:
-            g0_consent.verify_g0_consent(store, record_id, now=now)
+            g0_consent.verify_g0_consent(
+                store,
+                who,
+                version,
+                now=now,
+                required_resources=probe_reads,
+                policy_version=policy,
+            )
         assert info.value.reason == reason
-        assert record_id not in str(info.value)
+        assert not any(i in str(info.value) for i in ids | {owner})

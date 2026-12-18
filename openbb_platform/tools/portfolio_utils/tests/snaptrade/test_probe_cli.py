@@ -39,7 +39,9 @@ from .isolation import (
 # 2026-12-16T03:00:00Z: six hours after the fixtures' data_freshness.as_of.
 NOW = 1797390000
 CONFIRM = probe.CONFIRM_PHRASE + "\n"
-CONSENT = ["--g0-consent", "G0-consent-record-a"]
+CONSENT = ["--g0-consent", g0_consent.G0_POLICY_VERSION]
+OWNER = "00000000-0000-4000-8000-0000000000aa"
+OWNER_ENV = {g0_consent.OWNER_ID_ENV: OWNER}
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-")
 
 ACCT = {
@@ -110,11 +112,12 @@ def _env(**extra: str) -> dict[str, str]:
     return {
         probe.ENV_CLIENT_ID: CANARY_CLIENT_ID,
         probe.ENV_CONSUMER_KEY: CANARY_CONSUMER_KEY,
+        **OWNER_ENV,
         **extra,
     }
 
 
-CONSENT_ID = CONSENT[1]
+CONSENT_ID = "G0-consent-record-a"  # a record id: never asked for or printed
 NOW_DT = dt.datetime.fromtimestamp(NOW, dt.timezone.utc)
 
 
@@ -122,7 +125,7 @@ def g0_record(record_id: str = CONSENT_ID, **changes: Any) -> ConsentRecord:
     """Return a synthetic G0 approval, 30 days old, for the current version."""
     fields: dict[str, Any] = {
         "id": record_id,
-        "owner_id": "00000000-0000-4000-8000-0000000000aa",
+        "owner_id": OWNER,
         "provider": "snaptrade",
         "policy_version": g0_consent.G0_POLICY_VERSION,
         "approved_resources": ("accounts", "balances", "positions", "transactions"),
@@ -135,15 +138,25 @@ def g0_record(record_id: str = CONSENT_ID, **changes: Any) -> ConsentRecord:
 
 @dataclass
 class FakeConsentStore:
-    """Durable-store stand-in: rows by id, records every lookup."""
+    """Durable-store stand-in: matches rows like the SQL, records lookups."""
 
     records: dict[str, ConsentRecord] = field(default_factory=dict)
-    lookups: list[str] = field(default_factory=list)
+    lookups: list[tuple[str, str, str]] = field(default_factory=list)
 
-    def consent_record(self, record_id: str) -> ConsentRecord | None:
-        """Record the lookup and return the row, if any."""
-        self.lookups.append(record_id)
-        return self.records.get(record_id)
+    def consent_record_for(
+        self, owner_id: str, provider: str, policy_version: str
+    ) -> ConsentRecord | None:
+        """Record the lookup and return the matching row, if any."""
+        self.lookups.append((owner_id, provider, policy_version))
+        return next(
+            (
+                r
+                for r in self.records.values()
+                if (r.owner_id, r.provider, r.policy_version)
+                == (owner_id, provider, policy_version)
+            ),
+            None,
+        )
 
 
 def approved_store() -> FakeConsentStore:
@@ -283,7 +296,9 @@ def test_no_argument_can_carry_the_key():
 
 
 def test_live_without_credentials_stops_before_any_call():
-    code, out, err, transport = run(["--live", *CONSENT], stdin=CONFIRM, environ={})
+    code, out, err, transport = run(
+        ["--live", *CONSENT], stdin=CONFIRM, environ=OWNER_ENV
+    )
     assert code == probe.EXIT_NO_CREDENTIALS
     assert transport.calls == []
     assert "not configured" in (out + err).lower()
@@ -298,7 +313,9 @@ def test_secret_file_is_used_and_never_echoed(tmp_path):
         encoding="utf-8",
     )
     code, out, err, transport = run(
-        ["--live", *CONSENT, "--secret-file", str(secret)], stdin=CONFIRM, environ={}
+        ["--live", *CONSENT, "--secret-file", str(secret)],
+        stdin=CONFIRM,
+        environ=OWNER_ENV,
     )
     assert code == 0
     assert transport.calls
@@ -318,7 +335,7 @@ def test_secret_file_from_environment_variable(tmp_path):
     code, _, _, transport = run(
         ["--live", *CONSENT],
         stdin=CONFIRM,
-        environ={probe.ENV_SECRET_FILE: str(secret)},
+        environ={probe.ENV_SECRET_FILE: str(secret), **OWNER_ENV},
     )
     assert code == 0
     assert transport.calls
@@ -337,7 +354,9 @@ def test_bad_secret_file_fails_closed_without_leaking(tmp_path, content):
     secret = tmp_path / "snaptrade.json"
     secret.write_text(content, encoding="utf-8")
     code, out, err, transport = run(
-        ["--live", *CONSENT, "--secret-file", str(secret)], stdin=CONFIRM, environ={}
+        ["--live", *CONSENT, "--secret-file", str(secret)],
+        stdin=CONFIRM,
+        environ=OWNER_ENV,
     )
     assert code == probe.EXIT_NO_CREDENTIALS
     assert transport.calls == []
