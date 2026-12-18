@@ -1,0 +1,17 @@
+{
+  "body": [
+    {
+      "cap": null,
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "open_positions": null,
+      "sector": null,
+      "state": "unavailable: the fmp_trading session journal reader is not installed",
+      "symbol": null
+    }
+  ],
+  "endpoint": "tt/intraday/sectors",
+  "params": {},
+  "status_code": 200
+}

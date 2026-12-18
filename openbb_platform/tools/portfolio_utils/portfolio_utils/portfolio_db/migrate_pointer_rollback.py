@@ -20,7 +20,9 @@ import wizard's owner route and the operator CLI, ``PDP_POINTER_ROLLBACK_DB_*``)
   ``canonical_generations`` (the locking reads ``FOR UPDATE`` need both); column
   SELECT on the receipt, snapshot-header, decision, tombstone, binding and
   source-link columns the checks read (ids, states, source kinds; never an
-  amount), read ``FOR SHARE`` where the publishers do. No
+  amount), read ``FOR SHARE`` where the publishers do, and ``accounts``
+  ``(id, owner_id, masked_label)`` for the owner's account picker (#1716;
+  re-run ``--emit-grants=tables`` to add it). No
   DELETE, no table UPDATE, no LOCK TABLES, no GRANT OPTION, no ``*.*``.
 
 DRY RUN by default. Runs AFTER ``portfolio_erasure_hardening`` (``requires``;
@@ -104,6 +106,8 @@ READ_COLUMNS: dict[str, tuple[str, ...]] = {
     "connector_bindings": ("id", "owner_id", "provider", "state"),
     # connector fence: is the account's SnapTrade link still included?
     "account_source_links": PUBLISHER_LINK_COLUMNS,
+    # the owner's rollback account picker (#1716): ids and masked labels only
+    "accounts": ("id", "owner_id", "masked_label"),
 }
 
 

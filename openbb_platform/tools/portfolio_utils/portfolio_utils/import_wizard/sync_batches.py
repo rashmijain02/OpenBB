@@ -53,7 +53,8 @@ local time: its whole slot is "not reviewable" in the list and the route
 answers 409 ``naive_timestamp``.
 
 Staged batches come from a :class:`BatchSource`. No production stager exists
-yet, so the default is ``None`` and the list answers 503 (fail closed).
+yet, so the default is ``None`` and the list is empty (#1693); the decision
+route still answers 503 (fail closed).
 Logs carry counts, actions and error classes only.
 """
 
@@ -373,7 +374,10 @@ def _state(
 def review_rows(sources: ReviewSources, owner_id: str) -> list[dict[str, Any]]:
     """Return the owner's batch review rows, stamped private/no-model."""
     if sources.batches is None:
-        raise HTTPException(503, {"message": "API sync batch staging not configured"})
+        # No stager configured: an empty list ("no SnapTrade batches staged"),
+        # not an error tile (#1693). Real stager errors still propagate.
+        LOG.info("sync batches: no stager configured; empty state")
+        return []
     batches: Sequence[StagedBatch] = [
         b
         for b in sources.batches.staged_batches(owner_id)

@@ -80,8 +80,29 @@ records the data-source trace of admitted private-class reads; it shows that
 `/tt/audit/journal` reads only the TechTrade audit snapshot, computed from
 public segment universes and an abstract account size.
 
-A status tool for the portfolio data platform (connector state, freshness,
-coverage) is a separate follow-up from the parity audit (#1687).
+### Portfolio data platform status (`pdp_status`, #1690)
+
+`pdp_status` (`GET /api/v1/pdp/status`, rule `pdp-status-only`) is the one
+portfolio data platform tool, in `portfolio-read` and `portfolio-ops`. It
+returns status only: availability, connection state, blocked reason, policy
+epoch, consent state (`active`, `expired`, `invalid`, `revoked`, `none`; no
+dates or ids), pending approvals (bindings waiting on an owner consent or
+mapping decision), the freshness class of the shared rule (#1691), the last
+retrieval and publication instants, per-resource coverage counts in the read
+API's `cache_state` words, the erasure fence (`active` when a tombstone
+exists), the rolled-back flag and the read API's warning codes. It never
+returns an amount, symbol, quantity, account or owner identifier, label or
+institution. The response model forbids extra keys;
+`tests/app/test_pdp_status_tool_1690.py` fails if any property of its schema
+names a fact.
+
+It reads through the read API's `pdp_reader` settings
+(`PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD/NAME`, owner `PDP_READ_API_OWNER_ID`)
+in the MCP server process. Without them it answers
+`availability: not_configured` and does not connect; a database failure answers
+`unavailable`. Neither carries error text. Mapping review items and
+reconciliation reviews are not readable by `pdp_reader`, so they are not in the
+pending approvals count.
 
 ## 2. Clean checkout and source provenance
 

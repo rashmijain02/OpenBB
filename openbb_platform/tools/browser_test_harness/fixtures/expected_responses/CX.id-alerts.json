@@ -1,0 +1,18 @@
+{
+  "body": [
+    {
+      "alert": null,
+      "condition": null,
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "fired": null,
+      "fired_count": null,
+      "state": "unavailable",
+      "symbol": null
+    }
+  ],
+  "endpoint": "tt/intraday/alerts",
+  "params": {},
+  "status_code": 200
+}

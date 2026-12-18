@@ -1,5 +1,5 @@
 {
-  "body": "### Position sizer (PAPER ONLY)\n\nBlocked: blocked: the server has no token configured\n\n---\n\n**Data state:** Unavailable - blocked: the server has no token configured. Source: `paper-sizer`; as of unknown.",
+  "body": "### Size **AAPL** (PAPER ONLY)\n\n**Unavailable:** the fmp_trading risk gates are not installed on this server.\n\n---\n\n**Data state:** Unavailable - the fmp_trading risk gates are not installed on this server. Source: `paper-sizer`; as of unknown.",
   "endpoint": "tt/sizer",
   "params": {},
   "status_code": 200

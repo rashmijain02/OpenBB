@@ -29,6 +29,21 @@ before the chain's first recorded interval is a plain ``miss``.
 Pagination is generation bound: a cursor carries the generation id it was cut
 from, and a later page whose generation in force differs is refused with
 ``generation_changed`` instead of mixing two generations.
+
+Activity history (#1684, ``specs/gh-1653-activity-asof/design.md``): with
+``as_known_at=K`` the read returns every activity at the revision known at K
+(an interval of its generation started at or before K; generation numbers and
+``published_at`` play no part), without cancelled ones. ``as_of=T`` means the
+business (trade) date: alone it reads ``trade_date <= D(T)`` (``D(T)`` is the
+calendar date of T in the caller's offset) as known at T; with
+``as_known_at`` the two cuts are independent. A future cut is refused; a cut
+within :data:`settings.SETTLE_HORIZON` of the reader's clock is answered with
+``as_known_at_unsettled``. K inside an erased period is ``miss`` with
+``generation_erased``; erased history before K adds
+``erased_revisions_omitted`` and rules out ``verified-empty``. History that
+cannot prove the answer (a generation without an interval, a revision without
+a recorded lifecycle, an unexplained revision gap) is ``history_unavailable``
+for the whole request. ``as_known_at`` on positions and balances is refused.
 """
 
 from __future__ import annotations
@@ -39,20 +54,23 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ... import ai_privacy
-from ..freshness import WARN_AFTER
+from .. import freshness
 from . import codec
 from .errors import (
     GenerationChanged,
+    HistoryUnavailable,
     InvalidCursor,
     InvalidRequest,
     NotFound,
     Unavailable,
 )
+from .settings import SETTLE_HORIZON
 
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
-# PRD 16: warn after 36 hours without a newer provider sync (shared constant).
-DEFAULT_STALE_AFTER = WARN_AFTER
+# PRD 16 / #1691: the shared freshness rule (warn >= 36 h, escalate >= 72 h).
+DEFAULT_STALE_AFTER = freshness.WARN_AFTER
+DEFAULT_ESCALATE_AFTER = freshness.ESCALATE_AFTER
 PRIVATE_SOURCE = "openbb_portfolio"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -77,6 +95,16 @@ SUPPORTED_KINDS: dict[str, frozenset[str]] = {
 _ERASED_WARNING = {
     "code": "generation_erased",
     "message": "the generation in force at as_of was erased; no data is served",
+}
+_OMITTED_WARNING = {
+    "code": "erased_revisions_omitted",
+    "message": "revisions published by as_known_at were erased since; they are "
+    "not served",
+}
+_UNSETTLED_WARNING = {
+    "code": "as_known_at_unsettled",
+    "message": "as_known_at is within the settle horizon; a publish committing "
+    "now may still add rows to this cut",
 }
 _SNAPSHOT_RESOURCES = frozenset({"positions", "balances"})
 _POSITION_VALUES = (
@@ -232,11 +260,15 @@ class ReadService:
         *,
         clock: Callable[[], datetime] | None = None,
         stale_after: timedelta = DEFAULT_STALE_AFTER,
+        settle_horizon: timedelta = SETTLE_HORIZON,
+        escalate_after: timedelta = DEFAULT_ESCALATE_AFTER,
     ) -> None:
         """``clock`` returns naive UTC now (stored instants are naive UTC)."""
         self._repo = repository
         self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
         self._stale_after = stale_after
+        self._settle_horizon = settle_horizon
+        self._escalate_after = max(escalate_after, stale_after)
 
     # -- helpers ---------------------------------------------------------------
 
@@ -297,7 +329,7 @@ class ReadService:
 
     # -- account resources -----------------------------------------------------
 
-    def read_resource(
+    def read_resource(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         owner_id: str,
         account_id: str,
@@ -308,26 +340,33 @@ class ReadService:
         as_of: datetime | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        as_known_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Read one resource of one account from its published generation."""
         limit = self._limit(limit)
         as_of_db = self._as_of(as_of)
+        known_db = self._as_of(as_known_at, "as_known_at")
         if resource not in SUPPORTED_KINDS:
             raise NotFound()
-        if resource == "activities" and as_of is not None:
-            # As-known-at activity reads need per-generation revision
-            # resolution (data-model 3.6); refused rather than answered with
-            # today's revisions.
-            raise InvalidRequest("as_of is not supported for activities yet")
+        if resource != "activities" and as_known_at is not None:
+            # Q3: snapshot as_of is already a knowledge cut (#1643)
+            raise InvalidRequest("as_known_at applies to activities only")
         if resource != "activities" and (start_date or end_date):
             raise InvalidRequest("start_date/end_date apply to activities only")
         if start_date and end_date and start_date > end_date:
             raise InvalidRequest("start_date is after end_date")
+        history = resource == "activities" and (as_of or as_known_at) is not None
+        # D(T): the business date of as_of in the offset the caller supplied
+        business = as_of.date() if history and as_of is not None else None
+        if history:
+            self._refuse_future(as_of_db, known_db)
         scope = "|".join(
             [
                 resource,
                 account_id,
                 codec.instant(as_of_db) or "",
+                codec.day(business) or "",
+                codec.instant(known_db) or "",
                 codec.day(start_date) or "",
                 codec.day(end_date) or "",
             ]
@@ -342,12 +381,31 @@ class ReadService:
             "retrieved_at": None,
             "published_at": None,
             "coverage": None,
+            "freshness": None,  # shared class; null for as-of (historical) reads
         }
         with self._repo.session() as s:
             account = self._known_account(s, owner_id, account_id)
             pinned, after = self._cursor(cursor, scope)
             if account["account_kind"] not in SUPPORTED_KINDS[resource]:
                 return _envelope(None, "unsupported", meta)
+            if history:
+                meta.update(
+                    as_known_at=codec.instant(known_db or as_of_db),
+                    business_date=codec.day(business),
+                )
+                hi = (
+                    end_date
+                    if business is None
+                    else min(end_date or business, business)
+                )
+                return self._read_known(
+                    s,
+                    (owner_id, account_id),
+                    known_db or as_of_db,
+                    (start_date, hi, business is not None),
+                    (pinned, after, limit, scope),
+                    meta,
+                )
             gen = s.generation(owner_id, account_id, resource, as_of_db)
             if gen is not None and gen.get("erased_generation"):
                 # #1643: the generation in force then was erased (FS-039)
@@ -376,15 +434,86 @@ class ReadService:
                 meta,
             )
 
-    def _as_of(self, as_of: datetime | None) -> datetime | None:
+    def _as_of(self, as_of: datetime | None, name: str = "as_of") -> datetime | None:
         if as_of is None:
             return None
         try:
             return codec.to_utc_naive(as_of)
         except (ValueError, OverflowError):
             raise InvalidRequest(
-                "as_of must be a timezone-qualified, representable instant"
+                f"{name} must be a timezone-qualified, representable instant"
             ) from None
+
+    def _refuse_future(self, as_of: datetime | None, known: datetime | None) -> None:
+        """Q8: a cut later than the reader's clock is not reproducible."""
+        now = self._clock()
+        if known is not None and known > now:
+            raise InvalidRequest("as_known_at is in the future")
+        if as_of is not None and as_of > now:
+            raise InvalidRequest("as_of is in the future for activities")
+
+    def _read_known(  # pylint: disable=too-many-arguments,too-many-locals
+        self, s, target, k, window, paging, meta
+    ) -> dict[str, Any]:
+        """Activities at their revision known at ``k`` (#1653 3.2, 5.1, 5.2)."""
+        owner_id, account_id = target
+        lo, hi, business_cut = window
+        pinned, after, limit, scope = paging
+        if after is not None and len(after) != 2:
+            raise InvalidCursor()
+        unsettled = k > self._clock() - self._settle_horizon
+        gen = s.generation(owner_id, account_id, "activities", k)
+        if gen is None or gen.get("erased_generation"):
+            if after is not None:
+                raise GenerationChanged()
+            warnings = [dict(_ERASED_WARNING)] if gen is not None else []
+            if unsettled:  # a later interval may still start at or before K
+                warnings.append(dict(_UNSETTLED_WARNING))
+            return _envelope(None, "miss", meta, warnings=warnings)
+        horizon = s.activity_horizon(owner_id, account_id, k)
+        if int(horizon["unplaced"]):
+            raise HistoryUnavailable()  # D3 invariant: a generation never placed
+        erased, flagged = int(horizon["erased"]), bool(int(horizon["erased_before"]))
+        pin = f"k:{gen['id']}:{int(horizon['intervals'])}:{erased}:{int(flagged)}"
+        if after is not None and pin != pinned:
+            raise GenerationChanged()
+        rows = s.activities_known(
+            owner_id, account_id, k, lo, hi, after, limit, flagged=flagged
+        )
+        for row in rows[:limit]:
+            if (
+                # a missing lifecycle, or a cancelled pick the repository kept
+                # because its gap must refuse the request
+                row["lifecycle"] != "active"
+                or row["unexplained_gap"]
+                or (flagged and row["revision_gap"])  # R2
+            ):
+                raise HistoryUnavailable()
+        _method, encode, key = _RESOURCES["activities"]
+        data, page = self._page(rows, limit, encode, key, scope, pin)
+        page["generation_id"] = gen["id"]
+        # newer_published is a snapshot rollback signal; it means nothing for
+        # activities (clock step back, number reuse; design 3.2)
+        meta.update(
+            generation=_generation_meta({**gen, "newer_published": 0}),
+            published_at=codec.instant(gen["published_at"]),
+        )
+        empty_proven = (
+            after is None
+            and not data
+            and not business_cut
+            and lo is None
+            and hi is None
+            and not erased
+            and not flagged
+        )
+        warnings: list[dict[str, Any]] = []
+        if erased or flagged:
+            warnings.append(dict(_OMITTED_WARNING))
+        if unsettled:
+            warnings.append(dict(_UNSETTLED_WARNING))
+        state = "verified-empty" if empty_proven else "hit"
+        return _envelope(data, state, meta, page, warnings)
 
     def _read_generation(  # pylint: disable=too-many-arguments,too-many-locals
         self, s, target, gen, paging, window, meta
@@ -446,14 +575,18 @@ class ReadService:
                 {"code": "legacy_unverified", "message": "legacy import, unverified"}
             )
         reference = self._clock() if meta["as_of"] is None else None
-        fresh_at = gen.get("retrieved_at") or gen["published_at"]
-        if reference is not None and reference - fresh_at > self._stale_after:
-            state = "stale"
-            warnings.append(
-                {
-                    "code": "stale",
-                    "message": "no newer accepted generation within "
-                    f"{int(self._stale_after.total_seconds() // 3600)} hours",
-                }
+        if reference is not None:
+            fresh_at = gen.get("retrieved_at") or gen["published_at"]
+            thresholds = {
+                "warn_after": self._stale_after,
+                "escalate_after": self._escalate_after,
+            }
+            meta["freshness"] = freshness.classify(fresh_at, reference, **thresholds)
+            if freshness.is_stale(meta["freshness"]):
+                state = "stale"
+            warnings.extend(
+                freshness.stale_warnings(
+                    meta["freshness"], subject="accepted generation", **thresholds
+                )
             )
         return _envelope(data, state, meta, page, warnings)

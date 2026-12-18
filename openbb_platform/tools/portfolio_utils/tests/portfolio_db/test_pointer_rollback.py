@@ -12,6 +12,7 @@ rollback) is in ``test_pointer_rollback_live.py``. Synthetic data only.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import uuid
@@ -595,9 +596,11 @@ def test_list_chain_labels_the_rollback(world):
         pr.list_chain(conn, OWNER, ACCOUNT, "activities")
 
 
-def test_cli_is_dry_run_unless_apply(world):
-    conn, g1, g2 = world
-    args = [
+ENV = {"IMPORT_WIZARD_OWNER_ID": OWNER}
+
+
+def _cli_args(g1: str, g2: str, reason_file: Any) -> list[str]:
+    return [
         "rollback",
         "--owner",
         OWNER,
@@ -609,18 +612,162 @@ def test_cli_is_dry_run_unless_apply(world):
         g1,
         "--expect-current",
         g2,
-        "--reason",
-        REASON,
+        "--reason-file",
+        str(reason_file),
     ]
+
+
+@pytest.fixture
+def reason_file(tmp_path):
+    path = tmp_path / "reason.txt"
+    path.write_text(REASON + "\r\n", encoding="utf-8")
+    return path
+
+
+def test_cli_is_dry_run_unless_apply(world, reason_file):
+    conn, g1, g2 = world
+    args = _cli_args(g1, g2, reason_file)
     lines: list[str] = []
-    assert pr.main(args, connect=lambda: conn, out=lines.append) == 0
+    assert pr.main(args, connect=lambda: conn, out=lines.append, environ=ENV) == 0
     assert json.loads(lines[-1])["applied"] is False and conn.effective() == [g2]
-    assert pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append) == 0
+    assert (
+        pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append, environ=ENV)
+        == 0
+    )
     assert conn.effective() == [g1]
     assert conn.committed.rollbacks[0]["channel"] == "operator_cli"
-    assert pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append) == 2
+    assert (
+        pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append, environ=ENV)
+        == 2
+    )
     assert json.loads(lines[-1]) == {"refused": "stale_pointer"}
     assert REASON not in "".join(lines)
+
+
+# ---- #1696: reason from a file (hash only) and the owner binding ----------------
+
+
+def test_cli_stores_only_the_reason_hash(world, reason_file, caplog):
+    conn, g1, g2 = world
+    lines: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        code = pr.main(
+            [*_cli_args(g1, g2, reason_file), "--apply"],
+            connect=lambda: conn,
+            out=lines.append,
+            environ=ENV,
+        )
+    assert code == 0, lines
+    digest = hashlib.sha256(REASON.encode("utf-8")).hexdigest()
+    row = conn.committed.rollbacks[0]
+    assert row["reason"] == f"sha256:{digest}"
+    assert "disputed" not in json.dumps(row, default=str)
+    assert "disputed" not in "".join(lines) and "disputed" not in caplog.text
+
+
+LEGACY_REASON = "canary-1714 legacy inline reason text"
+
+
+def _legacy_argvs(g1: str, g2: str, reason_file: Any) -> list[list[str]]:
+    full = _cli_args(g1, g2, reason_file)
+    listing = full[:7]
+    return [
+        # #1714: with --reason-file present argparse used to echo the text
+        [*full, "--reason", LEGACY_REASON],
+        [*full, "--apply", f"--reason={LEGACY_REASON}"],
+        [*full[:-2], "--reason", LEGACY_REASON],  # without --reason-file
+        [*full[:-2], "--reason", LEGACY_REASON, *full[-2:]],  # before --reason-file
+        [*full, "--reason", *LEGACY_REASON.split()],  # unquoted: several tokens
+        ["--reason", LEGACY_REASON, *full],  # before the subcommand
+        [*listing, "--reason", LEGACY_REASON],
+    ]
+
+
+@pytest.mark.parametrize("which", range(7))
+def test_cli_refuses_legacy_inline_reason_without_echo(
+    world, reason_file, capsys, caplog, which
+):
+    conn, g1, g2 = world
+    argv = _legacy_argvs(g1, g2, reason_file)[which]
+    connects: list[int] = []
+    with caplog.at_level(logging.DEBUG):
+        code = pr.main(
+            argv,
+            connect=lambda: connects.append(1) or conn,
+            out=print,
+            environ=ENV,
+        )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert json.loads(captured.out) == {"refused": "reason_flag_removed"}
+    assert connects == [] and conn.committed.rollbacks == []
+    for word in ("canary-1714", "legacy", "inline"):
+        assert word not in captured.out
+        assert word not in captured.err
+        assert word not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        (None, "reason_unreadable"),
+        ("  \n", "reason_invalid"),
+        ("x" * 501, "reason_invalid"),
+    ],
+)
+def test_cli_refuses_a_bad_reason_file(world, tmp_path, content, code):
+    conn, g1, g2 = world
+    path = tmp_path / "r.txt"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    lines: list[str] = []
+    connects: list[int] = []
+
+    def connect():
+        connects.append(1)
+        return conn
+
+    rc = pr.main(
+        [*_cli_args(g1, g2, path), "--apply"],
+        connect=connect,
+        out=lines.append,
+        environ=ENV,
+    )
+    assert rc == 2 and json.loads(lines[-1]) == {"refused": code}
+    assert connects == [] and conn.committed.rollbacks == []
+
+
+@pytest.mark.parametrize(
+    ("environ", "code"),
+    [
+        ({}, "owner_unconfigured"),
+        ({"IMPORT_WIZARD_OWNER_ID": OTHER_OWNER}, "owner_mismatch"),
+    ],
+)
+@pytest.mark.parametrize("command", ["list", "rollback"])
+def test_cli_requires_the_owner_binding(world, reason_file, environ, code, command):
+    conn, g1, g2 = world
+    args = _cli_args(g1, g2, reason_file)
+    if command == "list":
+        args = ["list", *args[1:7]]
+    lines: list[str] = []
+    connects: list[int] = []
+
+    def connect():
+        connects.append(1)
+        return conn
+
+    rc = pr.main(args, connect=connect, out=lines.append, environ=environ)
+    assert rc == 2 and json.loads(lines[-1]) == {"refused": code}
+    assert connects == []
+
+
+def test_cli_list_with_the_owner_binding(world):
+    conn, _g1, g2 = world
+    lines: list[str] = []
+    args = ["list", "--owner", OWNER, "--account", ACCOUNT, "--resource", "positions"]
+    assert pr.main(args, connect=lambda: conn, out=lines.append, environ=ENV) == 0
+    assert json.loads(lines[-1])["effective_generation_id"] == g2
 
 
 # ---- in-force history (#1643; replaces the #1640 history_conflict guard) --------

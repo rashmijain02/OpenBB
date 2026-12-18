@@ -464,7 +464,7 @@ def test_mirror_erased_while_generation_kept_is_evidence_missing():
 # ---- activities ---------------------------------------------------------------------
 
 
-def _activity_world():
+def _activity_world(**fields):
     pub = activity_fakes.FakeConn()
     pub.seed_epoch(OWNER, 1)
     row = ap.ActivityRevisionRow(
@@ -479,6 +479,7 @@ def _activity_world():
         amount=val(str(-CANARY)),
         description="synthetic canary text",
     )
+    row = replace(row, **fields)
     c = ap.ActivityCandidate(
         owner_id=OWNER,
         account_id=ACCOUNT,
@@ -531,6 +532,18 @@ def test_activity_generation_rebuilds_revision_hashes():
     ap.publish_activities(v.pub, c2, approvals={cancel.lineage_key: did})
     v.state = v.pub.committed
     assert verify(v, "activities", 2).status == rv.STATUS_MATCH_WITHOUT_MIRROR
+
+
+def test_negative_zero_amount_matches_the_stored_zero():
+    """#1704: the publisher hashes ``Decimal('-0')`` as ``"-0"`` but MySQL
+    stores and returns ``0``; the verifier tries both signs of a stored zero.
+    """
+    v, _, _, _ = _activity_world(fee=val("-0"))
+    rev = next(iter(v.state.revisions.values()))
+    rev["fee"] = Decimal("0E-8")  # as DECIMAL(24,8) reads it back
+    out = verify(v, "activities")
+    assert out.checks["revisions.content_sha256"] == rv.OK, out.as_dict()
+    assert "revision_content" not in out.field_mismatches
 
 
 def test_tampered_activity_revision_is_a_mismatch():
@@ -600,8 +613,9 @@ def test_never_writes_and_rolls_back_even_on_error():
 
 
 @pytest.mark.parametrize("where", ["cursor", "session", "begin"])
-def test_driver_error_before_the_run_is_redacted_and_rolled_back(where):
+def test_driver_error_before_the_run_is_redacted_and_rolled_back(where, monkeypatch):
     """Errors from cursor(), the session check or BEGIN: class and errno only."""
+    monkeypatch.setenv("IMPORT_WIZARD_OWNER_ID", OWNER)
     v, _ = world()
     detail = "Access denied for user 'verifier_u'@'10.9.8.7'"
 
@@ -686,7 +700,8 @@ def test_verifier_reuses_the_publisher_hash_code():
     assert {"candidate_sha256", "content_sha256", "candidate_ref"} <= attrs
 
 
-def test_cli_exit_codes_json_and_grants():
+def test_cli_exit_codes_json_and_grants(monkeypatch):
+    monkeypatch.setenv("IMPORT_WIZARD_OWNER_ID", OWNER)
     lines: list[str] = []
     assert rv.main(["--emit-grants"], out=lines.append) == 0
     assert "GRANT SELECT (" in lines[0] and "INSERT" not in lines[0]
@@ -749,3 +764,45 @@ def test_cli_exit_codes_json_and_grants():
 
     assert rv.main([*base, "--generation", "1"], connect=fail, out=lines.append) == 1
     assert json.loads(lines[-1]) == {"error": "connect_failed", "class": "OSError"}
+
+
+# ---- #1696: the operator CLI is bound to the configured owner ---------------------
+
+
+@pytest.mark.parametrize(
+    ("environ", "code"),
+    [
+        ({}, "owner_unconfigured"),
+        (
+            {"IMPORT_WIZARD_OWNER_ID": "0000000a-0000-4000-8000-0000000000ff"},
+            "owner_mismatch",
+        ),
+    ],
+)
+def test_cli_requires_the_owner_binding(environ, code):
+    connects: list[int] = []
+
+    def connect():
+        connects.append(1)
+        raise AssertionError("must not connect")
+
+    lines: list[str] = []
+    args = ["--owner", OWNER, "--account", ACCOUNT, "--resource", "positions"]
+    rc = rv.main(
+        [*args, "--generation", "1"], connect=connect, out=lines.append, environ=environ
+    )
+    assert rc == 2 and json.loads(lines[-1]) == {"refused": code}
+    assert connects == []
+
+
+def test_cli_with_the_owner_binding_verifies():
+    v, _ = world()
+    lines: list[str] = []
+    args = ["--owner", OWNER, "--account", ACCOUNT, "--resource", "positions"]
+    rc = rv.main(
+        [*args, "--generation", "1"],
+        connect=lambda: v,
+        out=lines.append,
+        environ={"IMPORT_WIZARD_OWNER_ID": OWNER},
+    )
+    assert rc == 0 and json.loads(lines[-1])["status"] == "match"

@@ -927,3 +927,71 @@ def test_backfill_label_is_migrator_only_and_closed_for_good(world: World):
         pconn.close()
         migrator.close()
     assert [r[4] for r in intervals_by_start(w, acct)] == ["backfill"]
+
+
+# ---- #1734: the pre-#1643 erasure flag p after a backfill-only history -----------
+
+
+def _p_flag(w: World) -> int:
+    """Return the read API's pre-#1643 erasure flag ``p`` for the owner."""
+    conn = w.reader_conn()
+    try:
+        horizon = SqlSession(conn.cursor()).activity_horizon(
+            w.owner, w.account, datetime(2100, 1, 1)
+        )
+    finally:
+        conn.close()
+    return int(horizon["erased_before"])
+
+
+def _old_code_then_backfill(
+    w: World, monkeypatch, erase_before: bool
+) -> tuple[Env, str]:
+    """Publish g1 CSV and g2 SnapTrade with code that ignores the interval table
+    (optionally erasing there too: a genuine pre-#1643 erasure), then backfill.
+    """
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        intervals as iv,
+    )
+
+    e = Env(w)
+    with monkeypatch.context() as old_code:
+        old_code.setattr(iv, "move", lambda _cur, _chain, at, *_a, **_k: at)
+        g1 = publish(e, 0, "csv_import")
+        publish(e, 1, "snaptrade")
+        if erase_before:
+            assert _erase(w, control_for(w), _store(w))["status"] == "erased"
+            _gap()
+    assert intervals(w) == []
+    _run_backfill(w, monkeypatch, "--apply", "--yes")
+    assert {h[4] for h in intervals(w)} == {"backfill"}
+    return e, g1
+
+
+def test_post_1643_erasure_after_backfill_only_history_clears_p(
+    world: World, monkeypatch
+):
+    """#1734: the owner's only intervals are backfill rows; an erasure by the
+    new code restores g1 at the tombstone instant, so ``p`` stays 0.
+    """
+    w = world
+    e, g1 = _old_code_then_backfill(w, monkeypatch, erase_before=False)
+    assert _p_flag(w) == 0  # no tombstone yet
+    _gap()
+    assert _erase(w, control_for(w), _store(w))["status"] == "erased"
+    (tomb,) = _exec(
+        w.admin(),
+        "SELECT erased_at FROM erasure_tombstones WHERE owner_id=%s",
+        (w.owner,),
+    ).fetchone()
+    tail = [(h[2], h[4]) for h in intervals_by_start(w, w.account)][-1]
+    assert tail == (tomb, "erasure_restore")  # the restore opens at erased_at
+    assert e.effective_id() == g1  # restored
+    assert _p_flag(w) == 0
+
+
+def test_genuine_pre_1643_erasure_still_sets_p(world: World, monkeypatch):
+    """#1734 guard: an erasure before any interval was written keeps ``p = 1``."""
+    w = world
+    _old_code_then_backfill(w, monkeypatch, erase_before=True)
+    assert _p_flag(w) == 1

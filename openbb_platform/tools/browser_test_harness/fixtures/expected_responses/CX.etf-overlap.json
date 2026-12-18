@@ -1,0 +1,23 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "etf-overlap",
+      "data_state": "unavailable",
+      "fund_a": null,
+      "fund_b": null,
+      "note": "account resolver not wired: no account is selected; pick a household or account in the header",
+      "overlap_pct": null,
+      "pair": null,
+      "shared": null,
+      "source": "",
+      "state": "unavailable",
+      "top_shared": "",
+      "weight_a_pct": null,
+      "weight_b_pct": null
+    }
+  ],
+  "endpoint": "pi/etf_overlap",
+  "params": {},
+  "status_code": 200
+}

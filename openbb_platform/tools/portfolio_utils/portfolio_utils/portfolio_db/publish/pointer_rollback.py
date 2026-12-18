@@ -52,6 +52,15 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   module's CLI (channel ``operator_cli``). MCP profiles cannot reach the route.
   Also SELECT/INSERT and column UPDATE ``(in_force_to)`` on the intervals
   (``migrate_generation_intervals``).
+* **Operator CLI (#1696).** Bound to the owner like ``connector_cli`` (#1646):
+  ``--owner`` must equal ``IMPORT_WIZARD_OWNER_ID`` or the CLI refuses before
+  any connection. The reason comes from ``--reason-file`` and only
+  ``sha256:<hex>`` of its normalised text is stored in the decision's
+  ``reason`` column; the text never reaches the row, the output or the logs
+  (an unsalted hash can still confirm a guessed reason). The removed inline
+  ``--reason`` is refused (``reason_flag_removed``) before parsing, so its
+  text is never echoed by an argparse error (#1714). The owner route stores
+  the same ``sha256:<hex>`` for the same reason.
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -68,13 +77,14 @@ import logging
 import os
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from .. import intervals as _intervals
 from .._migrate import default_connect
+from ..operator_auth import OWNER_ID_ENV, Refused, check_owner, reason_digest
 from . import snapshots as _snap
 
 logger = logging.getLogger(__name__)
@@ -173,6 +183,15 @@ SQL_LIST_DECISIONS = (
     "SELECT id, from_generation_no, to_generation_no, to_source_kind, channel, "
     "decided_at FROM pointer_rollback_decisions WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s ORDER BY decided_at DESC, id LIMIT 50"
+)
+# The owner's rollback account picker (#1716): ids and masked labels only, of
+# accounts that have a positions or balances chain.
+SQL_LIST_ACCOUNTS = (
+    "SELECT a.id, a.masked_label FROM accounts a "
+    "WHERE a.owner_id = %s AND EXISTS (SELECT 1 FROM canonical_generations g "
+    "WHERE g.owner_id = a.owner_id AND g.account_id = a.id "
+    "AND g.resource IN ('positions', 'balances')) "
+    "ORDER BY a.masked_label, a.id LIMIT 200"
 )
 
 
@@ -580,6 +599,18 @@ def list_chain(
     }
 
 
+def list_accounts(conn: Any, owner_id: str) -> list[dict[str, Any]]:
+    """Return the owner's accounts that have a chain: id and masked label only."""
+    if not _is_id(owner_id):
+        raise RollbackRefused("invalid_id")
+    cur = conn.cursor()
+    cur.execute(SQL_LIST_ACCOUNTS, (owner_id,))
+    return [
+        {"account_id": r[0], "label": "" if r[1] is None else str(r[1])}
+        for r in cur.fetchall()
+    ]
+
+
 def connect_rollback(
     database: str = PORTFOLIO_DATABASE,
     connect: Callable[..., Any] = default_connect,
@@ -618,6 +649,18 @@ class MySqlPointerRollbackStore:
                 except Exception:  # noqa: BLE001  # pylint: disable=broad-except
                     logger.debug("rollback store cleanup failed")
 
+    def accounts(self, owner_id: str) -> list[dict[str, Any]]:
+        """See :func:`list_accounts`."""
+        conn = self._connect()
+        try:
+            return list_accounts(conn, owner_id)
+        finally:
+            for action in ("rollback", "close"):
+                try:
+                    getattr(conn, action)()
+                except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+                    logger.debug("rollback store cleanup failed")
+
     def rollback(self, req: RollbackRequest, *, apply: bool) -> RollbackResult:
         """See :func:`rollback_pointer`."""
         conn = self._connect()
@@ -639,19 +682,33 @@ def store_from_env() -> MySqlPointerRollbackStore | None:
 
 # ---- operator CLI -------------------------------------------------------------
 
+LEGACY_REASON_FLAG = "--reason"
+
+
+def _has_legacy_reason(argv: Sequence[str]) -> bool:
+    """Return True when argv carries the removed inline ``--reason`` anywhere."""
+    return any(
+        arg == LEGACY_REASON_FLAG or arg.startswith(f"{LEGACY_REASON_FLAG}=")
+        for arg in argv
+    )
+
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.publish.pointer_rollback",
+        allow_abbrev=False,
         description=(
             "Owner-approved rollback of one account/resource's effective "
             "generation (#1640). Dry run unless --apply. Needs the "
-            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user."
+            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user "
+            f"and {OWNER_ID_ENV}."
         ),
     )
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("list", "rollback"):
-        s = sub.add_parser(name)
+        # no prefix matching: the removed inline ``--reason`` must not be taken
+        # as an abbreviation of ``--reason-file`` (#1696)
+        s = sub.add_parser(name, allow_abbrev=False)
         s.add_argument("--owner", required=True)
         s.add_argument("--account", required=True)
         s.add_argument("--resource", required=True, choices=RESOURCES)
@@ -662,7 +719,11 @@ def _parser() -> argparse.ArgumentParser:
                 required=True,
                 help="generation id the operator saw as effective",
             )
-            s.add_argument("--reason", required=True)
+            s.add_argument(
+                "--reason-file",
+                required=True,
+                help="file with the reason (only its SHA-256 is stored)",
+            )
             s.add_argument("--apply", action="store_true")
     return p
 
@@ -672,9 +733,29 @@ def main(
     *,
     connect: Callable[[], Any] | None = None,
     out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
-    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes)."""
+    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes).
+
+    Refuses before connecting unless ``--owner`` is the configured owner
+    (``IMPORT_WIZARD_OWNER_ID``) and, for ``rollback``, the reason file is
+    readable and valid. ``environ`` defaults to ``os.environ``.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _has_legacy_reason(argv):
+        # before argparse: its errors would echo the reason text (#1714)
+        out(json.dumps({"refused": "reason_flag_removed"}))
+        return 2
     args = _parser().parse_args(argv)
+    env = os.environ if environ is None else environ
+    reason: str | None = None
+    try:
+        check_owner(args.owner, env)
+        if args.command == "rollback":
+            reason = f"sha256:{reason_digest(args.reason_file)}"
+    except Refused as exc:
+        out(json.dumps({"refused": exc.code}))
+        return 2
     try:
         conn = (connect or connect_rollback)()
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
@@ -690,7 +771,7 @@ def main(
                 resource=args.resource,
                 to_generation_id=args.to,
                 expected_current_generation_id=args.expect_current,
-                reason=args.reason,
+                reason=reason or "",
                 channel="operator_cli",
             )
             body = rollback_pointer(conn, req, apply=args.apply).as_dict()

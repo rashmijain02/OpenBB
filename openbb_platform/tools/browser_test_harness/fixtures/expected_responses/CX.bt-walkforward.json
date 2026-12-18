@@ -1,0 +1,58 @@
+{
+  "body": {
+    "data": [
+      {
+        "name": "IS Sharpe",
+        "type": "bar",
+        "x": [
+          "BT-0000000001 W1",
+          "BT-0000000001 W2",
+          "BT-0000000001 W3"
+        ],
+        "y": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "OOS Sharpe",
+        "type": "bar",
+        "x": [
+          "BT-0000000001 W1",
+          "BT-0000000001 W2",
+          "BT-0000000001 W3"
+        ],
+        "y": [
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    ],
+    "layout": {
+      "barmode": "group",
+      "meta": {
+        "asOf": "<observed-at>",
+        "reason": "backtest run store",
+        "source": "backtest-run-store",
+        "state": "live"
+      },
+      "xaxis": {
+        "title": {
+          "text": "Window"
+        },
+        "type": "category"
+      },
+      "yaxis": {
+        "title": {
+          "text": "Sharpe"
+        },
+        "zeroline": true
+      }
+    }
+  },
+  "endpoint": "pi/backtest/lab/walkforward",
+  "params": {},
+  "status_code": 200
+}

@@ -47,7 +47,16 @@ from portfolio_utils.import_wizard.masking import mask_label
 
 from . import projection
 from .projection import CannotProject
-from .rollup import Group, Inputs, Rollup, build, check_scope, load, worst
+from .rollup import (
+    Group,
+    Inputs,
+    Rollup,
+    build,
+    cadence_status,
+    check_scope,
+    load,
+    worst,
+)
 
 LOG = logging.getLogger("portfolio_utils.pm")
 
@@ -153,9 +162,8 @@ def _asset_value(entry: dict[str, Any], as_of: str) -> tuple[float | None, str]:
     day = str(entry.get("balance_date", ""))
     if "balance" not in entry or not day or day > as_of:
         return None, "unknown"
-    age = (date.fromisoformat(as_of) - date.fromisoformat(day)).days
     cadence = int(entry.get("cadence_days", MANUAL_CADENCE_DAYS))
-    return float(entry["balance"]), "stale" if age > cadence else "ok"
+    return float(entry["balance"]), cadence_status(day, as_of, cadence)
 
 
 def _funding(

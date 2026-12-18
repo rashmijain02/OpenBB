@@ -357,7 +357,8 @@ def test_module_imports_no_fact_reader_or_adapter():
             imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add(("." * node.level) + (node.module or ""))
-    allowed_local = {".connector_control", ".connector_control_mysql"}
+    # ``.freshness`` is pure (no I/O): the shared vocabulary (#1691).
+    allowed_local = {".connector_control", ".connector_control_mysql", ".freshness"}
     local = {name for name in imported if name.startswith(".")}
     assert local == allowed_local
     for name in imported:

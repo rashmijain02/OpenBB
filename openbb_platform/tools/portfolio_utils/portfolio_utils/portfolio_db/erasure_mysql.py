@@ -30,9 +30,12 @@ Scope, never widened:
   interval row, the
   same order as the publishers and the rollback, so they never deadlock.
 * **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
-  lifecycle rows of the revisions it deletes go first, while their revisions
-  (and generations) still exist; the table's delete guard accepts only a row
-  whose revision is SnapTrade-derived.
+  lifecycle row of each revision it deletes goes with that revision. Since
+  #1704 the eraser no longer deletes them itself: the lifecycle FK cascades
+  from the revision delete (``migrate_erasure_lifecycle_guard``), so a
+  lifecycle row never goes while its revision stays. The count is of the rows
+  locked (``FOR SHARE``, after the chain heads) just before the revision
+  deletes, i.e. the rows the cascade removes, not the plan's.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -699,7 +702,6 @@ class MySqlErasureStore:
             "source_lineage",
             "transfer_links",
             "activity_source_links",
-            LIFECYCLES,  # #1683: before their revisions
             "activity_revisions",
             "activities",
             "realized_lots",
@@ -707,15 +709,26 @@ class MySqlErasureStore:
             "canonical_generations",
             "account_snapshots",
         ):
-            n = 0
+            n = lifecycles = 0
             if table == "activity_revisions":  # #1673: after their links went
+                # #1704: their lifecycle rows go by the FK cascade (the eraser
+                # has no DELETE there); count what is there now, locked
+                lifecycles = self._lifecycle_rows(
+                    cur, owner, p.canonical.get(table, [])
+                )
                 r, n = self._repoint(cur, t, owner, p.repoints, p.erased_links, now)
                 if r:
                     counts["activity_revisions_repointed"] = r
             n += self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
-        self._restore_effective(cur, owner, p.chains, now)
+            if lifecycles:
+                counts[LIFECYCLES] = lifecycles
+        # #1734: the restore is dated at the tombstone instant (as the backfill
+        # does), not this later clock read: the read API's pre-#1643 flag p
+        # needs an interval at or before ``erased_at``, and a later start made
+        # an owner with only backfill intervals look erased before #1643
+        self._restore_effective(cur, owner, p.chains, _db_ts(t.erased_at))
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
             "AND source_kind = %s AND status <> 'erased'",
@@ -761,6 +774,26 @@ class MySqlErasureStore:
             cur.fetchall()
 
     @staticmethod
+    def _lifecycle_rows(cur: Any, owner: str, revisions: Sequence[Any]) -> int:
+        """Lock (``FOR SHARE``) and count the lifecycle rows of ``revisions``.
+
+        #1704: deleting the revisions cascades to exactly these rows (a
+        revision delete that fails rolls back its cascade and the whole
+        erasure), so this is the number the tombstone records. Taken after the
+        chain heads, the publisher's lock order; the key column SELECT is the
+        only privilege it needs.
+        """
+        n = 0
+        for part in _chunks(list(revisions)):
+            cur.execute(
+                f"SELECT revision_id FROM {LIFECYCLES} WHERE owner_id = %s "  # noqa: S608
+                f"AND revision_id IN ({_marks(len(part))}) FOR SHARE",
+                (owner, *part),
+            )
+            n += len(cur.fetchall())
+        return n
+
+    @staticmethod
     def _repoint(
         cur: Any,
         t: Tombstone,
@@ -796,11 +829,12 @@ class MySqlErasureStore:
         # revision is deleted before the one it supersedes
         order = " ORDER BY revision_no DESC" if table == "activity_revisions" else ""
         n = 0
-        key = DELETE_KEYS.get(table, "id")
+        # mirror tables come schema-qualified (``_m``); the key is per table name
+        key = DELETE_KEYS.get(table.rsplit(".", 1)[-1], "id")
         for part in _chunks(list(ids)):
             if owner is None:  # mirror: ids were selected by binding
                 cur.execute(
-                    f"DELETE FROM {table} WHERE id IN ({_marks(len(part))})",  # noqa: S608
+                    f"DELETE FROM {table} WHERE {key} IN ({_marks(len(part))})",  # noqa: S608
                     tuple(part),
                 )
             else:
