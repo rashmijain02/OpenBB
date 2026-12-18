@@ -29,6 +29,10 @@ Scope, never widened:
   locked ``FOR UPDATE`` (chains in sorted order) before any activity mark or
   interval row, the
   same order as the publishers and the rollback, so they never deadlock.
+* **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
+  lifecycle rows of the revisions it deletes go first, while their revisions
+  (and generations) still exist; the table's delete guard accepts only a row
+  whose revision is SnapTrade-derived.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -109,6 +113,9 @@ SQL_LOCK_CHAIN_HEAD = (
     "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
 )
 PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
+# #1683: keyed by revision_id (no id column)
+LIFECYCLES = "activity_revision_lifecycles"
+DELETE_KEYS = {LIFECYCLES: "revision_id"}
 SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
 
 
@@ -365,6 +372,16 @@ class MySqlErasureStore:
                 o,
                 sorted(chain),
             ),
+        )
+        c[LIFECYCLES] = sorted(
+            r[0]
+            for r in _ids_in(
+                cur,
+                f"SELECT revision_id FROM {LIFECYCLES} WHERE owner_id = %s "
+                "AND revision_id IN ({marks})",
+                o,
+                c["activity_revisions"],
+            )
         )
         c["activities"] = exclusive
         p.shared_activities = len(shared)
@@ -679,6 +696,7 @@ class MySqlErasureStore:
             "source_lineage",
             "transfer_links",
             "activity_source_links",
+            LIFECYCLES,  # #1683: before their revisions
             "activity_revisions",
             "activities",
             "realized_lots",
@@ -775,6 +793,7 @@ class MySqlErasureStore:
         # revision is deleted before the one it supersedes
         order = " ORDER BY revision_no DESC" if table == "activity_revisions" else ""
         n = 0
+        key = DELETE_KEYS.get(table, "id")
         for part in _chunks(list(ids)):
             if owner is None:  # mirror: ids were selected by binding
                 cur.execute(
@@ -784,7 +803,7 @@ class MySqlErasureStore:
             else:
                 cur.execute(
                     f"DELETE FROM {table} WHERE owner_id = %s "  # noqa: S608
-                    f"AND id IN ({_marks(len(part))}){order}",
+                    f"AND {key} IN ({_marks(len(part))}){order}",
                     (owner, *part),
                 )
             n += int(cur.rowcount or 0)
