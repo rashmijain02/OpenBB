@@ -75,6 +75,7 @@ from .connector_control import (
 from .operator_auth import (  # noqa: F401  # re-exported for callers and tests
     OWNER_ID_ENV,
     REASON_MAX,
+    QuietArgumentParser,
     Refused,
     check_owner,
     configured_owner_id,
@@ -107,7 +108,8 @@ class DryRunRepository:
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    # argparse errors print a fixed code, never the offending token (#1740)
+    p = QuietArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.connector_cli",
         description=(
             "Connector status, pause, resume and local disconnect without the "
