@@ -1,69 +1,67 @@
-"""MCP ``pdp_status`` wire contract (#1695).
+"""MCP ``pdp_status`` wire contract (#1695, coarsened by #1736).
 
-The status-only tool uses the shared PDP names and instant format
-(``portfolio_db.wire_contract``): the control plane's
-``last_successful_retrieval_at`` / ``last_publication_at``, RFC 3339 UTC with
-``Z`` (an offset form fails closed to ``unavailable``) and the read API's
-``verified-empty`` spelling. Synthetic values only; no database.
+Under the owner's 2026-12-18 decision the status-only tool reports freshness
+only as the shared class: it carries no retrieval/publication timestamps and no
+``verified-empty`` spelling (verified-empty reports as ``hit``). Surfaces that
+still carry timestamps (read API, wizard, panel) keep their RFC 3339 ``Z``
+checks in their own test files. Synthetic values only; no database.
 """
 
 # ruff: noqa: D103
 # pylint: disable=missing-function-docstring
 
-import re
-from datetime import datetime, timezone
+import json
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openbb_mcp_server.adapters import pdp_status as adapter
-from portfolio_utils.portfolio_db import (
-    connector_control as cc,
-    wire_contract as wc,
-)
+from portfolio_utils.portfolio_db import wire_contract as wc
 from portfolio_utils.portfolio_db.read_api import status as pdp_status
 
-STAMP = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+_TIMESTAMP_FIELDS = {
+    wc.LAST_RETRIEVAL,
+    wc.LAST_PUBLICATION,
+    *wc.DEPRECATED_ALIASES,
+}
 
 
-def _summary(**extra) -> dict:
-    body = pdp_status.empty_status(pdp_status.NOT_CONFIGURED)
-    body.update(extra)
-    return body
+def _all_keys(value) -> set[str]:
+    if isinstance(value, dict):
+        return set(value) | {k for v in value.values() for k in _all_keys(v)}
+    if isinstance(value, list):
+        return {k for v in value for k in _all_keys(v)}
+    return set()
 
 
-def test_timestamp_fields_use_the_shared_names():
+def test_pdp_status_model_has_no_timestamp_fields():
     fields = set(adapter.PdpStatus.model_fields)
-    assert {wc.LAST_RETRIEVAL, wc.LAST_PUBLICATION} <= fields
-    # the same names the control plane and the wizard panel emit
-    assert {wc.LAST_RETRIEVAL, wc.LAST_PUBLICATION} <= set(cc.STATUS_FIELDS)
-    assert not set(wc.DEPRECATED_ALIASES) & fields  # no deprecated spelling
+    assert not _TIMESTAMP_FIELDS & fields
+    assert "policy_epoch" not in fields
+    assert not {f for f in fields if f.endswith("_at")}
 
 
-def test_contract_instants_pass_and_offset_instants_fail_closed():
-    stamp = wc.instant(STAMP)
-    ok = adapter.build_pdp_status(
-        lambda: _summary(**{wc.LAST_RETRIEVAL: stamp, wc.LAST_PUBLICATION: stamp})
-    )
-    assert ok.availability == pdp_status.NOT_CONFIGURED
-    assert getattr(ok, wc.LAST_RETRIEVAL) == "2026-12-16T10:00:00Z"
-    offset = adapter.build_pdp_status(
-        lambda: _summary(**{wc.LAST_RETRIEVAL: STAMP.isoformat()})
-    )
-    assert offset.availability == pdp_status.UNAVAILABLE
+def test_pdp_status_model_has_no_verified_empty_spelling():
+    assert "verified_empty" not in adapter.PdpCacheStates.model_fields
+    props = adapter.PdpCacheStates.model_json_schema()["properties"]
+    assert wc.VERIFIED_EMPTY not in props
+    assert set(props) == {"hit", "stale", "miss"}
 
 
-@pytest.mark.parametrize("stamp", [STAMP, datetime(2026, 12, 16, 10, 0, 0, 5)])
-def test_every_contract_instant_matches_the_tool_pattern(stamp):
-    pattern = adapter.PdpStatus.model_fields[wc.LAST_RETRIEVAL].metadata
-    regex = next(m.pattern for m in pattern if getattr(m, "pattern", None))
-    assert re.fullmatch(regex, wc.instant(stamp))
+def test_summary_with_timestamps_does_not_leak_them():
+    stamp = "2026-12-16T10:00:00Z"
+    summary = pdp_status.empty_status(pdp_status.NOT_CONFIGURED)
+    summary.update({wc.LAST_RETRIEVAL: stamp, wc.LAST_PUBLICATION: stamp})
+    body = adapter.build_pdp_status(lambda: summary).model_dump(by_alias=True)
+    assert stamp not in json.dumps(body, default=str)
+    assert not _TIMESTAMP_FIELDS & _all_keys(body)
 
 
-def test_route_body_uses_the_verified_empty_spelling():
+def test_route_body_carries_no_timestamps_or_verified_empty():
     app = FastAPI()
     app.include_router(adapter.router)
     body = TestClient(app).get("/api/v1/pdp/status").json()
-    assert set(body) >= {wc.LAST_RETRIEVAL, wc.LAST_PUBLICATION}
-    alias = adapter.PdpCacheStates.model_fields["verified_empty"].alias
-    assert alias == wc.VERIFIED_EMPTY
+    keys = _all_keys(body)
+    assert not _TIMESTAMP_FIELDS & keys
+    assert "policy_epoch" not in keys
+    assert wc.VERIFIED_EMPTY not in keys
+    assert wc.VERIFIED_EMPTY not in json.dumps(body)
