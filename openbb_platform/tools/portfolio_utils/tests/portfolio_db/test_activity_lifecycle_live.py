@@ -19,8 +19,8 @@ the restricted roles, and runs the lifecycle backfill as ``pdp_migrator``:
   visible to ``pdp_reader`` through the side table (missing row), and the
   reader holds the erasure-time columns the pre-#1643 flag needs, never
   ``erased_counts``.
-* Erasure deletes the lifecycle rows of the revisions it erases, keeps CSV
-  ones, and its guard refuses a CSV row even for the eraser.
+* Erasure deletes the lifecycle rows of the revisions it erases (FK cascade
+  since #1704), keeps CSV ones, and no direct delete is accepted.
 
 Gated like ``test_ddl_live_smoke.py`` (``PDP_DDL_SMOKE_*``, loopback only,
 never port 3306, scratch schemas and users dropped afterwards)::
@@ -46,6 +46,7 @@ import pymysql
 import pytest
 from portfolio_utils.portfolio_db import (
     migrate_activity_lifecycle as mal,
+    migrate_erasure_lifecycle_guard as mlg,
     migrate_generation_intervals as mg,
 )
 from portfolio_utils.portfolio_db.publish import activities as ap
@@ -104,11 +105,18 @@ def revisions(w: World, key: str) -> list[str]:
 def _forget(w: World, revision_ids) -> None:
     """Remove lifecycle rows as if an old publisher wrote these revisions.
 
-    Only possible for SnapTrade-derived revisions (the erasure guard).
+    Since #1704 no direct delete is accepted (a lifecycle row goes only by the
+    FK cascade of its revision's delete), so the administrator lifts the guard
+    trigger around the deletes and restores it (test setup only).
     """
+    guard = next(t.ddl for t in mlg.TRIGGERS if t.name == mlg.LIFECYCLE_BD_V2)
     admin = w.admin()
-    for rid in revision_ids:
-        _exec(admin, f"DELETE FROM {SIDE} WHERE revision_id=%s", (rid,))
+    _exec(admin, f"DROP TRIGGER {mlg.LIFECYCLE_BD_V2}")
+    try:
+        for rid in revision_ids:
+            _exec(admin, f"DELETE FROM {SIDE} WHERE revision_id=%s", (rid,))
+    finally:
+        _exec(admin, guard)
 
 
 def _run_backfill(w: World, monkeypatch, *args: str, code: int = 0) -> list[str]:
@@ -529,15 +537,22 @@ def test_erasure_deletes_snaptrade_lifecycles_and_keeps_csv_ones(world: World):
     store = _store(w)
     eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
     try:
-        msg = _rejected(
+        # #1704: the eraser has no DELETE on the side table any more
+        _rejected(
             eraser,
             f"DELETE FROM {SIDE} WHERE revision_id=%s",
             (csv_rev,),
-            code=ER_SIGNAL,
+            code=ER_TABLE,
         )
-        assert "only SnapTrade-derived rows" in msg
     finally:
         eraser.close()
+    msg = _rejected(
+        w.admin(),
+        f"DELETE FROM {SIDE} WHERE revision_id=%s",
+        (csv_rev,),
+        code=ER_SIGNAL,
+    )
+    assert "only with its revision" in msg
     res = _erase(w, control, store)
     assert res["status"] == "erased", res
     assert lifecycles(w) == {csv_rev: ("active", "publisher")}
@@ -546,8 +561,8 @@ def test_erasure_deletes_snaptrade_lifecycles_and_keeps_csv_ones(world: World):
 
 def test_erasure_repoints_over_skipped_revisions_that_have_lifecycles(world: World):
     """#1673 + #1683: erased (skipped) SnapTrade revisions carry lifecycle
-    rows; the eraser deletes those rows before the revisions it skips, the
-    re-point still succeeds and the erasure ends ``erased``.
+    rows; they go by the FK cascade with the revisions the re-point skips
+    (#1704), the re-point still succeeds and the erasure ends ``erased``.
     """
     w = world
     csv_rev = _csv_activity(w)

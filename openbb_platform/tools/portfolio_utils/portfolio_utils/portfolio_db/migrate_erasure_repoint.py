@@ -62,8 +62,10 @@ Grants (text only, ``--emit-grants``; privileges.md "Erasure re-point (#1673)"):
   and on the re-point columns the triggers read; column ``UPDATE
   (supersedes_revision_id)`` and ``DELETE`` on ``activity_revisions`` for the
   ledger's ``AFTER INSERT`` trigger (the ``activity_revisions`` delete guard
-  still applies to it). The migrator is a locked account (the same precedent
-  as ``source_payloads`` in #1580).
+  still applies to it). The migrator account is not locked: the owner runs
+  ``--apply`` as it and uses it for nothing else (owner-operated, #1703); it
+  may be locked between applies (``ACCOUNT LOCK``), triggers still run as
+  their definer.
 
 No ``GRANT OPTION``, no ``*.*``, no schema-wide grant.
 

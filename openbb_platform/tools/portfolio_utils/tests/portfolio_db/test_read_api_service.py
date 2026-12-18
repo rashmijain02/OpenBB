@@ -375,15 +375,18 @@ def test_activity_pages_continue_when_nothing_changed(store, svc):
     assert len(nxt["data"]) == 1
 
 
-def test_activities_as_of_is_refused_not_answered_with_todays_revisions(store, svc):
+def test_activities_as_of_reads_history_not_todays_revisions(store, svc):
+    """#1684 replaces the #1560 refusal: as_of resolves over the intervals."""
     _published_activities(store)
-    with pytest.raises(errors.InvalidRequest):
-        svc.read_resource(
-            OWNER,
-            ACCOUNT,
-            "activities",
-            as_of=datetime(2026, 12, 1, tzinfo=timezone.utc),
-        )
+    env = svc.read_resource(
+        OWNER,
+        ACCOUNT,
+        "activities",
+        as_of=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    # no interval recorded for the chain: a plain miss, never today's rows
+    assert (env["cache_state"], env["data"]) == ("miss", None)
+    assert "activities" not in store.calls
 
 
 def test_empty_date_window_is_not_claimed_verified_empty(store, svc):

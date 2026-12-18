@@ -270,3 +270,24 @@ def test_live_defaults_still_refuse_demo_names():
         ccm.MySqlControlRepository(database=ds.DEFAULT_DATABASE)
     with pytest.raises(TargetRefused):
         em.MySqlErasureStore(database=ds.DEFAULT_DATABASE)
+
+
+def test_demo_migrations_cover_every_canonical_migration_in_order():
+    """#1726: a migration missing from the seed leaves the publishers on 1146."""
+    import importlib  # noqa: PLC0415
+    import pkgutil  # noqa: PLC0415
+
+    from portfolio_utils import portfolio_db  # noqa: PLC0415
+
+    declared = set()
+    for info in pkgutil.iter_modules(portfolio_db.__path__):
+        if info.name.startswith("migrate_"):
+            module = importlib.import_module(f"{portfolio_db.__name__}.{info.name}")
+            if hasattr(module, "MIGRATION"):
+                declared.add(module.MIGRATION.name)
+    seeded = ds._portfolio_migrations()  # pylint: disable=protected-access
+    assert {m.name for m in seeded} == declared
+    applied: set[tuple[str, str]] = set()
+    for migration in seeded:
+        assert set(migration.requires) <= applied, migration.name
+        applied.add((migration.name, migration.version))
