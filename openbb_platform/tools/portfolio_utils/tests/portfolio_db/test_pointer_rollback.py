@@ -23,11 +23,14 @@ import pytest
 from portfolio_utils.portfolio_db import (
     connector_control as cc,
     erasure_ledger as el,
+    intervals as iv,
 )
 from portfolio_utils.portfolio_db.publish import (
     pointer_rollback as pr,
     snapshots as sp,
 )
+
+from . import interval_fakes
 
 OWNER = "0000000a-0000-4000-8000-000000000001"
 OTHER_OWNER = "0000000a-0000-4000-8000-0000000000ff"
@@ -53,6 +56,7 @@ class State:
     # PRD 21 steps 1-2 done by default: the connector is paused
     connector_states: list[str] = field(default_factory=lambda: ["paused"])
     link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
+    intervals: list[dict[str, Any]] = field(default_factory=list)  # #1643
 
 
 class Cursor:
@@ -79,6 +83,8 @@ class Cursor:
         conn, s = self.conn, self.conn.work
         conn.log.append(sql)
         self._rows, self.rowcount = [], 0
+        if interval_fakes.handle(s, self, sql, params):  # #1643
+            return
         if sql == pr.SQL_DATABASE:
             self._rows = [(conn.database,)]
         elif sql == sp.SQL_SQL_MODE:
@@ -128,19 +134,6 @@ class Cursor:
                 for k, d in s.decisions.items()
                 if d["owner_id"] == owner and d["candidate_ref"] == ref
             )
-        elif sql == pr.SQL_HISTORY_CONFLICTS:
-            owner, account, resource, below, prior = params
-            self._rows = [
-                (
-                    sum(
-                        1
-                        for g in self._chain(owner, account, resource)
-                        if g["generation_no"] < below
-                        and g["superseded_at"] is not None
-                        and g["superseded_at"] > prior
-                    ),
-                )
-            ]
         elif sql == pr.SQL_NEWER_SOURCES:
             owner, account, resource, from_no = params
             self._rows = [
@@ -389,11 +382,12 @@ def test_statement_order(world):
         pr.SQL_LOCK_TARGET,
         pr.SQL_TARGET_RECEIPT,
         pr.SQL_APPROVAL,
-        pr.SQL_HISTORY_CONFLICTS,
         pr.SQL_NEWER_SOURCES,
         sp.SQL_CONNECTOR_STATES,
         pr.SQL_UNSET_CURRENT,
         pr.SQL_SET_TARGET,
+        iv.SQL_LOCK_OPEN,
+        iv.SQL_OPEN,
         pr.SQL_INSERT_DECISION,
         "COMMIT",
     ]
@@ -629,33 +623,82 @@ def test_cli_is_dry_run_unless_apply(world):
     assert REASON not in "".join(lines)
 
 
-# ---- history guard (#1640 review; general fix #1643) ------------------------------
+# ---- in-force history (#1643; replaces the #1640 history_conflict guard) --------
 
 
-def test_second_rollback_below_an_earlier_one_is_a_history_conflict():
-    # g1 csv, g2 csv, g3 snaptrade -> roll back to g1 at T -> g4 supersedes g1
+def _open(conn, gid, at, account=ACCOUNT, resource="positions"):
+    """Seed the chain's open interval (what the publisher wrote for ``gid``)."""
+    conn.committed.intervals.append(
+        {
+            "id": len(conn.committed.intervals) + 1,
+            "owner_id": OWNER,
+            "account_id": account,
+            "resource": resource,
+            "generation_id": gid,
+            "generation_no": None,
+            "in_force_from": at,
+            "in_force_to": None,
+            "opened_by": "publish",
+        }
+    )
+
+
+def test_rollback_closes_the_open_interval_and_opens_the_target():
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2, source="snaptrade", effective=True)
+    t2 = datetime(2026, 12, 3)
+    _open(conn, g2, t2)
+    run(conn, req(g1, g2))
+    stamp = NOW.replace(tzinfo=None)
+    assert interval_fakes.history(conn.committed, ACCOUNT, "positions") == [
+        (g2, t2, stamp, "publish"),
+        (g1, stamp, None, "rollback"),
+    ]
+
+
+def test_dry_run_writes_no_interval(world):
+    conn, g1, g2 = world
+    run(conn, req(g1, g2), apply=False)
+    assert conn.committed.intervals == []
+
+
+def test_second_rollback_below_an_earlier_one_is_allowed_and_history_exact():
+    # g1 csv, g2 csv, g3 snaptrade -> roll back to g1 -> g4 -> roll back to g2:
+    # the #1640 guard refused the last move (history_conflict); the intervals
+    # keep every earlier period exact, so it is allowed now.
     conn = FakeConn()
     g1 = conn.gen(1)
     g2 = conn.gen(2)
     g3 = conn.gen(3, source="snaptrade", effective=True)
-    run(conn, req(g1, g3))
+    _open(conn, g3, datetime(2026, 12, 4))
+    t_rb1 = datetime(2026, 12, 10, 12)
+    pr.rollback_pointer(conn, req(g1, g3), apply=True, now=lambda: t_rb1)
     gens = conn.committed.generations
     later = datetime(2026, 12, 20)
     g4 = conn.gen(4, source="snaptrade")
     gens[g1].update(effective_marker=None, superseded_at=later)
     gens[g4].update(effective_marker=1, superseded_at=None)
-    # g2 was first superseded on 12-03, but g1 was in force until 12-20
-    assert refused(conn, req(g2, g4)) == "history_conflict"
-    # rolling back to g1 again is still consistent (no lower generation)
-    assert run(conn, req(g1, g4)).to_generation_no == 1
+    ints = conn.committed.intervals
+    ints[-1]["in_force_to"] = later
+    _open(conn, g4, later)
+    t_rb2 = datetime(2026, 12, 22)
+    result = pr.rollback_pointer(conn, req(g2, g4), apply=True, now=lambda: t_rb2)
+    assert result.to_generation_no == 2
+    st = conn.committed
+    at = interval_fakes.in_force
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 5)) == g3
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 15)) == g1
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 21)) == g4
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 23)) == g2
 
 
-def test_a_target_without_a_superseded_at_is_refused():
+def test_a_target_without_a_superseded_at_is_no_longer_refused():
     conn = FakeConn()
     g1 = conn.gen(1)
     g2 = conn.gen(2, effective=True)
     conn.committed.generations[g1]["superseded_at"] = None
-    assert refused(conn, req(g1, g2)) == "history_conflict"
+    assert run(conn, req(g1, g2)).to_generation_no == 1
 
 
 # ---- connector fence (PRD 21 steps 1-2) -------------------------------------------

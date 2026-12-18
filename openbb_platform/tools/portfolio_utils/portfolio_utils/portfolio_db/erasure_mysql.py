@@ -21,6 +21,14 @@ Scope, never widened:
   When an erased generation was effective, the newest remaining (CSV, manual)
   generation of that account and resource becomes effective again, so CSV and
   Bank of America views keep working (FR-046).
+* **In-force history** (#1643, ``canonical_generation_intervals``): intervals
+  of erased generations keep their bounds with ``generation_id`` cleared, so an
+  as-of read inside one answers "erased" (no data), never another generation;
+  a restore closes the chain's open interval at the erasure instant and opens
+  the restored generation's there. Each affected chain's head generation is
+  locked ``FOR UPDATE`` (chains in sorted order) before any activity mark or
+  interval row, the
+  same order as the publishers and the rollback, so they never deadlock.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -63,6 +71,7 @@ from ..snaptrade_cache.migrate_mirror_erasure import (
     ERASURES,
     OBSERVATIONS,
 )
+from . import intervals as _intervals
 from ._migrate import (
     MIRROR_DATABASE,
     PORTFOLIO_DATABASE,
@@ -85,6 +94,11 @@ ENV_PREFIX = "PDP_ERASER_DB_"
 SOURCE = "snaptrade"
 CHUNK = 500
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+# #1643: the publishers' chain lock row (``publish.snapshots.SQL_LOCK_CHAIN``).
+SQL_LOCK_CHAIN_HEAD = (
+    "SELECT id FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
+    "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
+)
 PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
 SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
 
@@ -585,7 +599,17 @@ class MySqlErasureStore:
             n = self._delete(cur, m(table), None, p.mirror.get(table, []))
             if n:
                 counts[table] = n
+        # #1643: lock each affected chain head first, in sorted order, as the
+        # publishers and the rollback do (head, then activity and interval
+        # rows), so an erasure never holds an activity mark's FK share lock or
+        # an interval lock that a publisher of the chain waits for
+        self._lock_chain_heads(cur, owner, p.chains)
         self._mark_activities(cur, owner, p.canonical.get("activities", []))
+        # #1643: the erased generations' in-force intervals keep their bounds
+        # but lose the generation id (an as-of read there answers "erased"),
+        # before the delete (the owner-scoped FK refuses it otherwise)
+        for part in _chunks(p.canonical.get("canonical_generations", [])):
+            cur.execute(_intervals.erase_sql(len(part)), (owner, *part))
         for table in (
             "privacy_classifications",
             "source_lineage",
@@ -601,7 +625,7 @@ class MySqlErasureStore:
             n = self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
-        self._restore_effective(cur, owner, p.chains)
+        self._restore_effective(cur, owner, p.chains, now)
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
             "AND source_kind = %s AND status <> 'erased'",
@@ -632,6 +656,21 @@ class MySqlErasureStore:
         return counts
 
     @staticmethod
+    def _lock_chain_heads(cur: Any, owner: str, chains: set[tuple[str, str]]) -> None:
+        """Lock the newest generation of each chain ``FOR UPDATE`` (#1643).
+
+        Same row and order as the publishers' ``SQL_LOCK_CHAIN``, taken before
+        any activity mark (its FK share-locks the activity) and any interval
+        row, so the "callers hold the chain head lock" rule of
+        :mod:`.intervals` holds for erasure too (no lock-order deadlock with a
+        CSV publisher of a mixed chain). Needs only the eraser's column SELECT
+        and its column UPDATE on ``canonical_generations``.
+        """
+        for account, resource in sorted(chains):
+            cur.execute(SQL_LOCK_CHAIN_HEAD, (owner, account, resource))
+            cur.fetchall()
+
+    @staticmethod
     def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
         n = 0
         for part in _chunks(list(ids)):
@@ -650,8 +689,16 @@ class MySqlErasureStore:
         return n
 
     @staticmethod
-    def _restore_effective(cur: Any, owner: str, chains: set[tuple[str, str]]) -> None:
-        """Make the newest remaining generation effective where none is left."""
+    def _restore_effective(
+        cur: Any, owner: str, chains: set[tuple[str, str]], now: datetime
+    ) -> None:
+        """Make the newest remaining generation effective where none is left.
+
+        #1643: the chain's open interval (the erased generation's) is closed
+        at the erasure instant and the restored generation's interval opened
+        there (``erasure_restore``); with nothing left, the chain has no
+        generation in force from then on.
+        """
         for account, resource in sorted(chains):
             cur.execute(
                 "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
@@ -661,9 +708,9 @@ class MySqlErasureStore:
             if cur.fetchone() is not None:
                 continue
             cur.execute(
-                "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
-                "account_id = %s AND resource = %s ORDER BY generation_no DESC "
-                "LIMIT 1 FOR UPDATE",
+                "SELECT id, generation_no FROM canonical_generations WHERE "
+                "owner_id = %s AND account_id = %s AND resource = %s "
+                "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE",
                 (owner, account, resource),
             )
             row = cur.fetchone()
@@ -673,6 +720,14 @@ class MySqlErasureStore:
                     "superseded_at = NULL WHERE owner_id = %s AND id = %s",
                     (owner, row[0]),
                 )
+            _intervals.move(
+                cur,
+                (owner, account, resource),
+                now,
+                "erasure_restore",
+                None if row is None else (row[0], int(row[1])),
+                RuntimeError,
+            )
 
 
 def erasure_store_from_env(
