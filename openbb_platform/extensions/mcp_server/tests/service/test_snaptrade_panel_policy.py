@@ -20,6 +20,16 @@ PANEL_OPERATIONS = (
     ("GET", "/owner/console"),
     ("GET", "/owner/console/console.js"),
     ("GET", "/owner/console/console.css"),
+    # owner controls page (#1694): covered by the /owner/ prefix
+    ("GET", "/owner/controls"),
+    ("GET", "/owner/controls/controls.js"),
+    ("GET", "/owner/controls/controls.css"),
+    ("GET", "/owner/controls/link"),
+    ("POST", "/connectors/snaptrade/pause"),
+    ("POST", "/connectors/snaptrade/resume"),
+    ("POST", "/connectors/snaptrade/disconnect"),
+    ("POST", "/connectors/snaptrade/reconnect"),
+    ("POST", "/connectors/snaptrade/consent/revoke"),
     # API sync batch review (#1571)
     ("GET", "/advisor/connectors/{provider}/sync-batches"),
     ("POST", "/connectors/{provider}/sync-batches/{batch_id}/decision"),

@@ -124,6 +124,10 @@ from .owner_console import (
     CONSOLE_PATHS,
     register as register_owner_console,
 )
+from .owner_controls import (
+    SHELL_PATHS as CONTROLS_SHELL_PATHS,
+    register as register_owner_controls,
+)
 from .pointer_rollback_routes import (
     RollbackStore,
     default_store as default_rollback_store,
@@ -155,7 +159,12 @@ TOKEN_ENV = "IMPORT_WIZARD_TOKEN"  # noqa: S105  # nosec B105 - env var name
 TOKEN_FILE_ENV = "IMPORT_WIZARD_TOKEN_FILE"  # noqa: S105  # nosec B105
 # The owner console shell (#1612) is constant bytes with no data: a browser
 # navigation cannot send a bearer, and every data route it calls stays gated.
-OPEN_PATHS = frozenset({"/health", "/widgets.json", "/apps.json"}) | CONSOLE_PATHS
+# The owner controls shell (#1694) is the same kind of page.
+OPEN_PATHS = (
+    frozenset({"/health", "/widgets.json", "/apps.json"})
+    | CONSOLE_PATHS
+    | CONTROLS_SHELL_PATHS
+)
 
 
 def configured_token() -> str:
@@ -753,6 +762,9 @@ def create_app(
 
     register_panel(app, get_panel, sessions, configured_token, clock)
     register_owner_console(app)
+    # Owner controls page (#1694): consent, pause/resume, disconnect, erasure
+    # and rollback over the routes above, with the same owner session + CSRF.
+    register_owner_controls(app)
 
     # API sync batch review (#1571): read-only list; approve/hold/reject of the
     # exact candidate needs the same owner session + CSRF.
