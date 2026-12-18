@@ -184,6 +184,15 @@ SQL_LIST_DECISIONS = (
     "decided_at FROM pointer_rollback_decisions WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s ORDER BY decided_at DESC, id LIMIT 50"
 )
+# The owner's rollback account picker (#1716): ids and masked labels only, of
+# accounts that have a positions or balances chain.
+SQL_LIST_ACCOUNTS = (
+    "SELECT a.id, a.masked_label FROM accounts a "
+    "WHERE a.owner_id = %s AND EXISTS (SELECT 1 FROM canonical_generations g "
+    "WHERE g.owner_id = a.owner_id AND g.account_id = a.id "
+    "AND g.resource IN ('positions', 'balances')) "
+    "ORDER BY a.masked_label, a.id LIMIT 200"
+)
 
 
 class RollbackRefused(ValueError):
@@ -590,6 +599,18 @@ def list_chain(
     }
 
 
+def list_accounts(conn: Any, owner_id: str) -> list[dict[str, Any]]:
+    """Return the owner's accounts that have a chain: id and masked label only."""
+    if not _is_id(owner_id):
+        raise RollbackRefused("invalid_id")
+    cur = conn.cursor()
+    cur.execute(SQL_LIST_ACCOUNTS, (owner_id,))
+    return [
+        {"account_id": r[0], "label": "" if r[1] is None else str(r[1])}
+        for r in cur.fetchall()
+    ]
+
+
 def connect_rollback(
     database: str = PORTFOLIO_DATABASE,
     connect: Callable[..., Any] = default_connect,
@@ -621,6 +642,18 @@ class MySqlPointerRollbackStore:
         conn = self._connect()
         try:
             return list_chain(conn, owner_id, account_id, resource)
+        finally:
+            for action in ("rollback", "close"):
+                try:
+                    getattr(conn, action)()
+                except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+                    logger.debug("rollback store cleanup failed")
+
+    def accounts(self, owner_id: str) -> list[dict[str, Any]]:
+        """See :func:`list_accounts`."""
+        conn = self._connect()
+        try:
+            return list_accounts(conn, owner_id)
         finally:
             for action in ("rollback", "close"):
                 try:

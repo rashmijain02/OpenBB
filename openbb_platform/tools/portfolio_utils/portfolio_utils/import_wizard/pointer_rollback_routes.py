@@ -4,6 +4,13 @@ Routes (behind the app's bearer-token gate)::
 
     GET  /owner/pointer-rollback?account_id=<id>&resource=positions|balances
     POST /owner/pointer-rollback
+    GET  /owner/pointer-rollback/accounts
+
+The accounts GET (#1716) is the owner controls page's account picker: it needs
+the owner session cookie AND its ``X-CSRF-Token`` (stricter than the chain
+GET) and returns only the session owner's accounts that have a chain, as
+``account_id`` plus a masked ``label`` (masked again here, so a stored label
+with more than four digits never leaves the route).
 
 The GET needs the owner session cookie (no CSRF token: it changes nothing)
 and lists one account/resource chain (generation ids and numbers, dates,
@@ -37,15 +44,18 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from portfolio_utils.portfolio_db.operator_auth import Refused, reason_text_digest
 from portfolio_utils.portfolio_db.publish import pointer_rollback as pr
 
 from . import owner_auth
+from .masking import mask_label_in_place
 
 LOG = logging.getLogger("portfolio_utils.import_wizard.pointer_rollback_routes")
 
 PATH = "/owner/pointer-rollback"
+ACCOUNTS_PATH = PATH + "/accounts"
 BODY_LIMIT = 4096
 _FIELDS = (
     "account_id",
@@ -64,6 +74,9 @@ class RollbackStore(Protocol):
 
     def rollback(self, req: pr.RollbackRequest, *, apply: bool) -> pr.RollbackResult:
         """Check and (``apply``) move the pointer."""
+
+    def accounts(self, owner_id: str) -> list[dict[str, Any]]:
+        """Return the owner's accounts with a chain (id and masked label)."""
 
 
 def default_store() -> RollbackStore | None:
@@ -166,3 +179,27 @@ def register(
             ),
             **result.as_dict(),
         }
+
+    @app.get(ACCOUNTS_PATH)
+    def accounts(request: Request) -> JSONResponse:
+        # Owner session + CSRF first: nothing is read before authority is shown.
+        owner = owner_auth.require_owner(request, sessions)
+        store = store_or_503()
+        try:
+            rows = store.accounts(owner)
+        except pr.RollbackRefused as exc:
+            raise HTTPException(
+                422, {"message": "invalid accounts request", "reason": exc.code}
+            ) from exc
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            raise _unavailable(exc) from exc
+        body = {
+            "accounts": [
+                {
+                    "account_id": str(r["account_id"]),
+                    "label": mask_label_in_place(str(r.get("label") or "")) or "",
+                }
+                for r in rows
+            ]
+        }
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
