@@ -135,6 +135,7 @@ SCRIPT = """"use strict";
   var token = "";
   var csrf = "";
   var busy = false;
+  var TIMEOUT_MS = 20000;
   var $ = function (id) { return document.getElementById(id); };
 
   function say(text) { $("status").textContent = text; }
@@ -149,7 +150,10 @@ SCRIPT = """"use strict";
     var extra = {};
     if (body !== null) { extra["Content-Type"] = "application/json"; }
     if (withCsrf) { extra["X-CSRF-Token"] = csrf; }
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, TIMEOUT_MS);
     return fetch(BASE + path, {
+      signal: ctl.signal,
       method: method,
       headers: headers(extra),
       body: body === null ? undefined : JSON.stringify(body),
@@ -160,7 +164,26 @@ SCRIPT = """"use strict";
       return res.json().catch(function () { return {}; }).then(function (data) {
         return { ok: res.ok, status: res.status, data: data };
       });
+    }).then(function (out) {
+      clearTimeout(timer);
+      return out;
+    }, function (err) {
+      clearTimeout(timer);
+      throw err;
     });
+  }
+
+  function neterr(err) {
+    return err && err.name === "AbortError"
+      ? "No answer within 20 seconds. Nothing was confirmed; reload to check, then retry."
+      : "Network error.";
+  }
+
+  var inflight = 0;
+  function pending(on) {
+    var r = $("review");
+    inflight = Math.max(0, inflight + (on ? 1 : -1));
+    if (inflight) { r.setAttribute("aria-busy", "true"); } else { r.removeAttribute("aria-busy"); }
   }
 
   function fail(res) {
@@ -225,24 +248,29 @@ SCRIPT = """"use strict";
   }
 
   function load() {
+    pending(true);
+    say("Loading accounts ...");
     return call("GET", "advisor/connectors/snaptrade/accounts", null, false)
       .then(function (res) {
+        pending(false);
         if (!res.ok || !Array.isArray(res.data)) { say(fail(res)); return; }
         render(res.data);
-      }).catch(function () { say("Network error."); });
+      }).catch(function (err) { pending(false); say(neterr(err)); });
   }
 
   function decide(row, label, body) {
     if (busy || !/^acct_[0-9a-f]{24}$/.test(String(row.account_ref))) { return; }
     busy = true;
+    pending(true);
     say("Recording: " + label + " ...");
     call("POST", "connectors/snaptrade/accounts/" + row.account_ref + "/decision",
       body, true).then(function (res) {
       busy = false;
+      pending(false);
       if (!res.ok) { say(fail(res)); return; }
       say("Recorded: " + label + ". Reloading.");
       return load();
-    }).catch(function () { busy = false; say("Network error."); });
+    }).catch(function (err) { busy = false; pending(false); say(neterr(err)); });
   }
 
   $("login-form").addEventListener("submit", function (ev) {
@@ -250,6 +278,7 @@ SCRIPT = """"use strict";
     token = $("token").value;
     var secret = $("secret").value;
     $("secret").value = "";
+    say("Signing in ...");
     call("POST", "owner/session", { secret: secret }, false).then(function (res) {
       if (!res.ok || typeof res.data.csrf_token !== "string") {
         token = "";
@@ -262,7 +291,7 @@ SCRIPT = """"use strict";
       $("review").hidden = false;
       say("Signed in.");
       return load();
-    }).catch(function () { token = ""; say("Network error."); });
+    }).catch(function (err) { token = ""; say(neterr(err)); });
   });
 
   $("reload").addEventListener("click", function () { load(); });
@@ -274,7 +303,7 @@ SCRIPT = """"use strict";
       $("review").hidden = true;
       $("login").hidden = false;
       say("Signed out.");
-    }).catch(function () { say("Network error."); });
+    }).catch(function (err) { say(neterr(err)); });
   });
 })();
 """
