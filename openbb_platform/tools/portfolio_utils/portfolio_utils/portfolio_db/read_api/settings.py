@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from ...db_tls import DbTlsError, tls_kwargs
@@ -29,6 +30,10 @@ DEMO_DATABASE = CANONICAL_DATABASE + "_demo"
 _TEST_SCHEMA = re.compile(r"pdp_test_[a-z0-9_]{1,48}")
 CONNECT_TIMEOUT_S = 5
 READ_TIMEOUT_S = 15
+#: #1653 3.6 (owner Q7): an as-known-at cut within this horizon of the reader's
+#: clock may still gain rows from a publish that has not committed yet; it is
+#: answered with the ``as_known_at_unsettled`` warning.
+SETTLE_HORIZON = timedelta(minutes=5)
 
 
 class ReaderConfigError(ValueError):

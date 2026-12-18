@@ -22,7 +22,9 @@ from portfolio_utils.portfolio_db.read_api import (
 from portfolio_utils.portfolio_db.read_api.errors import Unavailable
 
 OWNER = "00000000-0000-4000-8000-000000000001"
-ALIAS_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z_]+)\s+([a-z])\b", re.IGNORECASE)
+ALIAS_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+([a-z_]+)\s+([a-z][a-z0-9]*)\b", re.IGNORECASE
+)
 
 
 def _owner_scoped(sql: str) -> list[str]:
@@ -39,6 +41,39 @@ def test_every_query_scopes_every_table_by_owner():
     for name, sql in repo_mod.QUERIES.items():
         assert ALIAS_RE.findall(sql), name
         assert _owner_scoped(sql) == [], name
+
+
+def test_as_known_at_statements_scope_every_table_and_alias_by_owner():
+    """A19 (#1684): the 5.1/5.2 statements, every subquery alias included."""
+    for name in ("activity_horizon", "activities_known"):
+        sql = repo_mod.QUERIES[name]
+        aliases = [alias for _t, alias in ALIAS_RE.findall(sql)]
+        assert len(aliases) == len(set(aliases)), name  # one alias per table use
+        assert _owner_scoped(sql) == [], name
+        assert sql.count("%s") == len(repo_mod.ARGS[name]), name
+        assert "%(" not in sql, name
+
+
+def test_as_known_at_reads_no_status_no_counts_no_publish_time():
+    """D1/3.3 (#1684): knowledge time is the interval timeline only."""
+    known = repo_mod.QUERIES["activities_known"]
+    assert "status" not in known and "published_at" not in known
+    assert "generation_no" not in known and "observed_at <=" not in known
+    assert "erased_counts" not in repo_mod.QUERIES["activity_horizon"]
+    assert "t.erased_at" in repo_mod.QUERIES["activity_horizon"]
+
+
+def test_named_parameters_are_bound_in_text_order():
+    sql, names = repo_mod._positional("a = %(x)s AND b <= %(y)s OR c = %(x)s")
+    assert (sql, names) == ("a = %s AND b <= %s OR c = %s", ("x", "y", "x"))
+
+
+def test_checker_sees_multi_letter_aliases():
+    bad = (
+        "SELECT 1 FROM activities a WHERE a.owner_id = %s AND EXISTS (SELECT 1 "
+        "FROM canonical_generation_intervals k1 WHERE k1.generation_id = 1)"
+    )
+    assert _owner_scoped(bad) == ["k1"]
 
 
 def test_checker_catches_a_missing_owner_predicate():
