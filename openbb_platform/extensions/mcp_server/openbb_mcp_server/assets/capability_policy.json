@@ -1046,11 +1046,12 @@
       },
       "agents-specialist": {
         "owner_issues": ["#2183 Agents MCP catalog", "#2184 Agents protocol verification"],
-        "rationale": "Exactly two explicitly registered Portfolio Q&A tools have sanitized direct handlers and real stdio protocol evidence.",
+        "rationale": "Exactly two explicitly registered Portfolio Q&A tools, both withheld (#1699): each answers with a fixed status-only payload and never Fidelity positions or derived analytics. Real stdio protocol evidence covers the withheld answers.",
         "source_evidence": [
           "openbb_platform/extensions/agents/openbb_agents/mcp_server.py",
           "openbb_platform/extensions/agents/tests/test_mcp_server.py",
-          "openbb_platform/extensions/agents/tests/test_mcp_stdio.py"
+          "openbb_platform/extensions/agents/tests/test_mcp_stdio.py",
+          "openbb_platform/extensions/agents/tests/test_mcp_fidelity_withheld_1699.py"
         ],
         "review_triggers": ["agent tool registered", "agent documentation changed", "tool protocol changed"],
         "implementation_state": "implemented_product"
@@ -1414,7 +1415,7 @@
     "agents": {
       "disposition": "direct",
       "access_class": "private_portfolio_read",
-      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry and sanitized handlers. PENDING #1699: its Portfolio Q&A tools answer from Fidelity positions, which the #1689 owner rule withholds from MCP; do not register this server with MCP clients until #1699 withholds or redacts them. Disposition stays direct because it describes the unchanged server.",
+      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry. Its two Portfolio Q&A tools are withheld and status-only over MCP (#1699, owner rule from #1689): they return no Fidelity positions or analytics derived from them.",
       "verification_level": "real_stdio_tested",
       "verification_evidence": [
         "openbb_platform/extensions/agents/tests/test_mcp_server.py",
