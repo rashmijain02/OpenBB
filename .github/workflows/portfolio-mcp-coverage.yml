@@ -124,7 +124,8 @@ jobs:
             openbb_platform/extensions/regime \
             openbb_platform/providers/fmp \
             openbb_platform/providers/fmp_cached \
-            openbb_platform/providers/yfinance
+            openbb_platform/providers/yfinance \
+            openbb_platform/tools/portfolio_utils
           python -m venv "$RUNNER_TEMP/portfolio-replay"
           replay="$RUNNER_TEMP/portfolio-replay/bin/python"
           "$replay" -m pip install --upgrade pip
@@ -353,12 +354,24 @@ jobs:
           mapfile -t unique_tests < <(
             printf '%s\n' "${test_roots[@]}" | sort -u
           )
-          pytest_args=()
+          # One pytest run per package (the path before its first /tests/):
+          # several packages ship a ``tests`` package with its own conftest,
+          # and pytest cannot register two ``tests.conftest`` in one session.
+          declare -A package_tests=()
           for test_root in "${unique_tests[@]}"; do
-            pytest_args+=("$GITHUB_WORKSPACE/head/$test_root")
+            if [[ "$test_root" == tests/* ]]; then
+              package="."
+            else
+              package="${test_root%%/tests/*}"
+            fi
+            package_tests[$package]+=" $GITHUB_WORKSPACE/head/$test_root"
           done
-          "$RUNNER_TEMP/head-venv/bin/python" -m pytest \
-            "${pytest_args[@]}" -q
+          mapfile -t packages < <(printf '%s\n' "${!package_tests[@]}" | sort)
+          for package in "${packages[@]}"; do
+            read -r -a pytest_args <<<"${package_tests[$package]}"
+            "$RUNNER_TEMP/head-venv/bin/python" -m pytest \
+              "${pytest_args[@]}" -q
+          done
 
       - name: Export exact base inventories
         shell: bash

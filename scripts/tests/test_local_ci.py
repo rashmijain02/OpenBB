@@ -2221,3 +2221,109 @@ def test_unit_test_selection_reads_only_git_not_the_run_tree(tmp_path: Path) -> 
     assert set(dirty) > set(expected)
     # ... the git-only selection does not.
     assert local_ci.unit_test_selection(repo, "base", "feat") == (changed, expected)
+
+
+# ---------------------------------------------------------------------------
+# portfolio_utils in the MCP and unit-test environments (#1690)
+# ---------------------------------------------------------------------------
+
+
+def _real_step(stem: str, job: str, name: str) -> str:
+    workflows = local_ci.load_workflows(ROOT / ".github" / "workflows")
+    workflow = next(w for w in workflows if w.stem == stem)
+    steps = workflow.jobs[job]["steps"]
+    return str(next(s for s in steps if s.get("name") == name)["run"])
+
+
+def test_replay_wheels_match_the_workflow_wheelhouse() -> None:
+    """The replay installs exactly the workflow's wheels, portfolio_utils included.
+
+    The Portfolio profiles compose ``pdp_status`` and fail closed without
+    ``openbb-portfolio-utils`` (#1690), so the server must find it installed.
+    """
+    run = _real_step(
+        "portfolio-mcp-coverage",
+        "replay-portfolio-profile",
+        "Create clean Portfolio environment",
+    )
+    wheel_block = run.split('"$wheelhouse"', 2)[2].split("python -m venv")[0]
+    sources = [w for w in wheel_block.replace("\\", " ").split() if w]
+    assert set(sources) == set(local_ci.REPLAY_WHEELS)
+    assert "openbb_platform/tools/portfolio_utils" in local_ci.REPLAY_WHEELS
+
+
+def test_unit_test_venv_installs_portfolio_utils_editable() -> None:
+    """Hermes suites start the Portfolio MCP server, which needs portfolio_utils."""
+    run = _real_step(
+        "portfolio-unit-tests", "changed-packages", "Create .venv_portfolio"
+    )
+    editable = local_ci.workflow_editable_dirs(run)
+    assert "openbb_platform/tools/portfolio_utils" in editable
+    assert "openbb_platform/core" in editable
+
+
+def test_workflow_editable_dirs_parses_dash_e_paths() -> None:
+    """``-e`` paths are normalized to repo-relative package dirs."""
+    run = (
+        "pip install \\\n  -e openbb_platform/core \\\n  -e ./openbb_platform/x/ pytest"
+    )
+    assert local_ci.workflow_editable_dirs(run) == [
+        "openbb_platform/core",
+        "openbb_platform/x",
+    ]
+
+
+def test_evidence_test_groups_split_by_package() -> None:
+    """Each package's tests form one group; root ``tests/`` is package ``.``."""
+    tests = [
+        "openbb_platform/providers/fmp_cached/tests/test_a.py",
+        "openbb_platform/tools/portfolio_utils/tests/portfolio_db/test_b.py",
+        "openbb_platform/providers/fmp_cached/tests/test_c.py",
+        "tests/test_root.py",
+    ]
+    assert local_ci.evidence_test_groups(tests) == [
+        ("tests/test_root.py",),
+        (
+            "openbb_platform/providers/fmp_cached/tests/test_a.py",
+            "openbb_platform/providers/fmp_cached/tests/test_c.py",
+        ),
+        ("openbb_platform/tools/portfolio_utils/tests/portfolio_db/test_b.py",),
+    ]
+
+
+def test_evidence_groups_avoid_the_tests_conftest_collision(tmp_path: Path) -> None:
+    """Two importable ``tests`` packages with conftests cannot share a session.
+
+    This is the ``Plugin already registered under a different name`` failure
+    of 'head evidence' once #1690 added a portfolio_utils test next to the
+    fmp_cached ones; one run per package passes.
+    """
+    for name in ("pka", "pkb"):
+        (tmp_path / name / "tests" / "sub").mkdir(parents=True)
+        (tmp_path / name / "tests" / "__init__.py").write_text("")
+        (tmp_path / name / "tests" / "conftest.py").write_text("X = 1\n")
+    (tmp_path / "pkb" / "tests" / "sub" / "__init__.py").write_text("")
+    (tmp_path / "pka" / "tests" / "test_a.py").write_text("def test_a():\n    pass\n")
+    (tmp_path / "pkb" / "tests" / "sub" / "test_b.py").write_text(
+        "def test_b():\n    pass\n"
+    )
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = --import-mode=importlib\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(str(tmp_path / n) for n in ("pka", "pkb")),
+    }
+    tests = ["pka/tests/test_a.py", "pkb/tests/sub/test_b.py"]
+
+    def pytest_run(paths: tuple[str, ...] | list[str]) -> int:
+        argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+        argv += [str(tmp_path / p) for p in paths]
+        return subprocess.run(  # noqa: S603
+            argv, cwd=tmp_path, env=env, capture_output=True, check=False
+        ).returncode
+
+    assert pytest_run(tests) != 0
+    groups = local_ci.evidence_test_groups(tests)
+    assert len(groups) == 2
+    assert [pytest_run(group) for group in groups] == [0, 0]

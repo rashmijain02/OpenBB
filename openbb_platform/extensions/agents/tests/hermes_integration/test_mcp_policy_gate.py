@@ -22,18 +22,21 @@ from openbb_agents.hermes_integration.policy_probe import child_pythonpath
 
 from .conftest import SENTINELS
 
-# Snapshot of the default (ungated) tool list, taken on portfolio @ 75f442402.
+# Snapshot of the default (ungated) tool list. Since #1699 both Fidelity tools
+# are listed with a status-only description.
+_WITHHELD = (
+    "Withheld: Fidelity positions and derived analytics are private and "
+    "not served over MCP; returns status only."
+)
 _DEFAULT_TOOLS = [
     {
         "name": "get_positions",
-        "description": (
-            "Return all current positions from the sanitized portfolio basket."
-        ),
+        "description": _WITHHELD,
         "schema": {"type": "object", "properties": {}},
     },
     {
         "name": "get_sector_exposure",
-        "description": "Aggregate portfolio market value by GICS sector.",
+        "description": _WITHHELD,
         "schema": {"type": "object", "properties": {}},
     },
 ]
@@ -118,15 +121,11 @@ import sys
 from pathlib import Path
 from openbb_agents.tools import portfolio_tools
 
-def _record(*_args, **_kwargs):
-    loaded = sorted(m for m in sys.modules if m.startswith("openbb_agents.hermes_integration"))
-    Path({str(marker)!r}).write_text(repr(loaded), encoding="utf-8")
-    raise RuntimeError("probe")
-
-portfolio_tools._default_fetch = _record
-portfolio_tools._default_profile = _record
 from openbb_agents.mcp_server import main
 main(sys.argv[1:])
+# Recorded after the session closes (tool bodies never run since #1699).
+loaded = sorted(m for m in sys.modules if m.startswith("openbb_agents.hermes_integration"))
+Path({str(marker)!r}).write_text(repr(loaded), encoding="utf-8")
 """
     await _call_all(script, [], tmp_path / "server.err", arguments={})
     assert marker.read_text(encoding="utf-8") == "[]"
@@ -245,19 +244,18 @@ async def test_stdio_gate_without_principal_denies(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_stdio_default_profile_still_runs_tool_body(tmp_path):
-    """Control: without the gate the same probe body runs (marker written)."""
+async def test_stdio_default_profile_withholds_without_running_body(tmp_path):
+    """Ungated, the Fidelity tools answer status only; the body never runs (#1699)."""
     marker = tmp_path / "ran.txt"
     results = await _call_all(
         _probe_script(marker), [], tmp_path / "server.err", arguments={}
     )
-    assert marker.exists(), "probe did not detect tool execution"
+    assert not marker.exists(), "Fidelity data body ran over MCP"
     for tool, result in results.items():
-        assert result.isError is True
-        assert json.loads(result.content[0].text) == {
-            "error": "tool_failed",
-            "tool": tool,
-        }
+        assert result.isError is False
+        payload = json.loads(result.content[0].text)
+        assert payload["status"] == "withheld"
+        assert payload["tool"] == tool
 
 
 def test_policy_probe_synthetic_denies_both_tools(capsys):

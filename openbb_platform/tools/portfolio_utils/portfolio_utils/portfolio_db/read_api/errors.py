@@ -61,6 +61,19 @@ class GenerationChanged(ReadApiError):
     )
 
 
+class HistoryUnavailable(ReadApiError):
+    """The in-force history cannot prove an as-known-at answer (#1653 3.2).
+
+    Request scoped: no data and no partial page. Triggers: a surviving
+    generation of the chain without an interval, a picked revision without a
+    recorded lifecycle, or a revision gap that erasure history cannot explain.
+    """
+
+    status = 409
+    code = "history_unavailable"
+    default_message = "as-known-at history is not complete for this cut"
+
+
 class Unauthorized(ReadApiError):
     """Missing or wrong bearer token."""
 
