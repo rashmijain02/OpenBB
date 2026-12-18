@@ -81,7 +81,14 @@ def test_grants_are_column_scoped_without_delete_or_lock_tables():
 
 
 def test_ddl_invariants_and_triggers():
-    table, _ins, upd, dele = mg.TABLES
+    by_name = {t.name: t for t in mg.TABLES}
+    table = by_name[mg.TABLE]
+    upd = by_name["trg_canonical_generation_intervals_bu"]
+    dele = by_name["trg_canonical_generation_intervals_bd"]
+    assert set(mg.TABLE_NAMES) <= set(by_name)
+    # every table is created before any trigger
+    kinds = [t.ddl.startswith("CREATE TRIGGER") for t in mg.TABLES]
+    assert kinds == sorted(kinds)
     assert "UNIQUE KEY uq_canonical_generation_intervals_open" in table.ddl
     assert "in_force_to IS NULL OR in_force_to >= in_force_from" in table.ddl
     assert "FOREIGN KEY (owner_id, generation_id)" in table.ddl
@@ -400,7 +407,137 @@ def test_insert_trigger_guards_writers_and_the_backfill():
     assert "NEW.opened_by <> 'backfill'" in ins.ddl
     assert "MAX(COALESCE(in_force_to, in_force_from))" in ins.ddl
     assert "NEW.in_force_to > first_from" in ins.ddl
-    assert ins.ddl.count("SIGNAL") == 3
+    assert ins.ddl.count("SIGNAL") == 6
+
+
+def test_insert_trigger_checks_the_generation_is_the_rows_chain():
+    ins = next(t for t in mg.TABLES if t.name.endswith("intervals_bi"))
+    check = re.search(
+        r"IF NEW\.generation_id IS NOT NULL AND NOT EXISTS \((.*?)\) THEN",
+        ins.ddl,
+    )
+    assert check, ins.ddl
+    for cond in (
+        "g.id = NEW.generation_id",
+        "g.owner_id = NEW.owner_id",
+        "g.account_id = NEW.account_id",
+        "g.resource = NEW.resource",
+        "g.generation_no = NEW.generation_no",
+    ):
+        assert cond in check.group(1), cond
+    # it runs before the writer/backfill branches, so it covers every opener
+    assert ins.ddl.index(check.group(0)) < ins.ddl.index("NEW.opened_by <> 'backfill'")
+    # the definer may read exactly those columns, and keeps them after the revoke
+    assert set(mg.TRIGGER_COLUMNS) == {"canonical_generations"}
+    cols = re.findall(r"g\.(\w+) = NEW\.", check.group(1))
+    assert set(cols) == set(mg.TRIGGER_COLUMNS["canonical_generations"])
+    grant = (
+        f"GRANT SELECT ({', '.join(mg.TRIGGER_COLUMNS['canonical_generations'])})"
+        " ON openbb_portfolio.canonical_generations TO 'pdp_migrator';"
+    )
+    assert grant in _grants()
+
+
+def test_backfill_rows_need_an_open_flag_free_migrator_session():
+    ins = next(t for t in mg.TABLES if t.name.endswith("intervals_bi"))
+    backfill_branch = ins.ddl.split("    ELSE\n", 1)[1]
+    closed = backfill_branch.index(
+        "IF EXISTS (SELECT 1 FROM generation_interval_backfill_closed)"
+    )
+    session = backfill_branch.index(
+        "IF NOT EXISTS (SELECT 1 FROM generation_interval_backfill_sessions "
+        "WHERE connection_id = CONNECTION_ID() AND closed_at IS NULL)"
+    )
+    bounds = backfill_branch.index("SELECT MIN(in_force_from)")
+    assert closed < session < bounds
+    # never USER()/CURRENT_USER(): in a trigger those are the definer's or a
+    # deployment-specific login
+    assert "USER()" not in ins.ddl and "CURRENT_ROLE" not in ins.ddl
+    by_name = {t.name: t for t in mg.TABLES}
+    flag = by_name[mg.CLOSED_TABLE].ddl
+    assert "CHECK (id = 1)" in flag and "PRIMARY KEY" in flag
+    for ev in ("bu", "bd"):
+        trg = by_name[f"trg_{mg.CLOSED_TABLE}_{ev}"].ddl
+        assert "the backfill stays closed" in trg and "IF" not in trg  # always
+    sess = by_name[f"trg_{mg.SESSIONS_TABLE}_bu"].ddl
+    assert "OLD.closed_at IS NOT NULL OR NEW.closed_at IS NULL" in sess
+
+
+def test_only_the_migrator_has_grants_on_the_backfill_gate():
+    text = _grants()
+    gate = [
+        s
+        for s in text.splitlines()
+        if s.startswith("GRANT")
+        and ("backfill_closed" in s or "backfill_sessions" in s)
+    ]
+    assert gate == [
+        "GRANT SELECT ON openbb_portfolio.generation_interval_backfill_closed"
+        " TO 'pdp_migrator';",
+        "GRANT SELECT, INSERT ON openbb_portfolio.generation_interval_backfill_sessions"
+        " TO 'pdp_migrator';",
+        "GRANT UPDATE (closed_at) ON"
+        " openbb_portfolio.generation_interval_backfill_sessions TO 'pdp_migrator';",
+    ]  # nobody may write the closed flag but the owner
+
+
+class _BackfillCur:
+    """One chain, one surviving generation, no interval yet."""
+
+    def __init__(self):
+        self.log: list[str] = []
+        self._last = ""
+
+    def execute(self, sql, params=()):
+        self.log.append(sql)
+        self._last = sql
+
+    def fetchall(self):
+        if self._last == mg.SQL_CHAINS:
+            return [("o", "a", "positions")]
+        if self._last == mg.SQL_CHAIN_GENERATIONS:
+            return [("g1", 1, at(1), None, 1)]
+        return []
+
+    def fetchone(self):
+        return (None,)
+
+
+class _BackfillConn:
+    def __init__(self):
+        self.cur = _BackfillCur()
+        self.ends: list[str] = []
+
+    def cursor(self):
+        return self.cur
+
+    def begin(self):
+        self.cur.log.append("BEGIN")
+
+    def commit(self):
+        self.cur.log.append("COMMIT")
+
+    def rollback(self):
+        self.cur.log.append("ROLLBACK")
+
+
+def test_backfill_opens_and_closes_its_session_inside_each_transaction():
+    conn = _BackfillConn()
+    assert mg.backfill(conn, apply=True)["intervals"] == 1
+    log = conn.cur.log
+    opened = log.index(mg.SQL_SESSION_OPEN)
+    insert = next(i for i, s in enumerate(log) if s.startswith("INSERT INTO canon"))
+    closed = log.index(mg.SQL_SESSION_CLOSE)
+    begin = max(i for i, s in enumerate(log[:opened]) if s == "BEGIN")
+    assert begin < opened < insert < closed < log.index("COMMIT", closed)
+    assert "CONNECTION_ID()" in mg.SQL_SESSION_OPEN
+    assert "connection_id = CONNECTION_ID() AND closed_at IS NULL" in (
+        mg.SQL_SESSION_CLOSE
+    )
+    # a dry run never opens a session
+    dry = _BackfillConn()
+    mg.backfill(dry, apply=False)
+    assert mg.SQL_SESSION_OPEN not in dry.cur.log
 
 
 def _revokes() -> list[str]:
@@ -445,17 +582,35 @@ def _migrator_column_grants_elsewhere() -> dict[str, set[str]]:
     return found
 
 
+def test_post_backfill_text_sets_the_closed_flag_before_revoking():
+    lines: list[str] = []
+    assert mg.run(["--emit-revokes"], out=lines.append) == 0
+    stmts = [s for s in "\n".join(lines).splitlines() if not s.startswith("--")]
+    assert stmts[0] == (
+        "INSERT IGNORE INTO openbb_portfolio.generation_interval_backfill_closed"
+        " (id) VALUES (1);"
+    )
+    assert all(s.startswith("REVOKE") for s in stmts[1:])
+
+
 def test_post_backfill_revoke_text_is_exact_and_keeps_other_definers_columns():
     revokes = _revokes()
-    assert revokes[0] == (
-        "REVOKE INSERT ON openbb_portfolio.canonical_generation_intervals FROM 'pdp_migrator';"
-    )
-    # SELECT on the interval table stays (the INSERT trigger reads it)
+    assert revokes[:3] == [
+        "REVOKE INSERT ON openbb_portfolio.canonical_generation_intervals FROM 'pdp_migrator';",
+        "REVOKE INSERT ON openbb_portfolio.generation_interval_backfill_sessions"
+        " FROM 'pdp_migrator';",
+        "REVOKE UPDATE (closed_at) ON"
+        " openbb_portfolio.generation_interval_backfill_sessions FROM 'pdp_migrator';",
+    ]
+    # SELECT on the interval and gate tables stays (the INSERT trigger reads them)
     assert not any("SELECT ON" in r for r in revokes)
     elsewhere = _migrator_column_grants_elsewhere()
     assert "id" in elsewhere["canonical_generations"]  # the erasure guards
+    # this migration's own INSERT trigger reads the chain columns: never revoked
+    for table, cols in mg.TRIGGER_COLUMNS.items():
+        elsewhere.setdefault(table, set()).update(cols)
     revoked: dict[str, set[str]] = {}
-    for r in revokes[1:]:
+    for r in revokes[3:]:
         m = re.match(r"REVOKE SELECT \(([^)]*)\) ON openbb_portfolio\.(\w+) FROM", r)
         assert m, r
         revoked[m.group(2)] = {c.strip() for c in m.group(1).split(",")}
@@ -531,7 +686,7 @@ def test_erasure_locks_chain_heads_before_interval_rows(monkeypatch):
 
     store = em.MySqlErasureStore(connect=lambda _db: None)
     plan = em.Plan(
-        canonical={"canonical_generations": ["g2", "g1"]},
+        canonical={"canonical_generations": ["g2", "g1"], "activities": ["act1"]},
         chains={("acc-b", "positions"), ("acc-a", "activities")},
     )
     monkeypatch.setattr(store, "_plan", lambda *_a: plan)
@@ -555,6 +710,10 @@ def test_erasure_locks_chain_heads_before_interval_rows(monkeypatch):
         i for i, s in enumerate(sqls) if s.startswith("DELETE FROM canonical_gen")
     )
     assert max(heads) < first_interval < gen_delete
+    # heads before the activity marks too (the mark's FK share-locks the
+    # activity; the publishers take the head first)
+    marks = [i for i, s in enumerate(sqls) if "erasure_activity_marks" in s]
+    assert marks and max(heads) < min(marks)
     # the head lock is the publishers' row: newest generation of the chain
     assert "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE" in em.SQL_LOCK_CHAIN_HEAD
     assert sp.SQL_LOCK_CHAIN.endswith("ORDER BY generation_no DESC LIMIT 1 FOR UPDATE")

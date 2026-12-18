@@ -420,7 +420,9 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_publication.NEW_TABLE_NAMES)
         + len(migrate_erasure.TABLES)
         + len(migrate_erasure_hardening.TABLES)
-        + 2  # pointer_rollback_decisions, canonical_generation_intervals
+        + 1  # pointer_rollback_decisions
+        # canonical_generation_intervals and the two backfill gate tables
+        + len(migrate_generation_intervals.TABLE_NAMES)
         + 1
     )
     core_triggers = _count(
@@ -438,7 +440,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_pointer_rollback.TABLES)
         - 1  # its two append-only triggers
         + len(migrate_generation_intervals.TABLES)
-        - 1  # #1643 insert, update and delete triggers
+        - len(migrate_generation_intervals.TABLE_NAMES)  # #1643: triggers only
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(

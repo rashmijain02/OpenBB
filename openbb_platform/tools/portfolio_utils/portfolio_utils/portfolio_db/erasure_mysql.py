@@ -26,7 +26,8 @@ Scope, never widened:
   as-of read inside one answers "erased" (no data), never another generation;
   a restore closes the chain's open interval at the erasure instant and opens
   the restored generation's there. Each affected chain's head generation is
-  locked ``FOR UPDATE`` (chains in sorted order) before any interval row, the
+  locked ``FOR UPDATE`` (chains in sorted order) before any activity mark or
+  interval row, the
   same order as the publishers and the rollback, so they never deadlock.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
@@ -598,11 +599,12 @@ class MySqlErasureStore:
             n = self._delete(cur, m(table), None, p.mirror.get(table, []))
             if n:
                 counts[table] = n
-        self._mark_activities(cur, owner, p.canonical.get("activities", []))
         # #1643: lock each affected chain head first, in sorted order, as the
-        # publishers and the rollback do (head, then the interval rows), so an
-        # erasure never holds interval locks a publisher of the chain waits for
+        # publishers and the rollback do (head, then activity and interval
+        # rows), so an erasure never holds an activity mark's FK share lock or
+        # an interval lock that a publisher of the chain waits for
         self._lock_chain_heads(cur, owner, p.chains)
+        self._mark_activities(cur, owner, p.canonical.get("activities", []))
         # #1643: the erased generations' in-force intervals keep their bounds
         # but lose the generation id (an as-of read there answers "erased"),
         # before the delete (the owner-scoped FK refuses it otherwise)
@@ -658,7 +660,8 @@ class MySqlErasureStore:
         """Lock the newest generation of each chain ``FOR UPDATE`` (#1643).
 
         Same row and order as the publishers' ``SQL_LOCK_CHAIN``, taken before
-        any interval row, so the "callers hold the chain head lock" rule of
+        any activity mark (its FK share-locks the activity) and any interval
+        row, so the "callers hold the chain head lock" rule of
         :mod:`.intervals` holds for erasure too (no lock-order deadlock with a
         CSV publisher of a mixed chain). Needs only the eraser's column SELECT
         and its column UPDATE on ``canonical_generations``.

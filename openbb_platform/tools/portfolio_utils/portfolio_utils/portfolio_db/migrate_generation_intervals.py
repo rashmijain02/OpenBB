@@ -19,24 +19,54 @@ transaction as the pointer move, and the read API's as-of query reads it.
 * **Invariants**: at most one open interval per chain (``UNIQUE`` on a stored
   generated ``open_marker``); ``in_force_to >= in_force_from`` (CHECK);
   owner-scoped FKs to the account and the generation. ``BEFORE INSERT``: a
-  writer (``opened_by <> 'backfill'``) only opens an open interval starting no
-  earlier than the chain's latest bound (``MAX(COALESCE(in_force_to,
-  in_force_from))``); a ``backfill`` row must end no later than the chain's
-  earliest ``in_force_from`` (anything goes on an empty chain), so the
-  backfill can never write over history the code already recorded. ``BEFORE UPDATE``
+  non-NULL ``generation_id`` must name a generation of the row's own chain
+  (same owner, account, resource) with the row's ``generation_no`` (the FK
+  checks the owner only); a writer (``opened_by <> 'backfill'``) only opens an
+  open interval starting no earlier than the chain's latest bound
+  (``MAX(COALESCE(in_force_to, in_force_from))``); a ``backfill`` row is
+  refused once the backfill is closed, needs an open migrator backfill session
+  (below), and must end no later than the chain's earliest ``in_force_from``
+  (anything goes on an empty chain), so the backfill can never write over
+  history the code already recorded. ``BEFORE UPDATE``
   refuses everything except closing an open interval once and clearing
   ``generation_id`` of a SnapTrade-derived generation (erasure; the
   generation must still exist at that moment, so it runs before the delete,
   which the FK enforces). ``BEFORE DELETE`` refuses every delete.
+* **Who may write a backfill row** (#1643 review). Two small bookkeeping
+  tables, no amounts and no ids of facts:
+
+  - ``generation_interval_backfill_closed``: one row (``id = 1``, ``CHECK``)
+    that the owner inserts in the required post-backfill step
+    (``--emit-revokes``); its triggers refuse UPDATE and DELETE, so once set
+    every later ``backfill`` row is refused, whoever writes it and whatever
+    grants are re-applied. No role is granted any write on it.
+  - ``generation_interval_backfill_sessions``: the backfill inserts
+    ``CONNECTION_ID()`` at the start of each chain's transaction and closes it
+    (``closed_at``) before the commit, so an open session is never visible to
+    another connection. The INSERT trigger requires an open session of the
+    *calling* connection for a ``backfill`` row. Only ``pdp_migrator`` holds
+    INSERT on it (and loses it in the post-backfill revoke); a ``BEFORE
+    UPDATE`` trigger lets a session close once and never reopen.
+
+  Why not ``USER()``/``CURRENT_USER()``: the trigger runs as its definer, so
+  ``CURRENT_USER()`` (and the active roles) are the definer's, and ``USER()``
+  is a deployment-specific login the DDL cannot know. ``CONNECTION_ID()`` is
+  always the calling session's, and the session row ties the right to write
+  ``backfill`` to a grant the writer roles never hold.
 * **Least privilege** (phase 2): ``pdp_publisher`` and ``pdp_pointer_rollback``
   SELECT, INSERT and column UPDATE ``(in_force_to)``; ``pdp_eraser`` SELECT,
   INSERT and column UPDATE ``(in_force_to, generation_id)``; ``pdp_reader``
   SELECT; ``pdp_migrator`` SELECT (its triggers read the table and
-  ``OLD``/``NEW`` as definer) and INSERT plus column SELECTs on the source rows
-  for the backfill. No DELETE, no table UPDATE, no LOCK TABLES, no GRANT
-  OPTION, no ``*.*``. After the backfill the owner **must** revoke the
-  migrator's INSERT and the backfill-only column SELECTs
-  (``--emit-revokes`` prints the text; :func:`post_backfill_revokes_sql`).
+  ``OLD``/``NEW`` as definer), column SELECT ``canonical_generations (id,
+  owner_id, account_id, resource, generation_no)`` (the chain check), SELECT on
+  both backfill gate tables, INSERT and column UPDATE ``(closed_at)`` on the
+  sessions, and INSERT plus column SELECTs on the source rows for the
+  backfill. No writer role gets any grant on the gate tables. No DELETE, no
+  table UPDATE, no LOCK TABLES, no GRANT OPTION, no ``*.*``. After the
+  backfill the owner **must** apply the ``--emit-revokes`` text
+  (:func:`post_backfill_revokes_sql`): it sets the closed flag, then revokes
+  the migrator's INSERT on the intervals, its INSERT and UPDATE on the
+  sessions and the backfill-only column SELECTs.
 
 Apply order (owner; ``PDP_PORTFOLIO_DB_*`` set for the migrator; after a
 backup; requires ``portfolio_pointer_rollback``, whose decision rows the
@@ -115,7 +145,7 @@ from ._migrate import (
     signal,
     trigger,
 )
-from .migrate_core import ID, TS
+from .migrate_core import ID, TAIL, TS
 from .migrate_erasure import (
     MIGRATOR_GUARD_COLUMNS as _erasure_guards,
     _snap_generation,
@@ -136,6 +166,23 @@ WRITER_ROLES = ("pdp_publisher", "pdp_pointer_rollback")
 ERASER_ROLE = "pdp_eraser"
 READER_ROLE = "pdp_reader"
 MIGRATOR_ROLE = "pdp_migrator"
+# The backfill gate (#1643 review): a one-row "closed" flag the owner sets in
+# the required post-backfill step, and the migrator's per-transaction session
+# rows (see the module docstring, "Who may write a backfill row").
+CLOSED_TABLE = "generation_interval_backfill_closed"
+SESSIONS_TABLE = "generation_interval_backfill_sessions"
+TABLE_NAMES = (TABLE, CLOSED_TABLE, SESSIONS_TABLE)
+# Columns the INSERT trigger reads as its definer: the generation must be the
+# row's own chain (owner, account, resource) and number.
+TRIGGER_COLUMNS: dict[str, tuple[str, ...]] = {
+    "canonical_generations": (
+        "id",
+        "owner_id",
+        "account_id",
+        "resource",
+        "generation_no",
+    ),
+}
 # Columns the backfill reads (ids, numbers and instants; never an amount).
 BACKFILL_COLUMNS: dict[str, tuple[str, ...]] = {
     "canonical_generations": (
@@ -221,6 +268,14 @@ def _build() -> tuple[Table, ...]:
     insert_body = (
         f"    DECLARE last_bound {TS} DEFAULT NULL;\n"
         f"    DECLARE first_from {TS} DEFAULT NULL;\n"
+        # the FK checks the owner only: the generation must be this chain's
+        "    IF NEW.generation_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "
+        "canonical_generations g WHERE g.id = NEW.generation_id "
+        "AND g.owner_id = NEW.owner_id AND g.account_id = NEW.account_id "
+        "AND g.resource = NEW.resource "
+        "AND g.generation_no = NEW.generation_no) THEN\n"
+        f"        {signal(f'{TABLE}: the generation is not this chain')}\n"
+        "    END IF;\n"
         "    IF NEW.opened_by <> 'backfill' THEN\n"
         "        IF NEW.in_force_to IS NOT NULL THEN\n"
         f"            {signal(f'{TABLE}: a writer opens an open interval')}\n"
@@ -231,6 +286,15 @@ def _build() -> tuple[Table, ...]:
         f"            {signal(f'{TABLE}: an interval never starts in the past')}\n"
         "        END IF;\n"
         "    ELSE\n"
+        f"        IF EXISTS (SELECT 1 FROM {CLOSED_TABLE}) THEN\n"
+        f"            {signal(f'{TABLE}: the backfill is closed')}\n"
+        "        END IF;\n"
+        # CONNECTION_ID() is the session's, not the definer's; only a session
+        # holding INSERT on the sessions table (the migrator) opens one
+        f"        IF NOT EXISTS (SELECT 1 FROM {SESSIONS_TABLE} "
+        "WHERE connection_id = CONNECTION_ID() AND closed_at IS NULL) THEN\n"
+        f"            {signal(f'{TABLE}: a backfill row needs a migrator session')}\n"
+        "        END IF;\n"
         f"        SELECT MIN(in_force_from) INTO first_from {chain};\n"
         "        IF first_from IS NOT NULL AND (NEW.in_force_to IS NULL "
         "OR NEW.in_force_to > first_from) THEN\n"
@@ -238,8 +302,31 @@ def _build() -> tuple[Table, ...]:
         "        END IF;\n"
         "    END IF;"
     )
+    closed = Table(
+        CLOSED_TABLE,
+        f"CREATE TABLE IF NOT EXISTS {CLOSED_TABLE} (\n"
+        "    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,\n"
+        f"    closed_at {TS} NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
+        f"    CONSTRAINT ck_{CLOSED_TABLE}_single CHECK (id = 1)\n"
+        f") {TAIL}",
+    )
+    sessions = Table(
+        SESSIONS_TABLE,
+        f"CREATE TABLE IF NOT EXISTS {SESSIONS_TABLE} (\n"
+        f"    id {ROWID},\n"
+        "    connection_id BIGINT UNSIGNED NOT NULL,\n"
+        f"    opened_at {TS} NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
+        f"    closed_at {TS} NULL,\n"
+        f"    INDEX idx_{SESSIONS_TABLE}_conn (connection_id, closed_at)\n"
+        f") {TAIL}",
+    )
+    session_fixed = " AND ".join(
+        f"NEW.{c} <=> OLD.{c}" for c in ("id", "connection_id", "opened_at")
+    )
     return (
         table,
+        closed,
+        sessions,
         trigger(f"trg_{TABLE}_bi", TABLE, "INSERT", insert_body),
         trigger(f"trg_{TABLE}_bu", TABLE, "UPDATE", update_body),
         trigger(
@@ -247,6 +334,24 @@ def _build() -> tuple[Table, ...]:
             TABLE,
             "DELETE",
             f"    {signal(f'{TABLE} is append-only: intervals are never removed')}",
+        ),
+        *(
+            trigger(
+                f"trg_{CLOSED_TABLE}_b{ev[0].lower()}",
+                CLOSED_TABLE,
+                ev,
+                f"    {signal(f'{CLOSED_TABLE}: the backfill stays closed')}",
+            )
+            for ev in ("UPDATE", "DELETE")
+        ),
+        trigger(
+            f"trg_{SESSIONS_TABLE}_bu",
+            SESSIONS_TABLE,
+            "UPDATE",
+            f"    IF NOT ({session_fixed}) OR OLD.closed_at IS NOT NULL "
+            "OR NEW.closed_at IS NULL THEN\n"
+            f"        {signal(f'{SESSIONS_TABLE}: a session only closes, once')}\n"
+            "    END IF;",
         ),
     )
 
@@ -294,27 +399,52 @@ def table_grants_sql() -> str:
         lines.append(
             f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO '{MIGRATOR_ROLE}';"
         )
+    lines.append(
+        "-- the INSERT trigger checks the generation is the row's chain (kept "
+        "after the post-backfill revoke)"
+    )
+    for table, cols in TRIGGER_COLUMNS.items():
+        lines.append(
+            f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO '{MIGRATOR_ROLE}';"
+        )
+    lines += [
+        "-- backfill gate: the INSERT trigger reads both tables as definer; only "
+        "the migrator opens and closes a backfill session (no writer role gets "
+        "any grant on them; the owner sets the closed flag)",
+        f"GRANT SELECT ON {DB}.{CLOSED_TABLE} TO '{MIGRATOR_ROLE}';",
+        f"GRANT SELECT, INSERT ON {DB}.{SESSIONS_TABLE} TO '{MIGRATOR_ROLE}';",
+        f"GRANT UPDATE (closed_at) ON {DB}.{SESSIONS_TABLE} TO '{MIGRATOR_ROLE}';",
+    ]
     return "\n".join(lines)
 
 
 def post_backfill_revokes_sql() -> str:
     """Owner text, required once ``--backfill --apply`` has run (#1643).
 
-    Revokes the migrator's INSERT on the interval table (no later backfill
-    can write) and the column SELECTs only the backfill used. Keeps SELECT on
-    the interval table (the INSERT trigger reads it as its definer) and every
+    First sets the one-row backfill closed flag (the INSERT trigger refuses
+    every ``backfill`` row from then on, whoever writes it; the flag's own
+    triggers refuse its UPDATE and DELETE). Then revokes the migrator's INSERT
+    on the interval table, its INSERT and UPDATE on the backfill sessions, and
+    the column SELECTs only the backfill used. Keeps SELECT on the interval,
+    flag and sessions tables (the INSERT trigger reads them as its definer),
+    the generation columns that trigger reads (``TRIGGER_COLUMNS``) and every
     column another migration's triggers read as definer
     (``MIGRATOR_GUARD_COLUMNS`` of ``migrate_erasure`` and
     ``migrate_erasure_hardening``).
     """
     keep: dict[str, set[str]] = {}
-    for guards in (_erasure_guards, _hardening_guards):
+    for guards in (_erasure_guards, _hardening_guards, TRIGGER_COLUMNS):
         for table, cols in guards.items():
             keep.setdefault(table, set()).update(cols)
     lines = [
         "-- openbb_portfolio generation intervals: after --backfill --apply "
         "(#1643). Text only; owner applies.",
+        "-- 1. close the backfill for good (re-running this text is a no-op)",
+        f"INSERT IGNORE INTO {DB}.{CLOSED_TABLE} (id) VALUES (1);",
+        "-- 2. the migrator can no longer write intervals or open a session",
         f"REVOKE INSERT ON {DB}.{TABLE} FROM '{MIGRATOR_ROLE}';",
+        f"REVOKE INSERT ON {DB}.{SESSIONS_TABLE} FROM '{MIGRATOR_ROLE}';",
+        f"REVOKE UPDATE (closed_at) ON {DB}.{SESSIONS_TABLE} FROM '{MIGRATOR_ROLE}';",
     ]
     for table, cols in BACKFILL_COLUMNS.items():
         only = [c for c in cols if c not in keep.get(table, set())]
@@ -435,6 +565,13 @@ SQL_CHAIN_ROLLBACKS = (
     "WHERE owner_id = %s AND account_id = %s AND resource = %s"
 )
 SQL_OWNER_ERASURES = "SELECT erased_at FROM erasure_tombstones WHERE owner_id = %s"
+SQL_SESSION_OPEN = (
+    f"INSERT INTO {SESSIONS_TABLE} (connection_id) VALUES (CONNECTION_ID())"
+)
+SQL_SESSION_CLOSE = (
+    f"UPDATE {SESSIONS_TABLE} SET closed_at = UTC_TIMESTAMP(6) "
+    "WHERE connection_id = CONNECTION_ID() AND closed_at IS NULL"
+)
 SQL_FIRST_EXISTING = (
     f"SELECT MIN(in_force_from) FROM {TABLE} WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s FOR SHARE"
@@ -467,6 +604,10 @@ def backfill(conn: Any, apply: bool) -> dict[str, int]:
             plan = plan_chain(gens, rollbacks, erasures, first)
             if not plan:
                 counts["skipped"] += 1
+            elif apply:
+                # open this transaction's backfill session; closed before the
+                # commit, so an open one is never visible to another session
+                cur.execute(SQL_SESSION_OPEN)
             # newest first: the BEFORE INSERT trigger lets a backfill row end
             # no later than the chain's earliest interval, so each row is
             # written before the one that follows it in time
@@ -489,6 +630,8 @@ def backfill(conn: Any, apply: bool) -> dict[str, int]:
                             p.end,
                         ),
                     )
+            if apply and plan:
+                cur.execute(SQL_SESSION_CLOSE)
         except BaseException:
             conn.rollback()
             raise

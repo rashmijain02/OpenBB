@@ -23,6 +23,7 @@ All data is synthetic.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import time
 import uuid
@@ -517,6 +518,22 @@ _INS = (
 )
 
 
+@contextlib.contextmanager
+def _backfill_session(conn):
+    """Open a backfill session on ``conn`` as the backfill does: insert, write,
+    close and commit in one transaction (the session is never seen open).
+    """
+    conn.begin()
+    try:
+        _exec(conn, mg.SQL_SESSION_OPEN)
+        yield
+        _exec(conn, mg.SQL_SESSION_CLOSE)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def test_insert_trigger_accepts_writers_and_backfill_and_refuses_the_rest(
     world: World,
 ):
@@ -544,15 +561,18 @@ def test_insert_trigger_accepts_writers_and_backfill_and_refuses_the_rest(
     )
     assert refused(t[3], None, "publish") == ER_SIGNAL  # before the closed end
     ins(t[4], None, "erasure_restore")  # exactly at the latest bound
-    # backfill: only before the chain's earliest interval, never open
-    assert refused(t[0], None, "backfill") == ER_SIGNAL
-    assert refused(t[0], t[3], "backfill") == ER_SIGNAL  # overlaps t[2]..
-    ins(t[1], t[2], "backfill")  # ends at the earliest start
-    ins(t[0], t[1], "backfill")
-    assert refused(t[5], t[6], "backfill") == ER_SIGNAL  # after the history
-    # backfill on an empty chain may leave the last interval open
-    empty = _scratch_chain(w, "ins2")
-    _exec(admin, _INS, (w.owner, empty, t[0], None, "backfill"))
+    # backfill: never without an open session of this connection (even admin)
+    assert refused(t[1], t[2], "backfill") == ER_SIGNAL
+    with _backfill_session(admin):
+        # only before the chain's earliest interval, never open
+        assert refused(t[0], None, "backfill") == ER_SIGNAL
+        assert refused(t[0], t[3], "backfill") == ER_SIGNAL  # overlaps t[2]..
+        ins(t[1], t[2], "backfill")  # ends at the earliest start
+        ins(t[0], t[1], "backfill")
+        assert refused(t[5], t[6], "backfill") == ER_SIGNAL  # after the history
+        # backfill on an empty chain may leave the last interval open
+        empty = _scratch_chain(w, "ins2")
+        _exec(admin, _INS, (w.owner, empty, t[0], None, "backfill"))
     assert [(r[2], r[3], r[4]) for r in intervals_by_start(w, acct)] == [
         (t[0], t[1], "backfill"),
         (t[1], t[2], "backfill"),
@@ -581,6 +601,7 @@ def test_backfill_after_new_code_publishes_then_revoke(world: World, monkeypatch
 
     e = Env(world)
     w = e.w
+    control = control_for(w)
     with monkeypatch.context() as old_code:  # code that ignores the table
         old_code.setattr(iv, "move", lambda _cur, _chain, at, *_a, **_k: at)
         g1 = publish(e, 0, "csv_import")
@@ -645,6 +666,14 @@ def test_backfill_after_new_code_publishes_then_revoke(world: World, monkeypatch
     d3 = rollback(e, g4, g5)
     assert w.count("canonical_generation_intervals") == before + 2
     assert as_of(w, decided_at(w, d3.decision_id).replace(year=2100)) == (g4, False)
+    # ... and so does an erasure restore (flag set, migrator revoked)
+    g6 = publish(e, 5, "snaptrade")
+    _gap()
+    assert _erase(w, control, _store(w))["status"] == "erased"
+    assert e.effective_id() == g5  # the newest remaining generation
+    tail = [(h[0], h[4]) for h in intervals_by_start(w, w.account)][-2:]
+    assert tail == [(None, "publish"), (g5, "erasure_restore")]  # g6 erased
+    assert g6 not in {h[0] for h in intervals(w)}
 
 
 def test_publisher_without_interval_grant_or_table_fails_closed(world: World):
@@ -770,3 +799,131 @@ def test_activities_checkpoints_write_their_intervals(world: World):
         (first.generation_id, first.generation_no, t1, t2, "publish"),
         (second.generation_id, second.generation_no, t2, None, "publish"),
     ]
+
+
+# ---- review round 2 (#1643): chain-checked generation, backfill gate ----------------
+
+
+def test_generation_of_another_chain_is_refused_for_every_opener(world: World):
+    """The FK checks the owner only; the INSERT trigger checks the chain."""
+    e = Env(world)
+    w = e.w
+    g1 = publish(e, 0, "csv_import")
+    no = _exec(
+        w.admin(), "SELECT generation_no FROM canonical_generations WHERE id=%s", (g1,)
+    ).fetchone()[0]
+    other = _scratch_chain(w, "xchain")  # same owner, another account
+    when = datetime(2030, 1, 1)
+    sql = (
+        "INSERT INTO canonical_generation_intervals (owner_id, account_id, resource,"
+        " generation_id, generation_no, in_force_from, in_force_to, opened_by)"
+        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
+    )
+    cases = [
+        (other, "positions", g1, no),  # another account's generation
+        (w.account, "balances", g1, no),  # another resource's generation
+        (w.account, "positions", g1, no + 1),  # right chain, wrong number
+    ]
+    pconn, rconn = w.publisher(), e.conn()
+    try:
+        for account, resource, gid, gno in cases:
+            for conn, by in ((pconn, "publish"), (rconn, "rollback")):
+                args = (w.owner, account, resource, gid, gno, when, None, by)
+                assert _errno(conn, sql, args) == ER_SIGNAL, (account, resource, by)
+                conn.rollback()
+    finally:
+        pconn.close()
+        rconn.close()
+    migrator = _connect(w.s.cfg, w.s.core_db, *w.s.migrator)
+    try:
+        with _backfill_session(migrator):
+            for account, resource, gid, gno in cases[:2]:
+                args = (w.owner, account, resource, gid, gno, when, None, "backfill")
+                assert _errno(migrator, sql, args) == ER_SIGNAL, (account, resource)
+            # the same generation on its own chain is accepted (before history)
+            first = intervals_by_start(w, w.account)[0][2]
+            _exec(
+                migrator,
+                sql,
+                (
+                    w.owner,
+                    w.account,
+                    "positions",
+                    g1,
+                    no,
+                    first - timedelta(days=1),
+                    first,
+                    "backfill",
+                ),
+            )
+    finally:
+        migrator.close()
+    assert intervals(w, other) == []
+    assert [h[4] for h in intervals_by_start(w, w.account)] == ["backfill", "publish"]
+
+
+def test_backfill_label_is_migrator_only_and_closed_for_good(world: World):
+    """Only a session the migrator opened may write ``backfill``; once the owner
+    sets the closed flag nobody may, before and after the revoke.
+    """
+    w = world
+    t0, t1 = datetime(2001, 1, 1), datetime(2001, 1, 2)
+    acct = _scratch_chain(w, "gate")
+    pconn = w.publisher()
+    migrator = _connect(w.s.cfg, w.s.core_db, *w.s.migrator)
+    admin = w.admin()
+
+    def publisher_backfill() -> int:
+        code = _errno(pconn, _INS, (w.owner, acct, t0, t1, "backfill"))
+        pconn.rollback()
+        return code
+
+    try:
+        # before the flag: the publisher has no session and cannot open one
+        assert publisher_backfill() == ER_SIGNAL
+        assert _errno(pconn, mg.SQL_SESSION_OPEN) == ER_TABLE
+        pconn.rollback()
+        assert (
+            _errno(pconn, f"INSERT INTO {mg.CLOSED_TABLE} (id) VALUES (1)") == ER_TABLE
+        )
+        pconn.rollback()
+        # another connection's open session does not count
+        migrator.begin()
+        _exec(migrator, mg.SQL_SESSION_OPEN)
+        assert publisher_backfill() == ER_SIGNAL
+        migrator.rollback()
+        # the migrator's own session: the legitimate backfill works
+        with _backfill_session(migrator):
+            _exec(migrator, _INS, (w.owner, acct, t0, t1, "backfill"))
+        # a closed session never reopens
+        assert (
+            _errno(migrator, f"UPDATE {mg.SESSIONS_TABLE} SET closed_at = NULL")
+            == ER_SIGNAL
+        )
+
+        # owner sets the flag only (revoke not yet applied)
+        _exec(admin, f"INSERT IGNORE INTO {mg.CLOSED_TABLE} (id) VALUES (1)")
+        assert publisher_backfill() == ER_SIGNAL
+        migrator.begin()
+        _exec(migrator, mg.SQL_SESSION_OPEN)  # still granted, but closed for good
+        assert (
+            _errno(
+                migrator, _INS, (w.owner, acct, t0 - timedelta(days=9), t0, "backfill")
+            )
+            == ER_SIGNAL
+        )
+        migrator.rollback()
+        for sql in (
+            f"UPDATE {mg.CLOSED_TABLE} SET closed_at = NOW(6)",
+            f"DELETE FROM {mg.CLOSED_TABLE}",
+        ):
+            assert _errno(admin, sql) == ER_SIGNAL, sql
+
+        # the full post-backfill text (flag again: a no-op, then the revokes)
+        _apply_revokes(w)
+        assert publisher_backfill() == ER_SIGNAL
+        assert _errno(migrator, mg.SQL_SESSION_OPEN) == ER_TABLE
+    finally:
+        pconn.close()
+        migrator.close()
+    assert [r[4] for r in intervals_by_start(w, acct)] == ["backfill"]
