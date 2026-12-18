@@ -878,8 +878,15 @@ class _Run:
                     },
                 ),
             )
+            # #1704: a stored zero may have been hashed as -0 (signed_zero_variants)
             if stored_sha not in {
-                replace(row, lifecycle=lc).content_sha256 for lc in _act.LIFECYCLES
+                replace(
+                    row, lifecycle=lc, **dict(zip(_act.REVISION_AMOUNTS, amts))
+                ).content_sha256
+                for amts in _act.signed_zero_variants(
+                    [getattr(row, n) for n in _act.REVISION_AMOUNTS]
+                )
+                for lc in _act.LIFECYCLES
             }:
                 bad += 1
             linked = self.all(
