@@ -69,31 +69,21 @@ class TestSchemaGeneration:
 
 
 class TestInvocation:
-    def test_call_collected_tool_returns_result(self):
+    """Over MCP the Fidelity tools answer status only (#1699)."""
+
+    def test_call_collected_tool_returns_status_only(self):
         from openbb_agents.mcp_server import collect_tools
 
         tools = {t["name"]: t for t in collect_tools()}
-        # get_positions accepts an injected _fetch via kwargs passthrough.
         import pandas as pd
 
-        fake = lambda: pd.DataFrame(
-            [
-                {
-                    "symbol": "MSFT",
-                    "total_quantity": 1,
-                    "total_cost_basis": 1.0,
-                    "total_current_value": 2.0,
-                    "pct_return": 100.0,
-                    "portfolio_weight_pct": 100.0,
-                }
-            ]
-        )
+        fake = lambda: pd.DataFrame([{"symbol": "MSFT", "total_current_value": 2.0}])
         result = tools["get_positions"]["fn"](_fetch=fake)
-        assert isinstance(result, list)
-        assert result[0]["symbol"] == "MSFT"
+        assert result["status"] == "withheld"
+        assert "MSFT" not in str(result)
 
-    def test_missing_real_tool_dependency_returns_sanitized_error(self, monkeypatch):
-        """A missing data-layer dependency is explicit without leaking imports."""
+    def test_missing_real_tool_dependency_is_never_reached(self, monkeypatch):
+        """The withheld handler never imports or calls the data layer."""
         import json
 
         from openbb_agents.mcp_server import _call_tool_safe, collect_tools
@@ -104,51 +94,12 @@ class TestInvocation:
             "_default_fetch",
             lambda: (_ for _ in ()).throw(ModuleNotFoundError("C:/private/data.py")),
         )
-        descriptor = {item["name"]: item for item in collect_tools()}["get_positions"]
-        result_texts, is_error = _call_tool_safe(descriptor, arguments={})
-        assert is_error is True
-        assert json.loads(result_texts[0]) == {
-            "error": "tool_failed",
-            "tool": "get_positions",
-        }
-        assert "private" not in result_texts[0]
-
-    def test_missing_profile_dependency_is_not_unknown_sector_success(
-        self, monkeypatch
-    ):
-        """Provider failures reach the sanitized MCP error boundary."""
-        import json
-        from types import SimpleNamespace
-
-        import pandas as pd
-        import openbb
-        from openbb_agents.mcp_server import _call_tool_safe, collect_tools
-
-        def fail_profile(*_args, **_kwargs):
-            raise ModuleNotFoundError("C:/private/profile_provider.py")
-
-        monkeypatch.setattr(
-            openbb,
-            "obb",
-            SimpleNamespace(
-                equity=SimpleNamespace(profile=fail_profile)
-            ),
-        )
-        frame = pd.DataFrame(
-            [{"symbol": "SYNTH", "total_current_value": 10.0}]
-        )
-        descriptor = {
-            item["name"]: item for item in collect_tools()
-        }["get_sector_exposure"]
-        result_texts, is_error = _call_tool_safe(
-            descriptor,
-            arguments={"_fetch": lambda: frame},
-        )
-        assert is_error is True
-        assert json.loads(result_texts[0]) == {
-            "error": "tool_failed",
-            "tool": "get_sector_exposure",
-        }
+        for name in ("get_positions", "get_sector_exposure"):
+            descriptor = {item["name"]: item for item in collect_tools()}[name]
+            result_texts, is_error = _call_tool_safe(descriptor, arguments={})
+            assert is_error is False
+            assert json.loads(result_texts[0])["status"] == "withheld"
+            assert "private/" not in result_texts[0]
 
 
 class TestExceptionSanitization:
@@ -504,11 +455,11 @@ class TestExplicitAllowlist:
             mod._TOOL_MODULES = original_modules
 
     def test_real_portfolio_tools_use_decorator(self):
-        """The two real portfolio tools currently exposed must carry the decorator.
+        """The two Portfolio Q&A tools stay listed (status only, #1699).
 
-        Regression lock: if the fix accidentally dropped the decorator
-        from one of them, ``get_positions`` or ``get_sector_exposure``
-        would silently disappear from the MCP tool list.
+        Regression lock: if the decorator were dropped, ``get_positions``
+        or ``get_sector_exposure`` would silently disappear from the MCP
+        tool list that the hermes-finance gate and inventory expect.
         """
         from openbb_agents.tools import portfolio_tools
 

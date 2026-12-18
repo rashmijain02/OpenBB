@@ -84,17 +84,26 @@ def test_agent_denials_are_the_paper_and_job_action_widgets():
 
 
 def test_agent_denials_match_the_mcp_exposure_policy():
-    """Widgets MCP refuses to expose are exactly the ones the agent refuses."""
+    """Every widget the agent refuses, MCP refuses too.
+
+    Since #1689 MCP also withholds the widgets computed from Fidelity
+    positions (owner rule: MCP is status, coverage and freshness only). The
+    Workspace sidebar agent keeps reading them, so MCP denies a superset:
+    the action widgets plus the Fidelity-derived reads, nothing else.
+    """
     exposure = pytest.importorskip("openbb_mcp_server.service.exposure_policy")
     policy = exposure.ExposurePolicy.load()
-    mcp_denied = {
-        widget_id
+    decisions = {
+        widget_id: policy.classify_path("GET", "/" + row["endpoint"])
         for widget_id, row in MATRIX_WIDGETS.items()
-        if policy.classify_path("GET", "/" + row["endpoint"]).disposition
-        == "restricted"
     }
+    mcp_denied = {k for k, d in decisions.items() if d.disposition == "restricted"}
     caps = build_agent_capabilities()
-    assert {k for k, c in caps.items() if not c.readable} == mcp_denied
+    agent_denied = {k for k, c in caps.items() if not c.readable}
+    assert agent_denied <= mcp_denied
+    assert {decisions[k].rule_id for k in mcp_denied - agent_denied} == {
+        "deny-fidelity-derived-default"
+    }
 
 
 def test_agents_json_on_backend_advertises_only_implemented_features():

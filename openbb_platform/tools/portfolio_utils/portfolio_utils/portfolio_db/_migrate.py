@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -239,15 +239,21 @@ def resolve_target(name: str, allowed: str = PORTFOLIO_DATABASE) -> str:
 DEFAULT_ENV_PREFIX = "PDP_PORTFOLIO_DB_"
 
 
-def default_connect(database: str, env_prefix: str = DEFAULT_ENV_PREFIX) -> Any:
+def default_connect(
+    database: str,
+    env_prefix: str = DEFAULT_ENV_PREFIX,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Any:
     """Open a pymysql connection from ``<env_prefix>HOST/PORT/USER/PASSWORD``.
 
     Per-component settings block (privileges.md section 5): never falls back to
     ``DB_*``, ``MYSQL_*`` or ``user_settings``. Lazy pymysql import, no fmp_cached.
+    The settings come from ``environ`` when given, else ``os.environ``.
     """
     import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
-    env = os.environ
+    env = os.environ if environ is None else environ
     user = env.get(f"{env_prefix}USER")
     password = env.get(f"{env_prefix}PASSWORD")
     missing = [
