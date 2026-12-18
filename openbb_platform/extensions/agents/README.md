@@ -8,6 +8,12 @@ explicitly allowlisted two-tool MCP surface:
 - `get_positions`
 - `get_sector_exposure`
 
+Over MCP both tools are **status only** (#1699): Fidelity positions and every
+analytic derived from them are private, so the stdio server answers with a
+fixed `{"status": "withheld", "reason": "fidelity_private", ...}` payload and
+never runs the data body. The in-process Portfolio Q&A agent still calls the
+Python functions directly.
+
 Stock-analysis orchestration, brokerage import, cache stewardship, and ESPP
 planning are separately scoped expansion products. They are not registered MCP
 tools and must not be described as enabled until their own implementation,
