@@ -105,6 +105,12 @@ LIFECYCLE_CHANNEL_SQL = (
 )
 
 
+_CHANNEL_COLUMN_SQL = (
+    "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+    "AND TABLE_NAME = 'connector_lifecycle_events' AND COLUMN_NAME = 'channel'"
+)
+
+
 def _insert_lifecycle(cur: Any, e: LifecycleEvent) -> None:
     row = (e.owner_id, e.binding_id, e.event, e.actor, _db_ts(e.at), e.outcome_class)
     if e.channel is None and e.reason_sha256 is None:
@@ -218,6 +224,10 @@ class MySqlControlRepository:
             (owner_id, provider, policy_version),
         )
         return row is not None
+
+    def lifecycle_channel_present(self) -> bool:
+        """Whether ``migrate_lifecycle_channel`` has added the ``channel`` column (#1646)."""
+        return self._one(_CHANNEL_COLUMN_SQL, ()) is not None
 
     def current_epoch(self, owner_id: str) -> int:
         """See :class:`ControlRepository`."""

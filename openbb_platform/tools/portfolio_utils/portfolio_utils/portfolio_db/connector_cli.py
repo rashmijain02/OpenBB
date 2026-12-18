@@ -8,6 +8,9 @@ Usage (``python -m portfolio_utils.portfolio_db.connector_cli``)::
     connector_cli disconnect --owner <uuid> --confirm disconnect
                              [--reason-file F] [--apply]
 
+``--reason-file`` is optional for pause and resume and required for
+``disconnect --apply`` (refused ``reason_required`` without it).
+
 Rollback step 1 of the runbook without the import wizard. Every action calls
 the same :class:`~.connector_control.ConnectorControl` method as the wizard
 route (``pause``, ``resume``, ``disconnect``), so the state checks, the policy
@@ -18,6 +21,10 @@ worker's fences are the wizard's. Nothing here re-implements them.
   :class:`DryRunRepository`: every read is real, every state check and the
   disconnect confirmation run, and the one :class:`PolicyChange` it would commit
   is captured instead of written. The answer shows the planned state and epoch.
+  It also checks ``information_schema.COLUMNS`` for the lifecycle ``channel``
+  column; when ``migrate_lifecycle_channel`` is missing the answer carries
+  ``migration_missing`` and the exit code is 2, so the dry run predicts the
+  ``--apply`` failure instead of hiding it.
 * **Owner binding.** ``--owner`` must equal ``IMPORT_WIZARD_OWNER_ID``, the
   single owner the wizard binds its sessions to (D1); unset or different is
   refused before any connection. The binding must belong to that owner
@@ -27,7 +34,8 @@ worker's fences are the wizard's. Nothing here re-implements them.
   :func:`.._migrate.default_connect`); holding them already is owner authority
   over the control plane (privileges.md, "Operator connector CLI (#1646)").
   Lifecycle events are stamped ``actor = 'owner'``, ``channel = 'operator_cli'``
-  and, with ``--reason-file``, the SHA-256 of the reason (never the text);
+  and, with ``--reason-file``, the SHA-256 of the reason. The reason text is
+  not stored, but an unsalted hash can confirm a guessed reason;
   ``migrate_lifecycle_channel`` must be applied before ``--apply``.
 * **Reconnect is not offered.** It needs a new secret-store reference and the
   owner's consent review; it stays a wizard route.
@@ -51,6 +59,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -125,7 +134,12 @@ def check_owner(owner: str, environ: Mapping[str, str]) -> str:
 
 
 def reason_digest(path: str | None) -> str | None:
-    """Return the SHA-256 of the reason file's stripped UTF-8 text, or ``None``."""
+    """Return the SHA-256 of the reason file's normalised UTF-8 text, or ``None``.
+
+    CRLF becomes LF and the text is put in Unicode NFC before stripping, so the
+    same reason typed on Windows or macOS hashes the same. The text itself is
+    not stored; an unsalted hash can still confirm a guessed reason.
+    """
     if path is None:
         return None
     try:
@@ -136,9 +150,10 @@ def reason_digest(path: str | None) -> str | None:
     if len(raw) > _REASON_READ_MAX:
         raise Refused("reason_invalid")
     try:
-        text = raw.decode("utf-8").strip()
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise Refused("reason_invalid") from exc
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n")).strip()
     if not text or len(text) > REASON_MAX:
         raise Refused("reason_invalid")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -157,7 +172,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=ACTIONS)
     p.add_argument("--owner", required=True, help="owner id (UUID)")
     p.add_argument("--provider", default="snaptrade", choices=sorted(PROVIDERS))
-    p.add_argument("--reason-file", help="file with the reason (only its hash is kept)")
+    p.add_argument(
+        "--reason-file",
+        help="file with the reason (only its hash is kept); required for "
+        "disconnect --apply",
+    )
     p.add_argument(
         "--confirm", help=f"disconnect only: the word '{DISCONNECT_CONFIRMATION}'"
     )
@@ -175,6 +194,15 @@ def _default_repo() -> ControlRepository:
     from .connector_control_mysql import MySqlControlRepository  # noqa: PLC0415
 
     return MySqlControlRepository()
+
+
+def _channel_migrated(repo: ControlRepository) -> bool:
+    """Whether the ``channel`` column exists (``information_schema.COLUMNS``).
+
+    Repositories without a schema (the in-memory one) have no migration to miss.
+    """
+    probe = getattr(repo, "lifecycle_channel_present", None)
+    return True if probe is None else bool(probe())
 
 
 def _db_error(exc: BaseException) -> dict[str, Any]:
@@ -258,6 +286,8 @@ def main(
             raise Refused("status_takes_no_change_flags")
         if args.action != "disconnect" and args.confirm is not None:
             raise Refused("confirm_is_for_disconnect")
+        if args.action == "disconnect" and args.apply and args.reason_file is None:
+            raise Refused("reason_required")
         digest = reason_digest(args.reason_file)
     except Refused as exc:
         out(json.dumps({"refused": exc.code}))
@@ -269,6 +299,10 @@ def main(
             body = _status(control, args.owner, args.provider)
         else:
             body = _act(args, store, digest)
+            if not args.apply and not _channel_migrated(store):
+                body["migration_missing"] = "apply migrate_lifecycle_channel"
+                out(json.dumps(body, sort_keys=True, default=str))
+                return 2
     except MissingSettings as exc:  # names the missing env settings, no values
         out(json.dumps({"error": "missing_settings", "detail": str(exc)}))
         return 1

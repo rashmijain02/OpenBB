@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -65,6 +66,13 @@ def snapshot(repo: cc.InMemoryControlRepository):
         list(repo.lifecycle),
         dict(repo.secret_refs),
     )
+
+
+@pytest.fixture
+def reason(tmp_path) -> str:
+    f = tmp_path / "reason.txt"
+    f.write_text("synthetic drill reason\n", encoding="utf-8")
+    return str(f)
 
 
 class Exploding:
@@ -135,20 +143,58 @@ def test_pause_apply_bumps_epoch_blocks_enqueue_and_records_operator_channel():
     assert control.request_sync(OWNER, "snaptrade", ["positions"]).policy_epoch == 5
 
 
-def test_disconnect_needs_the_confirmation_word():
+def test_disconnect_needs_the_confirmation_word(reason):
     for extra in ([], ["--confirm", "yes"], ["--confirm", "DISCONNECT"]):
         repo = world()
         before = snapshot(repo)
-        code, body = run(repo, "disconnect", "--owner", OWNER, "--apply", *extra)
+        code, body = run(
+            repo,
+            "disconnect",
+            "--owner",
+            OWNER,
+            "--reason-file",
+            reason,
+            "--apply",
+            *extra,
+        )
         assert code == 2, extra
         assert body["refused"] == "disconnect needs its explicit confirmation"
         assert snapshot(repo) == before
 
 
-def test_disconnect_apply_locks_secret_ref_and_revokes_consent():
+def test_disconnect_apply_requires_a_reason_file():
+    code, body = run(
+        Exploding(),
+        "disconnect",
+        "--owner",
+        OWNER,
+        "--confirm",
+        "disconnect",
+        "--apply",
+    )
+    assert (code, body) == (2, {"refused": "reason_required"})
+    # a dry run, pause and resume keep it optional
+    repo = world()
+    code, _ = run(repo, "disconnect", "--owner", OWNER, "--confirm", "disconnect")
+    assert code == 0
+    code, _ = run(repo, "pause", "--owner", OWNER, "--apply")
+    assert code == 0
+    code, _ = run(repo, "resume", "--owner", OWNER, "--apply")
+    assert code == 0
+
+
+def test_disconnect_apply_locks_secret_ref_and_revokes_consent(reason):
     repo = world()
     code, body = run(
-        repo, "disconnect", "--owner", OWNER, "--confirm", "disconnect", "--apply"
+        repo,
+        "disconnect",
+        "--owner",
+        OWNER,
+        "--confirm",
+        "disconnect",
+        "--reason-file",
+        reason,
+        "--apply",
     )
     assert code == 0
     assert body["to_state"] == "disconnected"
@@ -227,6 +273,17 @@ def test_reason_is_hashed_never_printed(tmp_path):
     assert event.reason_sha256 == hashlib.sha256(reason.encode()).hexdigest()
 
 
+def test_reason_hash_normalises_line_endings_and_unicode(tmp_path):
+    lf = "Pause for drill\nstep 1: Z\u00fcrich (synthetic)"  # precomposed u-umlaut
+    crlf_nfd = unicodedata.normalize("NFD", lf).replace("\n", "\r\n")
+    assert crlf_nfd != lf
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_bytes(f"{lf}\n".encode())
+    b.write_bytes(f"\r\n{crlf_nfd}\r\n".encode())
+    expected = hashlib.sha256(lf.encode("utf-8")).hexdigest()
+    assert cli.reason_digest(str(a)) == cli.reason_digest(str(b)) == expected
+
+
 @pytest.mark.parametrize(
     "content", [b"", b"   \n", b"x" * (cli.REASON_MAX + 1), b"\xff\xfe"]
 )
@@ -263,11 +320,20 @@ def test_status_prints_only_the_fixed_fields():
         assert canary not in lines[0]
 
 
-def test_action_output_has_no_ids_or_secret_refs():
+def test_action_output_has_no_ids_or_secret_refs(reason):
     for argv in (
         ["pause", "--owner", OWNER],
         ["pause", "--owner", OWNER, "--apply"],
-        ["disconnect", "--owner", OWNER, "--confirm", "disconnect", "--apply"],
+        [
+            "disconnect",
+            "--owner",
+            OWNER,
+            "--confirm",
+            "disconnect",
+            "--reason-file",
+            reason,
+            "--apply",
+        ],
     ):
         repo = world()
         lines: list[str] = []
@@ -337,6 +403,44 @@ def test_missing_migration_fails_closed_with_a_hint():
     }
 
 
+class Unmigrated(cc.InMemoryControlRepository):
+    """In-memory control state on a schema without the ``channel`` column."""
+
+    def lifecycle_channel_present(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    ("action", "state", "extra"),
+    [
+        ("pause", "ready", []),
+        ("resume", "paused", []),
+        ("disconnect", "ready", ["--confirm", "disconnect"]),
+    ],
+)
+def test_dry_run_surfaces_a_missing_migration(action, state, extra):
+    repo = Unmigrated()
+    repo.add_binding(cc.Binding(BIND, OWNER, "snaptrade", state), SECRET_REF)
+    repo.epochs.append((OWNER, 3, "consent", T0))
+    before = snapshot(repo)
+    code, body = run(repo, action, "--owner", OWNER, *extra)
+    assert code == 2
+    assert body["migration_missing"] == "apply migrate_lifecycle_channel"
+    assert body["dry_run"] is True
+    assert snapshot(repo) == before
+    # status needs no channel column
+    assert run(repo, "status", "--owner", OWNER)[0] == 0
+
+
+def test_mysql_probe_reads_information_schema_columns():
+    for row, present in (((1,), True), (None, False)):
+        conn = FakeConn(rows=[row])
+        assert repo_with(conn).lifecycle_channel_present() is present
+        ((sql, params),) = [e for e in conn.log if "information_schema" in e[0]]
+        assert "information_schema.COLUMNS" in sql and "'channel'" in sql
+        assert params == ()
+
+
 # -- channel plumbing ----------------------------------------------------------
 
 
@@ -398,13 +502,27 @@ def test_mysql_cli_events_write_channel_and_digest():
 
 def test_migration_is_guarded_additive_and_after_core():
     assert mlc.MIGRATION.requires == ((mlc.CORE_NAME, mlc.CORE_VERSION),)
-    (table,) = mlc.MIGRATION.tables
+    table, check = mlc.MIGRATION.tables
     assert table.ddl.startswith("ALTER TABLE connector_lifecycle_events ADD COLUMN")
-    assert "DROP" not in table.ddl.upper() and "MODIFY" not in table.ddl.upper()
+    for ddl in (table.ddl, check.ddl):
+        assert "DROP" not in ddl.upper() and "MODIFY" not in ddl.upper()
     assert "ENUM('owner_session','operator_cli') NULL" in table.ddl
+    # columns are INSTANT and carry no constraint; the CHECK is its own COPY step
+    assert table.ddl.endswith("ALGORITHM=INSTANT") and "CHECK" not in table.ddl
     assert table.guard is not None and table.guard[1] == (
         "connector_lifecycle_events",
         "channel",
+    )
+    assert check.ddl.startswith(
+        "ALTER TABLE connector_lifecycle_events ADD CONSTRAINT "
+        "chk_lifecycle_reason_sha256 CHECK"
+    )
+    assert check.ddl.endswith("ALGORITHM=COPY") and "ADD COLUMN" not in check.ddl
+    assert check.guard is not None
+    assert "TABLE_CONSTRAINTS" in check.guard[0] and "'CHECK'" in check.guard[0]
+    assert check.guard[1] == (
+        "connector_lifecycle_events",
+        "chk_lifecycle_reason_sha256",
     )
     lines: list[str] = []
     assert mlc.run([], out=lines.append) == 0  # dry run never connects
@@ -423,30 +541,74 @@ def test_channel_values_match_the_column():
 # -- no HTTP / MCP surface ----------------------------------------------------
 
 
-def _imports(path: Path) -> set[str]:
+MCP_SERVER = PKG.parents[2] / "extensions" / "mcp_server"
+
+
+def _imports(path: Path, root: Path) -> set[str]:
+    """Return imported names, relative imports resolved against ``path``'s package.
+
+    ``from a.b import c`` yields ``a.b`` and ``a.b.c`` (``c`` may be a module),
+    so ``from portfolio_utils.portfolio_db import connector_cli`` and
+    ``from . import connector_cli`` are both caught.
+    """
+    # the containing package (for ``__init__.py`` that is the package itself)
+    package = list(path.relative_to(root).parts[:-1])
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            names.add(("." * node.level) + (node.module or ""))
+            if node.level:
+                base = package[: len(package) - (node.level - 1)]
+                module = ".".join([*base, *([node.module] if node.module else [])])
+            else:
+                module = node.module or ""
+            names.add(module)
+            names.update(f"{module}.{alias.name}" for alias in node.names)
     return names
 
 
+def _scanned() -> list[tuple[Path, Path]]:
+    assert MCP_SERVER.is_dir(), MCP_SERVER
+    files = [(p, PKG.parent) for p in PKG.rglob("*.py")]
+    files += [(p, MCP_SERVER) for p in MCP_SERVER.rglob("*.py")]
+    return files
+
+
+def test_import_scan_resolves_relative_and_from_imports(tmp_path):
+    mod = tmp_path / "portfolio_utils" / "import_wizard" / "routes.py"
+    mod.parent.mkdir(parents=True)
+    for src in (
+        "from portfolio_utils.portfolio_db import connector_cli\n",
+        "from ..portfolio_db import connector_cli as c\n",
+        "from ..portfolio_db.connector_cli import main\n",
+        "import portfolio_utils.portfolio_db.connector_cli\n",
+    ):
+        mod.write_text(src, encoding="utf-8")
+        assert "portfolio_utils.portfolio_db.connector_cli" in _imports(mod, tmp_path)
+    sibling = tmp_path / "portfolio_utils" / "portfolio_db" / "x.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("from . import connector_cli\n", encoding="utf-8")
+    assert "portfolio_utils.portfolio_db.connector_cli" in _imports(sibling, tmp_path)
+
+
 def test_cli_has_no_web_surface_and_no_route_imports_it():
-    names = _imports(Path(cli.__file__))
+    names = _imports(Path(cli.__file__), PKG.parent)
     assert not any(
         n.split(".")[0] in {"fastapi", "starlette", "httpx", "requests"}
         or "import_wizard" in n
         or "mcp" in n
         for n in names
     ), names
-    for path in PKG.rglob("*.py"):
-        if path.resolve() == Path(cli.__file__).resolve():
+    me = Path(cli.__file__).resolve()
+    for path, root in _scanned():
+        if path.resolve() == me:
             continue
-        # no module (routes, app, MCP-facing code) imports the CLI
-        assert not any(n.endswith("connector_cli") for n in _imports(path)), path
+        # no module (routes, app, MCP server) imports the CLI
+        assert not any(
+            "connector_cli" in n.split(".") for n in _imports(path, root)
+        ), path
 
 
 def test_default_repository_is_the_mysql_control_repo(monkeypatch):

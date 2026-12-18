@@ -61,7 +61,7 @@ Order and the special cases:
 | 5d | `migrate_erasure_hardening` (canonical, #1637) | Requires `migrate_erasure` (5b). Owner runs after a backup: `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, and only then deploy the code that reads the ledger anchor (earlier code fails closed at every fence). Do not run an erasure between `--apply` and the code deploy. Details: privileges.md, "Erasure hardening (#1637)". |
 | 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
-| 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (one guarded `ALTER TABLE`; no grants). Adds `channel` and `reason_sha256` to `connector_lifecycle_events`. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
+| 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (no grants). Two guarded `ALTER TABLE` statements, each a no-op on re-run: an INSTANT `ADD COLUMN` of `channel` and `reason_sha256` on `connector_lifecycle_events`, then `ADD CONSTRAINT chk_lifecycle_reason_sha256 CHECK`, which on MySQL 8.4 **copies the table** (`ALGORITHM=COPY`; INPLACE fails with 1845) and blocks writes to it while it runs. The table is small; run this step in the maintenance window. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -138,12 +138,30 @@ epoch bump, lifecycle event and publish fences). It is a dry run unless
 status fields). It needs `PDP_PORTFOLIO_DB_*` (a `pdp_owner_control` user, TLS
 required) and `IMPORT_WIZARD_OWNER_ID`. It refuses an `--owner` other than that
 id (`owner_mismatch`). It records `channel = operator_cli` and the SHA-256 of
-the reason file, never the text, so keep the file. It needs
-`migrate_lifecycle_channel` (section 2, step 8). Exit codes: 0 ok, 2 refused
-(nothing written), 1 failure. Reconnect is not offered (wizard only). In the
+the reason file (CRLF normalised to LF, Unicode NFC, stripped). It does not
+store the reason text, but an unsalted hash can confirm a guessed reason; keep
+the file. `--reason-file` is optional for pause and resume and required for
+`disconnect --apply` (refused `reason_required` without it). It needs
+`migrate_lifecycle_channel` (section 2, step 8); a dry run checks for it and,
+when it is missing, adds `"migration_missing": "apply migrate_lifecycle_channel"`
+and exits 2. Exit codes: 0 ok, 2 refused (nothing written), 1 failure. Reconnect is not offered (wizard only). In the
 Docker deployment run it in the wizard image, which reads the same
 `runtime.env`: `deploy/docker/compose.sh run --rm import-wizard python -m
 portfolio_utils.portfolio_db.connector_cli ...`.
+
+Two limits of the CLI (G-3):
+
+- In its `status` (and the `status` block after `--apply`), `queued_jobs`,
+  `last_successful_retrieval_at` and `last_publication_at` are always `0` /
+  `null`, as on the wizard status route: neither reads the job queue or the
+  publication history. `queued_jobs: 0` does **not** mean the queue is
+  drained; check the worker (step 2) for that.
+- The CLI acts on the database (`openbb_portfolio`), which is what the publish
+  and worker fences read, so a CLI pause fences them. The wizard's own status
+  page reads its configured control store: with `IMPORT_WIZARD_CONTROL_STORE`
+  at its in-memory default (the compose default) that page is not the source
+  of truth and will not show a CLI pause. Set `IMPORT_WIZARD_CONTROL_STORE=mysql`
+  for the wizard and the CLI to agree.
 
 **Step 2: fence pending publications and stop the worker.** The epoch bump in
 step 1 does this: a batch fetched earlier is refused as `policy_epoch_changed`,
@@ -263,7 +281,7 @@ source dates and the last committed receipt/checkpoint.
 3. Resume the control plane: `POST /connectors/snaptrade/resume` (or
    `python -m portfolio_utils.portfolio_db.connector_cli resume --owner
    <owner-uuid> --provider snaptrade [--reason-file <file>]`, dry run, then
-   `--apply`) works only
+   `--apply`; the reason file is optional here) works only
    from state `paused` and moves the binding to `ready`, or to
    `consent_required` when consent was revoked meanwhile (approve it again).
    After a disconnect use `POST

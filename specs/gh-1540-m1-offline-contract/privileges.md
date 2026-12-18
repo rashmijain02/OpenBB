@@ -144,8 +144,11 @@ before it can be granted on, so phase 1 has the owner create it):
    `pdp_migrator`, `--emit-grants=tables` (owner), then a rollback user with `pdp_pointer_rollback` as its default
    role. Nothing else depends on it; until then the rollback route answers 503.
 6. `migrate_lifecycle_channel` (#1646, after `migrate_core`): `--apply` as `pdp_migrator` only. It adds the
-   `channel` and `reason_sha256` columns to `connector_lifecycle_events`; no grant changes (the role's table-level
-   `SELECT, INSERT` covers new columns). The operator connector CLI's `--apply` needs it; the wizard routes do not.
+   `channel` and `reason_sha256` columns to `connector_lifecycle_events` (INSTANT), then, as a separately guarded
+   statement, the `chk_lifecycle_reason_sha256` CHECK, which on MySQL 8.4 copies the table (`ALGORITHM=COPY`; small
+   table, run it in the maintenance window); no grant changes (the role's table-level `SELECT, INSERT` covers new
+   columns). The operator connector CLI's `--apply` needs it (its dry run reports `migration_missing`); the wizard
+   routes do not.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 
@@ -242,8 +245,9 @@ so it stays a wizard route.
   `PDP_PORTFOLIO_DB_*` must therefore be limited to the owner (the same rule as for the wizard process). The owner-id
   check guards against operator mistakes; it is not an authentication factor.
 - **Audit.** Lifecycle rows written by the CLI carry `actor = 'owner'`, `channel = 'operator_cli'` and, with
-  `--reason-file`, `reason_sha256` (SHA-256 of the stripped reason text, at most 500 characters; the text itself is
-  never stored or printed, so it cannot carry PII into the database; the operator keeps the file). Wizard routes
+  `--reason-file` (required for `disconnect --apply`), `reason_sha256` (SHA-256 of the reason text after CRLF to
+  LF, Unicode NFC and stripping, at most 500 characters). It does not store or print the reason text, but an
+  unsalted hash can confirm a guessed reason; the operator keeps the file. Wizard routes
   write `channel` NULL, so they work whether or not `migrate_lifecycle_channel` is applied; NULL with
   `actor = 'owner'` means an owner-session route. Without the migration the CLI's `--apply` fails with 1054 and the
   whole change rolls back (no epoch row, no state change).
