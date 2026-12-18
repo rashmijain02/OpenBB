@@ -2,39 +2,58 @@
   "body": {
     "data": [
       {
-        "hoverinfo": "skip",
-        "meta": {
-          "placeholder": true
-        },
-        "mode": "markers",
-        "showlegend": false,
+        "hovertemplate": "%{x}<br>Growth of 1: %{y:.4f}<extra></extra>",
+        "mode": "lines",
+        "name": "BT-0000000002 (adjusted prices)",
         "type": "scatter",
-        "x": [],
-        "y": []
+        "x": [
+          "2024-01-01",
+          "2024-02-01",
+          "2024-03-01",
+          "2024-04-01"
+        ],
+        "y": [
+          1.0,
+          1.01,
+          1.02,
+          1.03
+        ]
+      },
+      {
+        "hovertemplate": "%{x}<br>Growth of 1: %{y:.4f}<extra></extra>",
+        "mode": "lines",
+        "name": "BT-0000000001 (adjusted prices)",
+        "type": "scatter",
+        "x": [
+          "2024-01-01",
+          "2024-02-01",
+          "2024-03-01",
+          "2024-04-01"
+        ],
+        "y": [
+          1.0,
+          1.01,
+          1.02,
+          1.03
+        ]
       }
     ],
     "layout": {
-      "annotations": [
-        {
-          "showarrow": false,
-          "text": "Unavailable: no stored equity curves, blocked: the server has no token configured.",
-          "x": 0.5,
-          "xref": "paper",
-          "y": 0.5,
-          "yref": "paper"
-        }
-      ],
       "meta": {
-        "asOf": "unknown",
-        "reason": "blocked: the server has no token configured",
+        "asOf": "<observed-at>",
+        "reason": "backtest run store",
         "source": "backtest-run-store",
-        "state": "unavailable"
+        "state": "live"
       },
       "xaxis": {
-        "visible": false
+        "title": {
+          "text": "Date"
+        }
       },
       "yaxis": {
-        "visible": false
+        "title": {
+          "text": "Growth of 1"
+        }
       }
     }
   },
