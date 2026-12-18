@@ -1,0 +1,58 @@
+{
+  "results": [
+    {
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "units": "10",
+      "price": "100.00",
+      "cost_basis": "900.00",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "other",
+        "id": "00000000-0000-4000-8000-000000000321",
+        "symbol": "CNRYRSU",
+        "raw_symbol": "CNRY-RSU-UNVESTED",
+        "description": "CANARY SYNTHETIC CORP RSU AWARD (unvested, not owned)",
+        "currency": "USD",
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": "40",
+      "price": "100.00",
+      "cost_basis": "0",
+      "currency": "USD",
+      "cash_equivalent": false
+    },
+    {
+      "instrument": {
+        "kind": "other",
+        "id": "00000000-0000-4000-8000-000000000322",
+        "symbol": "CNRYESP",
+        "raw_symbol": "CNRY-ESPP-PENDING",
+        "description": "CANARY SYNTHETIC CORP ESPP UNVESTED OPTION AWARD",
+        "currency": "USD",
+        "exchange": null,
+        "figi_instrument": null
+      },
+      "units": "25",
+      "price": null,
+      "cost_basis": null,
+      "currency": "USD",
+      "cash_equivalent": false
+    }
+  ],
+  "data_freshness": {
+    "as_of": "2026-12-15T21:00:00Z"
+  }
+}
