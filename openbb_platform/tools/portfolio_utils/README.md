@@ -42,6 +42,57 @@ pip install -e openbb_platform/tools/portfolio_utils
 
 Both wrappers hard-code the tool path. **After moving to `portfolio_utils/`, an operator that already had these registered under `Tools/` must update the scheduled task to the new path.**
 
+## Synthetic demo database (#1686)
+
+`portfolio_db/demo_seed.py` fills a **separate, synthetic-only** pair of schemas,
+`openbb_portfolio_demo` and `openbb_snaptrade_cache_demo`, so the advisor
+Workspace, the read API and the mirror status API can be shown end to end. It
+never touches `openbb_portfolio`, the source mirror or the FMP cache.
+
+It runs the real migrations in the runbook's order, then writes through the real
+code paths (connector control, mirror repository, owner decisions, snapshot and
+activity publishers, erasure service, auto-publish policy), so every trigger and
+fence applies. The data: one demo owner with a SnapTrade-sourced brokerage
+account (two positions generations, a balance, activities with one correction
+and one cancellation, an auto-publish policy) and a CSV-sourced IRA; a second
+demo owner whose SnapTrade connector is disconnected and erased. Values are
+round numbers over a fixed ticker basket (AAPL, MSFT, VTI, BND, SPY); labels
+are fake (`Demo Brokerage ****0001`).
+
+Guards: schema names must end in `_demo` and must not name a live schema; the
+host must be loopback or the exact `--allow-host` value; the password comes only
+from `--password-file` or `PDP_DEMO_DB_PASSWORD` and is never printed; the
+tombstone ledger (`--ledger`, absolute) must have `demo` in its file name. Run
+it as an admin account of a throwaway server (it creates the schemas and the
+triggers).
+
+```bash
+cd openbb_platform/tools/portfolio_utils
+python -m portfolio_utils.portfolio_db.demo_seed --dry-run          # counts only
+python -m portfolio_utils.portfolio_db.demo_seed --port <port> --user root \
+    --password-file <pw-file> --ledger <abs-dir>/erasure.demo.ledger
+```
+
+A re-run on a seeded database writes nothing. `--reset` drops and recreates both
+demo schemas and the demo ledger. The last lines print row counts and the demo
+owner id.
+
+Point the Workspace backend at the demo schemas with a read-only demo user
+(never a live user or the live schema names):
+
+```sql
+CREATE USER 'pdp_demo_reader'@'%' IDENTIFIED BY '<random>';
+GRANT SELECT ON openbb_portfolio_demo.* TO 'pdp_demo_reader'@'%';
+GRANT SELECT ON openbb_snaptrade_cache_demo.* TO 'pdp_demo_reader'@'%';
+```
+
+Then set `PDP_PORTFOLIO_DB_NAME=openbb_portfolio_demo` (and `HOST/PORT/USER/
+PASSWORD` for that user), `PDP_READ_API_OWNER_ID=<demo owner id>`,
+`PORTFOLIO_WIDGETS_CANONICAL=1`, and for the mirror status API
+`PDP_MIRROR_DB_NAME=openbb_snaptrade_cache_demo`. The reader settings accept
+exactly these two demo names besides the live ones. Live test:
+`tests/portfolio_db/test_demo_seed_live.py` (throwaway MySQL, `PDP_DDL_SMOKE_*`).
+
 ## Docs
 
 Per-tool specs, design docs, and run logs live under `docs_orig/` (verbatim carryover from `Tools/docs/`).
