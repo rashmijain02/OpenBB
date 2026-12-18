@@ -57,6 +57,13 @@ Lifecycle (FS-038 #1579, PRD 15.5 items 1-3, FR-042..FR-044):
   is recovered by calling :meth:`ConnectorControl.reconnect` again: it starts a
   fresh verification under a new epoch.
 
+Channel (#1646): owner lifecycle events carry the :class:`ConnectorControl`'s
+``channel`` (``operator_cli`` for the operator CLI, :mod:`.connector_cli`) and an
+optional ``reason_sha256`` (SHA-256 of the operator's reason text, never the
+text). The import-wizard routes leave both ``None`` (stored as NULL), so they
+work before ``migrate_lifecycle_channel`` is applied; NULL therefore means an
+owner-session route (``actor = 'owner'``) or the system.
+
 Erasure (FS-039 #1580): :class:`Tombstone` rows record a confirmed local
 erasure. :meth:`ConnectorControl.reconnect` refuses a tombstoned binding, so a
 restored or re-entered binding never resumes; the worker and publishers refuse
@@ -109,6 +116,9 @@ _SECRET_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LOCKED_SECRET_PREFIX = "locked:"  # noqa: S105  # nosec B105 (a name prefix)
 DISCONNECT_CONFIRMATION = "disconnect"
 PAUSABLE_STATES = frozenset({"ready", "consent_required"})
+# Lifecycle-event channels (#1646); ``None`` (NULL) is the wizard route.
+CHANNELS = frozenset({"owner_session", "operator_cli"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # ``verifying`` is the #1579 review recovery path: reconnecting again restarts a
 # verification whose completion conflicted (the epoch moved underneath it).
 RECONNECTABLE_STATES = frozenset(
@@ -198,7 +208,7 @@ class ConsentRecord:
 
 
 @dataclass(frozen=True)
-class LifecycleEvent:
+class LifecycleEvent:  # pylint: disable=too-many-instance-attributes
     """One ``connector_lifecycle_events`` row."""
 
     owner_id: str
@@ -207,6 +217,10 @@ class LifecycleEvent:
     actor: str
     at: datetime
     outcome_class: str
+    # #1646: how the owner acted (``operator_cli``) and the SHA-256 of a reason;
+    # ``None`` for the wizard routes and system events (stored as NULL).
+    channel: str | None = None
+    reason_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -404,17 +418,27 @@ def _check_provider(provider: str) -> str:
 class ConnectorControl:
     """Consent gate, epoch-bumping control changes and enqueue-only sync."""
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         repo: ControlRepository,
         queue: JobQueue,
         clock: Callable[[], datetime] = _now,
         consent_max_age: timedelta = CONSENT_MAX_AGE,
+        *,
+        channel: str | None = None,
+        reason_sha256: str | None = None,
     ) -> None:
+        """``channel`` and ``reason_sha256`` stamp the owner lifecycle events (#1646)."""
+        if channel is not None and channel not in CHANNELS:
+            raise ControlError("invalid channel")
+        if reason_sha256 is not None and not _SHA256_RE.match(reason_sha256):
+            raise ControlError("invalid reason digest")
         self.repo = repo
         self.queue = queue
         self.clock = clock
         self.consent_max_age = consent_max_age
+        self.channel = channel
+        self.reason_sha256 = reason_sha256
 
     # -- gate ----------------------------------------------------------------
     def gate(self, owner_id: str, provider: str) -> GateResult:
@@ -531,7 +555,7 @@ class ConnectorControl:
         binding = self.repo.binding(owner_id, provider)
         state, event = None, None
         if binding is not None:
-            event = LifecycleEvent(owner_id, binding.id, "revoke", "owner", now, "ok")
+            event = self._owner_event(owner_id, binding.id, "revoke", now, "ok")
             if binding.state == "ready":
                 state = "consent_required"
         return self._commit(
@@ -586,8 +610,8 @@ class ConnectorControl:
                 binding_state="disconnected",
                 binding_secret_ref=f"{LOCKED_SECRET_PREFIX}{old[:64]}",
                 binding_disconnected=True,
-                lifecycle=LifecycleEvent(
-                    owner_id, binding.id, "disconnect", "owner", now, "local_disconnect"
+                lifecycle=self._owner_event(
+                    owner_id, binding.id, "disconnect", now, "local_disconnect"
                 ),
             )
         )
@@ -627,8 +651,8 @@ class ConnectorControl:
                 binding_id=binding.id,
                 binding_state="verifying",
                 binding_secret_ref=secret_ref,
-                lifecycle=LifecycleEvent(
-                    owner_id, binding.id, "reconnect", "owner", now, "verifying"
+                lifecycle=self._owner_event(
+                    owner_id, binding.id, "reconnect", now, "verifying"
                 ),
             )
         )
@@ -748,10 +772,24 @@ class ConnectorControl:
                 at=now,
                 binding_id=binding.id,
                 binding_state=state,
-                lifecycle=LifecycleEvent(
-                    binding.owner_id, binding.id, event, "owner", now, "ok"
+                lifecycle=self._owner_event(
+                    binding.owner_id, binding.id, event, now, "ok"
                 ),
             )
+        )
+
+    def _owner_event(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self, owner_id: str, binding_id: str, event: str, at: datetime, outcome: str
+    ) -> LifecycleEvent:
+        return LifecycleEvent(
+            owner_id,
+            binding_id,
+            event,
+            "owner",
+            at,
+            outcome,
+            channel=self.channel,
+            reason_sha256=self.reason_sha256,
         )
 
     def _commit(self, change: PolicyChange) -> int:
