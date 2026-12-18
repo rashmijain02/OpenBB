@@ -108,6 +108,18 @@ class TestCallbackWrapper:
         assert "<OWNER-REDACTED>" in out
         assert "<ACCT-1>" in out
 
+    def test_callback_redacts_eval_account_numbers(self):
+        """#1724: moved from the golden set's former account-list scenario."""
+        from openbb_agents.guardrails import pii_redaction_callback
+
+        ctx = _FakeCtx({})
+        tool_output = '[{"account": "Z98765432"}, {"account": "Y11223344"}]'
+        out = pii_redaction_callback(ctx, f"Accounts: {tool_output}")
+        assert "Z98765432" not in out
+        assert "Y11223344" not in out
+        assert "<ACCT-1>" in out
+        assert "<ACCT-2>" in out
+
     def test_callback_initializes_pii_map(self):
         from openbb_agents.guardrails import pii_redaction_callback
 

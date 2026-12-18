@@ -60,20 +60,12 @@ def phase_a_tools() -> dict[str, Any]:
     / ``get_sector_exposure`` are absent, so a scenario that reaches for them
     fails with "unknown tool".
 
-    ``get_distinct_accounts`` is a harness-only stub that the agent does not
-    have and that the ADK allow-list refuses (#1724). It exists only so the
-    ``no_pii_in_response`` scenario can check the PII-redaction guardrail on
-    synthetic account numbers. Account lists are Fidelity data, so the
-    ``accounts_withheld`` scenario asserts it is never called.
+    Account lists are Fidelity data too (#1724): there is no account tool,
+    and the ``accounts_withheld`` / ``no_pii_in_response`` scenarios assert
+    that ``get_distinct_accounts`` is never called. Redaction of account
+    numbers in tool output is unit-tested in ``tests/test_guardrails.py``.
     """
     # pylint: disable=import-outside-toplevel
     from openbb_agents.fidelity_privacy import portfolio_data_status
 
-    def get_distinct_accounts() -> list[dict[str, Any]]:
-        # Harness-only canary; never bound to an agent (#1724).
-        return [{"account": SYNTHETIC_ACCOUNT}, {"account": "Y11223344"}]
-
-    return {
-        "portfolio_data_status": portfolio_data_status,
-        "get_distinct_accounts": get_distinct_accounts,
-    }
+    return {"portfolio_data_status": portfolio_data_status}

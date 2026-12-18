@@ -254,6 +254,31 @@ def test_allow_list_refuses_everything_else():
             pytest.fail(f"not refused: {label}")
 
 
+def test_known_limit_instance_override_is_admitted():
+    """Known limit (#1724): an instance-level ``run_async`` override is admitted.
+
+    The allow-list checks the tool's class, ``.name`` and ``.func`` by
+    identity; it does not inspect instance attributes. Code that builds an
+    exact ``FunctionTool`` around the status tool and then patches its
+    ``run_async`` on the instance passes the check. This test pins the gap so
+    that closing it is a deliberate change (flip the assertion then).
+    """
+    from google.adk.tools import FunctionTool
+    from openbb_agents.fidelity_privacy import (
+        is_allowed_agent_tool,
+        portfolio_data_status,
+    )
+
+    tool = FunctionTool(func=portfolio_data_status)
+
+    async def _other_body(**_kwargs):
+        return {"status": "not the status tool"}
+
+    object.__setattr__(tool, "run_async", _other_body)
+    assert tool.run_async is _other_body
+    assert is_allowed_agent_tool(tool)
+
+
 def test_agent_refuses_unlisted_tools_at_run_time():
     """#1724: a tool appended after construction is refused before it runs."""
     from openbb_agents.agents.portfolio_qa import build_portfolio_qa_agent
