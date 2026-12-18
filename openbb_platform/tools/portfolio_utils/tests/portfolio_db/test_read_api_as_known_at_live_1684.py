@@ -322,3 +322,67 @@ def test_live_a8_shared_activity_omitted_only_where_the_erased_revision_may_be_k
     assert codes == [spec.OMITTED]
     late, codes = read(starts[g3])
     assert (shared, 3) in late and codes == [spec.OMITTED]
+
+
+def test_live_cancelled_pick_with_an_unexplained_gap_fails_closed(world):
+    """Review fix: a cancelled pick that carries an unexplained gap is refused.
+
+    S r1 active (g1), S r2 cancelled (g2), S r3 missing with no erased interval
+    (a pre-#1643 erasure), S r4 active (g4); g3 is an unrelated publish. At
+    K = START(g3) the pick is r2: the SQL must keep it (not drop it as
+    cancelled) so the service answers ``history_unavailable``, never a ``hit``
+    with S silently absent.
+    """
+    w = world
+    w.link(w.account, "csv_import")
+
+    def publish(key, ref):
+        c = replace(
+            al.cand(w, [al.row(w, key, trade_date=date(2026, 1, 3))], ref),
+            source_kind="csv_import",
+        )
+        time.sleep(0.002)
+        return al.publish(w, c).generation_id
+
+    g1, g2, g3, g4 = (publish(f"csv_import:f:{n}", f"csv:{n}") for n in "1234")
+    starts = {g: _start_of(w, g) for g in (g1, g2, g3, g4)}
+    shared = _activity(w, "2026-01-02")
+    s1 = _revision(w, shared, 1, g1, None, "csv_import")
+    s2 = _revision(w, shared, 2, g2, s1, "csv_import")
+    s4 = _revision(w, shared, 4, g4, s2, "csv_import")
+    _effective(w, shared, s4)
+    admin = w.admin()  # lifecycles as a backfill session writes them
+    _exec(
+        admin,
+        f"INSERT INTO {mal.SESSIONS_TABLE} (connection_id) VALUES (CONNECTION_ID())",
+    )
+    for rid, lifecycle in ((s1, "active"), (s2, "cancelled"), (s4, "active")):
+        _exec(admin, INS, (rid, w.owner, lifecycle, "backfill"))
+    _exec(
+        admin,
+        f"UPDATE {mal.SESSIONS_TABLE} SET closed_at=NOW(6)"
+        " WHERE connection_id=CONNECTION_ID()",
+    )
+    svc = _svc(w)
+
+    def read(k: datetime, **kw):
+        return svc.read_resource(
+            w.owner,
+            w.account,
+            "activities",
+            as_known_at=k.replace(tzinfo=timezone.utc),
+            **kw,
+        )
+
+    for k in (starts[g3], starts[g2], starts[g4] - US):
+        with pytest.raises(errors.HistoryUnavailable):
+            read(k)
+    # r1 (no gap to r2) and r4 are served; a window without S still answers
+    assert (shared, 1) in {
+        (r["id"], r["revision_no"]) for r in read(starts[g2] - US)["data"]
+    }
+    assert (shared, 4) in {
+        (r["id"], r["revision_no"]) for r in read(starts[g4])["data"]
+    }
+    other = read(starts[g3], start_date=date(2026, 1, 3))
+    assert other["cache_state"] == "hit" and len(other["data"]) == 3

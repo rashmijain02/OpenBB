@@ -314,8 +314,14 @@ def known_horizon(h: History, owner, account, k):
     }
 
 
-def known_activities(h: History, owner, account, k, lo, hi, after, limit):
-    """Activities at their revision known at ``k`` (design 5.2)."""
+def known_activities(  # pylint: disable=too-many-arguments
+    h: History, owner, account, k, lo, hi, after, limit, flagged=False
+):
+    """Activities at their revision known at ``k`` (design 5.2).
+
+    A cancelled pick is dropped unless its gap must fail the request
+    (unexplained, or any gap when ``flagged``): the service refuses it.
+    """
     chain = _chain_intervals(h, owner, account)
     chain_gens = {
         gid
@@ -369,7 +375,8 @@ def known_activities(h: History, owner, account, k, lo, hi, after, limit):
         if gap and erased_in(sr, None if sn is None else min(k, sn)):
             continue  # an erased revision may have been known at k (3.4)
         lifecycle = h.lifecycles.get(r["id"])
-        if lifecycle == "cancelled":
+        unexplained = gap and not erased_in(sr, sn)
+        if lifecycle == "cancelled" and not (gap and (unexplained or flagged)):
             continue
         out.append(
             {
@@ -381,7 +388,7 @@ def known_activities(h: History, owner, account, k, lo, hi, after, limit):
                 },
                 "lifecycle": lifecycle,
                 "revision_gap": int(gap),
-                "unexplained_gap": int(gap and not erased_in(sr, sn)),
+                "unexplained_gap": int(unexplained),
             }
         )
     out.sort(key=lambda r: (r["trade_date"], r["id"]))
@@ -408,7 +415,9 @@ class KnownSession(FakeSession):
         self.s.calls.append("activity_horizon")
         return known_horizon(self.h, owner_id, account_id, k)
 
-    def activities_known(self, owner_id, account_id, k, start, end, after, limit):
+    def activities_known(  # pylint: disable=too-many-arguments
+        self, owner_id, account_id, k, start, end, after, limit, *, flagged
+    ):
         self.s.calls.append("activities_known")
         return known_activities(
             self.h,
@@ -419,6 +428,7 @@ class KnownSession(FakeSession):
             end or date(9999, 12, 31),
             after,
             limit,
+            flagged,
         )
 
 

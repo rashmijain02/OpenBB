@@ -204,15 +204,23 @@ _HORIZON = (
 # revision may have been known at K); a gap with no erased interval in
 # [START(r), START(n)] at all is returned flagged ``unexplained_gap`` and the
 # service refuses the request. ``a.status`` is deliberately not read (3.3).
+# A cancelled pick is not returned, except when its gap must fail the request
+# (unexplained, or any gap when the pre-#1643 flag p is set, R2): dropping it
+# would answer ``hit`` with the activity silently absent (fail-open).
 _GAP = "(n.id IS NOT NULL AND n.revision_no > r.revision_no + 1)"
+
+
+def _unexplained(x: str, sr: str, sn: str) -> str:
+    """Return the test: a gap with no erased interval in [START(r), START(n)]."""
+    return f"({_GAP} AND NOT {_erased_between(x, _start(sr, 'r'), _start(sn, 'n'))})"
+
+
 _KNOWN_ACTIVITIES = (
     "SELECT a.id, a.activity_class, a.trade_date, a.trade_at, a.time_precision, "
     "a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
     f"r.original_type, {_VSTATE_ACTIVITY}, r.currency, r.description, "
     f"l.lifecycle, {_GAP} AS revision_gap, "
-    f"({_GAP} AND NOT "
-    f"{_erased_between('x', _start('s1', 'r'), _start('s2', 'n'))}) "
-    "AS unexplained_gap "
+    f"{_unexplained('x', 's1', 's2')} AS unexplained_gap "
     "FROM activities a JOIN activity_revisions r "
     "ON r.owner_id = %(owner)s AND r.owner_id = a.owner_id AND r.activity_id = a.id "
     "JOIN canonical_generations g "
@@ -234,7 +242,8 @@ _KNOWN_ACTIVITIES = (
     f"AND q.revision_no > r.revision_no AND {_known('k2', 'q')}) "
     f"AND NOT ({_GAP} AND "
     f"{_erased_between('y', _start('s3', 'r'), 'LEAST(%(k)s, ' + _start('s4', 'n') + ')')}) "
-    "AND (l.lifecycle IS NULL OR l.lifecycle = 'active') "
+    "AND (l.lifecycle IS NULL OR l.lifecycle = 'active' "
+    f"OR ({_GAP} AND (%(p)s = 1 OR {_unexplained('z', 's5', 's6')}))) "
     "ORDER BY a.trade_date, a.id LIMIT %(limit)s"
 )
 _NAMED = re.compile(r"%\((\w+)\)s")
@@ -376,8 +385,15 @@ class SqlSession:
         end: date | None,
         after: list[str] | None,
         limit: int,
+        *,
+        flagged: bool,
     ):
-        """Activities at their revision known at ``k``, keyset by date/id (5.2)."""
+        """Activities at their revision known at ``k``, keyset by date/id (5.2).
+
+        ``flagged`` is the pre-#1643 erasure flag ``p`` of 5.1: with it, a
+        cancelled pick with any revision gap is returned so the service can
+        refuse it (R2).
+        """
         key = after or [_MIN_DATE.isoformat(), _MIN_KEY]
         values = {
             "owner": owner_id,
@@ -389,6 +405,7 @@ class SqlSession:
             "after_date": key[0],
             "after_id": key[1],
             "limit": limit + 1,
+            "p": int(flagged),
         }
         return self._named("activities_known", values)
 

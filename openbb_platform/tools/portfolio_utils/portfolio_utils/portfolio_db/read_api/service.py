@@ -457,11 +457,14 @@ class ReadService:
         pinned, after, limit, scope = paging
         if after is not None and len(after) != 2:
             raise InvalidCursor()
+        unsettled = k > self._clock() - self._settle_horizon
         gen = s.generation(owner_id, account_id, "activities", k)
         if gen is None or gen.get("erased_generation"):
             if after is not None:
                 raise GenerationChanged()
             warnings = [dict(_ERASED_WARNING)] if gen is not None else []
+            if unsettled:  # a later interval may still start at or before K
+                warnings.append(dict(_UNSETTLED_WARNING))
             return _envelope(None, "miss", meta, warnings=warnings)
         horizon = s.activity_horizon(owner_id, account_id, k)
         if int(horizon["unplaced"]):
@@ -470,10 +473,14 @@ class ReadService:
         pin = f"k:{gen['id']}:{int(horizon['intervals'])}:{erased}:{int(flagged)}"
         if after is not None and pin != pinned:
             raise GenerationChanged()
-        rows = s.activities_known(owner_id, account_id, k, lo, hi, after, limit)
+        rows = s.activities_known(
+            owner_id, account_id, k, lo, hi, after, limit, flagged=flagged
+        )
         for row in rows[:limit]:
             if (
-                row["lifecycle"] is None
+                # a missing lifecycle, or a cancelled pick the repository kept
+                # because its gap must refuse the request
+                row["lifecycle"] != "active"
                 or row["unexplained_gap"]
                 or (flagged and row["revision_gap"])  # R2
             ):
@@ -499,7 +506,7 @@ class ReadService:
         warnings: list[dict[str, Any]] = []
         if erased or flagged:
             warnings.append(dict(_OMITTED_WARNING))
-        if k > self._clock() - self._settle_horizon:
+        if unsettled:
             warnings.append(dict(_UNSETTLED_WARNING))
         state = "verified-empty" if empty_proven else "hit"
         return _envelope(data, state, meta, page, warnings)

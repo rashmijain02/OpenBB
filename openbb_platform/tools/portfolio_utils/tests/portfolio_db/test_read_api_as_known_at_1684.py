@@ -488,6 +488,23 @@ def test_a15_cut_within_the_settle_horizon_is_unsettled():
     )
 
 
+def test_a15_miss_within_the_settle_horizon_is_unsettled():
+    # no interval yet: a plain miss, but the answer may still change
+    w = World()
+    w.now = at(9)
+    near = utc(at(9) - timedelta(minutes=5)) + US
+    env = w.read(as_known_at=near)
+    assert (env["cache_state"], codes(env)) == ("miss", ["as_known_at_unsettled"])
+    settled = w.read(as_known_at=utc(at(9) - timedelta(minutes=5)))
+    assert (settled["cache_state"], codes(settled)) == ("miss", [])
+    # the pick is erased and K is unsettled
+    w = World().through(6)
+    w.now = T5 + timedelta(minutes=2)
+    env = w.read(as_known_at=utc(T5 + timedelta(minutes=1)))
+    assert env["cache_state"] == "miss"
+    assert codes(env) == ["generation_erased", "as_known_at_unsettled"]
+
+
 def test_settle_horizon_default_is_five_minutes():
     from portfolio_utils.portfolio_db.read_api import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
         settings,
@@ -580,6 +597,70 @@ def test_r2_with_the_flag_any_served_revision_gap_is_refused():
     for i in w.h.intervals:
         i["opened_by"] = "backfill"
     _unavailable(w, as_known_at=utc(T2 - US))
+
+
+def _cancelled_gap_world() -> World:
+    """S r1 active (g1, t1), S r2 cancelled (g2, t2), S r4 active (g4, t4).
+
+    g3 (t3) also carried S r3, which is gone with no erased interval left
+    (a pre-#1643 erasure). At K in [t3, t4) the pick is r2: cancelled, with
+    an unexplained gap to r4.
+    """
+    w = World()
+    w.h.headers.append(header(S, date(2026, 1, 10)))
+    c = w.chain
+    c.publish(T1, [(S, 1, "active", "1")])
+    c.publish(T2, [(S, 2, "cancelled", "2")])
+    g3 = c.publish(T3, [(S, 3, "active", "3"), (X, 1, "active", "10")])
+    c.publish(T4, [(S, 4, "active", "4")])
+    w.h.revisions = [
+        r
+        for r in w.h.revisions
+        if not (r["generation_id"] == g3 and r["activity_id"] == S)
+    ]
+    return w
+
+
+def test_cancelled_pick_with_an_unexplained_gap_fails_closed():
+    w = _cancelled_gap_world()
+    _unavailable(w, as_known_at=utc(T3))  # not a hit with S silently absent
+    _unavailable(w, as_known_at=utc(T2))  # the gap r2 -> r4 is K independent
+    _unavailable(w, as_known_at=utc(T4 - US))
+    # same answer as when r2 is active
+    r2 = next(r["id"] for r in w.h.revisions if r["revision_no"] == 2)
+    w.h.lifecycles[r2] = "active"
+    _unavailable(w, as_known_at=utc(T3))
+    w.h.lifecycles[r2] = "cancelled"
+    # at r1 (no gap to r2) and at r4 the cut still answers
+    assert rows(w.read(as_known_at=utc(T2 - US))) == {(S, 1, "1")}
+    assert (S, 4, "4") in rows(w.read(as_known_at=utc(T4)))
+    # a window that does not touch S answers
+    assert rows(w.read(as_known_at=utc(T3), start_date=date(2026, 1, 11))) == set()
+
+
+def test_r2_cancelled_pick_with_a_served_gap_and_the_flag_fails_closed():
+    w = _shared_world()
+    s1 = next(
+        r["id"]
+        for r in w.h.revisions
+        if r["activity_id"] == S and r["revision_no"] == 1
+    )
+    w.h.lifecycles[s1] = "cancelled"
+    # without the flag a cancelled r1 is simply not returned ...
+    assert rows(w.read(as_known_at=utc(T2 - US))) == set()
+    # ... with a pre-#1643 erasure on record its gap is not provable either
+    for i in w.h.intervals:
+        i["opened_by"] = "backfill"
+    _unavailable(w, as_known_at=utc(T2 - US))
+
+
+def test_cancelled_pick_without_a_gap_stays_filtered():
+    w = World().through(4)
+    for i in w.h.intervals:
+        i["opened_by"] = "backfill"
+    w.h.tombstones.append((OWNER, T1 - US))  # p = 1
+    env = w.read(as_known_at=utc(T4))
+    assert Y not in {r[0] for r in rows(env)} and codes(env) == [OMITTED]
 
 
 # ---- A19, A20, A21 --------------------------------------------------------------------

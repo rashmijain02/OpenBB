@@ -389,8 +389,12 @@ WHERE a.owner_id = %s AND a.account_id = %s
                         AND x.generation_id IS NULL
                         AND x.in_force_from >= START(r)
                         AND x.in_force_from <= LEAST(%s, START(n))))   -- K
-  -- D4: cancelled at K is not returned; a missing lifecycle is returned and fails closed in the service
-  AND (l.lifecycle IS NULL OR l.lifecycle = 'active')
+  -- D4: cancelled at K is not returned; a missing lifecycle is returned and fails closed in the service.
+  -- A cancelled pick whose gap must refuse the request (unexplained, or any gap when p = 1, R2) is
+  -- returned too, so the service refuses it instead of answering hit with the activity absent.
+  AND (l.lifecycle IS NULL OR l.lifecycle = 'active'
+       OR (n.revision_no > r.revision_no + 1 AND (%s = 1   -- p (5.1); n as in the 3.4 omission test
+                                OR <unexplained_gap, as in the select list>)))
 ORDER BY a.trade_date, a.id
 LIMIT %s;                                                    -- limit + 1
 ```
