@@ -37,11 +37,11 @@ Status summary:
 
 | Kind | Total | covered | partial | gap | owner-only |
 |---|---|---|---|---|---|
-| Acceptance tests | 33 | 19 | 13 | 0 | 1 |
+| Acceptance tests | 33 | 20 | 12 | 0 | 1 |
 | Success criteria | 18 | 8 | 6 | 2 | 2 |
-| Functional requirements | 60 | 44 | 15 | 0 | 1 |
+| Functional requirements | 60 | 45 | 14 | 0 | 1 |
 | Non-functional requirements | 8 | 5 | 3 | 0 | 0 |
-| All | 119 | 76 | 37 | 2 | 4 |
+| All | 119 | 78 | 35 | 2 | 4 |
 
 ## 2. Test file index
 
@@ -82,6 +82,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | mirror_live | `snaptrade_integration/test_mirror_repository_live.py` |
 | mread | `snaptrade/test_mirror_read_api_service.py` |
 | mread_live | `portfolio_db/test_mirror_read_api_live.py` |
+| metrics | `portfolio_db/test_metrics_exporter_1647.py` |
 | n_accounts | `snaptrade_normalize/test_accounts.py` |
 | n_act | `snaptrade_normalize/test_normalize_activities.py` |
 | n_bal | `snaptrade_normalize/test_balances.py` |
@@ -256,11 +257,11 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | NFR-001 | Deterministic for same inputs | n_act::order_independent, rec_act::output_is_order_independent, rec_rules::rule_ids_deterministic | covered | |
 | NFR-002 | Integrity over availability | snap::partial_never_replaces_and_writes_nothing | covered | |
 | NFR-003 | Reads use MySQL only | stc::miss_is_null_data_not_zero_holdings, readsql::import_boundary_no_adapter_no_fmp_no_network | covered | |
-| NFR-004 | Bounded retries, queues, storage, retention | retry::policy_rejects_unbounded_settings, envelope::max_pages_must_be_bounded, mirror::storage_threshold_refuses_to_start_a_run | partial | Retention job (D7); G-4 (#1647) metrics exporter for operational status. |
+| NFR-004 | Bounded retries, queues, storage, retention | retry::policy_rejects_unbounded_settings, envelope::max_pages_must_be_bounded, mirror::storage_threshold_refuses_to_start_a_run | partial | Retention job (D7). Operational status (not a bound) is exported by the G-4 metrics exporter (#1647); queue depth is not (the status call has no job queue). |
 | NFR-005 | Reversible without deleting CSV evidence | drill::connector_disable_leaves_csv_only_state_intact, rollback::rollback_never_deletes_or_rewrites_facts | partial | Rollback evidence: #1640 (merged via PR #1644). G-5 (#1648) still open: the drill does not exercise balances, BofA flows or the legacy compat tables. |
 | NFR-006 | Synthetic, isolated tests | isol::apply_isolated_env_strips_snaptrade_credentials, isol::mysql_dead_endpoint_cannot_be_reached, fixtures::no_real_looking_identifiers_in_fixtures | covered | |
 | NFR-007 | Keyboard-operable, clear status, no color-only meaning | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (static contract + rendered controls) | partial | Owner console: native named buttons, labelled inputs, focus-visible, status live region, focus retention after re-render (static + fake-DOM). Not covered: real-browser keyboard run, other Workspace widgets. |
-| NFR-008 | No private data in telemetry or model calls | aiex::last_line_still_refuses_classified_context_before_the_question, redact::full_run_logs_nothing_sensitive | covered | No telemetry exporter exists yet (G-4, #1647). |
+| NFR-008 | No private data in telemetry or model calls | aiex::last_line_still_refuses_classified_context_before_the_question, redact::full_run_logs_nothing_sensitive, metrics::forbidden_label_keys_are_refused, metrics::sensitive_label_values_are_refused_for_every_key, metrics::output_has_only_allowlisted_labels_and_no_canaries, metrics::non_loopback_binds_are_refused | covered | |
 
 ## 7. Gates and owner evidence (PRD sections 5 and 20)
 
@@ -284,7 +285,6 @@ Agents cannot pass these. Each needs the owner's recorded decision.
 | Item | Source | Affects | Needs owner? |
 |---|---|---|---|
 | G-3: no operator CLI for pause/resume/disconnect (#1646) | runbook section 8 | FR-048 | No |
-| G-4: no metrics exporter enforcing the allowlist (#1647) | runbook section 8 | NFR-004, NFR-008 | No |
 | G-5: rollback drill covers positions and activities only; not balances, BofA flows or legacy compat tables (#1648; rollback evidence #1640) | runbook section 8 | AT-25, SC-014, FR-046, NFR-005 | No |
 | #1643: as-of reads after an erasure restore can return the wrong generation | issue | AT-33, FR-054, FR-059 | No |
 | #1645: owner roles can insert deferred auto-policy decision rows | issue | FR-034 | No |
