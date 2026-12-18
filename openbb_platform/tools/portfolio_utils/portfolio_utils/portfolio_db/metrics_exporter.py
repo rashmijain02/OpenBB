@@ -4,11 +4,15 @@ Runbook G-4, NFR-004, NFR-008. Usage
 (``python -m portfolio_utils.portfolio_db.metrics_exporter``)::
 
     metrics_exporter [--health-file PATH] [--control] --once
-    metrics_exporter [--health-file PATH] [--control] [--host 127.0.0.1] [--port 9647]
+    metrics_exporter [--health-file PATH] [--host 127.0.0.1] [--port 9647]
 
 ``--once`` prints one Prometheus text exposition to stdout (for a textfile
 collector or a manual check). Without it the exporter serves ``GET /metrics``
-on a loopback address.
+on a loopback address. ``--control`` is refused in serve mode
+(``control_requires_once``): it holds owner-control database credentials and
+takes share locks on every read, so a long-lived scrape target must not carry
+it. Run ``--control --once`` on a timer instead; a read-only reader role is
+#1666.
 
 Rules this module enforces (runbook section 7):
 
@@ -33,6 +37,11 @@ Rules this module enforces (runbook section 7):
   ``127.0.0.1``) and literal loopback addresses (``127.0.0.0/8``, ``::1``)
   only; anything else, including other host names, is refused before a socket
   is opened, and the bound address is checked again after binding.
+* **Bounded serving.** The server is single-threaded (one request at a time,
+  so at most one collection and one control read run at once; a lock also
+  serializes collection), every request has a whole-request deadline
+  (:data:`REQUEST_TIMEOUT_SECONDS`), ``SO_REUSEADDR`` is off and a request
+  error is logged by exception class only.
 
 Exit codes: 0 ok, 2 refused (bad bind address or settings), 1 failure.
 """
@@ -43,6 +52,7 @@ Exit codes: 0 ok, 2 refused (bad bind address or settings), 1 failure.
 from __future__ import annotations
 
 import argparse
+import io
 import ipaddress
 import json
 import logging
@@ -50,11 +60,14 @@ import math
 import os
 import re
 import socket
+import stat
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -68,6 +81,8 @@ STATE_DIR_ENV = "SNAPTRADE_WORKER_STATE_DIR"
 OWNER_ID_ENV = "IMPORT_WIZARD_OWNER_ID"  # the CLI's and the wizard's owner
 HEALTH_FILE_NAME = "health.json"
 MAX_HEALTH_BYTES = 64 * 1024
+MAX_INT_VALUE = 2**53  # largest integer a float (and Prometheus) holds exactly
+REQUEST_TIMEOUT_SECONDS = 5.0
 OTHER = "other"
 
 # -- closed enums (one per label key) -----------------------------------------
@@ -403,7 +418,7 @@ def _format_number(value: float) -> str:
         return "NaN"
     if math.isinf(value):
         return "+Inf" if value > 0 else "-Inf"
-    if float(value).is_integer() and abs(value) < 2**53:
+    if float(value).is_integer() and abs(value) <= MAX_INT_VALUE:
         return str(int(value))
     return repr(float(value))
 
@@ -479,19 +494,63 @@ def _parse_ts(value: Any) -> datetime | None:
 
 
 def _int_field(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Return ``value`` clamped to ``0..2**53``, or ``None`` if not a usable number.
+
+    A non-finite float, or an integer too large to become a float, is treated
+    as absent so one bad field never fails the whole scrape.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(min(max(number, 0.0), float(MAX_INT_VALUE)))
+
+
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)  # POSIX: refuse a symlink as the last component
+    | getattr(os, "O_NONBLOCK", 0)  # POSIX: never block on a FIFO
+    | getattr(os, "O_BINARY", 0)  # Windows: no newline translation
+)
+
+
+def _read_regular_file(path: Path, limit: int) -> bytes | None:
+    """Return up to ``limit`` bytes of a regular file, or ``None``.
+
+    Opened with ``O_NOFOLLOW``/``O_NONBLOCK`` where the platform has them
+    (Windows has neither) and checked with ``fstat`` on the open descriptor,
+    so a symlink, FIFO, device or directory is never read.
+    """
+    try:
+        fd = os.open(os.fspath(path), _OPEN_FLAGS)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while size < limit:
+            chunk = os.read(fd, limit - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def read_health(path: Path) -> dict[str, Any] | None:
     """Return the health file as a dict, or ``None`` if missing or unreadable."""
-    try:
-        with Path(path).open("rb") as fh:
-            raw = fh.read(MAX_HEALTH_BYTES + 1)
-    except OSError:
-        return None
-    if len(raw) > MAX_HEALTH_BYTES:
+    raw = _read_regular_file(Path(path), MAX_HEALTH_BYTES + 1)
+    if raw is None or len(raw) > MAX_HEALTH_BYTES:
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -680,10 +739,45 @@ def check_port(port: int) -> int:
     return port
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Socket reader that refuses to read past a whole-request deadline.
+
+    A plain socket timeout restarts on every byte, so a client that trickles
+    one byte at a time could hold the server indefinitely; each ``recv`` here
+    only gets the time left until the deadline.
+    """
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        """Wrap ``sock`` until ``deadline`` (``time.monotonic`` seconds)."""
+        super().__init__()
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        """Return ``True``."""
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        """Receive into ``buffer``; raise ``TimeoutError`` once the deadline passed."""
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(buffer)
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "snaptrade-metrics"
     sys_version = ""
     collector: Callable[[], str]
+    timeout = REQUEST_TIMEOUT_SECONDS  # socket timeout; also the request deadline
+
+    def setup(self) -> None:
+        """Read the request through a reader bound to one whole-request deadline."""
+        super().setup()
+        self.rfile.close()  # drop the makefile reference so the socket can close
+        deadline = time.monotonic() + float(self.timeout or REQUEST_TIMEOUT_SECONDS)
+        self.rfile = io.BufferedReader(_DeadlineReader(self.connection, deadline))
 
     def do_GET(self) -> None:  # noqa: N802
         """Serve ``/metrics``; every other path is 404."""
@@ -700,6 +794,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, code: int, body: str, content_type: str) -> None:
         data = body.encode("utf-8")
+        self.connection.settimeout(self.timeout)  # writes get their own timeout
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -712,19 +807,41 @@ class _Handler(BaseHTTPRequestHandler):
         del format, args
 
 
-class LoopbackMetricsServer(ThreadingHTTPServer):
-    """A ``ThreadingHTTPServer`` that only ever listens on a loopback address."""
+class LoopbackMetricsServer(HTTPServer):
+    """A single-threaded ``HTTPServer`` that only ever listens on loopback.
 
-    daemon_threads = True
+    One request is handled at a time and each has a whole-request deadline
+    (``timeout``, default :data:`REQUEST_TIMEOUT_SECONDS`), so idle or slow
+    clients cannot pile up threads, and collection (with its control
+    database read) never runs concurrently; a lock enforces that too, for
+    any caller that drives the handler from several threads.
+    """
 
-    def __init__(self, host: str, port: int, collector: Callable[[], str]) -> None:
+    allow_reuse_address = False
+    request_queue_size = 5
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        collector: Callable[[], str],
+        timeout: float = REQUEST_TIMEOUT_SECONDS,
+    ) -> None:
         """Check the address, bind, then check the bound address again."""
         address = check_loopback(host)
         check_port(port)
         if ":" in address:
             self.address_family = socket.AF_INET6
+        lock = threading.Lock()
+
+        def serialized() -> str:
+            with lock:
+                return collector()
+
         handler = type(
-            "MetricsHandler", (_Handler,), {"collector": staticmethod(collector)}
+            "MetricsHandler",
+            (_Handler,),
+            {"collector": staticmethod(serialized), "timeout": float(timeout)},
         )
         super().__init__((address, port), handler)
         bound = self.server_address[0]
@@ -735,6 +852,13 @@ class LoopbackMetricsServer(ThreadingHTTPServer):
         if not ok:  # pragma: no cover - defence in depth
             self.server_close()
             raise ExporterRefused("bind_not_loopback")
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Log the exception class only: no client address, no traceback."""
+        del request, client_address
+        LOG.warning(
+            "metrics exporter: request failed (%s)", type(sys.exc_info()[1]).__name__
+        )
 
 
 # -- CLI ----------------------------------------------------------------------------
@@ -762,7 +886,7 @@ def _parser() -> argparse.ArgumentParser:
         "--control",
         action="store_true",
         help=f"also export the connector status (needs {OWNER_ID_ENV} and "
-        "PDP_PORTFOLIO_DB_*)",
+        "PDP_PORTFOLIO_DB_*); only with --once (run it on a timer)",
     )
     p.add_argument("--host", default=DEFAULT_HOST, help="loopback address only")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -789,6 +913,10 @@ def main(
     args = _parser().parse_args(argv)
     env = os.environ if environ is None else environ
     try:
+        if args.control and not args.once:
+            # Owner-control credentials and FOR SHARE locks on every scrape are
+            # not acceptable in a long-lived server; a reader role is #1666.
+            raise ExporterRefused("control_requires_once")
         if not args.once:
             check_loopback(args.host)
             check_port(args.port)

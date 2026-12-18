@@ -450,19 +450,36 @@ mode 700; run as the same user or inside the worker container):
 SNAPTRADE_WORKER_STATE_DIR=<state-dir> \
   python -m portfolio_utils.portfolio_db.metrics_exporter --once
 
-# serve GET /metrics on loopback (default 127.0.0.1:9647)
+# serve GET /metrics on loopback (default 127.0.0.1:9647); health file only
 python -m portfolio_utils.portfolio_db.metrics_exporter --host 127.0.0.1 --port 9647
 
-# add the connector status (owner-control DB credentials, as connector_cli)
+# add the connector status: run once per interval from a timer (systemd timer
+# or cron) into a node_exporter textfile collector, never as a server
 IMPORT_WIZARD_OWNER_ID=<owner-uuid> \
-  python -m portfolio_utils.portfolio_db.metrics_exporter --control --once
+  python -m portfolio_utils.portfolio_db.metrics_exporter --control --once \
+  > <textfile-dir>/snaptrade_control.prom.tmp \
+  && mv <textfile-dir>/snaptrade_control.prom.tmp <textfile-dir>/snaptrade_control.prom
 ```
+
+`--control` is refused in serve mode (`{"refused": "control_requires_once"}`,
+exit 2) and there is no override flag. The status call uses the
+`pdp_owner_control` credentials and takes `FOR SHARE` locks on every read; a
+long-lived scrape target would hold those credentials for its whole life and
+let any local scraper take those locks at will. Use `--control --once` on a
+timer, as above. A read-only reader role for the status call is follow-up
+#1666 (read-only `pdp_metrics_reader` role and non-locking status snapshot);
+serve mode may accept `--control` once it uses that role.
 
 `--host` accepts `localhost`, `127.0.0.0/8` and `::1` only; any other address
 or host name (including `0.0.0.0`) is refused with `{"refused":
 "bind_not_loopback"}` and exit 2 before a socket is opened. Ports below 1024
 are refused (`port_invalid`). Only `/metrics` is served; request lines are not
-logged. A source that cannot be read reports
+logged. The server handles one request at a time (so at most one collection
+runs at once) and drops a client that has not sent a complete request within
+5 seconds, including one that trickles bytes; `SO_REUSEADDR` is off. A request
+error is logged by exception class only, with no client address or traceback.
+The health file is opened without following a symlink (where the platform
+supports it) and read only if it is a regular file. A source that cannot be read reports
 `snaptrade_exporter_source_up{source="..."} 0`; a database error is logged by
 class name only. Exit codes: 0 ok, 2 refused, 1 failure.
 
