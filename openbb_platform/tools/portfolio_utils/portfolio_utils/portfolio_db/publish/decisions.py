@@ -501,12 +501,15 @@ def _plan_one(  # pylint: disable=too-many-return-statements
         return _Plan(b.key, status, "existing", row_id, policy=policy)
     if outcome == "accepted" and any(r[1] != "accepted" for r in existing):
         return _Plan(b.key, ST_HELD, "skipped", None)  # released by the owner only
+    if not d.tolerance:
+        # #1645: the database refuses an auto_policy row without it (1644)
+        raise PersistRefused("tolerance_missing")
     params = (
         row_id,
         ctx["owner_id"],
         b.ref,
         ctx["source_kind"],
-        json.dumps(dict(d.tolerance), sort_keys=True) if d.tolerance else None,
+        json.dumps(dict(d.tolerance), sort_keys=True),
         d.discrepancy_class,
         outcome,
         DECIDED_AUTO,
