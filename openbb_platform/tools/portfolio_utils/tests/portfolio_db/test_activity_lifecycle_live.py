@@ -46,6 +46,7 @@ import pymysql
 import pytest
 from portfolio_utils.portfolio_db import (
     migrate_activity_lifecycle as mal,
+    migrate_erasure_lifecycle_guard as mlg,
     migrate_generation_intervals as mg,
 )
 from portfolio_utils.portfolio_db.publish import activities as ap
@@ -104,11 +105,19 @@ def revisions(w: World, key: str) -> list[str]:
 def _forget(w: World, revision_ids) -> None:
     """Remove lifecycle rows as if an old publisher wrote these revisions.
 
-    Only possible for SnapTrade-derived revisions (the erasure guard).
+    Only possible for SnapTrade-derived revisions (the erasure guard), and
+    since #1704 only inside a revision delete: the administrator forges the
+    trigger's record around the delete (no role but the definer can).
     """
     admin = w.admin()
     for rid in revision_ids:
+        _exec(
+            admin,
+            f"INSERT INTO {mlg.DELETIONS} (revision_id, owner_id) VALUES (%s,%s)",
+            (rid, w.owner),
+        )
         _exec(admin, f"DELETE FROM {SIDE} WHERE revision_id=%s", (rid,))
+        _exec(admin, f"DELETE FROM {mlg.DELETIONS} WHERE revision_id=%s", (rid,))
 
 
 def _run_backfill(w: World, monkeypatch, *args: str, code: int = 0) -> list[str]:
@@ -529,15 +538,22 @@ def test_erasure_deletes_snaptrade_lifecycles_and_keeps_csv_ones(world: World):
     store = _store(w)
     eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
     try:
-        msg = _rejected(
+        # #1704: the eraser has no DELETE on the side table any more
+        _rejected(
             eraser,
             f"DELETE FROM {SIDE} WHERE revision_id=%s",
             (csv_rev,),
-            code=ER_SIGNAL,
+            code=ER_TABLE,
         )
-        assert "only SnapTrade-derived rows" in msg
     finally:
         eraser.close()
+    msg = _rejected(
+        w.admin(),
+        f"DELETE FROM {SIDE} WHERE revision_id=%s",
+        (csv_rev,),
+        code=ER_SIGNAL,
+    )
+    assert "only with its revision" in msg
     res = _erase(w, control, store)
     assert res["status"] == "erased", res
     assert lifecycles(w) == {csv_rev: ("active", "publisher")}

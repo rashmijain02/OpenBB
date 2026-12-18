@@ -20,7 +20,6 @@ from datetime import datetime
 import pytest
 from portfolio_utils import portfolio_db
 from portfolio_utils.portfolio_db import (
-    erasure_mysql as em,
     migrate_activity_lifecycle as mal,
     migrate_generation_intervals as mg,
 )
@@ -280,56 +279,10 @@ def test_publisher_records_each_new_revision_after_the_pointer_move():
     assert ap.FAULT_STAGES.index("status") < ap.FAULT_STAGES.index("lifecycle")
 
 
-# ---- erasure: lifecycle rows go before their revisions -----------------------------
+# ---- erasure: lifecycle rows go with their revisions (#1704) -----------------------
 
-
-def test_erasure_deletes_lifecycle_rows_before_revisions(monkeypatch):
-    from types import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
-        SimpleNamespace,
-    )
-
-    store = em.MySqlErasureStore(connect=lambda _db: None)
-    plan = em.Plan(
-        canonical={
-            "activity_revisions": ["r1", "r2"],
-            em.LIFECYCLES: ["r1"],
-            "activities": ["a1"],
-        },
-    )
-    monkeypatch.setattr(store, "_plan", lambda *_a: plan)
-
-    class Cur:
-        def __init__(self):
-            self.log: list[tuple[str, tuple]] = []
-            self.rowcount = 1
-
-        def execute(self, sql, params=()):
-            self.log.append((sql, tuple(params)))
-
-        def fetchone(self):
-            return None
-
-        def fetchall(self):
-            return []
-
-    cur = Cur()
-    tomb = SimpleNamespace(
-        id="t1",
-        provider="snaptrade",
-        secret_ref_sha256="0" * 64,
-        preview_sha256="0" * 64,
-        erased_at=datetime(2026, 12, 1),
-    )
-    store._apply_txn(cur, tomb, "o", "b1")
-    sqls = [s for s, _ in cur.log]
-    life = sqls.index(
-        f"DELETE FROM {em.LIFECYCLES} WHERE owner_id = %s AND revision_id IN (%s)"
-    )
-    revs = next(
-        i for i, s in enumerate(sqls) if s.startswith("DELETE FROM activity_revisions")
-    )
-    assert life < revs
-    assert cur.log[life][1] == ("o", "r1")
+# moved to test_erasure_lifecycle_guard_1703.py: since #1704 the revision delete
+# trigger removes them and the eraser never deletes them itself.
 
 
 # ---- backfill CLI (offline) --------------------------------------------------------

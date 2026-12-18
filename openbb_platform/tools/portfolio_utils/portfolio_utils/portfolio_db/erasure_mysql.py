@@ -30,9 +30,11 @@ Scope, never widened:
   interval row, the
   same order as the publishers and the rollback, so they never deadlock.
 * **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
-  lifecycle rows of the revisions it deletes go first, while their revisions
-  (and generations) still exist; the table's delete guard accepts only a row
-  whose revision is SnapTrade-derived.
+  lifecycle row of each revision it deletes goes with that revision. Since
+  #1704 the eraser no longer deletes them itself: the ``activity_revisions``
+  delete trigger does, inside the revision delete
+  (``migrate_erasure_lifecycle_guard``), so a lifecycle row never goes while
+  its revision stays. The count comes from the plan.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -699,7 +701,6 @@ class MySqlErasureStore:
             "source_lineage",
             "transfer_links",
             "activity_source_links",
-            LIFECYCLES,  # #1683: before their revisions
             "activity_revisions",
             "activities",
             "realized_lots",
@@ -715,6 +716,10 @@ class MySqlErasureStore:
             n += self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
+            if table == "activity_revisions" and p.canonical.get(LIFECYCLES):
+                # #1704: the revision delete trigger removed their lifecycle
+                # rows (the eraser has no DELETE there); the revisions are gone
+                counts[LIFECYCLES] = len(p.canonical[LIFECYCLES])
         self._restore_effective(cur, owner, p.chains, now)
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
@@ -796,11 +801,12 @@ class MySqlErasureStore:
         # revision is deleted before the one it supersedes
         order = " ORDER BY revision_no DESC" if table == "activity_revisions" else ""
         n = 0
-        key = DELETE_KEYS.get(table, "id")
+        # mirror tables come schema-qualified (``_m``); the key is per table name
+        key = DELETE_KEYS.get(table.rsplit(".", 1)[-1], "id")
         for part in _chunks(list(ids)):
             if owner is None:  # mirror: ids were selected by binding
                 cur.execute(
-                    f"DELETE FROM {table} WHERE id IN ({_marks(len(part))})",  # noqa: S608
+                    f"DELETE FROM {table} WHERE {key} IN ({_marks(len(part))})",  # noqa: S608
                     tuple(part),
                 )
             else:

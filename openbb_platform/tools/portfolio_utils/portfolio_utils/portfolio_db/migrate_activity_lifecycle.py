@@ -83,7 +83,6 @@ deploy are covered too.
 from __future__ import annotations
 
 import argparse
-import itertools
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -386,6 +385,11 @@ def table_grants_sql() -> str:
 
 def kept_migrator_columns() -> dict[str, set[str]]:
     """Columns a trigger (this or another migration's) reads as definer."""
+    # #1703/#1704 runs after this migration and imports it (lazy: no cycle)
+    from . import (  # pylint: disable=import-outside-toplevel
+        migrate_erasure_lifecycle_guard as _guard,
+    )
+
     keep: dict[str, set[str]] = {}
     for guards in (
         _erasure_guards,
@@ -393,6 +397,7 @@ def kept_migrator_columns() -> dict[str, set[str]]:
         _repoint_guards,  # #1673 trg_activity_revisions_bu_v2
         _interval_trigger_columns,
         TRIGGER_COLUMNS,
+        _guard.MIGRATOR_GUARD_COLUMNS,
     ):
         for table, cols in guards.items():
             keep.setdefault(table, set()).update(cols)
@@ -506,22 +511,15 @@ def prove_lifecycle(row: Sequence[Any]) -> str | None:
     i += len(HEADER_COLUMNS)
     valid_as_of, original_type = row[i], row[i + 1]
     i += 2
-    options: list[tuple[Amount, ...]] = []
+    stored: list[Amount] = []
     for _name in ap.REVISION_AMOUNTS:
-        value, state = row[i], row[i + 1]
-        amount = Amount(FieldState(state), value)
-        if value is not None and value == 0:
-            options.append(
-                (amount, Amount(FieldState(state), abs(value).copy_negate()))
-            )
-        else:
-            options.append((amount,))
+        stored.append(Amount(FieldState(row[i + 1]), row[i]))
         i += 2
     currency, description = row[i], row[i + 1]
     found = {
         lifecycle
         for version in PINNED_PUBLISHER_VERSIONS
-        for amounts in itertools.product(*options)
+        for amounts in ap.signed_zero_variants(stored)
         for lifecycle in LIFECYCLES
         if ap.revision_content_sha256(
             version=version,

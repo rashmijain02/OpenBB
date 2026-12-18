@@ -464,7 +464,7 @@ def test_mirror_erased_while_generation_kept_is_evidence_missing():
 # ---- activities ---------------------------------------------------------------------
 
 
-def _activity_world():
+def _activity_world(**fields):
     pub = activity_fakes.FakeConn()
     pub.seed_epoch(OWNER, 1)
     row = ap.ActivityRevisionRow(
@@ -479,6 +479,7 @@ def _activity_world():
         amount=val(str(-CANARY)),
         description="synthetic canary text",
     )
+    row = replace(row, **fields)
     c = ap.ActivityCandidate(
         owner_id=OWNER,
         account_id=ACCOUNT,
@@ -531,6 +532,18 @@ def test_activity_generation_rebuilds_revision_hashes():
     ap.publish_activities(v.pub, c2, approvals={cancel.lineage_key: did})
     v.state = v.pub.committed
     assert verify(v, "activities", 2).status == rv.STATUS_MATCH_WITHOUT_MIRROR
+
+
+def test_negative_zero_amount_matches_the_stored_zero():
+    """#1704: the publisher hashes ``Decimal('-0')`` as ``"-0"`` but MySQL
+    stores and returns ``0``; the verifier tries both signs of a stored zero.
+    """
+    v, _, _, _ = _activity_world(fee=val("-0"))
+    rev = next(iter(v.state.revisions.values()))
+    rev["fee"] = Decimal("0E-8")  # as DECIMAL(24,8) reads it back
+    out = verify(v, "activities")
+    assert out.checks["revisions.content_sha256"] == rv.OK, out.as_dict()
+    assert "revision_content" not in out.field_mismatches
 
 
 def test_tampered_activity_revision_is_a_mismatch():
