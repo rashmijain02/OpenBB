@@ -392,9 +392,9 @@ def test_bad_manual_balances_are_rejected(entry: dict, reason: str) -> None:
 def test_routes_are_token_gated(household: Wizard, monkeypatch) -> None:
     client = TestClient(create_app(household))
     for path in ("/advisor/networth/kpis", "/advisor/networth/history"):
-        assert client.get(path).status_code == 403
+        assert client.get(path).status_code == 401
         bad = {"Authorization": "Bearer wrong"}
-        assert client.get(path, headers=bad).status_code == 403
+        assert client.get(path, headers=bad).status_code == 401
         assert client.get(path, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     blocked = client.get("/advisor/networth/kpis", headers=AUTH)

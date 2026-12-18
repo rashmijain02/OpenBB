@@ -384,7 +384,7 @@ Threat analysis (what a wrongly created binding could do, and what stops it):
 - **T2, binding after erasure.** Tombstones are per binding id; a new row has a new id, so the worker's
   `connector_erased` check would not match it (the publishers still refuse every binding of the provider once any
   tombstone exists, and `credential_erased` still matches a reused name). **Guard:** the step refuses when `erasure_tombstones` has any row for the owner and provider, and the
-  operator checks the ledger fence (`erasure_ledger --owner <uuid>`: `fence: open`) first. Reconnecting after an erasure
+  operator checks the ledger fence (`erasure_ledger --owner <uuid>` prints `"fence": "open"` in its JSON status line) first. Reconnecting after an erasure
   stays the open owner decision under "Erasure (#1580)".
 - **T3, reuse of a locked or erased credential name.** `trg_connector_bindings_bi` (#1630) refuses a ref that a
   disconnect locked for the same owner and provider (needs the migrator's phase-2 column SELECT from

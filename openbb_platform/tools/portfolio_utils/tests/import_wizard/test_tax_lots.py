@@ -616,8 +616,8 @@ def client(wizard: Wizard, monkeypatch) -> TestClient:
     "route", ["/pm/tax/gains_budget", "/pm/tax/harvest_candidates"]
 )
 def test_tax_routes_are_token_gated(client: TestClient, monkeypatch, route: str):
-    assert client.get(route).status_code == 403
-    assert client.get(route, headers={"Authorization": "Bearer x"}).status_code == 403
+    assert client.get(route).status_code == 401
+    assert client.get(route, headers={"Authorization": "Bearer x"}).status_code == 401
     assert client.get(route, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     blocked = client.get(route, headers=AUTH)

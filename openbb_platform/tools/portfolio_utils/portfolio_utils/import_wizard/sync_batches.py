@@ -86,6 +86,10 @@ from portfolio_utils.portfolio_db.reconciliation.types import (
     CLASS_SOURCE_ONLY,
     Decision,
 )
+from portfolio_utils.portfolio_db.wire_contract import (
+    NOT_CONFIGURED_503,
+    UNAVAILABLE_503,
+)
 
 from . import owner_auth
 from .connector_panel import SOURCE_LABEL
@@ -470,7 +474,10 @@ async def _body(request: Request) -> dict[str, Any]:
 
 def _find(sources: ReviewSources, owner_id: str, handle: str) -> StagedBatch:
     if sources.batches is None or sources.decisions is None:
-        raise HTTPException(503, {"message": "API sync batch review not configured"})
+        raise HTTPException(
+            503,
+            {"message": "API sync batch review not configured", **NOT_CONFIGURED_503},
+        )
     if not BATCH_ID.fullmatch(handle):
         raise HTTPException(404, {"message": "unknown batch"})
     slot = [
@@ -597,7 +604,11 @@ def register(
         store = sources.decisions
         if store is None:  # _find checked; keeps the type narrow
             raise HTTPException(
-                503, {"message": "API sync batch review not configured"}
+                503,
+                {
+                    "message": "API sync batch review not configured",
+                    **NOT_CONFIGURED_503,
+                },
             )
         req = od.OwnerDecisionRequest(
             owner_id=who,
@@ -616,7 +627,11 @@ def register(
         ) as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             LOG.warning("sync batches: decision store failed (%s)", type(exc).__name__)
             raise HTTPException(
-                503, {"message": "decision store unavailable; nothing recorded"}
+                503,
+                {
+                    "message": "decision store unavailable; nothing recorded",
+                    **UNAVAILABLE_503,
+                },
             ) from exc
         return {
             "message": f"{action} recorded for the reviewed candidate",

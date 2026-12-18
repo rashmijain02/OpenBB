@@ -97,7 +97,7 @@ def test_wrong_owner_secret_is_rejected(h: Harness) -> None:
 
 def test_login_needs_the_widget_token_too(h: Harness) -> None:
     res = h.client.post("/owner/session", json={"secret": OWNER_SECRET})
-    assert res.status_code == 403
+    assert res.status_code == 401
 
 
 def test_owner_secret_equal_to_widget_token_fails_closed(h, monkeypatch) -> None:
@@ -191,7 +191,7 @@ def test_csrf_of_another_session_is_rejected(h: Harness, path, body) -> None:
 def test_owner_session_needs_widget_token_too(h: Harness, path, body) -> None:
     owner = h.login()
     del owner["Authorization"]
-    assert h.client.post(path, json=body, headers=owner).status_code == 403
+    assert h.client.post(path, json=body, headers=owner).status_code == 401
 
 
 # -- AT-01 and enqueue-only ----------------------------------------------------
@@ -299,12 +299,12 @@ def test_unknown_provider_is_404(h: Harness) -> None:
 
 
 def test_status_is_token_gated_and_allowlisted(h: Harness) -> None:
-    assert h.client.get(f"{BASE}/status").status_code == 403
+    assert h.client.get(f"{BASE}/status").status_code == 401
     res = h.client.get(f"{BASE}/status", headers=AUTH)
     assert res.status_code == 200
     assert set(res.json()) == cc.STATUS_FIELDS
     assert OWNER not in res.text and "bind-1" not in res.text
-    assert h.client.get(f"{BASE}/sync-jobs/x").status_code == 403
+    assert h.client.get(f"{BASE}/sync-jobs/x").status_code == 401
 
 
 def test_no_secret_in_logs_or_responses(h: Harness, caplog) -> None:

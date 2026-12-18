@@ -170,8 +170,8 @@ ROUTES = ("health", "coverage", "reconciliation", "refresh_log")
 def test_routes_are_token_gated(env, route: str, monkeypatch) -> None:
     _, client = env
     url = f"/advisor/accounts/{route}"
-    assert client.get(url).status_code == 403
-    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get(url, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     assert client.get(url, headers=AUTH).status_code == 503
@@ -342,7 +342,7 @@ def test_widgets_are_served_without_mock_labels(env) -> None:
     assert served["adv_acct_kpis"]["type"] == "metric"
     assert served["adv_ov_coverage"]["type"] == "markdown"
     assert client.get("/options/accounts", headers=AUTH).json()[0]["value"] == ""
-    assert client.get("/options/accounts").status_code == 403
+    assert client.get("/options/accounts").status_code == 401
 
 
 def test_parse_as_of_defaults() -> None:

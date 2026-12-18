@@ -384,7 +384,7 @@ def test_routes_are_registered_as_provider_templates(h: Harness) -> None:
 
 def test_read_routes_need_the_widget_token(h: Harness) -> None:
     for path in (cp.STATUS_PATH, cp.ACCOUNTS_PATH):
-        assert h.client.get(path).status_code == 403
+        assert h.client.get(path).status_code == 401
 
 
 # -- owner-gated decisions ----------------------------------------------------
@@ -459,7 +459,7 @@ def test_decision_refused_without_the_widget_token(h: Harness) -> None:
     owner = h.login()
     owner.pop("Authorization")
     res = _decide(h, owner, {"action": "include_new", "household_id": "hh-1"})
-    assert res.status_code == 403 and not h.engine.decisions(OWNER)
+    assert res.status_code == 401 and not h.engine.decisions(OWNER)
 
 
 def test_decision_refused_when_owner_controls_are_not_configured(h, monkeypatch):
@@ -643,6 +643,33 @@ def test_epoch_bump_failure_leaves_no_decision(h, monkeypatch) -> None:
     res = _decide(h, owner, {"action": "exclude"})
     assert res.status_code == 503
     assert not h.engine.decisions(OWNER)
+    assert "store down" not in res.text
+    # #1695 review: nothing was recorded, so a repeat is safe
+    assert res.json()["code"] == "unavailable"
+    assert res.json()["retryable"] is True
+
+
+def test_second_fence_failure_is_partially_applied_and_not_retryable(
+    h, monkeypatch
+) -> None:
+    """#1695 review: the decision stands, so the 503 must not invite a repeat."""
+    original = h.control_repo.commit_change
+    calls = {"n": 0}
+
+    def second_fails(change):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("store down")
+        return original(change)
+
+    monkeypatch.setattr(h.control_repo, "commit_change", second_fails)
+    owner = h.login()
+    res = _decide(h, owner, {"action": "exclude"})
+    assert res.status_code == 503
+    assert h.engine.decisions(OWNER)  # recorded before the second fence
+    body = res.json()
+    assert body["code"] == "partially_applied"
+    assert body["retryable"] is False
     assert "store down" not in res.text
 
 

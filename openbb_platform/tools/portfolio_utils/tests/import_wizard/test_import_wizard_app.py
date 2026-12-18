@@ -45,9 +45,9 @@ def test_open_paths_and_token_gate(client: TestClient, monkeypatch) -> None:
     assert "import_wizard" in client.get("/widgets.json").json()
     # The wizard lives in the advisor app's Documents & Review tab (#1487).
     assert client.get("/apps.json").json() == []
-    assert client.get("/w/history").status_code == 403
+    assert client.get("/w/history").status_code == 401
     bad = {"Authorization": "Bearer wrong"}
-    assert client.post("/upload", json={}, headers=bad).status_code == 403
+    assert client.post("/upload", json={}, headers=bad).status_code == 401
     assert client.get("/w/history", headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     assert client.get("/w/history", headers=AUTH).status_code == 503
@@ -57,7 +57,7 @@ def test_token_file_wins(client: TestClient, tmp_path: Path, monkeypatch) -> Non
     secret = tmp_path / "token"
     secret.write_text("file-token", encoding="utf-8")
     monkeypatch.setenv("IMPORT_WIZARD_TOKEN_FILE", str(secret))
-    assert client.get("/w/history", headers=AUTH).status_code == 403
+    assert client.get("/w/history", headers=AUTH).status_code == 401
     ok = {"Authorization": "Bearer file-token"}
     assert client.get("/w/history", headers=ok).status_code == 200
 
