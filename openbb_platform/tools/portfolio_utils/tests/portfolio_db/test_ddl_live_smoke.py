@@ -50,6 +50,7 @@ from portfolio_utils.portfolio_db import (
     migrate_activity_lifecycle,
     migrate_core,
     migrate_erasure,
+    migrate_erasure_era,
     migrate_erasure_hardening,
     migrate_erasure_lifecycle_guard,
     migrate_erasure_repoint,
@@ -298,6 +299,8 @@ PORTFOLIO = (
     migrate_activity_lifecycle.MIGRATION,
     # #1703/#1704: lifecycle rows go only with their revisions
     migrate_erasure_lifecycle_guard.MIGRATION,
+    # #1751: the erasure-era marker on the tombstone (reader column grant)
+    migrate_erasure_era.MIGRATION,
 )
 
 
