@@ -62,6 +62,7 @@ Order and the special cases:
 | 5d | `migrate_erasure_hardening` (canonical, #1637) | Requires `migrate_erasure` (5b). Owner runs after a backup: `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, and only then deploy the code that reads the ledger anchor (earlier code fails closed at every fence). Do not run an erasure between `--apply` and the code deploy. Details: privileges.md, "Erasure hardening (#1637)". |
 | 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
+| 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (no grants). Two guarded `ALTER TABLE` statements, each a no-op on re-run: an INSTANT `ADD COLUMN` of `channel` and `reason_sha256` on `connector_lifecycle_events`, then `ADD CONSTRAINT chk_lifecycle_reason_sha256 CHECK`, which on MySQL 8.4 **copies the table** (`ALGORITHM=COPY`; INPLACE fails with 1845) and blocks writes to it while it runs. The table is small; run this step in the maintenance window. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -112,10 +113,14 @@ the HTTPS URL or a localhost URL. The cookie path defaults to `/import`
 (`IMPORT_WIZARD_OWNER_COOKIE_PATH`), so `W` must include the prefix the wizard
 is served under. All later `curl` calls below add `-H @hdr`.
 
-**Step 1: disable scheduling and increment the policy epoch.**
+**Step 1: disable scheduling and increment the policy epoch.** Pause through
+the wizard route, or, without the wizard, with the operator CLI (#1646):
 
 ```bash
 curl -s -b jar -H @hdr -X POST "$W/connectors/snaptrade/pause"
+# or, on the host, without the wizard (dry run first, then --apply):
+python -m portfolio_utils.portfolio_db.connector_cli pause --owner <owner-uuid> --provider snaptrade --reason-file <reason-file>
+python -m portfolio_utils.portfolio_db.connector_cli pause --owner <owner-uuid> --provider snaptrade --reason-file <reason-file> --apply
 # stop the scheduler itself
 deploy/docker/compose.sh --profile snaptrade stop snaptrade-worker
 # then set SNAPTRADE_WORKER_ENABLED=false in secrets.env and run remote.sh up
@@ -123,16 +128,50 @@ deploy/docker/compose.sh --profile snaptrade stop snaptrade-worker
 
 Pause is a control change: it always increments the owner's policy epoch and
 returns `policy_epoch`. Use `POST /connectors/snaptrade/disconnect` with body
-`{"confirm": "disconnect"}` instead when the binding must not resume (it also
+`{"confirm": "disconnect"}` (CLI: `connector_cli disconnect ... --confirm
+disconnect --apply`) instead when the binding must not resume (it also
 revokes local consent and locks the credential reference, see section 5; the
 lifecycle text shown to the owner is at `GET /connectors/snaptrade/lifecycle`).
+
+The CLI calls the same control-plane methods as the routes (same state checks,
+epoch bump, lifecycle event and publish fences). It is a dry run unless
+`--apply`, and prints JSON with states and epochs only (`status` prints the fixed
+status fields). It needs `PDP_PORTFOLIO_DB_*` (a `pdp_owner_control` user, TLS
+required) and `IMPORT_WIZARD_OWNER_ID`. It refuses an `--owner` other than that
+id (`owner_mismatch`). It records `channel = operator_cli` and the SHA-256 of
+the reason file (CRLF normalised to LF, Unicode NFC, stripped). It does not
+store the reason text, but an unsalted hash can confirm a guessed reason; keep
+the file. `--reason-file` is optional for pause and resume and required for
+`disconnect --apply` (refused `reason_required` without it). It needs
+`migrate_lifecycle_channel` (section 2, step 8); a dry run checks for it and,
+when it is missing, adds `"migration_missing": "apply migrate_lifecycle_channel"`
+and exits 2. Exit codes: 0 ok, 2 refused (nothing written), 1 failure. Reconnect is not offered (wizard only). In the
+Docker deployment run it in the wizard image, which reads the same
+`runtime.env`: `deploy/docker/compose.sh run --rm import-wizard python -m
+portfolio_utils.portfolio_db.connector_cli ...`.
+
+Two limits of the CLI (G-3):
+
+- In its `status` (and the `status` block after `--apply`), `queued_jobs`,
+  `last_successful_retrieval_at` and `last_publication_at` are always `0` /
+  `null`, as on the wizard status route: neither reads the job queue or the
+  publication history. `queued_jobs: 0` does **not** mean the queue is
+  drained; check the worker (step 2) for that.
+- The CLI acts on the database (`openbb_portfolio`), which is what the publish
+  and worker fences read, so a CLI pause fences them. The wizard's own status
+  page reads its configured control store: with `IMPORT_WIZARD_CONTROL_STORE`
+  at its in-memory default (the compose default) that page is not the source
+  of truth and will not show a CLI pause. Set `IMPORT_WIZARD_CONTROL_STORE=mysql`
+  for the wizard and the CLI to agree.
 
 **Step 2: fence pending publications and stop the worker.** The epoch bump in
 step 1 does this: a batch fetched earlier is refused as `policy_epoch_changed`,
 a current-epoch batch is refused as `connector_paused` or
 `connector_disconnected`. The worker never interrupts a resource mid-batch and
 has a 120 s stop grace period. Confirm with
-`curl -s -b jar -H @hdr "$W/connectors/snaptrade/status"` (`blocked: true`, `blocked_reason`) and
+`curl -s -b jar -H @hdr "$W/connectors/snaptrade/status"` or
+`python -m portfolio_utils.portfolio_db.connector_cli status --owner <owner-uuid>`
+(`blocked: true`, `blocked_reason`) and
 `compose.sh --profile snaptrade run --rm snaptrade-worker health` (exit 0
 healthy, otherwise non-zero).
 
@@ -240,7 +279,10 @@ source dates and the last committed receipt/checkpoint.
    forever.
 2. Local check of settings and secrets, no network:
    `compose.sh --profile snaptrade run --rm snaptrade-worker check`.
-3. Resume the control plane: `POST /connectors/snaptrade/resume` works only
+3. Resume the control plane: `POST /connectors/snaptrade/resume` (or
+   `python -m portfolio_utils.portfolio_db.connector_cli resume --owner
+   <owner-uuid> --provider snaptrade [--reason-file <file>]`, dry run, then
+   `--apply`; the reason file is optional here) works only
    from state `paused` and moves the binding to `ready`, or to
    `consent_required` when consent was revoked meanwhile (approve it again).
    After a disconnect use `POST
@@ -313,17 +355,28 @@ the container (only if the script started it; the name is unique per run) and
 deletes the temporary password file. The script exports the isolation variables
 (temp `HOME`, dead `DB_*`/`MYSQL_*`) itself.
 
-What it proves with synthetic data: CSV and SnapTrade position snapshots and
-activities are published; the connector is paused then disconnected through the
-real control plane; stale-epoch, paused and disconnected SnapTrade batches
-(snapshots and activities) are refused; every column of every row in the
-snapshot, position, generation, receipt, lineage and activity tables is
-unchanged (full-row comparison), as are the rows of the legacy compat view; new
-CSV snapshot and CSV activity publishes still succeed and the earlier rows are
-still present. It makes no SnapTrade or brokerage call.
+What it proves with synthetic data: CSV and SnapTrade position snapshots,
+balances and activities are published, and synthetic Bank of America checking and
+card files are imported through the import wizard (`extract_bofa` and
+`SqlTarget.publish`) into a scratch legacy schema; the connector is paused then disconnected through
+the real control plane; stale-epoch, paused and disconnected SnapTrade batches
+(position snapshots, balances and activities) are refused; every column of every
+row in the snapshot, position, balance, generation, receipt, lineage and activity
+tables is unchanged (full-row comparison), as is every row of every table in the
+scratch legacy schema (including `bank_transactions`, the BofA flows) and of every
+compat view (`compat_portfolio_positions`, `compat_portfolio_basket` and each
+`legacy_*` view); new CSV snapshot, CSV balances and CSV activity publishes still
+succeed, the earlier rows are still present, and a BofA re-import still works
+(all rows skipped as duplicates). It makes no SnapTrade or brokerage call.
 
-Scope limit: this is partial SC-014/AT-25 coverage. Balances, BofA flows and the
-legacy compat tables are not exercised (gap G-5).
+BofA note: Bank of America is a CSV import source of the wizard, not a
+connector. Its transactions live only in the legacy `bank_transactions` table
+(read through `legacy_bank_transactions`); the PDP canonical schema has no BofA
+fact table, so the connector control plane cannot touch it. The drill therefore
+asserts the legacy rows are unchanged; no PDP-DB BofA path is invented.
+
+Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical);
+it is not part of the drill.
 
 ## 7. Allowed and forbidden operational metrics
 
@@ -368,6 +421,6 @@ reason class), never a free-text or id-valued label.
 | G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | Resolved by #1640: `/owner/pointer-rollback` and the `pointer_rollback` CLI (section 3, step 3). |
 | G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
 | G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
-| G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Not implemented; pause, resume and disconnect are wizard HTTP routes only. |
+| G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
 | G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
-| G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Not covered by the drill; extend `test_rollback_drill_live.py`. |
+| G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
