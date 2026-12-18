@@ -2,8 +2,9 @@
 
 Operator procedures for the SnapTrade/Fidelity connector and the canonical
 `openbb_portfolio` store (issue #1585, program `portfolio-data-platform`).
-Covers migration order, immediate rollback, recovery, the metrics allowlist,
-credential rotation/revocation and the rollback drill.
+Covers migration order, immediate rollback, recovery (including the read-only
+rebuild verifier), the metrics allowlist, credential rotation/revocation and the
+rollback drill.
 
 All data in examples is synthetic. Replace `<...>` placeholders; never paste
 real secrets, account numbers or balances into tickets, logs or shell history.
@@ -300,6 +301,92 @@ source dates and the last committed receipt/checkpoint.
    policy (#1578); revoke it (`POST /connectors/snaptrade/auto-publish-policies/revoke`)
    to keep every batch in review. A newer accepted publish supersedes a
    pointer rollback (section 3, step 3).
+
+### Verify a generation against its retained evidence (SC-017)
+
+Read-only. Use it after a restore, before trusting an old generation, or when a
+reader shows numbers you doubt. It rebuilds one accepted canonical generation
+from retained evidence with the publisher's own normalization and hash code and
+compares it with the stored receipt and hashes:
+
+```bash
+python -m portfolio_utils.portfolio_db.rebuild_verifier --emit-grants   # owner applies once
+python -m portfolio_utils.portfolio_db.rebuild_verifier --owner <owner-uuid> \
+  --account <account-uuid> --resource positions --generation <generation-id-or-number>
+```
+
+Settings: `PDP_VERIFIER_DB_*` (a user holding all of `pdp_reader` and
+`pdp_mirror_reader`, which include amount columns, plus the emitted
+`pdp_generation_verifier` column grants; see privileges.md).
+`--mirror-schema` names the mirror schema on the same server (default
+`openbb_snaptrade_cache`); `--no-mirror` skips the mirror rebuild.
+
+What it compares:
+
+- positions and balances: the snapshot rows rebuilt into a candidate, whose hash
+  must equal the snapshot's, the receipt's, the accepted decision's ref and the
+  owner's reviewed hash; row counts, receipt target/source/status, as-of and
+  lineage;
+- SnapTrade generations: the mirror batch named by `source_ref` (complete, same
+  adapter version and row count, linked to the account), with the fields the
+  mirror carries (units, price, currency, cash-equivalent flag, cost basis when
+  its semantics are stated; balance amounts) replacing the stored ones before
+  re-hashing; the other fields are listed as `carried_fields`;
+- activities: each revision of the checkpoint rebuilt and re-hashed; the batch
+  hash itself is `not_rebuildable` (unchanged rows write nothing).
+
+What a `match` does not prove (SC-017 is partial):
+
+- Only SnapTrade positions and balances are rebuilt from independent evidence
+  (the mirror), and only for the fields the mirror carries.
+- Fields the mirror does not carry (for example market value) are checked only
+  against the receipt hash. That hash is a plain SHA-256 over stored values, so
+  a consistent edit that recomputes the hashes passes.
+- CSV and legacy generations get internal-consistency checks only.
+- Activities: revision hashes are self-hashes and the batch hash is not
+  rebuildable, so deleting a revision while adjusting `record_counts` passes.
+- Typed mirror rows are trusted, not checked against their payloads here.
+- `source_ref` is not part of the publisher's hash; repointing it is caught only
+  through the snapshot's lineage row.
+- Deleting the account's `account_source_links` rows together with a
+  `source_kind` flip and a repointed `source_ref` (the same storage-level
+  tampering) returns a plain `match`.
+- No production writer yet produces SnapTrade `batch:` source refs or SnapTrade
+  instrument aliases, so on real data a SnapTrade positions generation currently
+  ends as `evidence_missing`.
+
+"Is SnapTrade" is read from the account's `account_source_links` as well as the
+stored `source_kind`. When the mirror rebuild is required (a SnapTrade-linked
+account) but does not run (`--no-mirror`, a SnapTrade activity checkpoint, or a
+non-SnapTrade generation with no mirror batch on a linked account), the answer is
+`match_without_mirror`, never `match`.
+
+Output is one JSON object with ids, counts, check states and 12-character hash
+prefixes, never amounts, symbols, account or instrument ids. Exit codes: `0`
+match, `7` match without the required mirror rebuild, `3` mismatch
+(`mismatches` and `field_mismatches` name the parts), `4` evidence missing
+(snapshot rows, alias or mirror batch no longer retained), `5` erased, `6` not
+found, `2` refused input, `1` failure (a database error prints the error class
+and errno only). A mismatch is an integrity incident: stop publication
+(section 3, step 1) and keep the evidence; do not "fix" rows by hand.
+
+`erased` needs account- and target-scoped evidence: the generation's own receipt
+is marked `erased`, or the generation row is gone, the account has a SnapTrade
+link to a binding with an erasure tombstone, and a SnapTrade receipt of that
+target is marked `erased`. Even then a generation that never existed on that
+account cannot be told apart, because erasure deletes the generation row and
+receipts carry no account id. With owner-level evidence only, the answer is
+`not_found` with `erasure_possible: true`. Generation numbers are reused after
+an erasure, so name an erased generation by its id.
+
+The run is one `READ ONLY` transaction. It holds shared metadata locks on every
+table it read until the rollback, so it can delay concurrent DDL or migrations;
+do not run it while a migration is being applied.
+
+Live test on a throwaway database: `scripts/pdp_rebuild_verifier_live.sh
+<python-executable>` (`mysql:8.4` on a free random `127.0.0.1` port, never 3306,
+`PDP_LIVE_PORT` overrides; synthetic data; the container and the password file
+are removed afterwards).
 
 ## 5. Credential rotation and revocation
 
