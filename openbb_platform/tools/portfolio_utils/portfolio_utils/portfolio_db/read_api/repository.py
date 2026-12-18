@@ -216,8 +216,12 @@ def _unexplained(x: str, sr: str, sn: str) -> str:
 
 
 _KNOWN_ACTIVITIES = (
-    "SELECT a.id, a.activity_class, a.trade_date, a.trade_at, a.time_precision, "
-    "a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
+    # A18 (#1685): drive the page from the account's trade-date index. Without the
+    # hint MySQL 8.4 starts from the intervals known at K (semi-join LooseScan)
+    # and sorts every known revision: ~450 ms instead of ~10 ms per 100-row
+    # page on 20k activities x 3 revisions.
+    "SELECT /*+ JOIN_PREFIX(a) */ a.id, a.activity_class, a.trade_date, "
+    "a.trade_at, a.time_precision, a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
     f"r.original_type, {_VSTATE_ACTIVITY}, r.currency, r.description, "
     f"l.lifecycle, {_GAP} AS revision_gap, "
     f"{_unexplained('x', 's1', 's2')} AS unexplained_gap "
@@ -420,13 +424,25 @@ def _quiet(action: Callable[[], Any]) -> None:
 class PortfolioReadRepository:
     """Opens one read-only snapshot session per request."""
 
-    def __init__(self, connect: Callable[[], Any], database: str) -> None:
-        """``connect`` returns a new DB-API connection to ``database``."""
+    def __init__(
+        self,
+        connect: Callable[[], Any],
+        database: str,
+        *,
+        session_factory: Callable[[Any], Any] = SqlSession,
+    ) -> None:
+        """``connect`` returns a new DB-API connection to ``database``.
+
+        ``session_factory`` wraps the open read-only cursor; the status summary
+        (#1690) passes its own aggregate session and shares this transaction
+        handling.
+        """
         self._connect = connect
         self._database = database
+        self._session_factory = session_factory
 
     @contextmanager
-    def session(self) -> Iterator[SqlSession]:
+    def session(self) -> Iterator[Any]:
         """Yield a :class:`SqlSession`; any store failure is ``Unavailable``."""
         try:
             conn = self._connect()
@@ -443,7 +459,7 @@ class PortfolioReadRepository:
             # The consistent snapshot only holds under REPEATABLE READ.
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            yield SqlSession(cur)
+            yield self._session_factory(cur)
         except ReadApiError:
             raise
         except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except

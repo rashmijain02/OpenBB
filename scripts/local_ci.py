@@ -1019,6 +1019,7 @@ def _pester_tests(ctx: Context, sel: Selected) -> Result:
     argv = [pwsh, "-NoProfile", "-NonInteractive", "-Command", script]
     return run_steps(ctx, sel.key, [Step("pester", argv, ctx.tree, env)])
 
+
 def _reject_314(ctx: Context, sel: Selected) -> Result:
     python, pwsh = uv_python("3.14"), _pwsh()
     if not python or not pwsh:
@@ -1064,6 +1065,8 @@ REPLAY_WHEELS = (
     "openbb_platform/providers/fmp",
     "openbb_platform/providers/fmp_cached",
     "openbb_platform/providers/yfinance",
+    # The Portfolio profiles compose ``pdp_status`` and fail closed without it.
+    "openbb_platform/tools/portfolio_utils",
 )
 
 
@@ -1570,6 +1573,24 @@ def _evidence_tests(head: Path) -> list[str]:
     return sorted(tests)
 
 
+def evidence_package(test: str) -> str:
+    """Return the package of a test path: the part before its first ``/tests/``."""
+    return "." if test.startswith("tests/") else test.split("/tests/", 1)[0]
+
+
+def evidence_test_groups(tests: list[str]) -> list[tuple[str, ...]]:
+    """Group evidence tests into one pytest run per package, as the workflow does.
+
+    The package is the path before the first ``/tests/`` (``.`` for root
+    ``tests/``). Several packages ship an importable ``tests`` package with
+    its own conftest; one session cannot register two ``tests.conftest``.
+    """
+    groups: dict[str, list[str]] = {}
+    for test in tests:
+        groups.setdefault(evidence_package(test), []).append(test)
+    return [tuple(groups[package]) for package in sorted(groups)]
+
+
 def _collectable_test(path: Path, rel: str) -> bool:
     is_test_name = path.name.startswith("test_") or path.name.endswith("_test.py")
     in_tests = "/tests/" in f"/{rel}" or rel.startswith("tests/")
@@ -1632,9 +1653,13 @@ def _compare_inventories(ctx: Context, sel: Selected) -> Result:
                 return result
         head_py = venv_tool(ctx.work / "head-venv", "python")
         base_py = venv_tool(ctx.work / "base-venv", "python")
-        tests = [str(ctx.tree / t) for t in _evidence_tests(ctx.tree)]
         steps = [
-            Step("head evidence", [head_py, "-m", "pytest", *tests, "-q"], ctx.tree)
+            Step(
+                f"head evidence {evidence_package(group[0])}",
+                [head_py, "-m", "pytest", *(str(ctx.tree / t) for t in group), "-q"],
+                ctx.tree,
+            )
+            for group in evidence_test_groups(_evidence_tests(ctx.tree))
         ]
         for profile in ("portfolio-read", "portfolio-ops"):
             base_out = ctx.work / "base-inventories" / profile
@@ -2296,6 +2321,16 @@ def remap_editable_lines(lines: list[str]) -> list[str]:
     return out
 
 
+def workflow_editable_dirs(run_text: str) -> list[str]:
+    """Return the repo-relative dirs a workflow step installs with ``-e``."""
+    out: list[str] = []
+    for match in re.finditer(r"(?:^|\s)-e\s+(\S+)", run_text):
+        rel = match.group(1).strip("\"'").removeprefix("./").rstrip("/")
+        if rel.startswith("openbb_platform/") and rel not in out:
+            out.append(rel)
+    return out
+
+
 def editable_package_dirs(python: Path) -> list[str]:
     """Return the repo-relative package dirs ``python``'s venv has editable."""
     venv = python.parent.parent
@@ -2809,6 +2844,10 @@ def _portfolio_unit_tests(  # pylint: disable=too-many-locals
     shutil.copyfile(_PYTEST_PLUGIN, plugin_dir / _PYTEST_PLUGIN.name)
     plugins = [str(plugin_dir), str(_recorder_plugins(ctx, python))]
     editable = editable_package_dirs(python)
+    # The workflow's own editable installs, even when the local venv lacks one
+    # (#1690: the Portfolio MCP composition needs portfolio_utils).
+    workflow_run = _step_run(sel, "Create .venv_portfolio")
+    editable += [d for d in workflow_editable_dirs(workflow_run) if d not in editable]
 
     def paths(tree: Path) -> list[str]:
         # Shadow the venv's editable installs (main checkout) with ``tree``.

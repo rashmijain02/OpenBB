@@ -308,7 +308,9 @@ curl -s -b jar -H @hdr \
 ```
 
 Check (dry run, writes nothing), then apply. Put the reason in a file so the
-body is built by jq, never by hand:
+body is built by jq, never by hand. The route keeps only `sha256:<hex>` of the
+normalised reason in the decision row, the same value the operator CLI stores
+for the same reason file (#1714):
 
 ```bash
 TO=<target generation_id>; CUR=<effective_generation_id from the listing>
@@ -332,7 +334,8 @@ erasure fence). Without the wizard, the operator CLI does the same with channel
 environment, never on the command line). Like `connector_cli`, it refuses unless
 `--owner` equals `IMPORT_WIZARD_OWNER_ID` (so do `erasure_ledger --owner` and
 `rebuild_verifier`). The reason is read from a file and only its SHA-256 is
-stored (#1696):
+stored (#1696). The removed inline `--reason` is refused with
+`{"refused": "reason_flag_removed"}` without echoing its text (#1714):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \

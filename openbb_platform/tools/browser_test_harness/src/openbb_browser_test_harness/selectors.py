@@ -501,8 +501,8 @@ GALLERY_ONLY = "GALLERY-ONLY (API-verified)"
 #: offers them in the widget gallery, so a workspace run verifies their story
 #: steps through the backend and reports ``GALLERY-ONLY``. Do not list a
 #: placed widget here: a placed widget must be seen on its tab.
-# The data and ops health widgets (#1514) are placed by the advisor-demo app,
-# not by this backend's apps.json.
+# The data and ops health widgets (#1514) are placed only by advisor-demo,
+# not this backend's apps.json.
 # So are the paper sizer and paper batches widgets (#1510).
 # The backtest lab, intraday session, watchlist, N-PORT, ETF overlap and alert
 # rules widgets (#1706) exist in widgets.json but no app tab places them.

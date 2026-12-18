@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "1c1ac4ce1faf556f32e1830dd92fc695c955955d06c5db8ddde2fe05fc5fe26b"
+    "sha256": "63ca4cd96b4f83398aa8e6a0fec7d4d901dd177d5c729035a7bde544d140073e"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -181,6 +181,16 @@
       "access_class": "job_control",
       "admitted_profiles": ["portfolio-ops"],
       "reason": "Advisor ops and cache health reads (#1514) probe the cache database, jobs store and MCP servers; like the cache jobs health read they are admitted to the operator profile only."
+    },
+    {
+      "id": "pdp-status-only",
+      "priority": 95,
+      "scopes": ["portfolio-venv-core-in-process"],
+      "paths": ["/api/v1/pdp/status"],
+      "disposition": "direct",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
+      "reason": "#1690: status-only portfolio data platform summary (connector state, freshness class, coverage counts, consent state, pending approvals, erasure fence, rolled-back flag). Owner rule (#1689): no amounts, symbols, quantities, account or owner ids; the response model forbids extra keys and the read is pdp_reader only."
     },
     {
       "id": "operator-cache-jobs",
@@ -998,6 +1008,23 @@
         "review_triggers": ["ops route added", "new probe target source", "write path added"],
         "implementation_state": "implemented_product"
       },
+      "pdp-status-mcp": {
+        "owner_issues": ["#1690 PDP status-only MCP tool (connector state, freshness, coverage, consent, approvals)"],
+        "rationale": "One read-only MCP tool over the D5 status allowlist and the #1689 owner rule: operational status, freshness class and coverage counts of the portfolio data platform, read through the read API's pdp_reader settings, with no fact fields.",
+        "source_evidence": [
+          "openbb_platform/extensions/mcp_server/openbb_mcp_server/adapters/pdp_status.py",
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/portfolio_db/read_api/status.py",
+          "openbb_platform/extensions/mcp_server/tests/app/test_pdp_status_tool_1690.py",
+          "openbb_platform/tools/portfolio_utils/tests/portfolio_db/test_pdp_status_1690.py"
+        ],
+        "review_triggers": [
+          "a field added to PdpStatus",
+          "pdp_reader grants changed",
+          "D5 status allowlist changed",
+          "endpoint policy changed"
+        ],
+        "implementation_state": "implemented_product"
+      },
       "jobs-and-cache-operations": {
         "owner_issues": ["#2178 Cache observability", "#2180 Job-backed maintenance"],
         "rationale": "Two sanitized observability tools are available to Portfolio profiles; five durable enqueue/status tools additionally require authenticated portfolio-ops and explicit maintenance opt-in.",
@@ -1019,11 +1046,12 @@
       },
       "agents-specialist": {
         "owner_issues": ["#2183 Agents MCP catalog", "#2184 Agents protocol verification"],
-        "rationale": "Exactly two explicitly registered Portfolio Q&A tools have sanitized direct handlers and real stdio protocol evidence.",
+        "rationale": "Exactly two explicitly registered Portfolio Q&A tools, both withheld (#1699): each answers with a fixed status-only payload and never Fidelity positions or derived analytics. Real stdio protocol evidence covers the withheld answers.",
         "source_evidence": [
           "openbb_platform/extensions/agents/openbb_agents/mcp_server.py",
           "openbb_platform/extensions/agents/tests/test_mcp_server.py",
-          "openbb_platform/extensions/agents/tests/test_mcp_stdio.py"
+          "openbb_platform/extensions/agents/tests/test_mcp_stdio.py",
+          "openbb_platform/extensions/agents/tests/test_mcp_fidelity_withheld_1699.py"
         ],
         "review_triggers": ["agent tool registered", "agent documentation changed", "tool protocol changed"],
         "implementation_state": "implemented_product"
@@ -1171,6 +1199,7 @@
       "operator-filesystem-writes": "jobs-and-cache-operations",
       "operator-job-control": "jobs-and-cache-operations",
       "operator-cache-jobs": "jobs-and-cache-operations",
+      "pdp-status-only": "pdp-status-mcp",
       "fmp-trading-reads": "fmp-trading-alerts-snapshot",
       "fmp-trading-validate-read": "fmp-trading-validate-bridge",
       "techtrade-watchlist-votes-reads": "techtrade-watchlist-snapshots",
@@ -1355,6 +1384,15 @@
           "openbb_platform/extensions/mcp_server/tests/app/test_cache_observability.py"
         ]
       },
+      "platform-pdp-status": {
+        "members": ["pdp_status"],
+        "rationale": "Status-only portfolio data platform summary for Portfolio read and ops profiles (#1690); no facts.",
+        "verification_level": "policy_reviewed_runtime_inventory",
+        "verification_evidence": [
+          "openbb_platform/extensions/mcp_server/openbb_mcp_server/adapters/pdp_status.py",
+          "openbb_platform/extensions/mcp_server/tests/app/test_pdp_status_tool_1690.py"
+        ]
+      },
       "platform-cache-maintenance": {
         "members": [
           "cache_jobs_definitions",
@@ -1377,7 +1415,7 @@
     "agents": {
       "disposition": "direct",
       "access_class": "private_portfolio_read",
-      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry and sanitized handlers. PENDING #1699: its Portfolio Q&A tools answer from Fidelity positions, which the #1689 owner rule withholds from MCP; do not register this server with MCP clients until #1699 withholds or redacts them. Disposition stays direct because it describes the unchanged server.",
+      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry. Its two Portfolio Q&A tools are withheld and status-only over MCP (#1699, owner rule from #1689): they return no Fidelity positions or analytics derived from them.",
       "verification_level": "real_stdio_tested",
       "verification_evidence": [
         "openbb_platform/extensions/agents/tests/test_mcp_server.py",

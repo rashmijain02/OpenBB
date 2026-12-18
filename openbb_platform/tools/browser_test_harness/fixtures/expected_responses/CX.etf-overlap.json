@@ -6,7 +6,7 @@
       "data_state": "unavailable",
       "fund_a": null,
       "fund_b": null,
-      "note": "blocked: the server has no token configured",
+      "note": "account resolver not wired: no account is selected; pick a household or account in the header",
       "overlap_pct": null,
       "pair": null,
       "shared": null,

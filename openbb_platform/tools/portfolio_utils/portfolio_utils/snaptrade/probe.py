@@ -52,11 +52,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+from ..portfolio_db.operator_auth import configured_owner_id
 from .credentials import PersonalApiKey
 from .envelope import Freshness, IncompleteReason, ReadEnvelope, connection_disabled
 from .errors import SnapTradeAdapterError
 from .g0_consent import (
-    OWNER_ID_ENV,
     G0ConsentRefused,
     consent_store_from_env,
     verify_g0_consent,
@@ -707,7 +707,7 @@ def _g0_refusal(
         )
         verify_g0_consent(
             store,
-            environ.get(OWNER_ID_ENV),
+            configured_owner_id(environ),
             args.g0_consent,
             now=now,
             required_resources=CONSENT_RESOURCES,
