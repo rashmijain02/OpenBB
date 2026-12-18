@@ -466,6 +466,7 @@ def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
             repo=control.repo,
             store=store,
             out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
         )
         == 0
     )
@@ -475,6 +476,7 @@ def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
         repo=control.repo,
         store=store,
         out=lines.append,
+        environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
     )
     assert code == 0, lines
     tomb = _exec(w.admin(), "SELECT id FROM erasure_tombstones").fetchall()
@@ -747,7 +749,13 @@ def test_ledger_tail_anchor_detects_truncation_rollback_and_replacement(
         assert gate() == code, kind
         lines: list[str] = []
         assert (
-            el.main(["--owner", w.owner], repo=control.repo, out=lines.append) == 2
+            el.main(
+                ["--owner", w.owner],
+                repo=control.repo,
+                out=lines.append,
+                environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
+            )
+            == 2
         ), kind
         assert lines == [f"refused: {code}"], kind
     # CSV is never fenced by the connector ledger
@@ -865,6 +873,7 @@ def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
             repo=control.repo,
             store=store,
             out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
         )
         return code, lines
 
