@@ -111,8 +111,11 @@ STATUS_FIELDS = frozenset(
 _VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")  # fullmatch only (#1726)
 _GATE_RE = re.compile(r"[A-Za-z0-9._-]{1,16}")  # fullmatch only (#1726)
 # A secret-store *name* (never a value); ``:`` is excluded so no owner-supplied
-# name can look like the locked tombstone.
-_SECRET_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# name can look like the locked tombstone. Always ``fullmatch``: ``$`` also
+# matches before a trailing newline (#1710). ``migrate_connector_binding_creation``
+# enforces the same pattern in the database, anchored with ``\z``.
+SECRET_REF_PATTERN = r"[A-Za-z0-9._-]{1,64}"  # noqa: S105  # nosec B105 (a name)
+_SECRET_REF_RE = re.compile(SECRET_REF_PATTERN)
 LOCKED_SECRET_PREFIX = "locked:"  # noqa: S105  # nosec B105 (a name prefix)
 DISCONNECT_CONFIRMATION = "disconnect"
 PAUSABLE_STATES = frozenset({"ready", "consent_required"})
@@ -631,7 +634,7 @@ class ConnectorControl:
         if binding.state not in RECONNECTABLE_STATES:
             raise ControlError(f"connector is {binding.state}", kind="conflict")
         if secret_ref is not None and (
-            not isinstance(secret_ref, str) or not _SECRET_REF_RE.match(secret_ref)
+            not isinstance(secret_ref, str) or not _SECRET_REF_RE.fullmatch(secret_ref)
         ):
             raise ControlError("invalid secret reference")
         current = self.repo.binding_secret_ref(owner_id, binding.id) or ""
