@@ -81,7 +81,7 @@ def test_grants_are_column_scoped_without_delete_or_lock_tables():
 
 
 def test_ddl_invariants_and_triggers():
-    table, upd, dele = mg.TABLES
+    table, _ins, upd, dele = mg.TABLES
     assert "UNIQUE KEY uq_canonical_generation_intervals_open" in table.ddl
     assert "in_force_to IS NULL OR in_force_to >= in_force_from" in table.ddl
     assert "FOREIGN KEY (owner_id, generation_id)" in table.ddl
@@ -189,6 +189,9 @@ class _Cur:
     def fetchall(self):
         return list(self._rows)
 
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
 
 class _St:
     def __init__(self):
@@ -218,6 +221,19 @@ def test_move_without_generation_only_closes():
     iv.move(cur, CHAIN, at(1), "publish", ("g1", 1), RuntimeError)
     iv.move(cur, CHAIN, at(2), "erasure_restore", None, RuntimeError)
     assert [r["in_force_to"] for r in st.intervals] == [at(2)]
+
+
+def test_move_after_a_closed_chain_never_opens_before_its_last_end():
+    st = _St()
+    cur = _Cur(st)
+    iv.move(cur, CHAIN, at(1), "publish", ("g1", 1), RuntimeError)
+    iv.move(cur, CHAIN, at(3), "erasure_restore", None, RuntimeError)  # all erased
+    used = iv.move(cur, CHAIN, at(2), "publish", ("g2", 2), RuntimeError)
+    assert used == at(3)  # clock step back: clamped to the chain's last end
+    assert [(r["in_force_from"], r["in_force_to"]) for r in st.intervals] == [
+        (at(1), at(3)),
+        (at(3), None),
+    ]
 
 
 def test_move_refuses_an_unknown_opener():
@@ -373,3 +389,172 @@ def test_generation_meta_carries_the_interval():
         "2026-12-14T00:00:00Z",
     )
     assert uuid.UUID(meta["id"])
+
+
+# ---- review fixes: INSERT guard, post-backfill revoke, activities, erasure locks ----
+
+
+def test_insert_trigger_guards_writers_and_the_backfill():
+    ins = next(t for t in mg.TABLES if t.name.endswith("_bi"))
+    assert "BEFORE INSERT ON canonical_generation_intervals" in ins.ddl
+    assert "NEW.opened_by <> 'backfill'" in ins.ddl
+    assert "MAX(COALESCE(in_force_to, in_force_from))" in ins.ddl
+    assert "NEW.in_force_to > first_from" in ins.ddl
+    assert ins.ddl.count("SIGNAL") == 3
+
+
+def _revokes() -> list[str]:
+    lines: list[str] = []
+    assert mg.run(["--emit-revokes"], out=lines.append) == 0
+    return [s for s in "\n".join(lines).splitlines() if s.startswith("REVOKE")]
+
+
+def _migrator_column_grants_elsewhere() -> dict[str, set[str]]:
+    """Column SELECTs every other migration grants pdp_migrator (both phases)."""
+    import importlib  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+    import pkgutil  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+
+    from portfolio_utils import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        portfolio_db,
+    )
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        _migrate,
+    )
+
+    found: dict[str, set[str]] = {}
+    pat = re.compile(
+        r"GRANT SELECT \(([^)]*)\) ON openbb_portfolio\.(\w+) TO 'pdp_migrator'"
+    )
+    for info in pkgutil.iter_modules(portfolio_db.__path__):
+        if (
+            not info.name.startswith("migrate_")
+            or info.name == mg.__name__.rsplit(".", 1)[-1]
+        ):
+            continue
+        mod = importlib.import_module(f"portfolio_utils.portfolio_db.{info.name}")
+        mig = getattr(mod, "MIGRATION", None)
+        if not isinstance(mig, _migrate.Migration):
+            continue
+        for phase in ("roles", "tables"):
+            lines: list[str] = []
+            _migrate.run_migration(mig, [f"--emit-grants={phase}"], out=lines.append)
+            for cols, table in pat.findall("\n".join(lines)):
+                found.setdefault(table, set()).update(
+                    c.strip() for c in cols.split(",")
+                )
+    return found
+
+
+def test_post_backfill_revoke_text_is_exact_and_keeps_other_definers_columns():
+    revokes = _revokes()
+    assert revokes[0] == (
+        "REVOKE INSERT ON openbb_portfolio.canonical_generation_intervals FROM 'pdp_migrator';"
+    )
+    # SELECT on the interval table stays (the INSERT trigger reads it)
+    assert not any("SELECT ON" in r for r in revokes)
+    elsewhere = _migrator_column_grants_elsewhere()
+    assert "id" in elsewhere["canonical_generations"]  # the erasure guards
+    revoked: dict[str, set[str]] = {}
+    for r in revokes[1:]:
+        m = re.match(r"REVOKE SELECT \(([^)]*)\) ON openbb_portfolio\.(\w+) FROM", r)
+        assert m, r
+        revoked[m.group(2)] = {c.strip() for c in m.group(1).split(",")}
+    assert set(revoked) == set(mg.BACKFILL_COLUMNS)
+    for table, cols in revoked.items():
+        # only backfill columns, never one another migration's trigger reads
+        assert cols <= set(mg.BACKFILL_COLUMNS[table]), table
+        assert not cols & elsewhere.get(table, set()), (table, cols)
+        # and every backfill column not needed elsewhere is revoked
+        assert cols == set(mg.BACKFILL_COLUMNS[table]) - elsewhere.get(table, set())
+
+
+def test_activities_publish_keeps_one_open_interval_per_checkpoint_chain():
+    from portfolio_utils.portfolio_db.publish import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        activities as ap,
+    )
+
+    from . import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        test_activity_publisher as ta,
+    )
+    from .activity_fakes import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        FakeConn as ActivityConn,
+    )
+
+    conn = ActivityConn()
+    conn.seed_epoch(ta.OWNER, 1)
+    r1 = ta.row()
+    first = ta.publish(conn, ta.cand([r1]))
+    r2 = ta.correction(r1, amount=ta.val("-1500.30"))
+    second = ta.publish(conn, ta.cand([r2], source_ref="batch:0002"))
+    gens = conn.committed.generations
+    t1 = gens[first.generation_id]["published_at"]
+    t2 = gens[second.generation_id]["published_at"]
+    hist = interval_fakes.history(conn.committed, ta.ACCOUNT, ap.RESOURCE)
+    assert hist == [
+        (first.generation_id, t1, t2, "publish"),
+        (second.generation_id, t2, None, "publish"),
+    ]
+    rows = [r for r in conn.committed.intervals if r["resource"] == ap.RESOURCE]
+    assert [r["generation_no"] for r in rows] == [
+        gens[first.generation_id]["generation_no"],
+        gens[second.generation_id]["generation_no"],
+    ]
+    assert [r["in_force_to"] is None for r in rows].count(True) == 1
+
+
+class _RecCur:
+    """Records SQL; every read is empty (an erasure of nothing but its plan)."""
+
+    def __init__(self):
+        self.log: list[tuple[str, tuple]] = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=()):
+        self.log.append((sql, tuple(params or ())))
+        self.rowcount = 0
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+
+def test_erasure_locks_chain_heads_before_interval_rows(monkeypatch):
+    from types import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        SimpleNamespace,
+    )
+
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        erasure_mysql as em,
+    )
+
+    store = em.MySqlErasureStore(connect=lambda _db: None)
+    plan = em.Plan(
+        canonical={"canonical_generations": ["g2", "g1"]},
+        chains={("acc-b", "positions"), ("acc-a", "activities")},
+    )
+    monkeypatch.setattr(store, "_plan", lambda *_a: plan)
+    cur = _RecCur()
+    tomb = SimpleNamespace(
+        id="t1",
+        provider="snaptrade",
+        secret_ref_sha256="0" * 64,
+        preview_sha256="0" * 64,
+        erased_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    store._apply_txn(cur, tomb, "o", "b1")  # pylint: disable=protected-access
+    sqls = [s for s, _p in cur.log]
+    heads = [i for i, s in enumerate(sqls) if s == em.SQL_LOCK_CHAIN_HEAD]
+    assert [cur.log[i][1] for i in heads] == [
+        ("o", "acc-a", "activities"),
+        ("o", "acc-b", "positions"),
+    ]  # every affected chain, sorted
+    first_interval = min(i for i, s in enumerate(sqls) if iv.TABLE in s)
+    gen_delete = next(
+        i for i, s in enumerate(sqls) if s.startswith("DELETE FROM canonical_gen")
+    )
+    assert max(heads) < first_interval < gen_delete
+    # the head lock is the publishers' row: newest generation of the chain
+    assert "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE" in em.SQL_LOCK_CHAIN_HEAD
+    assert sp.SQL_LOCK_CHAIN.endswith("ORDER BY generation_no DESC LIMIT 1 FOR UPDATE")

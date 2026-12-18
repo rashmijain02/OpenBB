@@ -18,7 +18,12 @@ transaction as the pointer move, and the read API's as-of query reads it.
   ``backfill``). No amounts, no labels.
 * **Invariants**: at most one open interval per chain (``UNIQUE`` on a stored
   generated ``open_marker``); ``in_force_to >= in_force_from`` (CHECK);
-  owner-scoped FKs to the account and the generation. ``BEFORE UPDATE``
+  owner-scoped FKs to the account and the generation. ``BEFORE INSERT``: a
+  writer (``opened_by <> 'backfill'``) only opens an open interval starting no
+  earlier than the chain's latest bound (``MAX(COALESCE(in_force_to,
+  in_force_from))``); a ``backfill`` row must end no later than the chain's
+  earliest ``in_force_from`` (anything goes on an empty chain), so the
+  backfill can never write over history the code already recorded. ``BEFORE UPDATE``
   refuses everything except closing an open interval once and clearing
   ``generation_id`` of a SnapTrade-derived generation (erasure; the
   generation must still exist at that moment, so it runs before the delete,
@@ -26,26 +31,38 @@ transaction as the pointer move, and the read API's as-of query reads it.
 * **Least privilege** (phase 2): ``pdp_publisher`` and ``pdp_pointer_rollback``
   SELECT, INSERT and column UPDATE ``(in_force_to)``; ``pdp_eraser`` SELECT,
   INSERT and column UPDATE ``(in_force_to, generation_id)``; ``pdp_reader``
-  SELECT; ``pdp_migrator`` SELECT (its triggers read ``OLD``/``NEW`` as
-  definer) and INSERT plus column SELECTs on the source rows for the backfill.
-  No DELETE, no table UPDATE, no LOCK TABLES, no GRANT OPTION, no ``*.*``.
+  SELECT; ``pdp_migrator`` SELECT (its triggers read the table and
+  ``OLD``/``NEW`` as definer) and INSERT plus column SELECTs on the source rows
+  for the backfill. No DELETE, no table UPDATE, no LOCK TABLES, no GRANT
+  OPTION, no ``*.*``. After the backfill the owner **must** revoke the
+  migrator's INSERT and the backfill-only column SELECTs
+  (``--emit-revokes`` prints the text; :func:`post_backfill_revokes_sql`).
 
 Apply order (owner; ``PDP_PORTFOLIO_DB_*`` set for the migrator; after a
 backup; requires ``portfolio_pointer_rollback``, whose decision rows the
-backfill reads)::
+backfill reads). The order is binding::
 
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals              # dry run
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals --emit-grants=roles
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals --apply
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals --emit-grants=tables
+    # deploy the code that writes and reads the intervals; stop every old writer
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals --backfill   # counts only
     python -m portfolio_utils.portfolio_db.migrate_generation_intervals --backfill --apply
+    python -m portfolio_utils.portfolio_db.migrate_generation_intervals --emit-revokes
 
-then deploy the code that writes and reads the intervals. Until phase 2 is
-applied that code fails closed (1142/1146: no publish, rollback or erasure
-commits). Code deployed before the backfill only loses as-of answers for
-instants before its first write; the backfill fills those in later (it never
-writes at or after a chain's first existing interval).
+The backfill runs **after** the new code is deployed and immediately after it.
+Never the other way round: code that does not write intervals, moving a
+pointer after the backfill, would leave the chain's last backfilled interval
+open over periods when another generation was in force, and the new code would
+close it late; closed intervals are immutable, so that history could never be
+corrected. With this order the new code writes every move from the deploy on
+and the backfill only fills each chain's history *before* its first existing
+interval (:func:`plan_chain` cuts there; the ``BEFORE INSERT`` trigger refuses
+anything else). Between phase 2 and the deploy the old code keeps working (it
+ignores the table); until phase 2 is applied the new code fails closed
+(1142/1146: no publish, rollback or erasure commits). Until the backfill, as-of
+reads before a chain's first interval answer ``miss``.
 
 **Backfill rule** (per chain, deterministic; :func:`plan_chain`): events are
 every surviving generation's publish (``published_at``) and every rollback
@@ -61,6 +78,15 @@ its start when none is recorded) and the effective generation is in force from
 there. Periods of generations erased before this migration whose bounds were
 erased with them cannot be recovered: they are attributed to the generation
 that was in force before (exactly what the old window query returned).
+
+Known approximations (old rows do not hold more): erasure tombstones are
+owner-wide (``erasure_tombstones`` has no account or chain), so a restore is
+dated at the owner's first erasure at or after the last interval's start, which
+may be another binding's erasure, and the tombstone's ``erased_at``, not the
+instant the erasure transaction committed. A restore followed by a later
+publish or rollback leaves no trace in the rows (the restored generation's
+``superseded_at`` is overwritten), so that restored period is reported as
+erased up to the next event.
 """
 
 # CLI: prints are its output (DDL, names and counts only, never credentials
@@ -90,7 +116,11 @@ from ._migrate import (
     trigger,
 )
 from .migrate_core import ID, TS
-from .migrate_erasure import _snap_generation
+from .migrate_erasure import (
+    MIGRATOR_GUARD_COLUMNS as _erasure_guards,
+    _snap_generation,
+)
+from .migrate_erasure_hardening import MIGRATOR_GUARD_COLUMNS as _hardening_guards
 from .migrate_facts import ROWID, _fk, _table
 from .migrate_pointer_rollback import (
     MIGRATION_NAME as ROLLBACK_NAME,
@@ -184,8 +214,33 @@ def _build() -> tuple[Table, ...]:
         f"        {signal(f'{TABLE}: only an erased SnapTrade generation is cleared')}\n"
         "    END IF;"
     )
+    chain = (
+        f"FROM {TABLE} WHERE owner_id = NEW.owner_id "
+        "AND account_id = NEW.account_id AND resource = NEW.resource"
+    )
+    insert_body = (
+        f"    DECLARE last_bound {TS} DEFAULT NULL;\n"
+        f"    DECLARE first_from {TS} DEFAULT NULL;\n"
+        "    IF NEW.opened_by <> 'backfill' THEN\n"
+        "        IF NEW.in_force_to IS NOT NULL THEN\n"
+        f"            {signal(f'{TABLE}: a writer opens an open interval')}\n"
+        "        END IF;\n"
+        "        SELECT MAX(COALESCE(in_force_to, in_force_from)) INTO last_bound "
+        f"{chain};\n"
+        "        IF last_bound IS NOT NULL AND NEW.in_force_from < last_bound THEN\n"
+        f"            {signal(f'{TABLE}: an interval never starts in the past')}\n"
+        "        END IF;\n"
+        "    ELSE\n"
+        f"        SELECT MIN(in_force_from) INTO first_from {chain};\n"
+        "        IF first_from IS NOT NULL AND (NEW.in_force_to IS NULL "
+        "OR NEW.in_force_to > first_from) THEN\n"
+        f"            {signal(f'{TABLE}: a backfill only writes before the history')}\n"
+        "        END IF;\n"
+        "    END IF;"
+    )
     return (
         table,
+        trigger(f"trg_{TABLE}_bi", TABLE, "INSERT", insert_body),
         trigger(f"trg_{TABLE}_bu", TABLE, "UPDATE", update_body),
         trigger(
             f"trg_{TABLE}_bd",
@@ -239,6 +294,35 @@ def table_grants_sql() -> str:
         lines.append(
             f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO '{MIGRATOR_ROLE}';"
         )
+    return "\n".join(lines)
+
+
+def post_backfill_revokes_sql() -> str:
+    """Owner text, required once ``--backfill --apply`` has run (#1643).
+
+    Revokes the migrator's INSERT on the interval table (no later backfill
+    can write) and the column SELECTs only the backfill used. Keeps SELECT on
+    the interval table (the INSERT trigger reads it as its definer) and every
+    column another migration's triggers read as definer
+    (``MIGRATOR_GUARD_COLUMNS`` of ``migrate_erasure`` and
+    ``migrate_erasure_hardening``).
+    """
+    keep: dict[str, set[str]] = {}
+    for guards in (_erasure_guards, _hardening_guards):
+        for table, cols in guards.items():
+            keep.setdefault(table, set()).update(cols)
+    lines = [
+        "-- openbb_portfolio generation intervals: after --backfill --apply "
+        "(#1643). Text only; owner applies.",
+        f"REVOKE INSERT ON {DB}.{TABLE} FROM '{MIGRATOR_ROLE}';",
+    ]
+    for table, cols in BACKFILL_COLUMNS.items():
+        only = [c for c in cols if c not in keep.get(table, set())]
+        if only:
+            lines.append(
+                f"REVOKE SELECT ({', '.join(only)}) ON {DB}.{table} "
+                f"FROM '{MIGRATOR_ROLE}';"
+            )
     return "\n".join(lines)
 
 
@@ -383,7 +467,10 @@ def backfill(conn: Any, apply: bool) -> dict[str, int]:
             plan = plan_chain(gens, rollbacks, erasures, first)
             if not plan:
                 counts["skipped"] += 1
-            for p in plan:
+            # newest first: the BEFORE INSERT trigger lets a backfill row end
+            # no later than the chain's earliest interval, so each row is
+            # written before the one that follows it in time
+            for p in reversed(plan):
                 counts["intervals"] += 1
                 counts["erased"] += p.generation_id is None
                 if apply:
@@ -468,6 +555,9 @@ def run(
 ) -> int:
     """CLI entry point; ``connect`` and ``out`` are injectable for tests."""
     args = sys.argv[1:] if argv is None else list(argv)
+    if args == ["--emit-revokes"]:
+        out(post_backfill_revokes_sql())
+        return 0
     if "--backfill" in args:
         return _run_backfill(args, connect, out)
     return run_migration(MIGRATION, args, connect=connect, out=out)

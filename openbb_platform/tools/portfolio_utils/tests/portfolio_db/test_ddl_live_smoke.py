@@ -438,7 +438,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + len(migrate_pointer_rollback.TABLES)
         - 1  # its two append-only triggers
         + len(migrate_generation_intervals.TABLES)
-        - 1  # #1643 update and delete triggers
+        - 1  # #1643 insert, update and delete triggers
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(

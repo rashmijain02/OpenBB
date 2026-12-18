@@ -459,7 +459,7 @@ Because `mode` is part of the key, a `manual` policy and an auto policy (or the 
 | `privacy_classifications` | id ROWID, owner_id, subject_table, subject_ref, class ENUM('private_no_model','status_only','public_reference'), propagated_from JSON, assigned_at | UNIQUE(subject_table, subject_ref) |
 | `legacy_import_runs` | id ID, owner_id, legacy_schema VARCHAR(64), legacy_table VARCHAR(64), max_legacy_id BIGINT, row_count BIGINT, checksum HASH, receipt_id, imported_at | UNIQUE(legacy_table, max_legacy_id, checksum) |
 | `pointer_rollback_decisions` (#1640, `migrate_pointer_rollback`) | id ID, owner_id, account_id, resource ENUM('positions','balances'), from_generation_id ID, from_generation_no, to_generation_id ID, to_generation_no, to_source_kind, to_prior_superseded_at TS NULL, decided_by ENUM('owner'), channel ENUM('owner_session','operator_cli'), reason VARCHAR(500), decision_sha256 HASH, decided_at TS | UNIQUE(owner_id, decision_sha256); CHECK to_generation_no < from_generation_no; FK account (owner-scoped); no FK on the generation ids (erasure may delete a SnapTrade generation, the decision stays as audit); triggers refuse UPDATE and DELETE |
-| `canonical_generation_intervals` (#1643, `migrate_generation_intervals`) | id ROWID, owner_id, account_id, resource VARCHAR(32), generation_id ID NULL (NULL once erased), generation_no BIGINT UNSIGNED NULL, in_force_from TS, in_force_to TS NULL (open), opened_by ENUM('publish','rollback','erasure_restore','backfill'), open_marker (stored, 1 while open) | UNIQUE(owner_id, account_id, resource, open_marker) (at most one open interval per chain); CHECK in_force_to >= in_force_from; FK account and generation (owner-scoped); triggers refuse DELETE and every UPDATE except closing an open interval once and clearing `generation_id` of a SnapTrade-derived generation |
+| `canonical_generation_intervals` (#1643, `migrate_generation_intervals`) | id ROWID, owner_id, account_id, resource VARCHAR(32), generation_id ID NULL (NULL once erased), generation_no BIGINT UNSIGNED NULL, in_force_from TS, in_force_to TS NULL (open), opened_by ENUM('publish','rollback','erasure_restore','backfill'), open_marker (stored, 1 while open) | UNIQUE(owner_id, account_id, resource, open_marker) (at most one open interval per chain); CHECK in_force_to >= in_force_from; FK account and generation (owner-scoped); INSERT trigger: a writer opens an open interval at or after the chain's latest bound, a `backfill` row ends at or before the chain's earliest `in_force_from`; triggers refuse DELETE and every UPDATE except closing an open interval once and clearing `generation_id` of a SnapTrade-derived generation |
 
 Default classification for every SnapTrade-sourced and legacy brokerage fact is `private_no_model`; derived rows
 inherit the strictest input class (D5, PRD 15.3).
@@ -490,7 +490,13 @@ first interval is a plain `miss`. The backfill for rows written before the table
 documented in `migrate_generation_intervals` (publish and rollback-decision events in time order; a recorded
 `superseded_at` inside a period marks an erased successor; a mismatch with the effective generation is closed at
 the owner's next erasure); periods of generations erased before the migration whose bounds were deleted with them
-are attributed to the generation in force before them.
+are attributed to the generation in force before them. **Known approximations** of that backfill: erasure tombstones
+are owner-wide (no account or chain), so a restore is dated at the owner's first erasure at or after the period's
+start (possibly another binding's, and the tombstone's `erased_at`, not the commit instant); a restore followed by a
+later publish or rollback leaves no trace in the rows, so the restored period reads as erased up to that event. The
+backfill runs after the code that writes intervals is deployed and only fills history before each chain's first
+existing interval (a `BEFORE INSERT` trigger refuses anything else; writers may only open an interval at or after
+the chain's latest bound).
 A generation in force below a newer one of its chain is labelled `rolled_back` by the read API and the PM/advisor
 coverage. A later publish passes the usual fences and, if newer than the generation in force, supersedes it.
 

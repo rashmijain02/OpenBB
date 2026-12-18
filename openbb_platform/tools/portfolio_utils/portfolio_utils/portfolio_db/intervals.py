@@ -51,6 +51,13 @@ SQL_LOCK_OPEN = (
     f"SELECT id, generation_id, in_force_from FROM {TABLE} WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s AND in_force_to IS NULL FOR UPDATE"
 )
+# With no open interval (an erasure left the chain without a generation), the
+# latest end: a new interval never starts before it (the INSERT trigger
+# refuses that), so a clock step back is clamped here too.
+SQL_LAST_END = (
+    f"SELECT MAX(in_force_to) FROM {TABLE} WHERE owner_id = %s "
+    "AND account_id = %s AND resource = %s"
+)
 SQL_CLOSE = (
     f"UPDATE {TABLE} SET in_force_to = %s WHERE owner_id = %s AND id = %s "
     "AND in_force_to IS NULL"
@@ -83,7 +90,8 @@ def move(  # pylint: disable=too-many-arguments
     ``chain`` is ``(owner_id, account_id, resource)``; ``generation`` is
     ``(generation_id, generation_no)``, or None to close only (an erasure that
     leaves the chain without a generation). ``at`` never precedes the open
-    interval's start (a clock step back would otherwise break the CHECK); the
+    interval's start (a clock step back would otherwise break the CHECK) nor,
+    with no open interval, the chain's latest end (the INSERT trigger); the
     instant used is returned. Raises ``fail(code)`` on an inconsistent chain.
     """
     if opened_by not in OPENED_BY:
@@ -100,6 +108,11 @@ def move(  # pylint: disable=too-many-arguments
         cur.execute(SQL_CLOSE, (at, owner, interval_id))
         if cur.rowcount != 1:
             raise fail("interval_conflict")
+    elif generation is not None:
+        cur.execute(SQL_LAST_END, (owner, account, resource))
+        last = cur.fetchone()
+        if last and last[0] is not None and last[0] > at:
+            at = last[0]
     if generation is not None:
         gid, gno = generation
         cur.execute(SQL_OPEN, (owner, account, resource, gid, int(gno), at, opened_by))

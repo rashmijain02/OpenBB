@@ -45,6 +45,7 @@ from .test_ddl_live_smoke import (
     _household,
     _offline,
     _rejected,
+    _scoped,
     _uid,
     _user_for,
     applied,
@@ -362,13 +363,14 @@ def _run_backfill(w: World, monkeypatch, *args: str) -> list[str]:
 _MP = pytest.MonkeyPatch
 
 
-def _backfill_reproduces(w: World, gens: set[str]) -> None:
+def _backfill_copy(w: World, expected: int) -> list[tuple]:
+    """Backfill a copy of the chain; return its intervals with the original ids."""
     other, ids = _copy_chain(w)
     assert intervals(w, other) == []
     mp = _MP()
     try:
         dry = _run_backfill(w, mp)
-        assert "dry run" in dry[-1] and "intervals=7" in dry[-1], dry
+        assert "dry run" in dry[-1] and f"intervals={expected}" in dry[-1], dry
         assert intervals(w, other) == []
         _run_backfill(w, mp, "--apply", "--yes")
         again = _run_backfill(w, mp, "--apply", "--yes")
@@ -376,9 +378,25 @@ def _backfill_reproduces(w: World, gens: set[str]) -> None:
     finally:
         mp.undo()
     back = {v: k for k, v in ids.items()}
-    written = [(g, n, a, b) for g, n, a, b, _o in intervals(w)]
-    filled = [(back[g], n, a, b) for g, n, a, b, o in intervals(w, other)]
     assert {o for *_x, o in intervals(w, other)} == {"backfill"}
+    return [(back.get(g), n, a, b) for g, n, a, b, _o in intervals_by_start(w, other)]
+
+
+def intervals_by_start(w: World, account: str) -> list[tuple]:
+    return list(
+        _exec(
+            w.admin(),
+            "SELECT generation_id, generation_no, in_force_from, in_force_to,"
+            " opened_by FROM canonical_generation_intervals WHERE owner_id=%s"
+            " AND account_id=%s AND resource='positions' ORDER BY in_force_from, id",
+            (w.owner, account),
+        ).fetchall()
+    )
+
+
+def _backfill_reproduces(w: World, gens: set[str]) -> None:
+    filled = _backfill_copy(w, 7)
+    written = [(g, n, a, b) for g, n, a, b, _o in intervals(w)]
     assert filled == written and {g for g, *_r in filled} == gens
 
 
@@ -397,6 +415,7 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
     _gap()
     # the erasure restored the newest remaining generation, g2
     assert e.effective_id() == g2
+    _backfill_reproduces_erasure(w, (g1, g2))
     epoch = int(
         _exec(
             w.admin(),
@@ -455,3 +474,299 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
         == ER_SIGNAL
     )
     econn.close()
+
+
+def _backfill_reproduces_erasure(w: World, gens: tuple[str, str]) -> None:
+    """#1643 review: the backfill rebuilds an erased successor and its restore.
+
+    Same as the writers' history except two documented approximations: the
+    erased period has no number, and the restore is dated at the owner's
+    tombstone ``erased_at`` (tombstones are owner-wide), not the commit instant.
+    """
+    g1, g2 = gens
+    written = [(g, n, a, b) for g, n, a, b, _o in intervals(w)]
+    filled = _backfill_copy(w, 5)
+    (tomb,) = _exec(
+        w.admin(),
+        "SELECT erased_at FROM erasure_tombstones WHERE owner_id=%s",
+        (w.owner,),
+    ).fetchall()
+    assert [g for g, *_r in filled] == [g1, g2, g1, None, g2]
+    assert [g for g, *_r in written] == [g1, g2, g1, None, g2]
+    assert filled[:3] == written[:3]
+    erased_w, erased_f = written[3], filled[3]
+    assert erased_f[1] is None and erased_w[1] == 3
+    assert erased_f[2] == erased_w[2]  # the erased successor's start is exact
+    assert erased_f[3] == tomb[0] <= erased_w[3]  # restore: the tombstone instant
+    assert filled[4] == (g2, 2, tomb[0], None)
+
+
+# ---- review fixes (#1643): INSERT guard, rollout order, revoke, fail closed --------
+
+
+def _scratch_chain(w: World, slug: str) -> str:
+    admin = w.admin()
+    hh = _household(admin, w.s.core_db, w.owner, f"h-{slug}")
+    return _account(admin, w.s.core_db, w.owner, hh, f"Scratch {slug} ...0001")
+
+
+_INS = (
+    "INSERT INTO canonical_generation_intervals (owner_id, account_id, resource,"
+    " generation_id, generation_no, in_force_from, in_force_to, opened_by)"
+    " VALUES (%s,%s,'positions',NULL,NULL,%s,%s,%s)"
+)
+
+
+def test_insert_trigger_accepts_writers_and_backfill_and_refuses_the_rest(
+    world: World,
+):
+    w = world
+    admin = w.admin()
+    acct = _scratch_chain(w, "ins")
+    t = [datetime(2026, 12, d) for d in range(1, 8)]
+
+    def ins(start, end, by):
+        _exec(admin, _INS, (w.owner, acct, start, end, by))
+
+    def refused(start, end, by) -> int:
+        return _errno(admin, _INS, (w.owner, acct, start, end, by))
+
+    # empty chain: a writer opens an open interval; a closed one is refused
+    assert refused(t[2], t[3], "publish") == ER_SIGNAL
+    ins(t[2], None, "publish")
+    # a writer never starts before the chain's latest bound
+    assert refused(t[1], None, "rollback") == ER_SIGNAL
+    _exec(
+        admin,
+        "UPDATE canonical_generation_intervals SET in_force_to=%s WHERE owner_id=%s"
+        " AND account_id=%s AND in_force_to IS NULL",
+        (t[4], w.owner, acct),
+    )
+    assert refused(t[3], None, "publish") == ER_SIGNAL  # before the closed end
+    ins(t[4], None, "erasure_restore")  # exactly at the latest bound
+    # backfill: only before the chain's earliest interval, never open
+    assert refused(t[0], None, "backfill") == ER_SIGNAL
+    assert refused(t[0], t[3], "backfill") == ER_SIGNAL  # overlaps t[2]..
+    ins(t[1], t[2], "backfill")  # ends at the earliest start
+    ins(t[0], t[1], "backfill")
+    assert refused(t[5], t[6], "backfill") == ER_SIGNAL  # after the history
+    # backfill on an empty chain may leave the last interval open
+    empty = _scratch_chain(w, "ins2")
+    _exec(admin, _INS, (w.owner, empty, t[0], None, "backfill"))
+    assert [(r[2], r[3], r[4]) for r in intervals_by_start(w, acct)] == [
+        (t[0], t[1], "backfill"),
+        (t[1], t[2], "backfill"),
+        (t[2], t[4], "publish"),
+        (t[4], None, "erasure_restore"),
+    ]
+
+
+def _apply_revokes(w: World) -> None:
+    lines: list[str] = []
+    assert mg.run(["--emit-revokes"], out=lines.append) == 0
+    admin = w.admin()
+    for stmt in _scoped("\n".join(lines), w.s.tag, "openbb_portfolio", w.s.core_db):
+        _exec(admin, stmt)
+
+
+def test_backfill_after_new_code_publishes_then_revoke(world: World, monkeypatch):
+    """Rollout order: old code moves pointers (no intervals), the new code is
+    deployed and publishes and rolls back, then the backfill fills only the
+    history before each chain's first interval; the post-backfill revoke
+    leaves every writer working and stops any later backfill.
+    """
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        intervals as iv,
+    )
+
+    e = Env(world)
+    w = e.w
+    with monkeypatch.context() as old_code:  # code that ignores the table
+        old_code.setattr(iv, "move", lambda _cur, _chain, at, *_a, **_k: at)
+        g1 = publish(e, 0, "csv_import")
+        g2 = publish(e, 1, "csv_import")
+        d1 = rollback(e, g1, g2)
+        g3 = publish(e, 2, "csv_import")
+    assert intervals(w) == []
+    g4 = publish(e, 3, "csv_import")  # new code from here on
+    d2 = rollback(e, g2, g4)
+    assert [(h[0], h[4]) for h in intervals(w)] == [(g4, "publish"), (g2, "rollback")]
+
+    t1, t2, t3, t4 = (published_at(w, g) for g in (g1, g2, g3, g4))
+    r1, r2 = decided_at(w, d1.decision_id), decided_at(w, d2.decision_id)
+    dry = _run_backfill(w, monkeypatch)
+    assert "intervals=4" in dry[-1], dry
+    _run_backfill(w, monkeypatch, "--apply", "--yes")
+    hist = intervals_by_start(w, w.account)
+    assert [(h[0], h[2], h[3], h[4]) for h in hist] == [
+        (g1, t1, t2, "backfill"),
+        (g2, t2, r1, "backfill"),
+        (g1, r1, t3, "backfill"),
+        (g3, t3, t4, "backfill"),  # ends at the new code's first interval
+        (g4, t4, r2, "publish"),
+        (g2, r2, None, "rollback"),
+    ]
+    for when, gid in (
+        (mid(t1, t2), g1),
+        (mid(t2, r1), g2),
+        (mid(r1, t3), g1),
+        (mid(t3, t4), g3),
+        (mid(t4, r2), g4),
+        (r2.replace(year=r2.year + 1), g2),
+    ):
+        assert as_of(w, when) == (gid, False), when
+    again = _run_backfill(w, monkeypatch, "--apply", "--yes")
+    assert "intervals=0" in again[-1], again
+
+    # ---- required post-backfill revoke (owner) -------------------------------------
+    _apply_revokes(w)
+    before = w.count("canonical_generation_intervals")
+    monkeypatch.setattr(
+        mg, "MIGRATION", dataclasses.replace(mg.MIGRATION, database=w.s.core_db)
+    )
+    migrator = _connect(w.s.cfg, w.s.core_db, *w.s.migrator)
+    assert (
+        _errno(
+            migrator,
+            "INSERT INTO canonical_generation_intervals (owner_id, account_id,"
+            " resource, in_force_from, in_force_to, opened_by)"
+            " VALUES (%s,%s,'positions','2000-01-01','2000-01-02','backfill')",
+            (w.owner, w.account),
+        )
+        == ER_TABLE
+    )
+    assert _errno(migrator, "SELECT published_at FROM canonical_generations") in (
+        ER_TABLE,
+        ER_COLUMN,
+    )
+    migrator.close()
+    # every writer still works: the triggers read what the revoke kept
+    g5 = publish(e, 4, "csv_import")
+    d3 = rollback(e, g4, g5)
+    assert w.count("canonical_generation_intervals") == before + 2
+    assert as_of(w, decided_at(w, d3.decision_id).replace(year=2100)) == (g4, False)
+
+
+def test_publisher_without_interval_grant_or_table_fails_closed(world: World):
+    e = Env(world)
+    w = e.w
+    publish(e, 0, "csv_import")
+    admin = w.admin()
+
+    def state():
+        return (
+            tuple(
+                w.count(t)
+                for t in (
+                    "canonical_generations",
+                    "ingest_receipts",
+                    "account_snapshots",
+                    "canonical_generation_intervals",
+                )
+            ),
+            e.effective_id(),
+        )
+
+    before = state()
+    _exec(
+        admin,
+        f"REVOKE INSERT ON `{w.s.core_db}`.canonical_generation_intervals FROM '{w.s.tag}_pdp_publisher'",
+    )
+    with pytest.raises(sl.sp.PublishFailed, match="errno=1142"):
+        e.publish(1, source="csv_import")
+    assert state() == before
+    _exec(admin, "DROP TABLE canonical_generation_intervals")
+    with pytest.raises(sl.sp.PublishFailed, match="errno=1146"):
+        e.publish(2, source="csv_import")
+    assert (
+        tuple(
+            w.count(t)
+            for t in ("canonical_generations", "ingest_receipts", "account_snapshots")
+        )
+        == before[0][:3]
+    )
+    assert e.effective_id() == before[1]
+
+
+def test_erasure_takes_the_chain_head_before_any_interval_lock(world: World):
+    """#1643 review: a publisher holding the chain head blocks the erasure
+    before it locks any interval row (same order as the publishers).
+    """
+    import threading  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+
+    e = Env(world)
+    w = e.w
+    control = control_for(w)
+    publish(e, 0, "csv_import")
+    publish(e, 1, "snaptrade")
+    store = _store(w)
+    holder = w.publisher()
+    _exec(holder, "SET SESSION innodb_lock_wait_timeout = 30")
+    holder.begin()
+    _exec(holder, sl.sp.SQL_LOCK_CHAIN, (w.owner, w.account, "positions"))
+    result: dict = {}
+
+    def run():
+        try:
+            result["out"] = _erase(w, control, store)
+        except BaseException as exc:  # pylint: disable=broad-except
+            result["err"] = exc
+
+    th = threading.Thread(target=run)
+    th.start()
+    admin = w.admin()
+    waiting = None
+    try:
+        for _ in range(300):
+            waiting = _exec(
+                admin,
+                "SELECT w.REQUESTING_ENGINE_TRANSACTION_ID, l.OBJECT_NAME"
+                " FROM performance_schema.data_lock_waits w"
+                " JOIN performance_schema.data_locks l"
+                " ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID"
+                " WHERE l.OBJECT_SCHEMA = %s",
+                (w.s.core_db,),
+            ).fetchone()
+            if waiting or not th.is_alive():
+                break
+            time.sleep(0.05)
+        assert waiting is not None, result
+        trx, table = waiting
+        assert table == "canonical_generations"
+        held = _exec(
+            admin,
+            "SELECT COUNT(*) FROM performance_schema.data_locks"
+            " WHERE ENGINE_TRANSACTION_ID = %s AND OBJECT_SCHEMA = %s"
+            " AND OBJECT_NAME = 'canonical_generation_intervals'",
+            (trx, w.s.core_db),
+        ).fetchone()[0]
+        assert held == 0  # no interval lock while waiting for the head
+    finally:
+        holder.rollback()
+        holder.close()
+        th.join(60)
+    assert result.get("out", {}).get("status") == "erased", result
+
+
+def test_activities_checkpoints_write_their_intervals(world: World):
+    """#1643 review: each activities publish closes and opens the chain's interval."""
+    from . import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        test_activity_publisher_live as al,
+    )
+
+    w = world
+    first = al.publish(w, al.cand(w, [al.row(w, key="snaptrade:b:a:k1")], ref="b:1"))
+    _gap()
+    second = al.publish(w, al.cand(w, [al.row(w, key="snaptrade:b:a:k2")], ref="b:2"))
+    rows = _exec(
+        w.admin(),
+        "SELECT generation_id, generation_no, in_force_from, in_force_to, opened_by"
+        " FROM canonical_generation_intervals WHERE owner_id=%s AND account_id=%s"
+        " AND resource='activities' ORDER BY id",
+        (w.owner, w.account),
+    ).fetchall()
+    t1, t2 = (published_at(w, r.generation_id) for r in (first, second))
+    assert [tuple(r) for r in rows] == [
+        (first.generation_id, first.generation_no, t1, t2, "publish"),
+        (second.generation_id, second.generation_no, t2, None, "publish"),
+    ]
