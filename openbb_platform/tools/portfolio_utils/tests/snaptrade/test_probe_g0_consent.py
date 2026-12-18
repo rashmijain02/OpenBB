@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from portfolio_utils.portfolio_db import operator_auth
 from portfolio_utils.portfolio_db.connector_control import (
     APPROVABLE_RESOURCES,
     CONSENT_MAX_AGE,
@@ -113,6 +114,75 @@ def test_missing_or_invalid_owner_is_refused(owner):
     out = _refused(store, environ=env)
     assert "owner_unconfigured" in out
     assert store.lookups == []
+
+
+# -- owner binding via operator_auth (#1719) -------------------------------
+
+OTHER_OWNER = "00000000-0000-4000-8000-0000000000bb"
+
+
+def test_owner_binding_comes_from_operator_auth():
+    assert g0_consent.OWNER_ID_ENV is operator_auth.OWNER_ID_ENV
+    assert not hasattr(g0_consent, "_OWNER_RE")  # the #1711 stand-in is gone
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "owner-1",  # the stand-in accepted any [A-Za-z0-9._-]{1,36}
+        "owner.local_1",
+        OWNER.upper(),  # operator_auth's UUID pattern is lower-case only
+        OWNER.replace("-", ""),
+        "{" + OWNER + "}",
+        OWNER[:-1],
+    ],
+)
+def test_non_uuid_owner_is_refused_before_credentials_and_lookup(owner):
+    store = approved_store()
+    # no credentials in the env: an owner refusal must come first (exit 2, not 3)
+    out = _refused(store, environ={"IMPORT_WIZARD_OWNER_ID": owner})
+    assert "owner_unconfigured" in out
+    assert owner not in out
+    assert store.lookups == []
+
+
+def test_mismatched_owner_is_refused_without_naming_either_owner():
+    # a valid UUID, but not the owner who approved G0
+    store = approved_store()
+    out = _refused(
+        store, environ={**_cred_env(), "IMPORT_WIZARD_OWNER_ID": OTHER_OWNER}
+    )
+    assert "unknown_record" in out
+    assert OTHER_OWNER not in out
+    assert store.lookups == [(OTHER_OWNER, "snaptrade", g0_consent.G0_POLICY_VERSION)]
+
+
+def test_verifier_refuses_a_row_whose_owner_is_not_the_configured_uuid():
+    class Sloppy:  # ignores the key; returns a near-miss owner spelling
+        def consent_record_for(self, *_key: str) -> Any:
+            return g0_record(owner_id=OWNER.upper())
+
+    with pytest.raises(g0_consent.G0ConsentRefused) as exc:
+        g0_consent.verify_g0_consent(
+            Sloppy(), OWNER, g0_consent.G0_POLICY_VERSION, now=NOW_DT
+        )
+    assert exc.value.reason == "unknown_record"
+
+
+def test_probe_reads_the_owner_through_operator_auth(monkeypatch):
+    seen: list[str] = []
+
+    def spy(environ):
+        value = operator_auth.configured_owner_id(environ)
+        seen.append(value)
+        return value
+
+    monkeypatch.setattr(probe, "configured_owner_id", spy)
+    store = approved_store()
+    transport = RoutingTransport()
+    run(["--live", *CONSENT], stdin="no\n", transport=transport, consent_store=store)
+    assert seen == [OWNER]
+    assert store.lookups == [(OWNER, "snaptrade", g0_consent.G0_POLICY_VERSION)]
 
 
 def test_declined_record_is_refused():
