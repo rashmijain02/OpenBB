@@ -2,10 +2,12 @@
 
 * #1703 (1): the re-point ledger's ``BEFORE INSERT`` guard (v2) also refuses a
   walk that skips any activity's ``effective_revision_id``.
-* #1704 (1): a lifecycle row is deleted only by the ``activity_revisions``
-  delete trigger, which records the revision in ``erasure_revision_deletions``
-  for the duration of the delete; the lifecycle guard (v2) requires that row,
-  so ``pdp_eraser`` cannot delete a lifecycle row and keep its revision.
+* #1704 (1): a lifecycle row goes only by the ``ON DELETE CASCADE`` of its
+  revision FK (one atomic ``ALTER TABLE``); the lifecycle guard (v2) refuses
+  every direct delete (cascades fire no trigger), so ``pdp_eraser`` cannot
+  delete a lifecycle row and keep its revision, and a revision delete that
+  fails (1451, also under ``DELETE IGNORE``) keeps its lifecycle row (review
+  F1). The eraser counts the rows it locks before the revision deletes.
 * #1704 (2): a stored zero hashes as ``0`` or ``-0`` (one shared helper for
   the lifecycle backfill and the #1649 rebuild verifier).
 * #1704 (3): the mirror branch of ``MySqlErasureStore._delete`` honours
@@ -78,51 +80,38 @@ def test_v2_guards_exist_before_the_v1_guards_are_dropped():
 # ---- #1704 (1): a lifecycle row goes only with its revision -------------------------
 
 
-def test_revision_delete_trigger_deletes_the_lifecycle_row_inside_a_marked_window():
-    bd = _ddl(mlg.REVISION_BD)
-    assert bd.startswith(
-        f"CREATE TRIGGER {mlg.REVISION_BD} BEFORE DELETE ON activity_revisions"
+def test_lifecycle_fk_becomes_cascade_in_one_guarded_statement():
+    alter = next(t for t in mlg.MIGRATION.tables if t.name == mlg.FK_CASCADE)
+    assert alter.ddl == (
+        f"ALTER TABLE {mal.TABLE} DROP FOREIGN KEY {mlg.FK_RESTRICT}, "
+        f"ADD CONSTRAINT {mlg.FK_CASCADE} FOREIGN KEY (owner_id, revision_id) "
+        "REFERENCES activity_revisions (owner_id, id) ON DELETE CASCADE"
     )
-    mark = bd.index(
-        f"INSERT INTO {mlg.DELETIONS} (revision_id, owner_id) "
-        "VALUES (OLD.id, OLD.owner_id)"
-    )
-    delete = bd.index(
-        f"DELETE FROM {mal.TABLE} WHERE owner_id = OLD.owner_id "
-        "AND revision_id = OLD.id"
-    )
-    unmark = bd.index(
-        f"DELETE FROM {mlg.DELETIONS} WHERE owner_id = OLD.owner_id "
-        "AND revision_id = OLD.id"
-    )
-    assert mark < delete < unmark  # the mark never outlives the statement
-
-
-def test_lifecycle_delete_guard_v2_requires_the_revision_delete_mark():
-    guard = _ddl(mlg.LIFECYCLE_BD_V2)
-    assert f"BEFORE DELETE ON {mal.TABLE}" in guard
+    assert alter.guard is not None and alter.guard[1] == (mal.TABLE, mlg.FK_CASCADE)
+    # the RESTRICT FK it replaces is the one #1683 created
+    side = next(t.ddl for t in mal.TABLES if t.name == mal.TABLE)
     assert (
-        f"EXISTS (SELECT 1 FROM {mlg.DELETIONS} d WHERE d.revision_id = "
-        "OLD.revision_id AND d.owner_id = OLD.owner_id)" in guard
+        f"CONSTRAINT {mlg.FK_RESTRICT} FOREIGN KEY (owner_id, revision_id) "
+        "REFERENCES activity_revisions (owner_id, id)\n" in side
     )
-    # the SnapTrade-derived rule of v1 stays
-    assert "WHERE v.id = OLD.revision_id" in guard
-    assert mlg.LIFECYCLE_REFUSED in guard
+    # the guard refusing direct deletes exists before the cascade does
+    names = _names()
+    assert names.index(mlg.LIFECYCLE_BD_V2) < names.index(mlg.FK_CASCADE)
 
 
-def test_deletions_table_has_no_writer_grant():
-    ddl = _ddl(mlg.DELETIONS)
-    assert ddl.startswith(f"CREATE TABLE IF NOT EXISTS {mlg.DELETIONS}")
-    for value in ("amount", "price", "units", "content_sha256", "description"):
-        assert value not in ddl
-    grants = [
-        ln
-        for ln in mlg.table_grants_sql().splitlines()
-        if ln.startswith("GRANT") and f".{mlg.DELETIONS} " in ln
-    ]
-    assert grants == [
-        f"GRANT SELECT, INSERT, DELETE ON {mlg.DB}.{mlg.DELETIONS} TO 'pdp_migrator';"
-    ]
+def test_lifecycle_delete_guard_v2_refuses_every_direct_delete():
+    guard = _ddl(mlg.LIFECYCLE_BD_V2)
+    assert guard == (
+        f"CREATE TRIGGER {mlg.LIFECYCLE_BD_V2} BEFORE DELETE ON {mal.TABLE} "
+        f"FOR EACH ROW\nBEGIN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = "
+        f"'{mlg.LIFECYCLE_REFUSED}';\nEND"
+    )
+
+
+def test_no_trigger_or_record_table_on_the_revision_delete():
+    assert mlg.TABLES == ()
+    assert all(" ON activity_revisions " not in t.ddl for t in mlg.TRIGGERS)
+    assert not hasattr(mlg, "DELETIONS") and not hasattr(mlg, "REVISION_BD")
 
 
 def test_eraser_loses_its_lifecycle_delete_and_keeps_its_key_select():
@@ -135,15 +124,14 @@ def test_eraser_loses_its_lifecycle_delete_and_keeps_its_key_select():
     grants = [ln for ln in text.splitlines() if ln.startswith("GRANT")]
     assert all("pdp_migrator" in g for g in grants)
     assert all("*.*" not in g and "GRANT OPTION" not in g for g in grants)
-    assert f"GRANT DELETE ON {mlg.DB}.{mal.TABLE} TO 'pdp_migrator';" in text
+    # nobody gets DELETE on the lifecycle table: the cascade needs none
+    assert not [g for g in grants if "DELETE" in g]
 
 
 def test_every_trigger_read_is_granted_to_the_definer():
     cols = mlg.MIGRATOR_GUARD_COLUMNS
     granted = mlg.table_grants_sql()
     for table, names in cols.items():
-        if table == mlg.DELETIONS:
-            continue  # table-level SELECT
         assert (
             f"GRANT SELECT ({', '.join(names)}) ON {mlg.DB}.{table} TO 'pdp_migrator';"
             in granted
@@ -152,7 +140,7 @@ def test_every_trigger_read_is_granted_to_the_definer():
         m = re.search(r" ON (\w+) FOR EACH ROW", t.ddl)
         assert m is not None
         for col in re.findall(r"(?:OLD|NEW)\.([a-z0-9_]+)", t.ddl):
-            assert col in cols[m.group(1)], (t.name, col)
+            assert col in cols.get(m.group(1), ()), (t.name, col)
         for table, alias in re.findall(r"(?:FROM|JOIN) (\w+) (\w)\b", t.ddl):
             for col in re.findall(rf"\b{alias}\.([a-z0-9_]+)", t.ddl):
                 if col not in {"nxt", "depth"}:
@@ -188,6 +176,9 @@ def _apply_log(monkeypatch) -> list[tuple[str, tuple]]:
             return None
 
         def fetchall(self):
+            sql = self.log[-1][0]
+            if sql.startswith(f"SELECT revision_id FROM {em.LIFECYCLES}"):
+                return [("r1",), ("r2",)]  # what the database holds now
             return []
 
     cur = Cur()
@@ -205,9 +196,22 @@ def _apply_log(monkeypatch) -> list[tuple[str, tuple]]:
 def test_eraser_never_deletes_lifecycle_rows_itself(monkeypatch):
     log, counts = _apply_log(monkeypatch)
     assert not [s for s, _ in log if s.startswith(f"DELETE FROM {em.LIFECYCLES}")]
-    assert any(s.startswith("DELETE FROM activity_revisions") for s, _ in log)
-    # the trigger deleted them with their revisions; the count is still kept
-    assert counts[em.LIFECYCLES] == 1
+    deletes = [i for i, (s, _) in enumerate(log) if s.startswith("DELETE FROM")]
+    revs = [
+        i for i in deletes if log[i][0].startswith("DELETE FROM activity_revisions")
+    ]
+    assert revs
+    # the cascade deletes them with their revisions: the count is of the rows
+    # locked just before (two in the database), not the plan's one
+    locked = [
+        i
+        for i, (s, p) in enumerate(log)
+        if s.startswith(f"SELECT revision_id FROM {em.LIFECYCLES}")
+        and s.endswith("FOR SHARE")
+    ]
+    assert len(locked) == 1 and locked[0] < revs[0]
+    assert log[locked[0]][1] == ("o", "r1", "r2")
+    assert counts[em.LIFECYCLES] == 2
 
 
 # ---- #1704 (3): the mirror branch honours DELETE_KEYS ---------------------------

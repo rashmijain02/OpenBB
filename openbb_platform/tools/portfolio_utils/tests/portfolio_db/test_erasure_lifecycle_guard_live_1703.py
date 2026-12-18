@@ -6,11 +6,14 @@ On MySQL 8.4, with every canonical migration applied as ``pdp_migrator``
 * #1703: a re-point ledger row whose walk skips an activity's
   ``effective_revision_id`` is refused (1644), for the administrator too, and
   the skipped revision stays.
-* #1704: ``pdp_eraser`` has no DELETE on ``activity_revision_lifecycles``; the
-  administrator's delete of a lifecycle row whose revision stays is refused
-  (1644); a revision delete (the eraser's, or the #1673 ledger trigger's)
-  removes its lifecycle row in the same statement and leaves no record row;
-  the erasure ends ``erased`` and counts the lifecycle rows.
+* #1704: ``pdp_eraser`` has no DELETE on ``activity_revision_lifecycles``; a
+  direct delete is refused (1644) even for the administrator; a revision
+  delete (the eraser's, or the #1673 ledger trigger's) removes its lifecycle
+  row by the FK cascade; the erasure ends ``erased`` and counts the lifecycle
+  rows. Review F1: ``DELETE IGNORE`` of a still-referenced revision (1451 as a
+  warning) keeps the revision AND its lifecycle row.
+* The FK swap applies as ``pdp_migrator`` after the #1683 post-backfill
+  revokes (no INSERT on the lifecycle table needed).
 
 Gated and guarded like ``test_ddl_live_smoke.py`` (``PDP_DDL_SMOKE_*``,
 loopback only, never port 3306, scratch schemas and users dropped). All data is
@@ -31,11 +34,13 @@ from portfolio_utils.portfolio_db import (
 )
 
 from . import test_activity_publisher_live as al
+from .test_activity_lifecycle_live import _apply_revokes
 from .test_ddl_live_smoke import (
     _connect,
     _exec,
     _offline,
     _rejected,
+    _run_portfolio,
     _uid,
     applied,
     schemas,
@@ -140,9 +145,84 @@ def test_a_lifecycle_row_goes_only_with_its_revision(world: World):
     assert res["status"] == "erased", res
     assert res["erased"][SIDE] == 2
     assert w.count(SIDE) == 0 and w.count("activity_revisions") == 0
-    assert w.count(mlg.DELETIONS) == 0  # the record never outlives the delete
     counts = _exec(w.admin(), "SELECT erased_counts FROM erasure_tombstones").fetchone()
     assert json.loads(counts[0])[SIDE] == 2
+
+
+@pytest.mark.parametrize("reference", ["source_link", "supersedes"])
+def test_delete_ignore_of_a_referenced_revision_keeps_its_lifecycle_row(
+    world: World, reference: str
+):
+    """#1704 review F1: ``DELETE IGNORE`` downgrades the RESTRICT FK error
+    (1451) to a warning and skips the revision; its lifecycle row must stay
+    too (both are SnapTrade-derived, so the revision guard lets it through).
+    """
+    w = world
+    r1 = al.row(w)
+    al.publish(w, al.cand(w, [r1]))
+    al.publish(w, al.cand(w, [al.fix(r1, amount=al.val("-2"))], "batch:2"))
+    first, second = (r[0] for r in al.lineage(w)[1])
+    if reference == "supersedes":
+        # only the successor's supersedes_revision_id still names the first
+        _exec(
+            w.admin(),
+            "DELETE FROM activity_source_links WHERE revision_id=%s",
+            (first,),
+        )
+    before = _ids(w, f"SELECT revision_id FROM {SIDE}")
+    assert {first, second} <= before
+    store = _store(w)
+    eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
+    try:
+        cur = _exec(
+            eraser,
+            "DELETE IGNORE FROM activity_revisions WHERE owner_id=%s AND id=%s",
+            (w.owner, first),
+        )
+        assert cur.rowcount == 0
+        warnings = _exec(eraser, "SHOW WARNINGS").fetchall()
+        assert [int(code) for _lvl, code, _msg in warnings] == [1451]
+    finally:
+        eraser.close()
+    assert first in _ids(w, "SELECT id FROM activity_revisions")
+    assert _ids(w, f"SELECT revision_id FROM {SIDE}") == before
+
+
+def _lifecycle_fks(admin, db: str) -> dict[str, str]:
+    return dict(
+        _exec(
+            admin,
+            "SELECT constraint_name, delete_rule FROM"
+            " information_schema.referential_constraints"
+            " WHERE constraint_schema=%s AND table_name=%s"
+            " AND referenced_table_name='activity_revisions'",
+            (db, SIDE),
+        ).fetchall()
+    )
+
+
+def test_fk_swap_applies_after_the_lifecycle_revokes(world: World):
+    """Production order: #1683 ``--emit-revokes`` (migrator loses INSERT on the
+    lifecycle table) runs before this migration. The atomic swap still applies
+    as ``pdp_migrator``; a re-run is a no-op.
+    """
+    w = world
+    admin = w.admin()
+    _apply_revokes(w)
+    # back to the #1683 state of the FK, and forget this migration
+    _exec(
+        admin,
+        f"ALTER TABLE {SIDE} DROP FOREIGN KEY {mlg.FK_CASCADE}, ADD CONSTRAINT"
+        f" {mlg.FK_RESTRICT} FOREIGN KEY (owner_id, revision_id)"
+        " REFERENCES activity_revisions (owner_id, id)",
+    )
+    _exec(admin, "DELETE FROM schema_migrations WHERE name=%s", (mlg.MIGRATION_NAME,))
+    assert _lifecycle_fks(admin, w.s.core_db) == {mlg.FK_RESTRICT: "NO ACTION"}
+    assert _run_portfolio(w.s, mlg.MIGRATION) == 0
+    assert _lifecycle_fks(admin, w.s.core_db) == {mlg.FK_CASCADE: "CASCADE"}
+    _exec(admin, "DELETE FROM schema_migrations WHERE name=%s", (mlg.MIGRATION_NAME,))
+    assert _run_portfolio(w.s, mlg.MIGRATION) == 0  # guarded: skipped
+    assert _lifecycle_fks(admin, w.s.core_db) == {mlg.FK_CASCADE: "CASCADE"}
 
 
 def test_triggers_and_grants_are_in_place(applied):
@@ -157,20 +237,8 @@ def test_triggers_and_grants_are_in_place(applied):
                 (applied.core_db,),
             ).fetchall()
         }
-        assert {mlg.REPOINT_BI_V2, mlg.REVISION_BD, mlg.LIFECYCLE_BD_V2} <= names
+        assert {mlg.REPOINT_BI_V2, mlg.LIFECYCLE_BD_V2} <= names
         assert not {mlg.REPOINT_BI_V1, mlg.LIFECYCLE_BD_V1} & names
-        # the revision delete trigger runs after the #1580 revision guard
-        order = [
-            r[0]
-            for r in _exec(
-                admin,
-                "SELECT trigger_name FROM information_schema.triggers"
-                " WHERE trigger_schema=%s AND event_object_table='activity_revisions'"
-                " AND action_timing='BEFORE' AND event_manipulation='DELETE'"
-                " ORDER BY action_order",
-                (applied.core_db,),
-            ).fetchall()
-        ]
-        assert order[-1] == mlg.REVISION_BD and len(order) >= 2
+        assert _lifecycle_fks(admin, applied.core_db) == {mlg.FK_CASCADE: "CASCADE"}
     finally:
         admin.close()

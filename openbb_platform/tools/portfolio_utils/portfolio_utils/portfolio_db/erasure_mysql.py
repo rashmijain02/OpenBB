@@ -31,10 +31,11 @@ Scope, never widened:
   same order as the publishers and the rollback, so they never deadlock.
 * **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
   lifecycle row of each revision it deletes goes with that revision. Since
-  #1704 the eraser no longer deletes them itself: the ``activity_revisions``
-  delete trigger does, inside the revision delete
-  (``migrate_erasure_lifecycle_guard``), so a lifecycle row never goes while
-  its revision stays. The count comes from the plan.
+  #1704 the eraser no longer deletes them itself: the lifecycle FK cascades
+  from the revision delete (``migrate_erasure_lifecycle_guard``), so a
+  lifecycle row never goes while its revision stays. The count is of the rows
+  locked (``FOR SHARE``, after the chain heads) just before the revision
+  deletes, i.e. the rows the cascade removes, not the plan's.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -708,18 +709,21 @@ class MySqlErasureStore:
             "canonical_generations",
             "account_snapshots",
         ):
-            n = 0
+            n = lifecycles = 0
             if table == "activity_revisions":  # #1673: after their links went
+                # #1704: their lifecycle rows go by the FK cascade (the eraser
+                # has no DELETE there); count what is there now, locked
+                lifecycles = self._lifecycle_rows(
+                    cur, owner, p.canonical.get(table, [])
+                )
                 r, n = self._repoint(cur, t, owner, p.repoints, p.erased_links, now)
                 if r:
                     counts["activity_revisions_repointed"] = r
             n += self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
-            if table == "activity_revisions" and p.canonical.get(LIFECYCLES):
-                # #1704: the revision delete trigger removed their lifecycle
-                # rows (the eraser has no DELETE there); the revisions are gone
-                counts[LIFECYCLES] = len(p.canonical[LIFECYCLES])
+            if lifecycles:
+                counts[LIFECYCLES] = lifecycles
         self._restore_effective(cur, owner, p.chains, now)
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
@@ -764,6 +768,26 @@ class MySqlErasureStore:
         for account, resource in sorted(chains):
             cur.execute(SQL_LOCK_CHAIN_HEAD, (owner, account, resource))
             cur.fetchall()
+
+    @staticmethod
+    def _lifecycle_rows(cur: Any, owner: str, revisions: Sequence[Any]) -> int:
+        """Lock (``FOR SHARE``) and count the lifecycle rows of ``revisions``.
+
+        #1704: deleting the revisions cascades to exactly these rows (a
+        revision delete that fails rolls back its cascade and the whole
+        erasure), so this is the number the tombstone records. Taken after the
+        chain heads, the publisher's lock order; the key column SELECT is the
+        only privilege it needs.
+        """
+        n = 0
+        for part in _chunks(list(revisions)):
+            cur.execute(
+                f"SELECT revision_id FROM {LIFECYCLES} WHERE owner_id = %s "  # noqa: S608
+                f"AND revision_id IN ({_marks(len(part))}) FOR SHARE",
+                (owner, *part),
+            )
+            n += len(cur.fetchall())
+        return n
 
     @staticmethod
     def _repoint(

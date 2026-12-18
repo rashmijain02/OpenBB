@@ -28,7 +28,9 @@ and reinstated later (#1653 design 4.1, D4).
   only the gated, hash-verified backfill records older revisions.
 * **Erasure**: ``BEFORE DELETE`` accepts a row only while its revision is
   SnapTrade-derived (the ``portfolio_erasure`` revision guard); the eraser
-  deletes the rows of the revisions it deletes, before them.
+  deletes the rows of the revisions it deletes, before them. Superseded by
+  #1704 (``migrate_erasure_lifecycle_guard``): the revision FK cascades and
+  every direct delete is refused.
 * **Backfill gate** (same pattern as #1643): ``activity_lifecycle_backfill_sessions``
   (only ``pdp_migrator`` may insert; the backfill opens ``CONNECTION_ID()`` at
   the start of each account's transaction and closes it before the commit, so

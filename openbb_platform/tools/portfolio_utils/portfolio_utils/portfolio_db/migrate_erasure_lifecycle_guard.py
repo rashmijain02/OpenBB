@@ -19,31 +19,35 @@ security reviews:
    SnapTrade-derived, so ``pdp_eraser`` could delete a lifecycle row and keep
    the revision (fails closed, ``history_unavailable``). Now:
 
-   * ``trg_activity_revisions_lifecycle_bd`` (``BEFORE DELETE`` on
-     ``activity_revisions``, definer ``pdp_migrator``, created after the #1580
-     revision guard so it runs after it) records the revision in
-     ``erasure_revision_deletions``, deletes its lifecycle row and removes the
-     record again, all inside the revision's own delete. It fires for the
-     eraser's deletes and for the #1673 ledger trigger's.
-   * ``trg_activity_revision_lifecycles_erase_bd_v2`` accepts a delete only
-     while that record exists for the row's revision (and, as v1, the revision
-     is SnapTrade-derived). The record never outlives the statement and no
-     writer role holds any grant on its table, so the only way to delete a
-     lifecycle row is to delete its revision, which the #1580 guard allows
-     only for SnapTrade-derived revisions. Unlike a marker the eraser writes
-     itself (rejected in #1673), ``pdp_eraser`` cannot forge it.
-   * ``pdp_eraser`` loses ``DELETE`` on the lifecycle table (the eraser code no
-     longer deletes those rows; it keeps column ``SELECT (owner_id,
-     revision_id)`` for the plan and the counts).
+   * the lifecycle table's revision FK becomes ``ON DELETE CASCADE``
+     (:data:`FK_CASCADE` replaces :data:`FK_RESTRICT` in ONE ``ALTER TABLE``,
+     atomic on MySQL 8: a failure leaves the old FK in place). Deleting a
+     revision removes its lifecycle row inside the same row operation; the
+     #1580 revision guard still accepts only SnapTrade-derived revisions.
+     When the revision delete fails (a RESTRICT FK from
+     ``activity_source_links`` or a successor's ``supersedes_revision_id``,
+     1451), InnoDB undoes the cascade with it, also under ``DELETE IGNORE``
+     (which only turns the 1451 into a warning): revision and lifecycle row
+     both stay. A trigger-based delete could not promise that (#1704 review
+     F1: the trigger's delete survived the skipped row).
+   * ``trg_activity_revision_lifecycles_erase_bd_v2`` refuses EVERY direct
+     delete on the lifecycle table (1644, for any role). Cascaded deletes do
+     not fire triggers, so the cascade is the only way a lifecycle row goes.
+     A ``SIGNAL`` is never downgraded by ``IGNORE``.
+   * ``pdp_eraser`` loses ``DELETE`` on the lifecycle table (the eraser code
+     no longer deletes those rows; the cascade needs no privilege on the
+     child table; it keeps column ``SELECT (owner_id, revision_id)`` for the
+     plan and the counts).
 
 Grants (text only, ``--emit-grants``; privileges.md "Erasure and lifecycle
 guard hardening (#1703, #1704)"):
 
-* ``pdp_migrator`` (trigger definer): ``SELECT, INSERT, DELETE`` on
-  ``erasure_revision_deletions``; ``DELETE`` on the lifecycle table (it already
-  holds SELECT there); column SELECT on what the triggers read
-  (:data:`MIGRATOR_GUARD_COLUMNS`, every one also granted by an earlier
-  migration and kept by the #1683 post-backfill revokes).
+* ``pdp_migrator`` (trigger definer): column SELECT on what the re-point
+  guard reads (:data:`MIGRATOR_GUARD_COLUMNS`, every one also granted by an
+  earlier migration and kept by the #1683 post-backfill revokes). The
+  lifecycle guard reads nothing. The FK swap needs only the migrator's
+  schema-level ``ALTER`` and ``REFERENCES`` (no ``INSERT`` on the table, so it
+  also applies after the #1683 ``--emit-revokes``).
 * ``pdp_eraser``: ``REVOKE IF EXISTS DELETE`` on the lifecycle table.
 
 No ``GRANT OPTION``, no ``*.*``, no schema-wide grant.
@@ -57,10 +61,9 @@ still run as their definer.
 (``--emit-grants=tables``), then deploy the eraser code that no longer deletes
 lifecycle rows itself. Between ``--apply`` and the deploy the old eraser's
 lifecycle delete is refused by the v2 guard; new eraser code before
-``--apply`` fails on the lifecycle FK (1451). Either way the erasure rolls
+``--apply`` fails on the RESTRICT FK (1451). Either way the erasure rolls
 back (``incomplete``) and ``erasure_ledger --reapply --apply`` finishes it
-after the deploy. Without phase 2 a revision delete fails with 1142 (the
-definer cannot write the deletions table): erasure fails closed too.
+after the deploy. Phase 2 only revokes: the new eraser works without it.
 
     python -m portfolio_utils.portfolio_db.migrate_erasure_lifecycle_guard       # dry run
     python -m portfolio_utils.portfolio_db.migrate_erasure_lifecycle_guard --emit-grants=roles
@@ -78,17 +81,15 @@ from __future__ import annotations
 import sys
 
 from . import migrate_erasure_repoint as _repoint
-from ._migrate import Migration, Table, run_migration, signal, trigger
+from ._migrate import Migration, Table, fk_guard, run_migration, signal, trigger
 from .migrate_activity_lifecycle import (
     MIGRATION_NAME as LIFECYCLE_NAME,
     MIGRATION_VERSION as LIFECYCLE_VERSION,
     TABLE as LIFECYCLES,
 )
-from .migrate_core import ID, TAIL
 from .migrate_erasure import (
     DB,
     ROLE as ERASER_ROLE,
-    _snap_revision,
 )
 
 MIGRATION_NAME = "portfolio_erasure_lifecycle_guard"
@@ -96,12 +97,12 @@ MIGRATION_VERSION = "1"
 MIGRATOR_ROLE = "pdp_migrator"
 REVISIONS = _repoint.REVISIONS
 REPOINTS = _repoint.REPOINTS
-DELETIONS = "erasure_revision_deletions"
 REPOINT_BI_V1 = f"trg_{REPOINTS}_bi"
 REPOINT_BI_V2 = f"trg_{REPOINTS}_bi_v2"
 LIFECYCLE_BD_V1 = f"trg_{LIFECYCLES}_erase_bd"  # migrate_activity_lifecycle
 LIFECYCLE_BD_V2 = f"trg_{LIFECYCLES}_erase_bd_v2"
-REVISION_BD = f"trg_{REVISIONS}_lifecycle_bd"
+FK_RESTRICT = f"fk_{LIFECYCLES}_revision_id"  # migrate_activity_lifecycle
+FK_CASCADE = f"fk_{LIFECYCLES}_revision_cascade"
 EFFECTIVE_SKIPPED = f"{REPOINTS}: a skipped revision is an effective revision"
 LIFECYCLE_REFUSED = f"{LIFECYCLES}: a row is deleted only with its revision"
 
@@ -120,43 +121,24 @@ def _repoint_insert_body() -> str:
     )
 
 
-def _revision_delete_body() -> str:
-    """Record the revision, delete its lifecycle row, remove the record."""
-    where = "WHERE owner_id = OLD.owner_id AND revision_id = OLD.id"
-    return (
-        f"    INSERT INTO {DELETIONS} (revision_id, owner_id) "
-        "VALUES (OLD.id, OLD.owner_id);\n"
-        f"    DELETE FROM {LIFECYCLES} {where};\n"
-        f"    DELETE FROM {DELETIONS} {where};"
-    )
-
-
-def _lifecycle_delete_body() -> str:
-    marked = (
-        f"EXISTS (SELECT 1 FROM {DELETIONS} d WHERE d.revision_id = "
-        "OLD.revision_id AND d.owner_id = OLD.owner_id)"
-    )
-    return (
-        f"    IF NOT {marked} OR NOT {_snap_revision('OLD.revision_id')} THEN\n"
-        f"        {signal(LIFECYCLE_REFUSED)}\n"
-        "    END IF;"
-    )
-
-
-TABLES: tuple[Table, ...] = (
-    Table(
-        DELETIONS,
-        f"CREATE TABLE IF NOT EXISTS {DELETIONS} (\n"
-        f"    revision_id {ID} NOT NULL PRIMARY KEY,\n"
-        f"    owner_id {ID} NOT NULL\n"
-        f") {TAIL}",
-    ),
-)
+# No new table: the lifecycle row goes by the FK cascade alone.
+TABLES: tuple[Table, ...] = ()
 # created first (each v2 before its v1 is dropped)
 TRIGGERS: tuple[Table, ...] = (
     trigger(REPOINT_BI_V2, REPOINTS, "INSERT", _repoint_insert_body()),
-    trigger(REVISION_BD, REVISIONS, "DELETE", _revision_delete_body()),
-    trigger(LIFECYCLE_BD_V2, LIFECYCLES, "DELETE", _lifecycle_delete_body()),
+    # cascaded deletes do not fire triggers: every direct delete is refused
+    trigger(LIFECYCLE_BD_V2, LIFECYCLES, "DELETE", f"    {signal(LIFECYCLE_REFUSED)}"),
+)
+# One statement (atomic DDL): MySQL refuses re-adding the dropped name in the
+# same ALTER (1826), hence the new name. Skipped once the cascade FK exists.
+FOREIGN_KEYS: tuple[Table, ...] = (
+    Table(
+        FK_CASCADE,
+        f"ALTER TABLE {LIFECYCLES} DROP FOREIGN KEY {FK_RESTRICT}, "
+        f"ADD CONSTRAINT {FK_CASCADE} FOREIGN KEY (owner_id, revision_id) "
+        f"REFERENCES {REVISIONS} (owner_id, id) ON DELETE CASCADE",
+        fk_guard(LIFECYCLES, FK_CASCADE),
+    ),
 )
 DROPS: tuple[Table, ...] = tuple(
     Table(f"drop {old}", f"DROP TRIGGER IF EXISTS {old}")
@@ -167,8 +149,6 @@ DROPS: tuple[Table, ...] = tuple(
 MIGRATOR_GUARD_COLUMNS: dict[str, tuple[str, ...]] = {
     **_repoint.MIGRATOR_GUARD_COLUMNS,  # v1's checks, kept in v2
     "activities": ("owner_id", "effective_revision_id"),
-    LIFECYCLES: ("owner_id", "revision_id"),
-    DELETIONS: ("owner_id", "revision_id"),
 }
 
 
@@ -186,20 +166,15 @@ def table_grants_sql() -> str:
     lines = [
         "-- openbb_portfolio erasure and lifecycle guard hardening grants (#1703, "
         "#1704). Run AFTER --apply.",
-        "-- the revision delete trigger records the revision while it deletes its "
-        "lifecycle row (no other role gets any grant on the record table)",
-        f"GRANT SELECT, INSERT, DELETE ON {DB}.{DELETIONS} TO '{MIGRATOR_ROLE}';",
-        f"GRANT DELETE ON {DB}.{LIFECYCLES} TO '{MIGRATOR_ROLE}';",
         "-- trigger definer reads exactly these columns",
     ]
     for table, cols in MIGRATOR_GUARD_COLUMNS.items():
-        if table == DELETIONS:
-            continue  # table SELECT above
         lines.append(
             f"GRANT SELECT ({', '.join(cols)}) ON {DB}.{table} TO '{MIGRATOR_ROLE}';"
         )
     lines += [
-        "-- the eraser no longer deletes lifecycle rows (its column SELECT stays)",
+        "-- lifecycle rows go only by the FK cascade of their revision's delete "
+        "(no privilege needed); the eraser keeps its column SELECT",
         f"REVOKE IF EXISTS DELETE ON {DB}.{LIFECYCLES} FROM '{ERASER_ROLE}' "
         "IGNORE UNKNOWN USER;",
     ]
@@ -209,7 +184,7 @@ def table_grants_sql() -> str:
 MIGRATION = Migration(
     name=MIGRATION_NAME,
     version=MIGRATION_VERSION,
-    tables=(*TABLES, *TRIGGERS, *DROPS),
+    tables=(*TABLES, *TRIGGERS, *FOREIGN_KEYS, *DROPS),
     grants=roles_sql,
     table_grants=table_grants_sql,
     requires=((LIFECYCLE_NAME, LIFECYCLE_VERSION),),

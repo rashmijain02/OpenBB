@@ -281,8 +281,8 @@ def test_publisher_records_each_new_revision_after_the_pointer_move():
 
 # ---- erasure: lifecycle rows go with their revisions (#1704) -----------------------
 
-# moved to test_erasure_lifecycle_guard_1703.py: since #1704 the revision delete
-# trigger removes them and the eraser never deletes them itself.
+# moved to test_erasure_lifecycle_guard_1703.py: since #1704 the lifecycle FK
+# cascades from the revision delete and the eraser never deletes them itself.
 
 
 # ---- backfill CLI (offline) --------------------------------------------------------
