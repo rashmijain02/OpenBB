@@ -1,21 +1,21 @@
 {
   "body": [
     {
-      "data_as_of": "unknown",
+      "data_as_of": "<observed-at>",
       "data_source": "backtest-run-store",
-      "data_state": "unavailable",
-      "embargo": null,
-      "expected_folds": null,
-      "fold_check": null,
-      "folds": null,
-      "groups": null,
-      "median_oos_sharpe": null,
-      "p5_oos_sharpe": null,
-      "paths": null,
-      "run_id": null,
-      "state": "blocked: the server has no token configured",
-      "strategy": null,
-      "test_groups": null
+      "data_state": "live",
+      "embargo": 0.0,
+      "expected_folds": 6,
+      "fold_check": "ok: C(4,2) = 6",
+      "folds": 6,
+      "groups": 4,
+      "median_oos_sharpe": 0.5,
+      "p5_oos_sharpe": 0.5,
+      "paths": 3,
+      "run_id": "BT-0000000001",
+      "state": "stored",
+      "strategy": "synthetic_momentum",
+      "test_groups": 2
     }
   ],
   "endpoint": "pi/backtest/lab/cpcv",

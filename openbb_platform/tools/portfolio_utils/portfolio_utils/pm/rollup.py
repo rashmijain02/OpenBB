@@ -53,10 +53,11 @@ Semantics
   ``None``; a group whose holdings are all unknown has ``value None``; a
   weight is ``None`` when the total is unknown or 0.
 * **Status** (worst first): ``unavailable`` (the store could not be read),
-  ``unknown`` (no positions or no configuration in force, or a value is
-  unknown), ``stale`` (positions older than the account's ``cadence_days``,
-  default :data:`DEFAULT_STALE_DAYS`; or the configuration is older than its
-  ``review_every_days``), ``ok``.
+  ``unknown`` (no positions or no configuration in force, a value is
+  unknown, or a position is dated after ``as_of``), ``stale`` (positions older
+  than the account's ``cadence_days``, default :data:`DEFAULT_STALE_DAYS`, by
+  the shared freshness rule in :func:`cadence_status`; or the configuration is
+  older than its ``review_every_days``), ``ok``.
 * **Privacy:** account labels and bucket/tag names that leave this module go
   through :func:`mask_label` (more than 4 digits -> ``****NNNN``). Symbols
   are public security identifiers and are kept. Logs carry counts only.
@@ -70,7 +71,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from portfolio_utils import ai_privacy
@@ -81,6 +82,7 @@ from portfolio_utils.import_wizard.masking import (
     masked_last4,
 )
 from portfolio_utils.import_wizard.owner_config import DIMENSIONS, TAX_TYPES
+from portfolio_utils.portfolio_db import freshness
 
 LOG = logging.getLogger("portfolio_utils.pm")
 
@@ -584,6 +586,25 @@ def _config_status(inputs: Inputs) -> str:
     return "stale" if review and age > review else "ok"
 
 
+def cadence_status(day: str, as_of: str, cadence_days: int) -> str:
+    """``ok``/``stale``/``unknown`` for day-dated data on a ``cadence_days`` cadence.
+
+    The shared freshness rule (#1691, #1717) decides: ``fresh`` reads ``ok``,
+    ``warn`` and ``escalate`` read ``stale`` and a date after ``as_of`` reads
+    ``unknown`` (never fresh). Labels only; no value depends on it.
+    """
+    warn, escalate = freshness.cadence_thresholds(cadence_days)
+    state = freshness.classify(
+        datetime.fromisoformat(str(day)[:10]),
+        datetime.fromisoformat(str(as_of)[:10]),
+        warn_after=warn,
+        escalate_after=escalate,
+    )
+    if state == freshness.UNKNOWN:
+        return "unknown"
+    return "stale" if freshness.is_stale(state) else "ok"
+
+
 def _map_entry(
     pos: Position, account: dict[str, Any] | None, entries: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -612,8 +633,7 @@ def _holding_status(pos: Position, account: dict[str, Any] | None, as_of: str) -
     if pos.value is None:
         return "unknown"
     cadence = (account or {}).get("cadence_days") or DEFAULT_STALE_DAYS
-    age = (date.fromisoformat(as_of) - date.fromisoformat(pos.as_of[:10])).days
-    return "stale" if age > cadence else "ok"
+    return cadence_status(pos.as_of, as_of, cadence)
 
 
 def _in_scope(account: dict[str, Any] | None, scope: str) -> bool:

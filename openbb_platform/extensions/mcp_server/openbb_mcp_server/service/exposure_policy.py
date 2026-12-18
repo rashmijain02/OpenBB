@@ -134,6 +134,37 @@ class ReviewedCapabilityGroup(BaseModel):
     verification_evidence: tuple[str, ...] = Field(min_length=1)
 
 
+_CAPABILITY_ID_PREFIXES = ("operation:", "provider:", "specialist:")
+
+
+class ReviewedWithdrawal(BaseModel):
+    """Explicit, owned withdrawal of one capability from every profile (#1707).
+
+    The coverage gate accepts a lost capability only when its exact
+    capability ID is declared here, so lowering a rule's priority or
+    widening a deny rule cannot withdraw unrelated capabilities silently.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_issues: tuple[str, ...] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+
+
+class ReviewedSourceTrace(BaseModel):
+    """Reviewed data-source trace for one admitted capability (#1707).
+
+    Records where an admitted private-class read gets its data, with the
+    source files and the test that pins the trace.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_issues: tuple[str, ...] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    source_evidence: tuple[str, ...] = Field(min_length=1)
+
+
 class TraceabilityPolicy(BaseModel):
     """Mapping from decisions to accountable work families."""
 
@@ -145,12 +176,21 @@ class TraceabilityPolicy(BaseModel):
     reviewed_capability_members: dict[str, ReviewedCapabilityGroup] = Field(
         default_factory=dict
     )
+    # Capability ID -> its explicit withdrawal (#1707).
+    reviewed_withdrawals: dict[str, ReviewedWithdrawal] = Field(default_factory=dict)
+    # Capability ID -> its reviewed data-source trace (#1707).
+    reviewed_source_traces: dict[str, ReviewedSourceTrace] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def require_known_family_owners(self) -> TraceabilityPolicy:
         """Every rule owner must reference a declared family."""
         if set(self.rule_owners.values()) - set(self.work_families):
             raise ValueError("traceability rule references unknown work family")
+        for capability_id in (*self.reviewed_withdrawals, *self.reviewed_source_traces):
+            if not capability_id.startswith(_CAPABILITY_ID_PREFIXES):
+                raise ValueError(
+                    f"traceability entry is not a capability ID: {capability_id}"
+                )
         return self
 
 

@@ -85,6 +85,9 @@ class CoverageSnapshot(BaseModel):
     # Approved tool name -> the capabilities that expose it, so a lost tool
     # can be traced to its capabilities' reviewed withdrawal (#1689).
     tool_capabilities: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Capability IDs the policy explicitly withdraws (#1707). A lost
+    # capability is a reviewed withdrawal only when it is listed here.
+    declared_withdrawals: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def require_sorted_unique_sequences(self) -> CoverageSnapshot:
@@ -98,6 +101,7 @@ class CoverageSnapshot(BaseModel):
             "duplicate_names",
             "stale_prompt_references",
             "scope_limitations",
+            "declared_withdrawals",
         ):
             values = getattr(self, field_name)
             if values != tuple(sorted(set(values))):
@@ -558,6 +562,9 @@ def build_coverage_snapshot(
         tool_capabilities={
             name: tuple(sorted(ids)) for name, ids in sorted(tool_capabilities.items())
         },
+        declared_withdrawals=tuple(
+            sorted(policy.document.traceability.reviewed_withdrawals)
+        ),
     )
 
 
@@ -610,14 +617,18 @@ def _tests_changed(head: AccessGrant) -> bool:
 def _is_reviewed_withdrawal(capability_id: str, head: CoverageSnapshot) -> bool:
     """Accept a lost capability only when the head policy explicitly denies it.
 
-    The head grant must deny the capability to every profile under an owned
-    rule whose family evidence is complete, whose tests ran, and whose mapped
-    regression test changed in this change. A capability that merely
-    disappears (no head grant) or is still admitted somewhere stays blocking.
+    The head policy must declare the exact capability ID in
+    ``traceability.reviewed_withdrawals`` (#1707), and the head grant must
+    deny it to every profile under an owned rule whose family evidence is
+    complete, whose tests ran, and whose mapped regression test changed in
+    this change. A changed family test alone is not enough: it need not
+    mention the capability. A capability that merely disappears (no head
+    grant), is undeclared, or is still admitted somewhere stays blocking.
     """
     grant = head.access_grants.get(capability_id)
     return (
-        grant is not None
+        capability_id in head.declared_withdrawals
+        and grant is not None
         and _exposes_nothing(grant)
         and grant.evidence_complete
         and grant.tests_verified

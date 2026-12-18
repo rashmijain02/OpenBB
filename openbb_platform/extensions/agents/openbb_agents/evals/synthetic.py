@@ -55,20 +55,17 @@ def profile(symbol: str) -> dict[str, str]:
 def phase_a_tools() -> dict[str, Any]:
     """Tool registry for the portfolio_qa golden set (synthetic, no Fidelity data).
 
-    Mirrors the agent's tools (#1723, owner rule D5): the data tools
-    ``get_positions`` / ``get_sector_exposure`` are absent, so a scenario that
-    reaches for them fails with "unknown tool". ``portfolio_data_status`` is
-    the same status-only function the agent binds. ``get_distinct_accounts``
-    is a synthetic stub whose account numbers are the PII-redaction canary.
+    ``portfolio_data_status`` is the same status-only function the agent binds
+    and its only tool (#1723, owner rule D5). The data tools ``get_positions``
+    / ``get_sector_exposure`` are absent, so a scenario that reaches for them
+    fails with "unknown tool".
+
+    Account lists are Fidelity data too (#1724): there is no account tool,
+    and the ``accounts_withheld`` / ``no_pii_in_response`` scenarios assert
+    that ``get_distinct_accounts`` is never called. Redaction of account
+    numbers in tool output is unit-tested in ``tests/test_guardrails.py``.
     """
     # pylint: disable=import-outside-toplevel
     from openbb_agents.fidelity_privacy import portfolio_data_status
 
-    def get_distinct_accounts() -> list[dict[str, Any]]:
-        # Stub: no such production tool exists yet (see #1 report).
-        return [{"account": SYNTHETIC_ACCOUNT}, {"account": "Y11223344"}]
-
-    return {
-        "portfolio_data_status": portfolio_data_status,
-        "get_distinct_accounts": get_distinct_accounts,
-    }
+    return {"portfolio_data_status": portfolio_data_status}

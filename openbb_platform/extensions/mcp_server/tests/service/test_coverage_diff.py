@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from openbb_mcp_server.service import coverage_diff
 from openbb_mcp_server.service.capability_inventory import (
     InventoryDocument,
 )
@@ -13,11 +14,16 @@ from openbb_mcp_server.service.coverage_diff import (
     AccessGrant,
     CoverageSnapshot,
     _family_evidence,
+    _grant,
     _prompt_references,
+    build_coverage_snapshot,
     compare_repository_coverage,
     compare_snapshots,
 )
-from openbb_mcp_server.service.exposure_policy import ExposurePolicy
+from openbb_mcp_server.service.exposure_policy import (
+    ExposurePolicy,
+    ReviewedWithdrawal,
+)
 
 
 def _snapshot(**changes) -> CoverageSnapshot:
@@ -485,7 +491,7 @@ def test_profile_configuration_must_remain_compatible():
 
 
 def test_current_repository_inventory_and_prompts_have_no_self_drift(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     """The real Portfolio inventory, policy, and prompt manifest reconcile."""
     repo_root = Path(__file__).resolve().parents[5]
@@ -520,6 +526,33 @@ def test_current_repository_inventory_and_prompts_have_no_self_drift(
     assert not report.blocking, json.dumps(report.model_dump(mode="json"), indent=2)
     assert report.lost_capabilities == ()
     assert report.stale_prompt_references == ()
+
+    # The snapshot carries the policy's explicit withdrawal list (#1707).
+    declared_id = "operation:live-intelligence-custom:GET:/pi/equity/header"
+    original_assets = coverage_diff._policy_assets
+
+    def _with_declaration(repository):
+        policy, assets = original_assets(repository)
+        traceability = policy.document.traceability.model_copy(
+            update={
+                "reviewed_withdrawals": {
+                    declared_id: ReviewedWithdrawal(
+                        owner_issues=("#1707",), rationale="Synthetic."
+                    )
+                }
+            }
+        )
+        return (
+            ExposurePolicy(
+                policy.document.model_copy(update={"traceability": traceability}),
+                policy.reviewed_operations,
+            ),
+            assets,
+        )
+
+    monkeypatch.setattr(coverage_diff, "_policy_assets", _with_declaration)
+    snapshot = build_coverage_snapshot(document, repository=repo_root)
+    assert snapshot.declared_withdrawals == (declared_id,)
 
     policy = ExposurePolicy.load()
     candidate = None
@@ -742,12 +775,15 @@ def _denied_grant(**changes) -> AccessGrant:
     return _snapshot().access_grants[_QUOTE].model_copy(update=values)
 
 
-def _withdrawn_head(grant: AccessGrant) -> CoverageSnapshot:
+def _withdrawn_head(
+    grant: AccessGrant, declared: tuple[str, ...] = (_QUOTE,)
+) -> CoverageSnapshot:
     return _snapshot(
         approved_capabilities=(),
         reviewed_policy_capabilities=(),
         approved_tools=(),
         access_grants={_QUOTE: grant},
+        declared_withdrawals=declared,
     )
 
 
@@ -793,6 +829,173 @@ def test_lost_tool_without_traced_capability_stays_blocking():
     assert report.reviewed_withdrawals == (_QUOTE,)
     assert report.blocking
     assert report.lost_tools == ("equity_price_quote",)
+
+
+def test_withdrawal_needs_an_explicit_per_capability_declaration():
+    """A changed family test alone does not approve a withdrawal (#1707)."""
+    base = _snapshot(tool_capabilities={"equity_price_quote": (_QUOTE,)})
+
+    report = compare_snapshots(base, _withdrawn_head(_denied_grant(), declared=()))
+
+    assert report.blocking
+    assert report.reviewed_withdrawals == ()
+    assert report.lost_capabilities == (_QUOTE,)
+    assert report.lost_tools == ("equity_price_quote",)
+
+
+def _lowered_public_symbol_policy(declare: bool) -> ExposurePolicy:
+    """Real policy with public-symbol-market-reads below the #1689 deny rule."""
+    policy = ExposurePolicy.load()
+    deny = next(
+        rule
+        for rule in policy.document.rules
+        if rule.id == "deny-fidelity-derived-default"
+    )
+    rules = tuple(
+        (
+            rule.model_copy(update={"priority": deny.priority - 1})
+            if rule.id == "public-symbol-market-reads"
+            else rule
+        )
+        for rule in policy.document.rules
+    )
+    traceability = policy.document.traceability
+    if declare:
+        withdrawn = {
+            decision.capability_id: ReviewedWithdrawal(
+                owner_issues=("#1707 synthetic",), rationale="Synthetic."
+            )
+            for decision in _public_symbol_decisions(policy)
+        }
+        traceability = traceability.model_copy(
+            update={"reviewed_withdrawals": withdrawn}
+        )
+    return ExposurePolicy(
+        policy.document.model_copy(
+            update={"rules": rules, "traceability": traceability}
+        ),
+        policy.reviewed_operations,
+    )
+
+
+def _public_symbol_decisions(policy: ExposurePolicy) -> list:
+    return [
+        decision
+        for scope, method, path in sorted(policy.reviewed_operations)
+        if (decision := policy.classify_operation(scope, method, path)).rule_id
+        == "public-symbol-market-reads"
+    ]
+
+
+def _scenario_report(tmp_path: Path, *, declare: bool):
+    """Base/head reports for the #1707 scenario over real policy and files.
+
+    The head lowers ``public-symbol-market-reads`` below
+    ``deny-fidelity-derived-default`` and only touches a comment in the
+    #1689 contract test (a file mapped to the deny rule's family).
+    """
+    repo_root = Path(__file__).resolve().parents[5]
+    base_policy = ExposurePolicy.load()
+    head_policy = _lowered_public_symbol_policy(declare)
+    family = head_policy.document.traceability.work_families[
+        "fidelity-private-withheld"
+    ]
+    head_root = tmp_path / "head"
+    for source in family.source_evidence:
+        text = (repo_root / source).read_text(encoding="utf-8")
+        if source.endswith("test_fidelity_private_withheld_1689.py"):
+            text += "\n# comment-only touch\n"
+        _write(head_root, source, text)
+
+    decisions = _public_symbol_decisions(base_policy)
+    assert len(decisions) >= 25
+    base_grants, head_grants = {}, {}
+    for decision in decisions:
+        base_grants[decision.capability_id] = _grant(
+            base_policy,
+            decision,
+            repo_root,
+            tests_verified=True,
+            baseline_repository=repo_root,
+            baseline_policy=base_policy,
+        )
+        head_decision = head_policy.classify_operation(
+            *decision.capability_id.removeprefix("operation:").split(":", 2)
+        )
+        assert head_decision.rule_id == "deny-fidelity-derived-default"
+        head_grants[decision.capability_id] = _grant(
+            head_policy,
+            head_decision,
+            head_root,
+            tests_verified=True,
+            baseline_repository=repo_root,
+            baseline_policy=base_policy,
+        )
+    capabilities = tuple(sorted(base_grants))
+    tools = {
+        f"intelligence_tool_{index}": (cid,) for index, cid in enumerate(capabilities)
+    }
+    base = _snapshot(
+        approved_capabilities=capabilities,
+        reviewed_policy_capabilities=capabilities,
+        approved_tools=tuple(sorted(tools)),
+        access_grants=base_grants,
+        tool_capabilities=tools,
+    )
+    head = _snapshot(
+        approved_capabilities=(),
+        reviewed_policy_capabilities=(),
+        approved_tools=(),
+        access_grants=head_grants,
+        declared_withdrawals=tuple(
+            sorted(head_policy.document.traceability.reviewed_withdrawals)
+        ),
+    )
+    return compare_snapshots(base, head), capabilities, tuple(sorted(tools))
+
+
+def test_lowering_public_symbol_rule_with_a_comment_touch_blocks(tmp_path):
+    """#1707 scenario: ~25 /pi/equity reads cannot vanish behind a comment edit."""
+    report, capabilities, tools = _scenario_report(tmp_path, declare=False)
+
+    assert report.blocking
+    assert report.reviewed_withdrawals == ()
+    assert report.lost_capabilities == capabilities
+    assert report.lost_tools == tools
+
+
+def test_declared_per_capability_withdrawal_of_the_same_change_passes(tmp_path):
+    """The same change passes once each capability is declared (positive control)."""
+    report, capabilities, _tools = _scenario_report(tmp_path, declare=True)
+
+    assert not report.blocking, report.blocking_reasons
+    assert report.reviewed_withdrawals == capabilities
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"owner_issues": [], "rationale": "x"},
+        {"owner_issues": ["#1707"], "rationale": ""},
+    ],
+)
+def test_reviewed_withdrawal_requires_owner_and_rationale(entry):
+    """A declaration without an owning issue or rationale is rejected."""
+    with pytest.raises(ValueError):
+        ReviewedWithdrawal.model_validate(entry)
+
+
+def test_reviewed_withdrawal_keys_must_be_capability_ids():
+    """A declaration must name an exact capability, not a path prefix."""
+    policy = ExposurePolicy.load()
+    entry = ReviewedWithdrawal(owner_issues=("#1707",), rationale="x")
+    with pytest.raises(ValueError):
+        policy.document.traceability.model_validate(
+            {
+                **policy.document.traceability.model_dump(),
+                "reviewed_withdrawals": {"/pi/equity/": entry.model_dump()},
+            }
+        )
 
 
 def test_denying_a_capability_to_every_profile_is_not_widening():

@@ -444,6 +444,20 @@ class FakeCursor:
             name = s.split()[2]
             assert name not in self.state["triggers"], "duplicate trigger create"
             self.state["triggers"].add(name)
+        elif s.startswith("SELECT CURRENT_USER"):
+            self._row = ("migrator@%", "STRICT_TRANS_TABLES")
+        elif s.startswith("SELECT ACTION_STATEMENT"):
+            # what information_schema.TRIGGERS holds for a created trigger (#1727)
+            st = next(x for x in mm.statements() if x.name == params[0])
+            parts = st.sql.split()
+            self._row = (
+                st.sql[st.sql.index("BEGIN") :],
+                parts[3],
+                parts[4],
+                parts[6],
+                "migrator@%",
+                "STRICT_TRANS_TABLES",
+            )
         elif "FROM information_schema.TRIGGERS" in s:
             self._row = (1,) if params[0] in self.state["triggers"] else None
         elif s.startswith("SELECT 1 FROM schema_migrations"):

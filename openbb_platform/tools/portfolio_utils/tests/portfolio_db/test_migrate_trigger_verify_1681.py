@@ -11,6 +11,7 @@ BODY = "    IF NEW.x IS NULL THEN\n        SIGNAL SQLSTATE '45000';\n    END IF;
 TRG = m.trigger("trg_t1_bu", "t1", "UPDATE", BODY)
 MIG = m.Migration(name="g", version="1", tables=(TRG,))
 DEFINER = "pdp_migrator@%"
+MODE = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"  # session and stored (#1727)
 
 
 def _row(**over):
@@ -20,9 +21,11 @@ def _row(**over):
         "event": "UPDATE",
         "table": "t1",
         "definer": DEFINER,
+        "sql_mode": MODE,
     }
     row.update(over)
-    return (row["statement"], row["timing"], row["event"], row["table"], row["definer"])
+    keys = ("statement", "timing", "event", "table", "definer", "sql_mode")
+    return tuple(row[k] for k in keys)
 
 
 class Cursor:
@@ -36,7 +39,7 @@ class Cursor:
         if s.upper().startswith("SELECT DATABASE"):
             self._row = ("openbb_portfolio",)
         elif s.upper().startswith("SELECT CURRENT_USER"):
-            self._row = (DEFINER,)
+            self._row = (DEFINER, MODE)
         elif s.startswith("SELECT 1 FROM schema_migrations"):
             self._row = None
         elif s.startswith("SELECT 1 FROM information_schema.TRIGGERS"):

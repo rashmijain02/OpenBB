@@ -6,7 +6,7 @@
       "data_state": "unavailable",
       "rule": null,
       "scope": null,
-      "state": "unavailable: blocked: the server has no token configured",
+      "state": "unavailable: the fmp_trading session journal reader is not installed",
       "until": null
     }
   ],
