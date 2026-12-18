@@ -63,7 +63,7 @@ def _offline(request, monkeypatch):
     """FS-006 socket block + temp HOME + dead DB; no flag, no PDP settings."""
     request.getfixturevalue("isolated_network_and_db")
     monkeypatch.delenv(ac.ENABLE_ENV, raising=False)
-    for name in list(CONFIGURED):
+    for name in ac.CONFIG_ENVS:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -103,6 +103,23 @@ def test_partial_pdp_settings_fail_closed_never_a_fallback() -> None:
     assert ac.enabled(env) is True
     with pytest.raises(pm_canonical.CanonicalConfigError):
         ac.from_env(env)
+
+
+@pytest.mark.parametrize("value", ["onn", " ON ", "TRUE"])
+def test_unrecognised_or_padded_flag_fails_closed(value, household, monkeypatch) -> None:
+    # an unknown value is "on", never the unlabelled legacy fallback
+    assert ac.mode({ac.ENABLE_ENV: value}) == ac.MODE_ON
+    monkeypatch.setenv(ac.ENABLE_ENV, value)
+    monkeypatch.setenv(pm_canonical.OWNER_ENV, OWNER_ID)  # incomplete settings
+    client = TestClient(create_app(household))
+    for path in PATHS:
+        assert client.get(path, headers=AUTH).status_code == 503
+
+
+@pytest.mark.parametrize("name", ["PDP_PORTFOLIO_DB_TLS", "PDP_PORTFOLIO_DB_TLS_CA"])
+def test_tls_setting_alone_counts_as_configured(name) -> None:
+    env = {name: "verify"}
+    assert ac.enabled(env) is True and ac.fallback_state(env) is None
 
 
 def test_unset_flag_with_partial_settings_is_503(household, monkeypatch) -> None:

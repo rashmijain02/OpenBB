@@ -65,7 +65,12 @@ from typing import Any
 from portfolio_utils import ai_privacy
 from portfolio_utils.pm import canonical as pm_canonical
 from portfolio_utils.portfolio_db import freshness
-from portfolio_utils.portfolio_db.read_api.settings import ENV_PREFIX, SETTING_NAMES
+from portfolio_utils.portfolio_db.read_api.settings import (
+    ENV_PREFIX,
+    SETTING_NAMES,
+    TLS_CA_SETTING,
+    TLS_SETTING,
+)
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from . import account_value
@@ -78,7 +83,10 @@ MODE_AUTO, MODE_ON, MODE_LEGACY = "auto", "on", "legacy"
 _ON = frozenset({"1", "true", "yes", "on"})
 _LEGACY = frozenset({"0", "false", "no", "off", "legacy"})
 #: Settings whose presence turns the default (``auto``) mode canonical.
-CONFIG_ENVS = (pm_canonical.OWNER_ENV, *(ENV_PREFIX + n for n in SETTING_NAMES))
+CONFIG_ENVS = (
+    pm_canonical.OWNER_ENV,
+    *(ENV_PREFIX + n for n in (*SETTING_NAMES, TLS_SETTING, TLS_CA_SETTING)),
+)
 #: ``cache_state`` of the labelled legacy fallback (no canonical settings).
 NOT_CONFIGURED = "not_configured"
 #: One status message per empty or refused state (#1692); served states
