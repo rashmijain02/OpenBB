@@ -346,6 +346,9 @@ What a `match` does not prove (SC-017 is partial):
 - Typed mirror rows are trusted, not checked against their payloads here.
 - `source_ref` is not part of the publisher's hash; repointing it is caught only
   through the snapshot's lineage row.
+- Deleting the account's `account_source_links` rows together with a
+  `source_kind` flip and a repointed `source_ref` (the same storage-level
+  tampering) returns a plain `match`.
 - No production writer yet produces SnapTrade `batch:` source refs or SnapTrade
   instrument aliases, so on real data a SnapTrade positions generation currently
   ends as `evidence_missing`.

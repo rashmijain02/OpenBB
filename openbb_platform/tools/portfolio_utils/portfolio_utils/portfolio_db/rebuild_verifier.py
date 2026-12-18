@@ -71,6 +71,10 @@ Limits (what a ``match`` does and does not prove):
   that separately).
 * ``source_ref`` (like ``observed_at`` and ``normalizer_version``) is not part of
   the publisher's hash; repointing it is caught only through the lineage row.
+* "Is SnapTrade" rests on stored rows: deleting the account's
+  ``account_source_links`` rows together with a ``source_kind`` flip and a
+  repointed ``source_ref`` (same storage-level tampering as above) returns a
+  plain ``match``.
 * No production writer produces SnapTrade ``batch:`` source refs or SnapTrade
   instrument aliases yet, so on real data a SnapTrade positions generation
   currently ends as ``evidence_missing``.
