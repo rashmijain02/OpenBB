@@ -85,6 +85,9 @@ until the rollback, so a long run can delay concurrent DDL or migrations.
 Runs as a user holding all of ``pdp_reader`` and ``pdp_mirror_reader`` (which
 include amount columns) plus the column ``SELECT`` grants of :func:`grants_sql`
 (role ``pdp_generation_verifier``, privileges.md). Settings ``PDP_VERIFIER_DB_*`` only; never ``DB_*``/``MYSQL_*``.
+
+The CLI is bound to the owner like ``connector_cli`` (#1646, #1696): ``--owner``
+must equal ``IMPORT_WIZARD_OWNER_ID`` or it refuses (exit 2) before connecting.
 """
 
 # T201: prints are the CLI output. S608: table names are module constants or the
@@ -97,10 +100,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -109,6 +113,7 @@ from typing import Any, cast
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
 
 from ._migrate import MIRROR_DATABASE, PORTFOLIO_DATABASE, default_connect
+from .operator_auth import OWNER_ID_ENV, Refused, check_owner
 from .publish import (
     activities as _act,
     snapshots as _snap,
@@ -1022,7 +1027,7 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Read-only: rebuild one accepted canonical generation from retained "
             "evidence and compare it with its receipt and hashes (SC-017, #1649). "
-            "Needs PDP_VERIFIER_DB_* settings. Exit 0 match, 7 match without "
+            f"Needs PDP_VERIFIER_DB_* settings and {OWNER_ID_ENV}. Exit 0 match, 7 match without "
             "the required mirror rebuild, 3 mismatch, 4 evidence missing, "
             "5 erased, 6 not found, 2 refused, 1 failure."
         ),
@@ -1046,8 +1051,12 @@ def main(
     *,
     connect: Callable[[], Any] | None = None,
     out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
-    """CLI entry point. Prints one JSON object (ids, counts, codes)."""
+    """CLI entry point. Prints one JSON object (ids, counts, codes).
+
+    ``environ`` (default ``os.environ``) supplies ``IMPORT_WIZARD_OWNER_ID``.
+    """
     args = _parser().parse_args(argv)
     if args.emit_grants:
         out(grants_sql())
@@ -1059,6 +1068,11 @@ def main(
     ]
     if missing:
         out(json.dumps({"refused": "missing_arguments", "arguments": missing}))
+        return 2
+    try:
+        check_owner(args.owner, os.environ if environ is None else environ)
+    except Refused as exc:
+        out(json.dumps({"refused": exc.code}))
         return 2
     try:
         conn = (connect or connect_verifier)()

@@ -1,0 +1,19 @@
+{
+  "body": [
+    {
+      "bracket": "unavailable: blocked: the server has no token configured",
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "entry": null,
+      "qty": null,
+      "side": null,
+      "stop": null,
+      "symbol": null,
+      "target": null
+    }
+  ],
+  "endpoint": "tt/intraday/positions",
+  "params": {},
+  "status_code": 200
+}
