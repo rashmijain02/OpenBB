@@ -217,7 +217,21 @@ before it can be granted on, so phase 1 has the owner create it):
    deploy the activity publisher and the eraser **together** (old writers stopped; until phase 2 both fail closed),
    then `--backfill` (dry run, counts only) and `--backfill --apply` as `pdp_migrator`, then the `--emit-revokes` text
    (owner, required: closes the backfill for good, then revokes). See "Activity revision lifecycle (#1653)".
-16. `migrate_erasure_lifecycle_guard` (#1703, #1704; after step 15; runbook row 17): `--emit-grants=roles` (owner),
+16. `migrate_connector_binding_creation` (#1710, G-7, after `migrate_connector_guards`; runbook row 17; step and
+   row numbers may need renumbering at merge): `--emit-grants=roles` (owner) **before** `--apply` (it grants the
+   trigger definer `SELECT (owner_id, provider, secret_ref, state)` on `connector_bindings`; `state` is new and the
+   column exists, so there is no 1143 window; without it every binding insert fails with 1143), then `--apply` as
+   `pdp_migrator`; no phase-2 grants. `--apply` refuses (exit 2, count only) while any owner already has two
+   bindings for one provider (preflight `duplicate_owner_provider_bindings`); the owner resolves those first. It adds
+   `UNIQUE KEY uq_connector_bindings_owner_provider (owner_id, provider)` (race-free; the migrator already holds
+   ALTER and INDEX) and replaces `trg_connector_bindings_bi` with `trg_connector_bindings_bi_v2` (new first, then
+   the old one dropped). The v2 trigger refuses, for every account including the admin, a new binding whose state
+   is not `consent_required`, whose `secret_ref` does not match `^[A-Za-z0-9._-]{1,64}\z` (case-sensitive; `\z`
+   because `$` also matches before a trailing newline), that is a second row for the owner and provider in any
+   state, or whose ref a disconnect locked (#1630 rule, kept). Messages are fixed and carry no value. Updates are
+   unaffected (`trg_connector_bindings_bu` stays); no post-backfill revoke touches `connector_bindings`. Re-run is a
+   no-op.
+17. `migrate_erasure_lifecycle_guard` (#1703, #1704; after step 15; runbook row 18): `--emit-grants=roles` (owner),
    `--apply` as `pdp_migrator`, `--emit-grants=tables` (owner; includes the `REVOKE IF EXISTS DELETE` of
    `pdp_eraser` on the lifecycle table), then deploy the eraser. See "Erasure and lifecycle guard hardening (#1703,
    #1704)".
@@ -679,7 +693,7 @@ Phase 2 grants:
 
 - `pdp_publisher`: INSERT on `activity_revision_lifecycles`.
 - `pdp_eraser`: column SELECT `(owner_id, revision_id)` and DELETE (the rows of the revisions it erases, deleted
-  before them; the guard above refuses any other row). #1704 revokes the DELETE (step 16).
+  before them; the guard above refuses any other row). #1704 revokes the DELETE (step 17).
 - `pdp_reader`: SELECT on the table; column SELECT `erasure_tombstones (owner_id, erased_at)` for the read API's
   pre-#1643 erasure flag (times only, never `erased_counts`).
 - `pdp_migrator`: SELECT, INSERT on the table; SELECT on both gate tables, INSERT and column UPDATE `(closed_at)` on
