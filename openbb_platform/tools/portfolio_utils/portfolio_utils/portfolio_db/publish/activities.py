@@ -93,11 +93,12 @@ or descriptions.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -338,6 +339,24 @@ def revision_content_sha256(  # pylint: disable=too-many-arguments
             "lifecycle": lifecycle,
         }
     )
+
+
+def signed_zero_variants(amounts: Sequence[Amount]) -> list[tuple[Amount, ...]]:
+    """Every sign of each stored zero in ``amounts`` (#1683 A17, #1704).
+
+    The publisher hashes ``Decimal('-0')`` as ``"-0"``, but MySQL stores and
+    returns ``0``, so a hash recomputed from stored values tries both signs of
+    each zero (``2**k`` tuples for ``k`` zeros; one when there is none). Used
+    by the lifecycle backfill and the #1649 rebuild verifier. The stored hash
+    itself is never changed: published revisions keep their ``content_sha256``.
+    """
+    options: list[tuple[Amount, ...]] = []
+    for a in amounts:
+        if a.value is not None and a.value == 0:
+            options.append((a, Amount(a.state, abs(a.value).copy_negate())))
+        else:
+            options.append((a,))
+    return list(itertools.product(*options))
 
 
 @dataclass(frozen=True)

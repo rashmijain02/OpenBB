@@ -57,7 +57,10 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   any connection. The reason comes from ``--reason-file`` and only
   ``sha256:<hex>`` of its normalised text is stored in the decision's
   ``reason`` column; the text never reaches the row, the output or the logs
-  (an unsalted hash can still confirm a guessed reason).
+  (an unsalted hash can still confirm a guessed reason). The removed inline
+  ``--reason`` is refused (``reason_flag_removed``) before parsing, so its
+  text is never echoed by an argparse error (#1714). The owner route stores
+  the same ``sha256:<hex>`` for the same reason.
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -679,6 +682,16 @@ def store_from_env() -> MySqlPointerRollbackStore | None:
 
 # ---- operator CLI -------------------------------------------------------------
 
+LEGACY_REASON_FLAG = "--reason"
+
+
+def _has_legacy_reason(argv: Sequence[str]) -> bool:
+    """Return True when argv carries the removed inline ``--reason`` anywhere."""
+    return any(
+        arg == LEGACY_REASON_FLAG or arg.startswith(f"{LEGACY_REASON_FLAG}=")
+        for arg in argv
+    )
+
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -728,6 +741,11 @@ def main(
     (``IMPORT_WIZARD_OWNER_ID``) and, for ``rollback``, the reason file is
     readable and valid. ``environ`` defaults to ``os.environ``.
     """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _has_legacy_reason(argv):
+        # before argparse: its errors would echo the reason text (#1714)
+        out(json.dumps({"refused": "reason_flag_removed"}))
+        return 2
     args = _parser().parse_args(argv)
     env = os.environ if environ is None else environ
     reason: str | None = None

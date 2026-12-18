@@ -1,5 +1,6 @@
-"""Real stdio validation for sanitized Agents portfolio tools."""
+"""Real stdio validation: Agents portfolio tools are status only (#1699)."""
 
+import json
 import os
 import sys
 
@@ -70,51 +71,32 @@ async def _call(mode: str, tool: str):
             return await session.call_tool(tool, {})
 
 
-@pytest.mark.asyncio
-async def test_positions_and_sector_exposure_are_sanitized_over_stdio():
-    """Direct MCP calls remain safe without relying on ADK callbacks."""
-    positions = await _call("data", "get_positions")
-    sector = await _call("data", "get_sector_exposure")
-    assert positions.isError is False
-    assert sector.isError is False
-    combined = positions.content[0].text + sector.content[0].text
-    assert "SYNTH" in combined
-    assert "Synthetic Sector" in combined
-    assert not any(
-        value in combined
-        for value in (
-            "PRIVATE_OWNER",
-            "PRIVATE_ACCOUNT",
-            "account_name",
-            "owner",
-            "avg_cost_basis",
-        )
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mode", "tool"),
-    [
-        ("basket_error", "get_positions"),
-        ("profile_error", "get_sector_exposure"),
-    ],
+_LEAKS = (
+    "SYNTH",
+    "Synthetic Sector",
+    "PRIVATE_OWNER",
+    "PRIVATE_ACCOUNT",
+    "account_name",
+    "owner",
+    "avg_cost_basis",
+    "SECRET",
+    "private/",
 )
-async def test_dependency_failures_are_sanitized_over_stdio(mode: str, tool: str):
-    """Unavailable basket/profile dependencies signal errors without leaks."""
-    result = await _call(mode, tool)
-    assert result.isError is True
+
+
+def _assert_withheld(result, tool: str) -> None:
+    assert result.isError is False
     text = result.content[0].text
-    assert "tool_failed" in text
-    assert "private" not in text.lower()
-    assert "SECRET" not in text
+    payload = json.loads(text)
+    assert payload["status"] == "withheld"
+    assert payload["reason"] == "fidelity_private"
+    assert payload["tool"] == tool
+    assert not [value for value in _LEAKS if value in text]
 
 
 @pytest.mark.asyncio
-async def test_empty_basket_is_an_explicit_empty_success():
-    """An available but empty sanitized basket returns empty lists."""
-    positions = await _call("empty", "get_positions")
-    sector = await _call("empty", "get_sector_exposure")
-    assert positions.isError is sector.isError is False
-    assert positions.content[0].text == "[]"
-    assert sector.content[0].text == "[]"
+@pytest.mark.parametrize("mode", ["data", "empty", "basket_error", "profile_error"])
+@pytest.mark.parametrize("tool", ["get_positions", "get_sector_exposure"])
+async def test_fidelity_tools_are_status_only_over_stdio(mode: str, tool: str):
+    """Whatever the basket holds or raises, MCP returns status only (#1699)."""
+    _assert_withheld(await _call(mode, tool), tool)
