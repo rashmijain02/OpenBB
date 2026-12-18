@@ -102,6 +102,43 @@ Other modules: `migrate_mapping` and `migrate_compat` require
 Check what is recorded: `schema_migrations` in each schema holds
 `(name, version)` rows; a re-run of `--apply` skips a recorded migration.
 
+### Trigger-mismatch refusal (#1681, #1727)
+
+`--apply` never trusts a trigger by its name alone. This applies to every
+`openbb_portfolio` migration and to both mirror migrations
+(`migrate_source_mirror`, `migrate_mirror_erasure`). It refuses with exit 2 and
+does not record the version in two cases:
+
+- **A trigger exists under an expected name, but its definition differs.**
+  Output: `aborted: <trigger> exists but differs from this migration (<fields>)`.
+  The mirror modules print `refusing: ...` on stderr instead. `<fields>` lists
+  only field names: `statement` (the body, compared with whitespace collapsed),
+  `timing`, `event`, `table`, `definer` (must be the applying account,
+  `CURRENT_USER()`), `sql_mode` (must equal the applying session's
+  `@@SESSION.sql_mode`) or `missing`.
+- **An undeclared trigger is on a guarded table.** Output: `unexpected trigger
+  <trigger> on <table>: no migration declares it`. The table must carry only
+  the triggers that the migrations declare for it. A trigger under any other
+  name is refused, for example one ordered with `FOLLOWS` that rewrites `NEW`
+  after the guard has run.
+
+Remedy (owner, as admin, after a backup):
+
+1. Inspect the trigger without changing it: `SHOW CREATE TRIGGER <trigger>;`.
+   Note its definer and `sql_mode`, and where it came from. A trigger nobody
+   created on purpose is a security event, so keep its text with the incident
+   notes before you drop it.
+2. Drop it: `DROP TRIGGER <trigger>;`.
+3. Re-run the same migration's `--apply` as `pdp_migrator` (for the mirror, as
+   the account that applies the mirror migrations). The migration then creates
+   the trigger it declares, with the right definer and `sql_mode`.
+
+A `sql_mode`-only difference means the trigger was created by a session whose
+`sql_mode` differs from the migrator's (for example a client that sets its own
+mode). Apply migrations from the documented client with the server default
+`sql_mode`. Do not change the session mode to match a trigger you did not
+create.
+
 Erasure prerequisites on the Docker host (once, before `compose up` of the
 import wizard and the worker):
 

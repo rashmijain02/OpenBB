@@ -56,8 +56,9 @@ The only paths admitted under those prefixes are:
 
 The cache-job tools in `portfolio-ops` warm caches for the held symbols.
 `cache_jobs_run` and the two trigger tools return a status-only run view (state,
-timestamps, error class, warning count, readiness data status), never the held
-symbols, parameters, warning text or holdings-derived counts; see
+timestamps, error class, a warnings flag, readiness data status from a fixed
+enum), never the held symbols, parameters, warning text, warning counts or
+holdings-derived counts (#1700); see
 [the cache-job runbook](./mcp-cache-jobs.md).
 
 `tests/app/test_fidelity_private_withheld_1689.py` enumerates the policy
@@ -65,9 +66,43 @@ catalog and every tool a real server lists per profile, and fails if any tool
 outside that list can reach portfolio, ESPP, PI or `/tt/position` data. Every
 other listed tool (cache jobs, cache observability, prompts, story tools) must
 be classified; the cache-job and status tools are called against fixture runs
-carrying sentinel held tickers, which must not appear in any response. A
-status tool for the portfolio data platform (connector state, freshness,
-coverage) is a separate follow-up from the parity audit (#1687).
+carrying sentinel held tickers, which must not appear in any response. The
+same checks run over the real core OpenBB app (#1700): every listed core
+command is bucketed, and its path, handler and defining module are checked for
+withheld paths, scope parameters and position readers.
+`portfolio_intel_paper_alerts` is the one reviewed exception (its `account_id`
+selects an in-memory paper-trading account).
+
+The coverage gate accepts a withdrawn capability only when the policy lists
+its exact capability ID under `traceability.reviewed_withdrawals` (#1707); a
+changed family test is not enough. `traceability.reviewed_source_traces`
+records the data-source trace of admitted private-class reads; it shows that
+`/tt/audit/journal` reads only the TechTrade audit snapshot, computed from
+public segment universes and an abstract account size.
+
+### Portfolio data platform status (`pdp_status`, #1690)
+
+`pdp_status` (`GET /api/v1/pdp/status`, rule `pdp-status-only`) is the one
+portfolio data platform tool, in `portfolio-read` and `portfolio-ops`. It
+returns status only: availability, connection state, blocked reason, policy
+epoch, consent state (`active`, `expired`, `invalid`, `revoked`, `none`; no
+dates or ids), pending approvals (bindings waiting on an owner consent or
+mapping decision), the freshness class of the shared rule (#1691), the last
+retrieval and publication instants, per-resource coverage counts in the read
+API's `cache_state` words, the erasure fence (`active` when a tombstone
+exists), the rolled-back flag and the read API's warning codes. It never
+returns an amount, symbol, quantity, account or owner identifier, label or
+institution. The response model forbids extra keys;
+`tests/app/test_pdp_status_tool_1690.py` fails if any property of its schema
+names a fact.
+
+It reads through the read API's `pdp_reader` settings
+(`PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD/NAME`, owner `PDP_READ_API_OWNER_ID`)
+in the MCP server process. Without them it answers
+`availability: not_configured` and does not connect; a database failure answers
+`unavailable`. Neither carries error text. Mapping review items and
+reconciliation reviews are not readable by `pdp_reader`, so they are not in the
+pending approvals count.
 
 ## 2. Clean checkout and source provenance
 

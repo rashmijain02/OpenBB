@@ -1,7 +1,7 @@
 {
   "body": [
     {
-      "bracket": "unavailable: blocked: the server has no token configured",
+      "bracket": "unavailable: the fmp_trading session journal reader is not installed",
       "data_as_of": "unknown",
       "data_source": "intraday-session",
       "data_state": "unavailable",

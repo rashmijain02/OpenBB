@@ -2,11 +2,11 @@
   "body": [
     {
       "label": "Concentration (HHI)",
-      "value": "Unavailable"
+      "value": 0.2374
     },
     {
       "label": "Data State",
-      "value": "Unavailable: account resolver not wired: no account is selected; pick a household or account in the header"
+      "value": "Demo: synthetic sample book"
     }
   ],
   "endpoint": "pi/concentration",

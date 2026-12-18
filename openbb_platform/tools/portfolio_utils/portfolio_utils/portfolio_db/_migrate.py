@@ -18,7 +18,15 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   ``DEFINER`` against ``CURRENT_USER()``) and refuses (exit 2, version not
   recorded) on any difference, naming the trigger and the differing fields only
   (#1681). It never replaces the trigger itself: the owner inspects it
-  (``SHOW CREATE TRIGGER``), drops it, and re-runs ``--apply``.
+  (``SHOW CREATE TRIGGER``), drops it, and re-runs ``--apply``. The stored
+  ``SQL_MODE`` must equal the applying session's (as a set of flags), and a
+  body may not contain ``--`` or ``#`` (:func:`trigger` raises ``ValueError``),
+  because whitespace normalisation could otherwise hide a planted copy that
+  turns a line comment into code (#1727).
+* Before any DDL, ``--apply`` also refuses (exit 2) when a table this
+  migration puts triggers on carries a trigger that no portfolio_db migration
+  declares for that table (:func:`declared_portfolio_triggers`), for example
+  one ordered with ``FOLLOWS`` that rewrites ``NEW`` after the guard (#1727).
 * ``requires``: ``(name, version)`` rows that must be in ``schema_migrations``;
   ``--apply`` aborts (exit 2) before any DDL when one is missing.
 * ``checks``: :class:`Check` ``(code, sql)`` preflights; ``sql`` returns one
@@ -56,8 +64,12 @@ imports ``openbb_fmp_cached`` and never prints host, user or password.
 from __future__ import annotations
 
 import argparse
+import functools
+import importlib
 import os
-from collections.abc import Callable, Mapping
+import pkgutil
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -100,6 +112,10 @@ class TriggerMismatch(RuntimeError):
     """A trigger with the expected name exists but its definition differs (#1681)."""
 
 
+class UnexpectedTrigger(TriggerMismatch):
+    """A table carries a trigger no declared migration creates on it (#1727)."""
+
+
 class TriggerDefinition(NamedTuple):
     """What an existing trigger must match; ``statement`` is ``BEGIN ... END``."""
 
@@ -129,8 +145,15 @@ _TRIGGER_EXISTS = (
 )
 _TRIGGER_DEFINITION = (
     "SELECT ACTION_STATEMENT, ACTION_TIMING, EVENT_MANIPULATION, "
-    "EVENT_OBJECT_TABLE, DEFINER FROM information_schema.TRIGGERS WHERE "
-    "TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
+    "EVENT_OBJECT_TABLE, DEFINER, SQL_MODE FROM information_schema.TRIGGERS "
+    "WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
+)
+_SESSION_IDENTITY = "SELECT CURRENT_USER(), @@SESSION.sql_mode"
+_LINE_COMMENT_MARKERS = ("--", "#")
+_TRIGGER_DDL = re.compile(
+    r"CREATE TRIGGER (\w+) (BEFORE|AFTER) (INSERT|UPDATE|DELETE) ON (\w+) "
+    r"FOR EACH ROW\n(BEGIN\n.*\nEND)",
+    re.DOTALL,
 )
 
 
@@ -153,7 +176,9 @@ def trigger(
 
     Triggers run as their definer (the migrator account), which therefore needs
     SELECT on every column the body reads, including ``OLD.``/``NEW.`` columns.
+    ``body`` may not contain a ``--`` or ``#`` line comment (#1727).
     """
+    check_trigger_body(name, body)
     ddl = (
         f"CREATE TRIGGER {name} {timing} {event} ON {table} FOR EACH ROW\n"
         f"BEGIN\n{body}\nEND"
@@ -162,18 +187,45 @@ def trigger(
     return Table(name, ddl, (_TRIGGER_EXISTS, (name,)), expect)
 
 
+def check_trigger_body(name: str, body: str) -> None:
+    """Refuse ``--`` / ``#`` in a trigger body (#1727).
+
+    Verification compares bodies with whitespace collapsed. A line comment would
+    let a planted copy swap the newline that ends the comment for a space and so
+    comment out the code after it while still comparing equal.
+    """
+    if any(marker in body for marker in _LINE_COMMENT_MARKERS):
+        raise ValueError(
+            f"{name}: trigger bodies may not contain '--' or '#' "
+            "(a line comment defeats definition verification)"
+        )
+
+
+def definition_from_ddl(ddl: str) -> TriggerDefinition:
+    """Return the expected definition of a ``CREATE TRIGGER`` built like :func:`trigger`."""
+    found = _TRIGGER_DDL.fullmatch(ddl)
+    if found is None:
+        raise ValueError("not a CREATE TRIGGER ... FOR EACH ROW BEGIN..END statement")
+    _name, timing, event, table, statement = found.groups()
+    return TriggerDefinition(table, timing, event, statement)
+
+
+def _modes(sql_mode: str) -> frozenset[str]:
+    return frozenset(m.strip().upper() for m in sql_mode.split(",") if m.strip())
+
+
 def _normalise(statement: str) -> str:
     """Collapse whitespace runs (MySQL keeps the body text as sent)."""
     return " ".join(statement.split())
 
 
 def _trigger_differences(
-    row: tuple | None, expect: TriggerDefinition, definer: str
+    row: tuple | None, expect: TriggerDefinition, definer: str, sql_mode: str
 ) -> list[str]:
     """Names of the fields in which ``row`` differs from ``expect`` (no values)."""
     if row is None:
         return ["missing"]
-    statement, timing, event, table, found_definer = (
+    statement, timing, event, table, found_definer, found_mode = (
         "" if v is None else str(v) for v in row
     )
     diffs = []
@@ -187,21 +239,108 @@ def _trigger_differences(
         diffs.append("table")
     if found_definer != definer:
         diffs.append("definer")
+    if _modes(found_mode) != _modes(sql_mode):
+        diffs.append("sql_mode")
     return diffs
 
 
-def _verify_trigger(
-    cur: Any, name: str, expect: TriggerDefinition, definer: str
+def session_identity(cur: Any) -> tuple[str, str]:
+    """``(CURRENT_USER(), @@SESSION.sql_mode)``: what a trigger created now stores."""
+    cur.execute(_SESSION_IDENTITY)
+    found = cur.fetchone()
+    if not found:
+        return "", ""
+    return str(found[0] or ""), str(found[1] or "")
+
+
+def verify_trigger(
+    cur: Any,
+    name: str,
+    expect: TriggerDefinition,
+    definer: str,
+    sql_mode: str = "",
+    alternatives: Iterable[TriggerDefinition] = (),
 ) -> None:
-    """Refuse when an existing trigger's definition is not the expected one."""
+    """Refuse when an existing trigger's definition is not the expected one.
+
+    ``alternatives`` are other declared definitions under the same name (a later
+    migration that replaces the trigger); matching any of them is accepted, and
+    a refusal reports the differences from ``expect``.
+    """
     cur.execute(_TRIGGER_DEFINITION, (name,))
-    diffs = _trigger_differences(cur.fetchone(), expect, definer)
+    row = cur.fetchone()
+    diffs = _trigger_differences(row, expect, definer, sql_mode)
+    if diffs and any(
+        not _trigger_differences(row, alt, definer, sql_mode) for alt in alternatives
+    ):
+        return
     if diffs:
         raise TriggerMismatch(
             f"{name} exists but differs from this migration "
             f"({', '.join(diffs)}); inspect it with SHOW CREATE TRIGGER "
             f"{name}, then DROP TRIGGER {name} and re-run --apply"
         )
+
+
+def refuse_unexpected_triggers(
+    cur: Any, allowed: Mapping[str, Collection[str]]
+) -> None:
+    """Refuse when a table in ``allowed`` carries a trigger not listed for it.
+
+    One parameterised ``information_schema.TRIGGERS`` query (``LIMIT 1``);
+    reports the trigger and table names only.
+    """
+    tables = sorted(allowed)
+    pairs = [(t, n) for t in tables for n in sorted(allowed[t])]
+    if not tables or not pairs:
+        return
+    # Only "%s" placeholders are joined in; every value is a bound parameter.
+    sql = (
+        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS "  # noqa: S608
+        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN ("
+        + ", ".join(["%s"] * len(tables))
+        + ") AND (EVENT_OBJECT_TABLE, TRIGGER_NAME) NOT IN ("
+        + ", ".join(["(%s, %s)"] * len(pairs))
+        + ") LIMIT 1"
+    )
+    cur.execute(sql, (*tables, *(v for pair in pairs for v in pair)))
+    found = cur.fetchone()
+    if found:
+        name, table = str(found[0]), str(found[1])
+        raise UnexpectedTrigger(
+            f"unexpected trigger {name} on {table}: no migration declares it; "
+            f"inspect it with SHOW CREATE TRIGGER {name}, then DROP TRIGGER "
+            f"{name} if it is not yours and re-run --apply"
+        )
+
+
+def declared_triggers(tables: Iterable[Table]) -> dict[str, frozenset[str]]:
+    """``{table: trigger names}`` for every verified trigger in ``tables``."""
+    out: dict[str, set[str]] = {}
+    for t in tables:
+        if t.expect is not None:
+            out.setdefault(t.expect.table, set()).add(t.name)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+@functools.cache
+def declared_portfolio_triggers() -> dict[str, frozenset[str]]:
+    """Triggers every ``portfolio_db.migrate_*`` migration declares, per table."""
+    package = importlib.import_module(__package__ or "portfolio_utils.portfolio_db")
+    tables: list[Table] = []
+    for info in pkgutil.iter_modules(package.__path__):
+        if info.name.startswith("migrate_"):
+            module = importlib.import_module(f"{package.__name__}.{info.name}")
+            for value in vars(module).values():
+                if isinstance(value, Migration):
+                    tables.extend(value.tables)
+    return declared_triggers(tables)
+
+
+def _allowed_triggers(migration: Migration) -> dict[str, frozenset[str]]:
+    own = declared_triggers(migration.tables)
+    registry = declared_portfolio_triggers()
+    return {t: names | registry.get(t, frozenset()) for t, names in own.items()}
 
 
 def signal(message: str) -> str:
@@ -338,17 +477,16 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
             raise PreflightRefused(
                 f"{check.code}: {count} row(s); resolve them, then re-run"
             )
-    definer: str | None = None
+    refuse_unexpected_triggers(cur, _allowed_triggers(migration))
+    identity: tuple[str, str] | None = None
     for table in migration.tables:
         if table.guard is not None:
             cur.execute(*table.guard)
             if cur.fetchone() is not None:
                 if table.expect is not None:
-                    if definer is None:
-                        cur.execute("SELECT CURRENT_USER()")
-                        found = cur.fetchone()
-                        definer = str(found[0]) if found else ""
-                    _verify_trigger(cur, table.name, table.expect, definer)
+                    if identity is None:
+                        identity = session_identity(cur)
+                    verify_trigger(cur, table.name, table.expect, *identity)
                 out(f"{table.name} already present")
                 continue
         cur.execute(table.ddl)

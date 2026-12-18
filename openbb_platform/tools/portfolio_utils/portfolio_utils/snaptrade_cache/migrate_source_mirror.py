@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..db_tls import tls_kwargs_from_env
+from ..portfolio_db import _migrate
 
 TARGET_DATABASE = "openbb_snaptrade_cache"
 MIGRATION_VERSION = "source_mirror_001"
@@ -622,6 +623,7 @@ _EVENT_SUFFIX = {"INSERT": "i", "UPDATE": "u", "DELETE": "d"}
 def _trigger(table: str, event: str, body: str) -> Statement:
     """``BEFORE <event>`` trigger named ``trg_<table>_b<i|u|d>``."""
     name = f"trg_{table}_b{_EVENT_SUFFIX[event]}"
+    _migrate.check_trigger_body(name, body)
     sql = (
         f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW\n"
         f"BEGIN\n{body}\nEND"
@@ -989,7 +991,63 @@ def connect(database: str) -> Any:
     return conn
 
 
+def declared_triggers() -> dict[str, frozenset[str]]:
+    """``{table: trigger names}`` both mirror migrations declare (#1727)."""
+    from . import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        migrate_mirror_erasure as erasure,
+    )
+
+    stmts = [s for s in statements() if s.kind == "trigger"]
+    stmts += erasure.erasure_table_triggers() + erasure.insert_guards()
+    stmts += erasure.delete_triggers()
+    out: dict[str, set[str]] = {}
+    for st in stmts:
+        out.setdefault(st.table, set()).add(st.name)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def verify_existing_trigger(
+    cur: Any,
+    st: Statement,
+    identity: tuple[str, str],
+    replacements: tuple[Statement, ...] = (),
+) -> None:
+    """Refuse (``TriggerMismatch``) unless the stored trigger matches ``st`` (#1727).
+
+    A matching entry of ``replacements`` (same name, declared by a later
+    migration) is accepted too.
+    """
+    _migrate.verify_trigger(
+        cur,
+        st.name,
+        _migrate.definition_from_ddl(st.sql),
+        *identity,
+        alternatives=[
+            _migrate.definition_from_ddl(r.sql)
+            for r in replacements
+            if r.name == st.name
+        ],
+    )
+
+
+def _later_replacements() -> tuple[Statement, ...]:
+    """``BEFORE DELETE`` triggers ``mirror_erasure_001`` replaces under our names."""
+    from . import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        migrate_mirror_erasure as erasure,
+    )
+
+    return tuple(erasure.delete_triggers())
+
+
 def _apply(conn: Any, target: str) -> int:
+    try:
+        return _apply_checked(conn, target)
+    except _migrate.TriggerMismatch as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+
+
+def _apply_checked(conn: Any, target: str) -> int:
     cur = conn.cursor()
     cur.execute("SELECT DATABASE()")
     row = cur.fetchone()
@@ -1007,6 +1065,8 @@ def _apply(conn: Any, target: str) -> int:
     if cur.fetchone() is not None:
         print(f"{MIGRATION_VERSION} is up to date: nothing to do")
         return 0
+    _migrate.refuse_unexpected_triggers(cur, declared_triggers())
+    identity: tuple[str, str] | None = None
     created = 0
     for st in statements():
         if st.kind == "table":
@@ -1018,6 +1078,8 @@ def _apply(conn: Any, target: str) -> int:
             (st.name,),
         )
         if cur.fetchone() is not None:
+            identity = identity or _migrate.session_identity(cur)
+            verify_existing_trigger(cur, st, identity, _later_replacements())
             continue
         cur.execute(st.sql)
         created += 1

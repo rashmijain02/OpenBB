@@ -7,9 +7,12 @@ holds for every model, local ``ollama/*`` models included. Its only tool is
 ``portfolio_data_status``, which reports that the data is withheld, reusing
 the status-only payload the MCP server returns for the same tools (#1699).
 
-``build_portfolio_qa_agent`` runs ``assert_no_fidelity_tools`` on its tool
-list before binding it to a model, so wiring a data tool back in fails at
-construction time.
+Tools are admitted by an allow-list (#1724), not a deny-list:
+``build_portfolio_qa_agent`` runs ``assert_allowed_agent_tools`` on its tool
+list before binding it to a model, so wiring any other tool in fails at
+construction time. The agent's ``before_tool_callback`` checks the same
+allow-list at run time, so a tool appended to ``agent.tools`` later is refused
+before it runs.
 
 Usage::
 
@@ -27,8 +30,9 @@ from google.adk.agents import LlmAgent
 from google.adk.tools import FunctionTool
 
 from openbb_agents.fidelity_privacy import (
-    assert_no_fidelity_tools,
+    assert_allowed_agent_tools,
     portfolio_data_status,
+    refuse_unlisted_tool,
 )
 
 _SYSTEM_INSTRUCTION = """\
@@ -51,7 +55,7 @@ Rules you MUST follow:
 def portfolio_qa_tools() -> list[Callable[..., Any]]:
     """Return the callables this agent may expose to a model."""
     tools: list[Callable[..., Any]] = [portfolio_data_status]
-    assert_no_fidelity_tools(tools)
+    assert_allowed_agent_tools(tools)
     return tools
 
 
@@ -71,16 +75,18 @@ def build_portfolio_qa_agent(
     Returns
     -------
     LlmAgent
-        Configured with the status-only tool; no Fidelity data tools.
+        Configured with the status-only tool and the run-time allow-list
+        callback; no Fidelity data tools.
     """
     tools = [FunctionTool(func=fn) for fn in portfolio_qa_tools()]
-    assert_no_fidelity_tools(tools)
+    assert_allowed_agent_tools(tools)
 
     return LlmAgent(
         name="portfolio_qa",
         model=model,
         instruction=_SYSTEM_INSTRUCTION,
         tools=tools,
+        before_tool_callback=refuse_unlisted_tool,
         description=(
             "Read-only portfolio assistant. Cannot see Fidelity positions or "
             "derived analytics; reports their status only."

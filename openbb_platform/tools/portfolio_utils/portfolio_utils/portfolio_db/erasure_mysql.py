@@ -724,7 +724,11 @@ class MySqlErasureStore:
                 counts[table] = n
             if lifecycles:
                 counts[LIFECYCLES] = lifecycles
-        self._restore_effective(cur, owner, p.chains, now)
+        # #1734: the restore is dated at the tombstone instant (as the backfill
+        # does), not this later clock read: the read API's pre-#1643 flag p
+        # needs an interval at or before ``erased_at``, and a later start made
+        # an owner with only backfill intervals look erased before #1643
+        self._restore_effective(cur, owner, p.chains, _db_ts(t.erased_at))
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
             "AND source_kind = %s AND status <> 'erased'",

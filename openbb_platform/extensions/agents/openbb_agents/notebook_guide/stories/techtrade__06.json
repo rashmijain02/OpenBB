@@ -4,7 +4,7 @@
   "family": "techtrade/06",
   "variant": "techtrade",
   "notebook_path": "notebooks/techtrade/06-audit-and-replay.ipynb",
-  "source_sha256": "d5b9f50c75bfdec031220da3aa18645253fc4fab22d1ba37f48cfa1968d2eb50",
+  "source_sha256": "187ce44ce9aa069d13af51764912a41e9e93646a8b29a15ff2b7608ad944dc6f",
   "stages": [
     {
       "id": "the-question-this-notebook-answers",

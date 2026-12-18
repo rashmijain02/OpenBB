@@ -2,39 +2,53 @@
   "body": {
     "data": [
       {
-        "hoverinfo": "skip",
-        "meta": {
-          "placeholder": true
-        },
-        "mode": "markers",
-        "showlegend": false,
-        "type": "scatter",
-        "x": [],
-        "y": []
+        "name": "IS Sharpe",
+        "type": "bar",
+        "x": [
+          "BT-0000000001 W1",
+          "BT-0000000001 W2",
+          "BT-0000000001 W3"
+        ],
+        "y": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "OOS Sharpe",
+        "type": "bar",
+        "x": [
+          "BT-0000000001 W1",
+          "BT-0000000001 W2",
+          "BT-0000000001 W3"
+        ],
+        "y": [
+          0.5,
+          0.5,
+          0.5
+        ]
       }
     ],
     "layout": {
-      "annotations": [
-        {
-          "showarrow": false,
-          "text": "Unavailable: no stored walk-forward folds, blocked: the server has no token configured.",
-          "x": 0.5,
-          "xref": "paper",
-          "y": 0.5,
-          "yref": "paper"
-        }
-      ],
+      "barmode": "group",
       "meta": {
-        "asOf": "unknown",
-        "reason": "blocked: the server has no token configured",
+        "asOf": "<observed-at>",
+        "reason": "backtest run store",
         "source": "backtest-run-store",
-        "state": "unavailable"
+        "state": "live"
       },
       "xaxis": {
-        "visible": false
+        "title": {
+          "text": "Window"
+        },
+        "type": "category"
       },
       "yaxis": {
-        "visible": false
+        "title": {
+          "text": "Sharpe"
+        },
+        "zeroline": true
       }
     }
   },
