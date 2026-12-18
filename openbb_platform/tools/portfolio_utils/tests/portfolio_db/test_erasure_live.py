@@ -910,4 +910,7 @@ def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
     assert again == row
     # the anchor now fences this owner: a rolled-back file is refused
     ledger.path.write_text(ledger.path.read_text().splitlines()[0] + "\n")
-    assert cli("--anchor", "--apply") == (2, ["refused: ledger_truncated"])
+    assert cli("--anchor", "--apply") == (
+        2,
+        [json.dumps({"refused": "ledger_truncated"})],
+    )
