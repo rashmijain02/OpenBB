@@ -1237,6 +1237,28 @@
       "agents": ["get_positions", "get_sector_exposure"],
       "daytrade": ["quote_batch", "market_movers", "company_news", "session_status", "journal_summary", "fills_for_session"]
     },
+    "reviewed_withdrawals": {},
+    "reviewed_source_traces": {
+      "operation:live-intelligence-custom:GET:/tt/audit/journal": {
+        "owner_issues": [
+          "#1707 MCP coverage gate: per-capability evidence for reviewed withdrawals; trace /tt/audit/journal"
+        ],
+        "rationale": "Traced 2026-12-18: carries no Fidelity-derived data. The handler (tt_audit_journal) reads only the techtrade.audit snapshot dataset for a caller-chosen symbol. Its only writer is AuditSnapshotAdapter: per GICS sector segment, the universe is public ETF holdings / fmp_cached screener members (engine.universe), plans are sized against the abstract 100000 account notional (engine.plan _ACCOUNT_SIZE), forward fills are simulated on public fmp_cached price bars (execution.broker.simulate) and replay metrics come from openbb_backtest validation. No module in that chain reads Portfolio_Positions, ESPP, a basket, an account or an owner. Admission under private-intelligence-reads is unchanged.",
+        "source_evidence": [
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/widgets_endpoints.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/snapshot/adapters.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/universe.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/screener.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/signals.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/plan.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/orders.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/engine/rules.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/execution/broker.py",
+          "openbb_platform/extensions/techtrade/openbb_techtrade/validation/backtest_bridge.py",
+          "openbb_platform/extensions/mcp_server/tests/app/test_fidelity_private_withheld_1689.py"
+        ]
+      }
+    },
     "reviewed_capability_members": {
       "platform-story-techtrade": {
         "members": [

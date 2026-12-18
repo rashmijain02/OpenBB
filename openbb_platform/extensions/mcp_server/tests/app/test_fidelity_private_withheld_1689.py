@@ -16,7 +16,12 @@ The tests enumerate the real surfaces instead of a hand list of tools:
 * every other listed tool (core scope: cache jobs, cache observability,
   prompts, story tools), classified and, where it can return job or cache
   state, called against a fixture job store whose runs carry sentinel held
-  tickers and holdings counts.
+  tickers and holdings counts;
+* the same classification and sentinel calls over the real core OpenBB app
+  (``openbb_core.api.rest_api``, ~410 provider, ``fmp_cached``,
+  ``techtrade``, ``portfolio_intel`` and other commands), with every core
+  command's path, handler and defining module checked for position reads
+  (#1700).
 
 Only the allowlists below may be admitted under the withheld prefixes.
 """
@@ -25,6 +30,7 @@ import ast
 import inspect
 import json
 import os
+import sys
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
@@ -198,6 +204,17 @@ STATUS_TOOLS = frozenset(
 PROMPT_TOOLS = frozenset({"get_prompt"})
 # Story tools compute over caller-supplied inputs; their modules are scanned.
 STORY_PREFIX = "story_"
+# Core command families present in every environment that runs this module
+# (it imports portfolio_intel and techtrade; Portfolio profiles need fmp_cached).
+CORE_FAMILIES = {"fmp_cached", "portfolio_intel", "techtrade"}
+# Core OpenBB commands whose handler takes a scope parameter, by review.
+# Every entry names the store it reads; none is a Fidelity position store.
+REVIEWED_CORE_SCOPED = {
+    # ``account_id`` selects a paper-trading account in the in-memory
+    # ``openbb_portfolio_intel.paper`` ledger, bound to the session
+    # principal; no Portfolio_Positions or ESPP read.
+    "portfolio_intel_paper_alerts": {"account_id"},
+}
 
 
 def _withheld(path: str) -> bool:
@@ -225,6 +242,56 @@ def _settings(profile: str) -> MCPSettings:
 
 def _server(profile: str):
     return create_mcp_server(_settings(profile), FastAPI(), auth=CREDENTIALS)
+
+
+def _core_app() -> FastAPI:
+    """Return the real core OpenBB app a deployment serves (#1700)."""
+    from openbb_core.api.rest_api import (  # pylint: disable=import-outside-toplevel
+        app as platform_app,
+    )
+
+    return platform_app
+
+
+def _core_route_by_tool(app: FastAPI) -> dict[str, APIRoute]:
+    """Map every core command's MCP tool name to its route."""
+    return {
+        route.path.removeprefix("/api/v1/").replace("/", "_"): route
+        for route in app.routes
+        if isinstance(route, APIRoute)
+    }
+
+
+def _core_reads_positions(route: APIRoute) -> set[str]:
+    """Scope parameters and position readers of a core command.
+
+    Inspects the undecorated command function and its whole defining
+    module, so a helper that reads positions is caught too.
+    """
+    function = inspect.unwrap(route.endpoint)
+    found = set(inspect.signature(function).parameters) & SCOPE_PARAMETERS
+    found |= _position_readers(ast.parse(textwrap.dedent(inspect.getsource(function))))
+    return found | _module_reads_positions(
+        ast.parse(inspect.getsource(sys.modules[function.__module__]))
+    )
+
+
+def _module_reads_positions(tree: ast.AST) -> set[str]:
+    """Position readers and portfolio-store imports anywhere in a module."""
+    imports = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    }
+    return _position_readers(tree) | {
+        name
+        for name in imports
+        if name == "openbb_portfolio"
+        or name.startswith(("openbb_portfolio.", "portfolio_utils"))
+    }
 
 
 def _route_by_tool() -> dict[str, APIRoute]:
@@ -459,7 +526,7 @@ def _fixture_job_service(tmp_path: Path) -> tuple[JobService, dict[str, str]]:
                     "target_date": "2026-12-15",
                     "missing_price_symbol_count": 1,
                     "stale_price_symbol_count": 0,
-                    "data_status": "STALE",
+                    "data_status": "WARN",
                 },
             },
             warnings=[
@@ -514,27 +581,62 @@ def _assert_no_holdings(text: str, tool: str) -> None:
         assert count not in text, (tool, count)
 
 
+def _assert_core_commands_read_no_positions(
+    names: set[str], core: dict[str, APIRoute]
+) -> None:
+    """Every listed core command is outside the withheld paths and reads no positions."""
+    listed = {name: core[name] for name in names & set(core)}
+    withheld = {
+        route.path
+        for route in listed.values()
+        if _withheld(route.path) or _withheld(route.path.removeprefix("/api/v1"))
+    }
+    assert not withheld
+    readers = {
+        name: found - REVIEWED_CORE_SCOPED.get(name, set())
+        for name, route in listed.items()
+        if (found := _core_reads_positions(route))
+        - REVIEWED_CORE_SCOPED.get(name, set())
+    }
+    assert not readers
+
+
+def test_core_scope_check_detects_position_reading_commands():
+    """The core check flags a scoped or position-reading command (not vacuous)."""
+
+    async def held_weights() -> list:
+        """Synthetic command that reads the Fidelity positions table."""
+        return ["SELECT * FROM Portfolio_Positions"]
+
+    async def owner_value(owner: str) -> list:
+        """Synthetic command that selects an owner."""
+        return [owner]
+
+    for path, endpoint in (
+        ("/api/v1/probe/held_weights", held_weights),
+        ("/api/v1/probe/owner_value", owner_value),
+        ("/api/v1/portfolio/new_widget", lambda: []),
+    ):
+        probe = FastAPI()
+        probe.add_api_route(path, endpoint)
+        core = _core_route_by_tool(probe)
+        with pytest.raises(AssertionError):
+            _assert_core_commands_read_no_positions(set(core), core)
+
+
+def test_reviewed_core_scoped_commands_still_exist_and_match():
+    """The reviewed exception list names real commands with exactly those hits."""
+    core = _core_route_by_tool(_core_app())
+    for name, expected in REVIEWED_CORE_SCOPED.items():
+        assert name in core, name
+        assert _core_reads_positions(core[name]) == expected, name
+
+
 def _story_modules_reading_positions() -> dict[str, set[str]]:
     root = Path(story_adapters.__file__).parent
     found: dict[str, set[str]] = {}
     for path in sorted(root.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        imports = {
-            alias.name
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Import)
-            for alias in node.names
-        } | {
-            node.module or ""
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-        }
-        hits = _position_readers(tree) | {
-            name
-            for name in imports
-            if name == "openbb_portfolio"
-            or name.startswith(("openbb_portfolio.", "portfolio_utils"))
-        }
+        hits = _module_reads_positions(ast.parse(path.read_text(encoding="utf-8")))
         if hits:
             found[path.name] = hits
     return found
@@ -546,34 +648,57 @@ def test_story_tools_read_no_positions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["empty", "core"])
 @pytest.mark.parametrize("profile", PROFILES)
-async def test_every_listed_tool_is_reviewed_and_withholds_holdings(profile, tmp_path):
+async def test_every_listed_tool_is_reviewed_and_withholds_holdings(
+    profile, source, tmp_path, monkeypatch
+):
     """Every listed tool is classified; job/cache tools never return holdings.
 
     Routed Portfolio/Intelligence tools are covered by the path and AST checks
     above and story tools by the module scan. Every other listed tool is
     called here against fixture runs carrying sentinel held tickers and
     holdings counts, including a trigger whose idempotency key resolves to a
-    finished run.
+    finished run. With ``source="core"`` the server is built over the real
+    core OpenBB app, so every core command is bucketed as well (#1700).
     """
     service, runs = _fixture_job_service(tmp_path)
+    if source == "core":
+        app = _core_app()
+        monkeypatch.setitem(app.dependency_overrides, get_job_service, lambda: service)
+        monkeypatch.setitem(app.dependency_overrides, authenticate_user, lambda: None)
+        core = _core_route_by_tool(app)
+    else:
+        app, core = _source_app(service), {}
     with (
         patch("openbb_portfolio_intel.widget_backend._app._warm_openbb"),
         patch("openbb_portfolio_intel.widget_backend._app._register_health_probers"),
     ):
-        mcp = create_mcp_server(
-            _settings(profile), _source_app(service), auth=CREDENTIALS
-        )
+        mcp = create_mcp_server(_settings(profile), app, auth=CREDENTIALS)
         names = {tool.name for tool in await mcp.list_tools()}
         routed = set(_route_by_tool())
+        assert not routed & set(core)
         unreviewed = {
             name
             for name in names
             if name not in routed
+            and name not in core
             and name not in CACHE_JOB_TOOLS | STATUS_TOOLS | PROMPT_TOOLS
             and not name.startswith(STORY_PREFIX)
         }
         assert not unreviewed
+        _assert_core_commands_read_no_positions(names, core)
+        if source == "core":
+            # Not vacuous: the real core commands were listed and bucketed.
+            # The total depends on which optional extensions and providers the
+            # environment installs (299 in the CI metadata venv, ~400 in a full
+            # dev venv), so pin the families every Portfolio venv carries.
+            listed = names & set(core)
+            families = {core[name].path.split("/")[3] for name in listed}
+            assert families >= CORE_FAMILIES, sorted(CORE_FAMILIES - families)
+            # Relative to the same venv's core, so a silent shrink of the
+            # listing fails in every environment (about 411 of 429 today).
+            assert len(listed) >= 0.9 * len(core), (len(listed), len(core))
 
         calls: list[tuple[str, dict]] = [
             (name, {}) for name in sorted(names & (STATUS_TOOLS | CACHE_JOB_TOOLS))
@@ -606,7 +731,7 @@ async def test_every_listed_tool_is_reviewed_and_withholds_holdings(profile, tmp
     finished = responses[
         ("cache_jobs_run", json.dumps({"run_id": runs["position_history"]}))
     ]
-    assert "succeeded_with_warnings" in finished and "STALE" in finished
+    assert "succeeded_with_warnings" in finished and '"data_status":"WARN"' in finished
     assert (
         "RuntimeError"
         in responses[("cache_jobs_run", json.dumps({"run_id": runs["failed"]}))]
@@ -617,3 +742,73 @@ async def test_every_listed_tool_is_reviewed_and_withholds_holdings(profile, tmp
     ):
         key = json.dumps({"idempotency_key": "sentinel", "params": {}})
         assert rid in responses[(name, key)], name
+
+
+# --- #1707: /tt/audit/journal is traced to a source free of Fidelity data ----
+
+AUDIT_JOURNAL = "operation:live-intelligence-custom:GET:/tt/audit/journal"
+REPO_ROOT = Path(__file__).resolve().parents[5]
+
+
+def test_every_reviewed_source_trace_resolves():
+    """Each trace names an admitted capability and existing evidence files."""
+    policy = ExposurePolicy.load()
+    traces = policy.document.traceability.reviewed_source_traces
+    assert AUDIT_JOURNAL in traces
+    for capability_id, trace in traces.items():
+        scope, method, path = capability_id.removeprefix("operation:").split(":", 2)
+        decision = policy.classify_operation(scope, method, path)
+        assert decision.admitted_profiles, capability_id
+        for source in trace.source_evidence:
+            assert (REPO_ROOT / source).is_file(), source
+
+
+def test_audit_journal_handler_reads_only_the_techtrade_audit_snapshot():
+    """The handler takes a symbol, reads the audit dataset and no positions."""
+    by_path = {
+        route.path: route
+        for route in intelligence_app.router.routes
+        if isinstance(route, APIRoute)
+    }
+    route = by_path["/tt/audit/journal"]
+    assert not _reads_positions(route)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(route.endpoint)))
+    datasets = [
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_read_snapshot_rows"
+    ]
+    assert datasets == ["techtrade.audit"]
+
+
+def test_audit_snapshot_source_chain_reads_no_positions():
+    """Every module the audit dataset is computed from is free of position reads."""
+    from openbb_techtrade.snapshot import (  # pylint: disable=import-outside-toplevel
+        adapters,
+    )
+
+    adapter = adapters.get_snapshot_adapters()["techtrade.audit"]
+    assert isinstance(adapter, adapters.AuditSnapshotAdapter)
+    defaults = inspect.signature(adapters.AuditSnapshotAdapter.__init__).parameters
+    assert defaults["plans_fetcher"].default is adapters._audited_plans
+    trace = ExposurePolicy.load().document.traceability.reviewed_source_traces[
+        AUDIT_JOURNAL
+    ]
+    chain = [
+        source
+        for source in trace.source_evidence
+        if "/techtrade/openbb_techtrade/" in source
+    ]
+    assert len(chain) >= 8
+    hits = {
+        source: found
+        for source in chain
+        if (
+            found := _module_reads_positions(
+                ast.parse((REPO_ROOT / source).read_text(encoding="utf-8"))
+            )
+        )
+    }
+    assert not hits

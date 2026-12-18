@@ -56,8 +56,9 @@ The only paths admitted under those prefixes are:
 
 The cache-job tools in `portfolio-ops` warm caches for the held symbols.
 `cache_jobs_run` and the two trigger tools return a status-only run view (state,
-timestamps, error class, warning count, readiness data status), never the held
-symbols, parameters, warning text or holdings-derived counts; see
+timestamps, error class, a warnings flag, readiness data status from a fixed
+enum), never the held symbols, parameters, warning text, warning counts or
+holdings-derived counts (#1700); see
 [the cache-job runbook](./mcp-cache-jobs.md).
 
 `tests/app/test_fidelity_private_withheld_1689.py` enumerates the policy
@@ -65,7 +66,19 @@ catalog and every tool a real server lists per profile, and fails if any tool
 outside that list can reach portfolio, ESPP, PI or `/tt/position` data. Every
 other listed tool (cache jobs, cache observability, prompts, story tools) must
 be classified; the cache-job and status tools are called against fixture runs
-carrying sentinel held tickers, which must not appear in any response.
+carrying sentinel held tickers, which must not appear in any response. The
+same checks run over the real core OpenBB app (#1700): every listed core
+command is bucketed, and its path, handler and defining module are checked for
+withheld paths, scope parameters and position readers.
+`portfolio_intel_paper_alerts` is the one reviewed exception (its `account_id`
+selects an in-memory paper-trading account).
+
+The coverage gate accepts a withdrawn capability only when the policy lists
+its exact capability ID under `traceability.reviewed_withdrawals` (#1707); a
+changed family test is not enough. `traceability.reviewed_source_traces`
+records the data-source trace of admitted private-class reads; it shows that
+`/tt/audit/journal` reads only the TechTrade audit snapshot, computed from
+public segment universes and an abstract account size.
 
 ### Portfolio data platform status (`pdp_status`, #1690)
 

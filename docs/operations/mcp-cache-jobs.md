@@ -31,7 +31,7 @@ required before the original `JobService` dependency is returned.
 Both jobs read the held symbols from `Portfolio_Positions`, so a full run
 carries held tickers and holdings-derived counts. `cache_jobs_run` and both
 trigger tools therefore return a status-only view: run ID, job name, source,
-status, attempt, timestamps, the error class (`error_type`), `warning_count`,
+status, attempt, timestamps, the error class (`error_type`), `has_warnings`,
 the handler `outcome` token, and the readiness `data_status` and
 `target_date`. Parameters, warning text, error messages and result summaries
 (`requested_symbols`, `portfolio_etf_count`, per-symbol counts) are never
