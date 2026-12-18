@@ -33,7 +33,9 @@ and resource and publishes it into ``openbb_portfolio`` as one InnoDB transactio
   new epoch waits until this commit or rollback). The candidate's epoch and the
   approving decision's epoch must both equal the current epoch, and the decision
   must be ``accepted`` and name this exact ``candidate_ref``; any hold or rejection
-  naming the same ref refuses it (``approval_overridden``, #1606).
+  naming the same ref refuses it (``approval_overridden``, #1606). An owner
+  approval must also carry this candidate's hash as its ``owner_review_sha256``
+  (``approval_hash_mismatch``, #1626; see :func:`check_owner_review`).
 * **Connector fence** (FS-038 #1579, FR-042, SC-011): for a connector source
   (``snaptrade``) the owner's binding must be ``ready`` and its consent active,
   read with ``FOR SHARE`` right after the epoch (a control change takes the
@@ -210,6 +212,11 @@ SQL_DECISION_POLICY = (
 SQL_POLICY_OPEN = (
     "SELECT effective_to FROM approval_policies WHERE owner_id = %s AND id = %s "
     "FOR SHARE"
+)
+# #1626: an owner approval is bound to the candidate hash the owner reviewed.
+SQL_OWNER_REVIEW = (
+    "SELECT decided_by, owner_review_sha256 FROM reconciliation_decisions "
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 SQL_SNAPSHOT_OBSERVED = (
     "SELECT observed_at FROM account_snapshots WHERE owner_id = %s AND id = %s"
@@ -823,6 +830,31 @@ def check_auto_policy_open(cur: Any, owner_id: str, ref: str) -> None:
         raise PublishRefused("approval_policy_ended")
 
 
+def check_owner_review(
+    cur: Any, owner_id: str, ref: str, candidate_sha256: str
+) -> None:
+    """Refuse an approval the owner gave to another candidate (#1626).
+
+    Every decision that is not an ``auto_policy`` row (an owner approval, or a
+    value the publisher does not know) must carry ``owner_review_sha256`` equal
+    to the candidate being published: the hash of the exact candidate the owner
+    reviewed in the API sync batches review (#1571). An activity batch's hash
+    covers every revision ref, so a subset of a reviewed batch (a correction
+    without its companion rows, a batch missing a cancellation) has another
+    hash and cannot publish on the owner's per-row approvals. A missing hash
+    (``NULL``) is refused too: fail closed. ``auto_policy`` rows have no review
+    hash; :func:`check_auto_policy_open` checks those.
+    """
+    cur.execute(SQL_OWNER_REVIEW, (owner_id, ref))
+    row = cur.fetchone()
+    if row is None:
+        raise PublishRefused("approval_missing")
+    if row[0] == "auto_policy":
+        return
+    if row[1] is None or row[1] != candidate_sha256:
+        raise PublishRefused("approval_hash_mismatch")
+
+
 def blocking_decisions(rows: Any, approval_id: str, tolerated: Any = None) -> list:
     """Holds/rejections naming the approved ref that win over the approval (#1606).
 
@@ -916,6 +948,7 @@ def _publish_txn(  # pylint: disable=too-many-locals
     _check_connector_fence(cur, owner, c.source_kind, now(), erasure=False)
     _check_source_link(cur, owner, c.account_id, c.source_kind)
     _check_approval(cur, c, approval_ref, epoch)
+    check_owner_review(cur, owner, approval_ref, sha)
     check_auto_policy_open(cur, owner, approval_ref)
     fault("checked")
     # 5. newer than the effective generation? (older data never moves it back)

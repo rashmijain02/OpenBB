@@ -140,10 +140,14 @@ before it can be granted on, so phase 1 has the owner create it):
 4. `migrate_owner_decisions` (#1571, after `migrate_publication`): `--emit-grants=roles` (owner), `--apply` as
    `pdp_migrator`, then its `--emit-grants=tables` text **immediately** (owner); in between, every decision INSERT
    fails with 1143 (see `pdp_owner_reviewer` above).
-5. `migrate_pointer_rollback` (#1640, after `migrate_erasure_hardening`, #1637): `--emit-grants=roles` (owner), `--apply` as
+5. `migrate_decision_immutability` (#1626, after `migrate_owner_decisions`): `--apply` as `pdp_migrator`; no grant
+   text (the `BEFORE DELETE` trigger reads no column). Decisions are then never deleted, by any account; erasure is
+   unaffected (`pdp_eraser` has no DELETE on `reconciliation_decisions`). Deploy the #1626 publishers only after
+   step 4: they read `owner_review_sha256` and, without it, refuse every publish (error 1054, fail closed).
+6. `migrate_pointer_rollback` (#1640, after `migrate_erasure_hardening`, #1637): `--emit-grants=roles` (owner), `--apply` as
    `pdp_migrator`, `--emit-grants=tables` (owner), then a rollback user with `pdp_pointer_rollback` as its default
    role. Nothing else depends on it; until then the rollback route answers 503.
-6. `migrate_lifecycle_channel` (#1646, after `migrate_core`): `--apply` as `pdp_migrator` only. It adds the
+7. `migrate_lifecycle_channel` (#1646, after `migrate_core`): `--apply` as `pdp_migrator` only. It adds the
    `channel` and `reason_sha256` columns to `connector_lifecycle_events` (INSTANT), then, as a separately guarded
    statement, the `chk_lifecycle_reason_sha256` CHECK, which on MySQL 8.4 copies the table (`ALGORITHM=COPY`; small
    table, run it in the maintenance window); no grant changes (the role's table-level `SELECT, INSERT` covers new

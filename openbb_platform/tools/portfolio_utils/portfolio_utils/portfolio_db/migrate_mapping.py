@@ -244,7 +244,9 @@ def table_grants_sql() -> str:
     trigger also refuses UPDATE). Column UPDATE only where state moves: the
     discovery refresh columns and a review item's resolution. Existing grants
     already cover ``account_source_links`` and ``reconciliation_decisions``
-    (column UPDATE on link state; decisions SELECT, INSERT) and
+    (column UPDATE on link state; decisions SELECT and a column-restricted
+    INSERT without ``owner_review_sha256``, ``approval_policy_id`` or
+    ``tolerance``, see ``migrate_owner_decisions``) and
     ``policy_epochs`` (SELECT, INSERT, plus the trigger-frozen column UPDATE that
     the epoch bump's locking read needs). The migrator gets column SELECT on what
     the review-item trigger reads. The reader, the sync

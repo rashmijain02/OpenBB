@@ -99,6 +99,8 @@ def approve(
             epoch,
             outcome=outcome,
             discrepancy_class=klass,
+            # the owner reviewed this exact batch (#1626); FS-027 rows carry none
+            review=None if klass == "cancelled_at_source" else c.candidate_sha256,
         )
         out[r.lineage_key] = did
     return out
@@ -457,6 +459,54 @@ def test_held_or_rejected_rows_are_never_published(conn, outcome):
         ap.publish_activities(conn, c, approvals=approvals)
     assert info.value.code == "approval_not_accepted"
     assert conn.counts()["activities"] == 0 and conn.counts()["receipts"] == 0
+
+
+def test_subset_of_a_reviewed_batch_cannot_publish_alone(conn):
+    """#1626: per-row owner approvals bind to the batch hash the owner reviewed."""
+    full = cand([row(KEY_A), row(KEY_B)])
+    approvals = approve(conn, full, outcome="accepted")
+    subset = cand([full.rows[0]])  # same revision ref, other batch hash
+    assert subset.revision_ref(subset.rows[0]) == full.revision_ref(full.rows[0])
+    assert subset.candidate_sha256 != full.candidate_sha256
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, subset, approvals={KEY_A: approvals[KEY_A]})
+    assert info.value.code == "approval_hash_mismatch"
+    assert conn.counts()["activities"] == 0 and conn.counts()["receipts"] == 0
+    # the reviewed batch itself publishes
+    assert ap.publish_activities(conn, full, approvals=approvals).outcome
+
+
+@pytest.mark.parametrize("review", [None, "0" * 64])
+def test_owner_approval_without_the_batch_hash_is_refused(conn, review):
+    c = cand([row(KEY_A)])
+    did = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER, did, c.revision_ref(c.rows[0]), 1, outcome="accepted", review=review
+    )
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals={KEY_A: did})
+    assert info.value.code == "approval_hash_mismatch"
+    assert conn.counts()["receipts"] == 0
+
+
+def test_auto_policy_approval_needs_no_owner_review(conn):
+    c = cand([row(KEY_A)])
+    did = str(uuid.uuid4())
+    conn.seed_decision(
+        OWNER,
+        did,
+        c.revision_ref(c.rows[0]),
+        1,
+        outcome="accepted",
+        decided_by="auto_policy",
+    )
+    out = ap.publish_activities(conn, c, approvals={KEY_A: did})
+    assert out.counts["rows"] == 1
+
+
+def test_owner_review_is_read_with_a_locking_read():
+    assert ap.SQL_OWNER_REVIEW.endswith("FOR SHARE")
+    assert "owner_review_sha256" in ap.SQL_OWNER_REVIEW
 
 
 def test_approval_of_the_old_revision_cannot_publish_a_correction(conn):

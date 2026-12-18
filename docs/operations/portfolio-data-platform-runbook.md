@@ -54,6 +54,7 @@ Order and the special cases:
 | 1 | `migrate_core`, `migrate_facts`, `migrate_publication` | Base canonical schema. Core and facts before publication. |
 | 2 | `migrate_policy_uniqueness` | Only after `migrate_publication`. `--apply` only; no grants. |
 | 3 | `migrate_owner_decisions` | Run `--emit-grants=roles`, then `--apply`, then apply `--emit-grants=tables` **immediately**. Until the table grants land, every reconciliation-decision INSERT fails with error 1143. |
+| 3a | `migrate_decision_immutability` | #1626. Only after `migrate_owner_decisions` (it refuses to run otherwise). Dry run by default, then `--apply` as `pdp_migrator`; no grants (`BEFORE DELETE` trigger refuses every decision delete). Re-run is a no-op. |
 | 4 | `migrate_connector_guards` | After `migrate_core`. Apply it and its phase-2 grants **before** deploying publisher code; otherwise every connector publish fails closed (1143). |
 | 5a | `python -m portfolio_utils.snaptrade_cache.migrate_source_mirror` (mirror schema, `PDP_MIRROR_DB_*`) | Must be applied before 5c: the mirror erasure migration refuses to run unless `source_mirror_001` is recorded. |
 | 5b | `migrate_erasure` (canonical) | Owner runs after a backup. Requires `migrate_publication`. |
