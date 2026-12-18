@@ -83,7 +83,7 @@ from ._migrate import (
     _db_error_types,
     _describe,
     _trigger_differences,
-    declared_portfolio_triggers,
+    admitted_portfolio_triggers,
     default_connect,
     refuse_unexpected_triggers,
     resolve_target,
@@ -145,7 +145,7 @@ def _trigger_row(cur: Any) -> tuple | None:
 
 def _refuse_unexpected(cur: Any) -> None:
     """Refuse ``trigger_unexpected`` for an undeclared trigger on the table (#1727)."""
-    allowed = declared_portfolio_triggers().get(TABLE, frozenset()) | {TRIGGER.name}
+    allowed = admitted_portfolio_triggers(cur, [TABLE])[TABLE] | {TRIGGER.name}
     try:
         refuse_unexpected_triggers(cur, {TABLE: allowed})
     except UnexpectedTrigger:
