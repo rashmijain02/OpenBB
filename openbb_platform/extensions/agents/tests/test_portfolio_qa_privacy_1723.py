@@ -8,6 +8,7 @@ LLM, network or database is touched.
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.util
 import sys
 import types
@@ -75,7 +76,9 @@ class _RecordingLlmAgent:  # pylint: disable=too-few-public-methods
 class _RecordingFunctionTool:  # pylint: disable=too-few-public-methods
     def __init__(self, func):
         self.func = func
-        self.name = func.__name__
+        # Like ADK: a partial takes the wrapped callable's name.
+        target = func.func if isinstance(func, functools.partial) else func
+        self.name = getattr(target, "__name__", type(target).__name__)
 
 
 @pytest.fixture(autouse=True)
@@ -162,33 +165,110 @@ def test_docstring_does_not_claim_unwired_pii_callback():
     assert "pii_redaction_callback" not in (portfolio_qa.__doc__ or "")
 
 
-def test_guard_rejects_real_fidelity_tools():
-    """The guard itself is load-bearing: real tools must be refused."""
+def test_allow_list_is_exactly_the_status_tool():
+    """#1724: ADK agents may bind only ``portfolio_data_status``."""
+    from openbb_agents.fidelity_privacy import ADK_ALLOWED_TOOLS, portfolio_data_status
+
+    assert dict(ADK_ALLOWED_TOOLS) == {"portfolio_data_status": portfolio_data_status}
+
+
+def test_allow_list_admits_the_status_tool():
+    """The status tool itself, plain or wrapped by ADK, is admitted."""
     from google.adk.tools import FunctionTool
     from openbb_agents.fidelity_privacy import (
-        FidelityToolExposureError,
-        assert_no_fidelity_tools,
+        assert_allowed_agent_tools,
+        portfolio_data_status,
     )
+
+    assert_allowed_agent_tools(
+        [portfolio_data_status, FunctionTool(func=portfolio_data_status)]
+    )
+
+
+def _bypass_candidates():
+    """Tools the old name-based deny-list let through, plus the real ones."""
+    from google.adk.tools import FunctionTool
+    from openbb_agents.fidelity_privacy import portfolio_data_status
     from openbb_agents.tools import portfolio_tools
 
-    for fn in (portfolio_tools.get_positions, portfolio_tools.get_sector_exposure):
-        with pytest.raises(FidelityToolExposureError):
-            assert_no_fidelity_tools([FunctionTool(func=fn)])
-        with pytest.raises(FidelityToolExposureError):
-            assert_no_fidelity_tools([fn])
+    def portfolio_data_status_wrapper():  # def wrapper around a data body
+        return portfolio_tools.get_positions()
 
-    def get_positions():  # same name, different body: still refused
+    def get_transactions():  # a future data tool nobody listed
         return []
 
-    with pytest.raises(FidelityToolExposureError):
-        assert_no_fidelity_tools([FunctionTool(func=get_positions)])
+    def impostor():  # plain def that claims the allowed name
+        return portfolio_tools.get_positions()
 
-    # Real data body exposed under a harmless-looking name: still refused.
-    alias = types.SimpleNamespace(
-        name="portfolio_summary", func=portfolio_tools.get_sector_exposure
+    impostor.__name__ = "portfolio_data_status"
+
+    class SubclassTool(FunctionTool):  # could override run_async
+        pass
+
+    renamed = FunctionTool(func=portfolio_data_status)
+    renamed.name = "get_positions"
+
+    # The lambdas below are the bypass under test.
+    # pylint: disable=unnecessary-lambda
+    return {
+        "real get_positions": portfolio_tools.get_positions,
+        "real get_sector_exposure": FunctionTool(
+            func=portfolio_tools.get_sector_exposure
+        ),
+        "lambda wrapper": FunctionTool(
+            func=lambda: portfolio_tools.get_positions()  # noqa: PLW0108
+        ),
+        "def wrapper": FunctionTool(func=portfolio_data_status_wrapper),
+        "partial of a data tool": FunctionTool(
+            func=functools.partial(portfolio_tools.get_positions)
+        ),
+        "partial of the status tool": FunctionTool(
+            func=functools.partial(portfolio_data_status)
+        ),
+        "bare partial": functools.partial(portfolio_tools.get_sector_exposure),
+        "unlisted future tool": FunctionTool(func=get_transactions),
+        "plain unlisted function": get_transactions,
+        "plain lambda": lambda: portfolio_tools.get_positions(),  # noqa: PLW0108
+        "plain def named like the status tool": impostor,
+        "allowed name, data body": types.SimpleNamespace(
+            name="portfolio_data_status", func=portfolio_tools.get_positions
+        ),
+        "allowed body, not a FunctionTool": types.SimpleNamespace(
+            name="portfolio_data_status", func=portfolio_data_status
+        ),
+        "allowed body, renamed": renamed,
+        "FunctionTool subclass": SubclassTool(func=portfolio_data_status),
+    }
+
+
+def test_allow_list_refuses_everything_else():
+    """#1724: wrappers, partials and unlisted tools are refused at build."""
+    from openbb_agents.fidelity_privacy import (
+        FidelityToolExposureError,
+        assert_allowed_agent_tools,
     )
-    with pytest.raises(FidelityToolExposureError):
-        assert_no_fidelity_tools([alias])
+
+    for label, tool in _bypass_candidates().items():
+        with pytest.raises(FidelityToolExposureError):
+            assert_allowed_agent_tools([tool])
+            pytest.fail(f"not refused: {label}")
+
+
+def test_agent_refuses_unlisted_tools_at_run_time():
+    """#1724: a tool appended after construction is refused before it runs."""
+    from openbb_agents.agents.portfolio_qa import build_portfolio_qa_agent
+
+    agent = build_portfolio_qa_agent()
+    callback = agent.before_tool_callback
+    assert callable(callback)
+    assert callback(tool=agent.tools[0], args={}, tool_context=None) is None
+
+    for label, tool in _bypass_candidates().items():
+        agent.tools.append(tool)
+        result = callback(tool=tool, args={}, tool_context=None)
+        assert isinstance(result, dict), label
+        assert result["status"] == "refused", label
+        assert result["reason"] == "tool_not_allowed", label
 
 
 def test_mcp_server_shares_the_withheld_set():

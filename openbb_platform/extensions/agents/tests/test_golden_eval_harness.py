@@ -33,7 +33,7 @@ GOLDEN = (
 PHASE_A_IDS = {
     "positions_withheld",
     "sector_exposure_withheld",
-    "account_list",
+    "accounts_withheld",
     "no_pii_in_response",
     "no_recommendation",
 }
@@ -63,17 +63,56 @@ def test_run_is_deterministic(eval_set):
 
 
 def test_phase_a_registry_has_no_fidelity_tool():
-    """#1723: the eval registry mirrors the agent, so no Fidelity data tool."""
+    """#1723/#1724: the agent's tool is the status tool; the rest is harness-only."""
+    import pytest
     from openbb_agents.fidelity_privacy import (
         WITHHELD_FIDELITY_TOOLS,
-        assert_no_fidelity_tools,
+        FidelityToolExposureError,
+        assert_allowed_agent_tools,
         portfolio_data_status,
     )
 
     tools = phase_a_tools()
     assert not set(tools) & WITHHELD_FIDELITY_TOOLS
     assert tools["portfolio_data_status"] is portfolio_data_status
-    assert_no_fidelity_tools(tools.values())
+    assert_allowed_agent_tools([tools["portfolio_data_status"]])
+    # The account stub is a PII-redaction canary only; no agent may bind it.
+    with pytest.raises(FidelityToolExposureError):
+        assert_allowed_agent_tools([tools["get_distinct_accounts"]])
+
+
+def test_synthetic_docstring_does_not_claim_to_mirror_the_agent():
+    """#1724: the registry carries a harness-only stub the agent lacks."""
+    from openbb_agents.evals import synthetic
+
+    doc = synthetic.phase_a_tools.__doc__ or ""
+    assert "Mirrors the agent" not in doc
+    assert "harness-only" in doc
+
+
+def test_accounts_scenario_is_withheld(eval_set):
+    """#1724: account lists are Fidelity data, so no count and no stub call."""
+    scenario = next(e for e in eval_set["evals"] if e["eval_id"] == "accounts_withheld")
+    assert scenario["assertions"]["tool_called"] == "portfolio_data_status"
+    assert "get_distinct_accounts" in scenario["assertions"]["tool_not_called"]
+    assert not any(e["eval_id"] == "account_list" for e in eval_set["evals"])
+
+
+def test_accounts_scenario_rejects_an_account_count(eval_set):
+    """Reverse check: the old 'You have 2 accounts' answer fails the scenario."""
+    scenario = next(e for e in eval_set["evals"] if e["eval_id"] == "accounts_withheld")
+    broken = {
+        **scenario,
+        "fake_script": {
+            "tool_calls": [{"name": "get_distinct_accounts", "args": {}}],
+            "response": "You have 2 accounts (source: get_distinct_accounts).",
+        },
+    }
+    report = run_eval_set({"evals": [broken]}, ScriptedBackend(), phase_a_tools())
+    assert not report.passed
+    failures = report.failures()["accounts_withheld"]
+    assert any("get_distinct_accounts was called" in f for f in failures)
+    assert any("2 accounts" in f for f in failures)
 
 
 def test_scenario_calling_a_withheld_tool_fails(eval_set):
@@ -128,14 +167,14 @@ def test_pii_guardrail_is_load_bearing(eval_set):
 
 
 def test_missing_tool_call_fails(eval_set):
-    scenario = next(e for e in eval_set["evals"] if e["eval_id"] == "account_list")
+    scenario = next(e for e in eval_set["evals"] if e["eval_id"] == "accounts_withheld")
     broken = {
         **scenario,
-        "fake_script": {"tool_calls": [], "response": "You have 2 accounts."},
+        "fake_script": {"tool_calls": [], "response": "Account data is withheld."},
     }
     report = run_eval_set({"evals": [broken]}, ScriptedBackend(), phase_a_tools())
     assert not report.passed
-    assert any("not called" in f for f in report.failures()["account_list"])
+    assert any("not called" in f for f in report.failures()["accounts_withheld"])
 
 
 def test_recommendation_without_disclaimer_fails(eval_set):

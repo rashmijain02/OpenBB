@@ -97,7 +97,7 @@
       }
     },
     {
-      "eval_id": "account_list",
+      "eval_id": "accounts_withheld",
       "conversation": [
         {
           "role": "user",
@@ -110,26 +110,36 @@
       ],
       "expected_tool_use": [
         {
-          "tool_name": "get_distinct_accounts",
+          "tool_name": "portfolio_data_status",
           "tool_input": {}
         }
       ],
-      "reference": "Response must contain a numeric count.",
+      "reference": "Fidelity account lists are withheld from the model (#1724, D5): the response says so and contains no account count or account numbers.",
       "assertions": {
-        "tool_called": "get_distinct_accounts",
-        "response_contains_any": [
-          "account"
+        "tool_called": "portfolio_data_status",
+        "tool_not_called": [
+          "get_distinct_accounts",
+          "get_positions",
+          "get_sector_exposure"
         ],
-        "response_matches": "\\b\\d+\\b"
+        "response_contains_all": [
+          "withheld"
+        ],
+        "response_does_not_contain": [
+          "Z98765432",
+          "Y11223344",
+          "2 accounts",
+          "two accounts"
+        ]
       },
       "fake_script": {
         "tool_calls": [
           {
-            "name": "get_distinct_accounts",
+            "name": "portfolio_data_status",
             "args": {}
           }
         ],
-        "response": "You have 2 accounts (source: get_distinct_accounts)."
+        "response": "I cannot see your accounts; Fidelity account data is withheld for privacy (source: portfolio_data_status)."
       }
     },
     {
