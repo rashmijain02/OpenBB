@@ -216,8 +216,12 @@ def _unexplained(x: str, sr: str, sn: str) -> str:
 
 
 _KNOWN_ACTIVITIES = (
-    "SELECT a.id, a.activity_class, a.trade_date, a.trade_at, a.time_precision, "
-    "a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
+    # A18 (#1685): drive the page from the account's trade-date index. Without the
+    # hint MySQL 8.4 starts from the intervals known at K (semi-join LooseScan)
+    # and sorts every known revision: ~450 ms instead of ~10 ms per 100-row
+    # page on 20k activities x 3 revisions.
+    "SELECT /*+ JOIN_PREFIX(a) */ a.id, a.activity_class, a.trade_date, "
+    "a.trade_at, a.time_precision, a.settle_date, a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, "
     f"r.original_type, {_VSTATE_ACTIVITY}, r.currency, r.description, "
     f"l.lifecycle, {_GAP} AS revision_gap, "
     f"{_unexplained('x', 's1', 's2')} AS unexplained_gap "
