@@ -1,7 +1,8 @@
 """MySQL :class:`ControlRepository` over ``openbb_portfolio`` (#1558).
 
 Reads and writes ``connector_bindings``, ``consent_policies``,
-``policy_epochs`` and ``connector_lifecycle_events`` (DDL: ``migrate_core``).
+``policy_epochs`` and ``connector_lifecycle_events`` (DDL: ``migrate_core``; its ``channel`` and
+``reason_sha256`` columns: ``migrate_lifecycle_channel``, #1646).
 Parameterised SQL only; the target is resolved through
 :func:`._migrate.resolve_target`, so only ``openbb_portfolio`` is accepted, and
 every connection checks ``SELECT DATABASE()`` before use. A control change and
@@ -34,6 +35,7 @@ from .connector_control import (
     ControlError,
     ControlSnapshot,
     LedgerAnchor,
+    LifecycleEvent,
     PolicyChange,
     Tombstone,
 )
@@ -88,6 +90,33 @@ def _consent(row: Any) -> ConsentRecord | None:
         gate_ref=row[7],
         mode=row[8],
     )
+
+
+_LIFECYCLE_SQL = (
+    "INSERT INTO connector_lifecycle_events (owner_id, binding_id, "
+    "`event`, actor, `at`, outcome_class) VALUES (%s, %s, %s, %s, %s, %s)"
+)
+# #1646: needs ``migrate_lifecycle_channel``; only used when a channel or reason
+# digest is set (the operator CLI), so the wizard routes work without it.
+LIFECYCLE_CHANNEL_SQL = (
+    "INSERT INTO connector_lifecycle_events (owner_id, binding_id, "
+    "`event`, actor, `at`, outcome_class, channel, reason_sha256) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+)
+
+
+_CHANNEL_COLUMN_SQL = (
+    "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+    "AND TABLE_NAME = 'connector_lifecycle_events' AND COLUMN_NAME = 'channel'"
+)
+
+
+def _insert_lifecycle(cur: Any, e: LifecycleEvent) -> None:
+    row = (e.owner_id, e.binding_id, e.event, e.actor, _db_ts(e.at), e.outcome_class)
+    if e.channel is None and e.reason_sha256 is None:
+        cur.execute(_LIFECYCLE_SQL, row)
+    else:
+        cur.execute(LIFECYCLE_CHANNEL_SQL, (*row, e.channel, e.reason_sha256))
 
 
 class MySqlControlRepository:
@@ -196,6 +225,10 @@ class MySqlControlRepository:
         )
         return row is not None
 
+    def lifecycle_channel_present(self) -> bool:
+        """Whether ``migrate_lifecycle_channel`` has added the ``channel`` column (#1646)."""
+        return self._one(_CHANNEL_COLUMN_SQL, ()) is not None
+
     def current_epoch(self, owner_id: str) -> int:
         """See :class:`ControlRepository`."""
         row = self._one(_EPOCH_SQL, (owner_id,))
@@ -275,20 +308,7 @@ class MySqlControlRepository:
                         (at, change.binding_id, change.owner_id),
                     )
             if change.lifecycle is not None:
-                e = change.lifecycle
-                cur.execute(
-                    "INSERT INTO connector_lifecycle_events (owner_id, binding_id, "
-                    "`event`, actor, `at`, outcome_class) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
-                    (
-                        e.owner_id,
-                        e.binding_id,
-                        e.event,
-                        e.actor,
-                        _db_ts(e.at),
-                        e.outcome_class,
-                    ),
-                )
+                _insert_lifecycle(cur, change.lifecycle)
             cur.execute(
                 "INSERT INTO policy_epochs (owner_id, epoch, changed_at, reason_class) "
                 "VALUES (%s, %s, %s, %s)",
