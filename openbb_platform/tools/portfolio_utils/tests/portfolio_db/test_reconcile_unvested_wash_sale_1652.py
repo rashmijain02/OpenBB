@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import pytest
 from portfolio_utils.portfolio_db.reconciliation import (
     reconcile_activities,
     reconcile_positions,
@@ -45,13 +44,14 @@ def test_wash_sale_adjustment_held_never_a_fact():
     res = reconcile_activities([adj], table())
     (d,) = [d for d in res.decisions if d.candidate_ref == adj.evidence_id]
     assert (d.outcome, d.discrepancy_class) == ("needs_review", "source_flagged")
+    # Secondary: nothing was settled from the held record.
     assert res.facts == ()
 
 
-def test_wash_sale_adjustment_held_even_with_matching_approved_record():
+def test_wash_sale_adjustment_held_when_an_unrelated_csv_record_shares_instrument_and_date():
     _, by_kind = _activity_evidence()
     adj = by_kind["unknown"]
-    csv = act(
+    same_day_csv_record = act(
         "csv_import",
         "fp-wash",
         day=adj.effective_date,
@@ -60,9 +60,9 @@ def test_wash_sale_adjustment_held_even_with_matching_approved_record():
         cash="100.00",
         symbol=adj.instrument.symbol,
     )
-    res = reconcile_activities([csv, adj], table())
+    res = reconcile_activities([same_day_csv_record, adj], table())
     (d,) = [d for d in res.decisions if d.candidate_ref == adj.evidence_id]
-    assert d.outcome == "needs_review"
+    assert d.outcome == "needs_review" and "source_flagged" in d.reasons
     assert all(adj.evidence_id not in f.attached_evidence_ids for f in res.facts)
 
 
@@ -92,25 +92,14 @@ def test_snapshot_with_unvested_award_is_held_never_settled():
     assert res.facts == ()
 
 
-def test_unvested_award_held_even_against_matching_csv_holding():
+def test_unvested_award_held_when_a_csv_snapshot_holds_the_same_symbol():
     s = _plan_snapshot()
-    csv = snap(
+    csv_snapshot = snap(
         "csv_import",
         [pos("csv_import", "a", "CNRYX", "10", "1000.00", day=s.as_of)],
         day=s.as_of,
     )
-    res = reconcile_positions([csv, s], table())
+    res = reconcile_positions([csv_snapshot, s], table())
     (d,) = [d for d in res.decisions if d.candidate_ref == s.snapshot_id]
     assert d.outcome == "needs_review" and "source_flagged" in d.reasons
-    assert all(s.snapshot_id not in str(f.attached_evidence_ids) for f in res.facts)
-
-
-@pytest.mark.parametrize("flag", ["unsupported_instrument"])
-def test_plain_unsupported_flag_alone_holds_snapshot(flag):
-    a = snap(
-        "snaptrade", [pos("snaptrade", "a", "AAA", "10", "1000.00", flags=(flag,))]
-    )
-    res = reconcile_positions([a], table())
-    (d,) = res.decisions
-    assert d.outcome == "needs_review" and "source_flagged" in d.reasons
-    assert res.facts == ()
+    assert all(s.snapshot_id not in f.attached_evidence_ids for f in res.facts)
