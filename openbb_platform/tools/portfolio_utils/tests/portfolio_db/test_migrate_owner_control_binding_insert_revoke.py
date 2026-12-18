@@ -90,16 +90,23 @@ def test_no_migration_grants_owner_control_insert_on_bindings():
     assert seen >= 2  # core (SELECT, column UPDATE) and #1674's re-grant
 
 
+# Admin-only synthetic seeding into a ``_demo`` schema; never runs as
+# pdp_owner_control. See #1686 / #1682.
+_BINDING_INSERT_ALLOWLIST = {"portfolio_db/demo_seed.py"}
+
+
 def test_no_package_code_inserts_a_binding():
-    """No production module writes ``INSERT INTO ... connector_bindings``."""
+    """Only the allowlisted demo seeder writes ``INSERT INTO ... connector_bindings``."""
     root = Path(portfolio_utils.__file__).parent
+    for allowed in _BINDING_INSERT_ALLOWLIST:
+        assert (root / allowed).is_file(), f"stale allowlist entry: {allowed}"
     pattern = re.compile(r"INSERT\s+INTO\s+[`\w.{}]*connector_bindings\b", re.I)
-    hits = [
-        str(path.relative_to(root))
+    hits = {
+        path.relative_to(root).as_posix()
         for path in root.rglob("*.py")
         if pattern.search(path.read_text(encoding="utf-8"))
-    ]
-    assert hits == []
+    }
+    assert hits == _BINDING_INSERT_ALLOWLIST
 
 
 def test_emit_grants_prints_the_revoke_without_connecting():
