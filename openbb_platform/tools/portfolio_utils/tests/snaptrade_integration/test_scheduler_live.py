@@ -18,6 +18,7 @@ Proves on InnoDB, with the worker's own 30-minute stuck timeout:
 # ruff: noqa: D101, D102, D103, D107, F401, F811
 from __future__ import annotations
 
+import os
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from portfolio_utils.snaptrade_cache.repository import (
     StoragePolicy,
 )
 
+from ..snaptrade.test_connector_worker import CRED_REF
 from ..snaptrade.test_shadow_sync import A101, BINDING, NOW, OWNER, Keys, World
 from .test_shadow_sync_live import _pymysql_guard_lifted, _query, connect
 
@@ -215,7 +217,12 @@ class Clock:
 
 def _worker(world, tmp_path, clock) -> w.ConnectorWorker:
     cfg = w.WorkerConfig(
-        enabled=True, owner_id=OWNER, resources=ALL, state_dir=tmp_path / "state"
+        enabled=True,
+        owner_id=OWNER,
+        resources=ALL,
+        state_dir=tmp_path / "state",
+        credential_ref=CRED_REF,  # matches the shadow-sync binding (#1579)
+        erasure_ledger=os.environ["PDP_ERASURE_LEDGER"],  # empty ledger (FS-039)
     )
     return w.ConnectorWorker(
         cfg,
