@@ -55,7 +55,7 @@ def _refused(store: Any, argv: list[str] | None = None, **kw: Any) -> str:
     )
     assert code == probe.EXIT_REFUSED
     assert transport.calls == []  # never reached the HTTP layer
-    assert "no network call" in err.lower()
+    assert "no snaptrade call made" in err.lower()
     assert CONSENT_ID not in out + err  # the record id is never printed
     assert OWNER not in out + err  # nor the owner id
     assert probe.CONFIRM_PHRASE not in err  # refused before the prompt
@@ -191,10 +191,38 @@ def test_include_orders_is_refused_with_any_approvable_consent():
     widest = g0_record(approved_resources=tuple(sorted(APPROVABLE_RESOURCES)))
     store = FakeConsentStore({CONSENT_ID: widest})
     out = _refused(store, ["--live", *CONSENT, "--include-orders"])
-    assert "resource_not_approved" in out
+    assert "orders_not_approvable" in out
+    assert store.lookups == []  # refused outright, before the store is asked
     # the same consent passes the gate without orders
     code, _, err, _ = run(["--live", *CONSENT], stdin="no\n", consent_store=store)
     assert code == probe.EXIT_REFUSED and probe.CONFIRM_PHRASE in err
+
+
+def _orders_record() -> Any:
+    """Return a hand-built row listing orders (the control plane never writes one)."""
+    resources = (*probe.CONSENT_RESOURCES, probe.ORDERS_RESOURCE)
+    return g0_record(approved_resources=resources)
+
+
+def test_include_orders_is_refused_even_if_a_row_lists_orders():
+    store = FakeConsentStore({CONSENT_ID: _orders_record()})
+    out = _refused(store, ["--live", *CONSENT, "--include-orders"])
+    assert "orders_not_approvable" in out
+    assert store.lookups == []
+
+
+def test_verifier_refuses_a_required_resource_that_is_not_approvable():
+    store = FakeConsentStore({CONSENT_ID: _orders_record()})
+    with pytest.raises(g0_consent.G0ConsentRefused) as info:
+        g0_consent.verify_g0_consent(
+            store,
+            OWNER,
+            g0_consent.G0_POLICY_VERSION,
+            now=NOW_DT,
+            required_resources=(*probe.CONSENT_RESOURCES, probe.ORDERS_RESOURCE),
+        )
+    assert info.value.reason == "resource_not_approvable"
+    assert store.lookups == []  # refused before the store is asked
 
 
 def test_probe_consent_resources_are_all_approvable():
@@ -244,6 +272,39 @@ def test_mysql_store_from_env_is_the_durable_repository():
         g0_consent.consent_store_from_env({g0_consent.CONTROL_STORE_ENV: "memory"})
         is None
     )
+
+
+def test_mysql_store_connects_with_the_injected_environ(monkeypatch):
+    # the injected env selects both the store mode and its DB target; the
+    # process env holds no PDP_PORTFOLIO_DB_* (isolation), so a lookup that
+    # read os.environ would fail on missing settings instead
+    import pymysql  # pylint: disable=import-outside-toplevel
+
+    seen: dict[str, Any] = {}
+
+    def fake_connect(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise ConnectionError("stop before any I/O")
+
+    monkeypatch.setattr(pymysql, "connect", fake_connect)
+    env = {
+        **_cred_env(),
+        **OWNER_ENV,
+        g0_consent.CONTROL_STORE_ENV: "mysql",
+        "PDP_PORTFOLIO_DB_HOST": "127.0.0.1",
+        "PDP_PORTFOLIO_DB_PORT": "1",
+        "PDP_PORTFOLIO_DB_USER": "injected-user",
+        "PDP_PORTFOLIO_DB_PASSWORD": "injected-pw",
+    }
+    out = _refused(None, environ=env)
+    assert "store_unreachable" in out
+    assert "injected-pw" not in out
+    assert (seen["host"], seen["port"], seen["user"]) == (
+        "127.0.0.1",
+        1,
+        "injected-user",
+    )
+    assert seen["database"] == "openbb_portfolio"
 
 
 def test_consent_is_checked_before_credentials():

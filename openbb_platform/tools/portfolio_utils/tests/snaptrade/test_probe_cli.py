@@ -163,14 +163,25 @@ def approved_store() -> FakeConsentStore:
     return FakeConsentStore({CONSENT_ID: g0_record()})
 
 
-def orders_store() -> FakeConsentStore:
-    """Return a store whose row also lists orders.
+def render_with_orders() -> str:
+    """Run the probe stack with orders below ``main`` and render the matrix.
 
-    Not producible through the real control plane (orders are not approvable,
-    D6); used only to exercise the matrix rendering of the orders column.
+    ``main`` refuses ``--include-orders`` with ``--live`` (orders cannot be
+    approved, D6), so the orders column is exercised here, offline, on the
+    fake transport behind the same cost guard.
     """
-    resources = (*probe.CONSENT_RESOURCES, probe.ORDERS_RESOURCE)
-    return FakeConsentStore({CONSENT_ID: g0_record(approved_resources=resources)})
+    clock = _Clock()
+    reader = probe.build_probe_reader(
+        probe.PersonalApiKey(
+            client_id=CANARY_CLIENT_ID, consumer_key=CANARY_CONSUMER_KEY
+        ),
+        include_orders=True,
+        transport=RoutingTransport(),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    result = probe.run_probe(reader, include_orders=True, max_pages=10)
+    return probe.render(result, include_orders=True)
 
 
 _DEFAULT_STORE: Any = object()
@@ -266,7 +277,7 @@ def test_live_needs_exact_typed_confirmation(typed):
     code, out, err, transport = run(["--live", *CONSENT], stdin=typed)
     assert code == probe.EXIT_REFUSED
     assert transport.calls == []
-    assert "no network call" in (out + err).lower()
+    assert "no snaptrade call" in (out + err).lower()
 
 
 def test_confirmation_prompt_goes_to_stderr_not_the_matrix():
@@ -415,12 +426,7 @@ def test_live_run_sends_only_probe_read_operations():
 
 
 def test_matrix_states_counts_and_support():
-    code, out, _, _ = run(
-        ["--live", *CONSENT, "--include-orders"],
-        stdin=CONFIRM,
-        consent_store=orders_store(),
-    )
-    assert code == 0
+    out = render_with_orders()
     rows = _rows(out)
     a_pos = rows[("A", "positions")]
     assert (a_pos["state"], a_pos["support"], a_pos["count"]) == (
@@ -570,13 +576,9 @@ def _all_fixture_strings() -> set[str]:
 @pytest.fixture
 def live_output(caplog):
     caplog.set_level(logging.DEBUG)
-    code, out, err, _ = run(
-        ["--live", *CONSENT, "--include-orders"],
-        stdin=CONFIRM,
-        consent_store=orders_store(),
-    )
+    code, out, err, _ = run(["--live", *CONSENT], stdin=CONFIRM)
     assert code == 0
-    return out, err, caplog.text
+    return out + "\n" + render_with_orders(), err, caplog.text
 
 
 def test_matrix_has_no_digits_except_counts(live_output):

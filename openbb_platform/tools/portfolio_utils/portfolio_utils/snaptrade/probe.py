@@ -4,7 +4,7 @@ The owner runs this once at gate G1, after G0 consent, on the machine that
 holds the Personal API key::
 
     python -m portfolio_utils.snaptrade.probe                      # dry run
-    python -m portfolio_utils.snaptrade.probe --live --include-orders
+    python -m portfolio_utils.snaptrade.probe --live
     # plus: --g0-consent <policy-version> --secret-file <path>
 
 Without ``--live`` it is a dry run: it prints the planned operations and the
@@ -25,7 +25,8 @@ Safety properties:
   No argument accepts it and nothing prints it.
 * Reads go only through :func:`~portfolio_utils.snaptrade.retry.build_reader`,
   so the $0 cost guard (narrowed to the probe operations) and the rate
-  limiter run before every request is signed. Orders need ``--include-orders``.
+  limiter run before every request is signed. ``--live --include-orders`` is
+  refused: orders cannot be approved in the G0 consent (D6, #1711).
   The portal-session operation is never enabled.
 * The output is a capability matrix safe to paste into a GitHub issue:
   accounts are letters (``A``, ``B``...). No broker free text is printed:
@@ -93,8 +94,8 @@ PROBE_OPERATIONS: tuple[str, ...] = (
 ORDERS_OPERATION = "get_orders_all"
 
 RESOURCES = ("positions", "balances", "activities", "orders", "options")
-#: Consent resources (``approved_resources``) the probe reads; orders are added
-#: with ``--include-orders`` and can never be approved (D6), so that refuses.
+#: Consent resources (``approved_resources``) the probe reads. Orders can never
+#: be approved (D6), so ``--live --include-orders`` is refused outright.
 CONSENT_RESOURCES: tuple[str, ...] = (
     "accounts",
     "balances",
@@ -649,7 +650,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-orders",
         action="store_true",
-        help="also read orders (capability-gated, zero-cost read)",
+        help="also plan orders (dry run only; refused with --live: orders "
+        "cannot be approved)",
     )
     parser.add_argument(
         "--max-pages",
@@ -692,6 +694,9 @@ def _g0_refusal(
     clock: Callable[[], float] | None,
 ) -> str | None:
     """Return a fixed refusal token, or ``None`` when the G0 record verifies."""
+    if args.include_orders:
+        # orders are never approvable (D6): refuse before the store is asked
+        return "orders_not_approvable"
     try:
         if store is _FROM_ENV:
             store = consent_store_from_env(environ)
@@ -700,16 +705,12 @@ def _g0_refusal(
             if clock is not None
             else dt.datetime.now(dt.timezone.utc)
         )
-        resources = [
-            *CONSENT_RESOURCES,
-            *([ORDERS_RESOURCE] if args.include_orders else []),
-        ]
         verify_g0_consent(
             store,
             environ.get(OWNER_ID_ENV),
             args.g0_consent,
             now=now,
-            required_resources=resources,
+            required_resources=CONSENT_RESOURCES,
         )
     except G0ConsentRefused as exc:
         return exc.reason
@@ -760,7 +761,7 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
     if not consent_ok:
         stderr.write(
             "Refused: --live needs a valid G0 consent record id (--g0-consent). "
-            "No network call made.\n"
+            "No SnapTrade call made.\n"
         )
         return EXIT_REFUSED
     refusal = _g0_refusal(consent_store, args, environ, clock)
@@ -770,14 +771,15 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
             "It must be the configured owner's unrevoked G0 approval in the "
             "durable consent store, "
             "unexpired, for the current policy version, approving every resource "
-            "read (orders cannot be approved). No network call made.\n"
+            "read (orders cannot be approved). No SnapTrade call made.\n"
         )
         return EXIT_REFUSED
     try:
         credentials = load_credentials(args, environ)
     except CredentialError as exc:
         stderr.write(
-            f"Credential not configured or unusable: {exc}. " "No network call made.\n"
+            f"Credential not configured or unusable: {exc}. "
+            "No SnapTrade call made.\n"
         )
         return EXIT_NO_CREDENTIALS
     stderr.write(
@@ -787,7 +789,7 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
     )
     stderr.flush()
     if stdin.readline().rstrip("\r\n") != CONFIRM_PHRASE:
-        stderr.write("\nAborted: confirmation did not match. No network call made.\n")
+        stderr.write("\nAborted: confirmation did not match. No SnapTrade call made.\n")
         return EXIT_REFUSED
     try:
         reader = build_probe_reader(

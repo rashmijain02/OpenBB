@@ -436,6 +436,23 @@ SnapTrade API key pair (client id and consumer key):
    the old key until old payloads are no longer needed (losing it makes stored
    payloads unreadable). Back the line up with the other secrets.
 
+G0 consent and the live SnapTrade probe (#1711):
+
+1. `python -m portfolio_utils.snaptrade.probe --live --g0-consent <policy-version>`
+   needs `IMPORT_WIZARD_CONTROL_STORE=mysql`, `IMPORT_WIZARD_OWNER_ID` and the
+   `PDP_PORTFOLIO_DB_*` settings in the same environment. It reads the owner's
+   `consent_policies` row for that version and refuses unless it is an
+   unrevoked, unexpired G0 approval (`gate_ref` `G0-1543`) for the current
+   `G0_POLICY_VERSION` in `portfolio_utils/snaptrade/g0_consent.py`. A refusal
+   prints a fixed reason token; no SnapTrade call is made (the consent store
+   may have been read). `--live --include-orders` is always refused: orders
+   cannot be approved.
+2. Re-consent after a revocation needs a code change. `consent_policies` is
+   unique on (owner_id, provider, policy_version) and a revoked row keeps its
+   key, so the same `G0_POLICY_VERSION` can never be approved again. Bump the
+   constant (and the #1543 packet's `policy_version`), ship it, then have the
+   owner approve the new version.
+
 Database roles (`pdp_sync_writer`, `pdp_publisher`, `pdp_owner_control`,
 `pdp_owner_reviewer`, `pdp_eraser`, `pdp_migrator`, `pdp_reader`, ...):
 

@@ -14,8 +14,16 @@ owner is configured, the version equals :data:`G0_POLICY_VERSION`, and the row:
   owner to record it), the read-only personal-key mode, and not revoked;
 * is unexpired (:data:`~..portfolio_db.connector_control.CONSENT_MAX_AGE`,
   365 days) and not dated in the future;
-* approves every resource the probe will read (orders can never be
-  approved, so a probe with orders is always refused).
+* approves every resource the probe will read. A required resource outside
+  :data:`~..portfolio_db.connector_control.APPROVABLE_RESOURCES` (orders) is
+  refused before the lookup, even if a hand-written row listed it; the probe
+  also refuses ``--live --include-orders`` outright.
+
+Re-consent after a revocation needs a new policy version: ``consent_policies``
+is unique on (owner_id, provider, policy_version) and a revoked row keeps its
+key, so the same :data:`G0_POLICY_VERSION` can never be approved again. To let
+the owner consent again, bump the constant in code (and the #1543 packet's
+``policy_version``) and have the owner approve the new version.
 
 Decline convention: the store has no decision column and only an approval
 creates a row. A revoked row, or a row with any other ``gate_ref``, is
@@ -31,9 +39,11 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from typing import Protocol
 
 from ..portfolio_db.connector_control import (
+    APPROVABLE_RESOURCES,
     CONSENT_MAX_AGE,
     ConsentRecord,
     InMemoryControlRepository,
@@ -94,17 +104,19 @@ class G0Consent:
 def consent_store_from_env(environ: Mapping[str, str]) -> ConsentLookup | None:
     """Return the durable consent store, or ``None`` when it would be memory.
 
-    The MySQL repository reads its own ``PDP_PORTFOLIO_DB_*`` settings when
-    first used; nothing connects here.
+    The MySQL repository reads its ``PDP_PORTFOLIO_DB_*`` settings from the
+    same ``environ`` (never ``os.environ``) when first used; nothing connects
+    here.
     """
     if environ.get(CONTROL_STORE_ENV, "").strip().lower() != "mysql":
         return None
     # pylint: disable=import-outside-toplevel
+    from ..portfolio_db._migrate import default_connect  # noqa: PLC0415
     from ..portfolio_db.connector_control_mysql import (  # noqa: PLC0415
         MySqlControlRepository,
     )
 
-    return MySqlControlRepository()
+    return MySqlControlRepository(connect=partial(default_connect, environ=environ))
 
 
 def _utc(value: datetime) -> datetime:
@@ -126,6 +138,9 @@ def verify_g0_consent(
         raise G0ConsentRefused("owner_unconfigured")
     if version != policy_version:
         raise G0ConsentRefused("stale_policy_version")
+    required = set(required_resources)
+    if not required <= APPROVABLE_RESOURCES:
+        raise G0ConsentRefused("resource_not_approvable")
     if store is None or isinstance(store, InMemoryControlRepository):
         raise G0ConsentRefused("store_in_memory")
     lookup = getattr(store, "consent_record_for", None)
@@ -155,6 +170,6 @@ def verify_g0_consent(
         raise G0ConsentRefused("consent_invalid")
     if now - approved > CONSENT_MAX_AGE:
         raise G0ConsentRefused("consent_expired")
-    if not set(required_resources) <= set(record.approved_resources):
+    if not required <= set(record.approved_resources):
         raise G0ConsentRefused("resource_not_approved")
     return G0Consent(record.policy_version, tuple(record.approved_resources))
