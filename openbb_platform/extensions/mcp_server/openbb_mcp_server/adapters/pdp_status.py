@@ -3,14 +3,16 @@
 Owner rule (#1689): MCP shows status, coverage and freshness only. The single
 tool ``pdp_status`` (``GET /api/v1/pdp/status``) reports connector state,
 blocked reason, policy epoch, consent state, pending approvals count, freshness
-class, last retrieval and publication instants, coverage counts per resource,
-the erasure fence and the rolled-back flag, with the read API envelope's
-vocabulary (``cache_state`` words, warning codes, the #1691 freshness classes).
+class, last retrieval and publication instants, coverage per resource as
+``"0"`` / ``"1+"`` buckets, the erasure fence and the rolled-back flag, with
+the read API envelope's vocabulary (``cache_state`` words, warning codes, the
+#1691 freshness classes).
 
 It never returns a fact: no amount, symbol, quantity, account or owner
-identifier, account label or institution, and no derived analytics. The
-response model forbids extra keys and every string is a closed enum, so a
-fact field or free text cannot pass through; a summary that does not validate
+identifier, account label or institution, no exact account or erasure count,
+and no derived analytics. The response model forbids extra keys and every
+string is a closed enum (#1736: the blocked reason and warning messages too),
+so a fact field or free text cannot pass through; a summary that does not validate
 is replaced by the ``unavailable`` summary instead of an error that might echo
 values. The data comes from
 :func:`portfolio_utils.portfolio_db.read_api.status.read_status` over the
@@ -33,39 +35,48 @@ ConsentState = Literal[pdp_status.CONSENT_STATES]  # type: ignore[valid-type]
 ErasureFence = Literal[pdp_status.ERASURE_FENCES]  # type: ignore[valid-type]
 Resource = Literal[pdp_status.RESOURCES]  # type: ignore[valid-type]
 WarningCode = Literal[pdp_status.WARNING_CODES]  # type: ignore[valid-type]
-_STRICT = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+WarningMessage = Literal[pdp_status.WARNING_MESSAGES]  # type: ignore[valid-type]
+BlockedReason = Literal[pdp_status.BLOCKED_REASONS]  # type: ignore[valid-type]
+CountBucket = Literal[pdp_status.COUNT_BUCKETS]  # type: ignore[valid-type]
+_STRICT = ConfigDict(extra="forbid", frozen=True)
 
 
 class PdpCacheStates(BaseModel):
-    """Accounts by read API ``cache_state`` for one resource."""
+    """Accounts by read API ``cache_state`` for one resource (0 / 1+ buckets).
+
+    A ``verified-empty`` generation counts as ``hit``.
+    """
 
     model_config = _STRICT
 
-    hit: int = Field(ge=0)
-    stale: int = Field(ge=0)
-    verified_empty: int = Field(ge=0, alias="verified-empty")
-    miss: int = Field(ge=0)
+    hit: CountBucket
+    stale: CountBucket
+    miss: CountBucket
 
 
 class PdpCompleteness(BaseModel):
-    """Effective generations by recorded completeness for one resource."""
+    """Effective generations by completeness (0 / 1+ buckets).
+
+    ``complete_empty`` counts as ``complete``.
+    """
 
     model_config = _STRICT
 
-    complete: int = Field(ge=0)
-    complete_empty: int = Field(ge=0)
-    partial: int = Field(ge=0)
-    legacy_unverified: int = Field(ge=0)
-    not_recorded: int = Field(ge=0)
+    complete: CountBucket
+    partial: CountBucket
+    legacy_unverified: CountBucket
+    not_recorded: CountBucket
 
 
 class PdpResourceCoverage(BaseModel):
-    """Coverage of one resource across the owner's accounts (counts only)."""
+    """Coverage of one resource across the owner's accounts (buckets only)."""
 
     model_config = _STRICT
 
     resource: Resource
-    accounts: int = Field(ge=0, description="Accounts that can carry the resource.")
+    accounts: CountBucket = Field(
+        description="Whether any account can carry the resource (0 or 1+)."
+    )
     cache_states: PdpCacheStates
     completeness: PdpCompleteness
     freshness: FreshnessClass
@@ -78,7 +89,7 @@ class PdpWarning(BaseModel):
     model_config = _STRICT
 
     code: WarningCode
-    message: str = Field(max_length=120)
+    message: WarningMessage
 
 
 class PdpStatus(BaseModel):
@@ -89,11 +100,21 @@ class PdpStatus(BaseModel):
     availability: Availability
     provider: Literal["snaptrade"]
     read_only: Literal[True]
-    configured: bool | None = None
-    connection_state: ConnectionState | None = None
-    blocked: bool | None = None
-    blocked_reason: str | None = Field(
-        default=None, pattern=r"^[a-z_]{1,40}$", description="Gate reason code."
+    configured: bool | None = Field(
+        default=None, description="A connector binding row exists."
+    )
+    connection_state: ConnectionState | None = Field(
+        default=None,
+        description="The binding row's state; 'unconfigured' with configured=true "
+        "is a binding still in its default state.",
+    )
+    blocked: bool | None = Field(
+        default=None,
+        description="Verdict of the shared sync gate; a default-state binding "
+        "with active consent is not blocked.",
+    )
+    blocked_reason: BlockedReason | None = Field(
+        default=None, description="Gate reason code."
     )
     policy_epoch: int | None = Field(default=None, ge=0)
     consent_state: ConsentState | None = None
@@ -107,7 +128,6 @@ class PdpStatus(BaseModel):
     )
     rolled_back: bool | None = None
     erasure_fence: ErasureFence | None = None
-    erased_bindings: int | None = Field(default=None, ge=0)
     coverage: list[PdpResourceCoverage] = Field(default_factory=list, max_length=8)
     warnings: list[PdpWarning] = Field(default_factory=list, max_length=8)
 

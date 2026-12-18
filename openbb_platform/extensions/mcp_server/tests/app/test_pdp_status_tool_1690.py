@@ -94,27 +94,38 @@ def _available_summary(**overrides):
         last_publication_at="2026-12-16T00:00:00Z",
         rolled_back=False,
         erasure_fence="none",
-        erased_bindings=0,
         coverage=[
             {
                 "resource": "positions",
-                "accounts": 2,
-                "cache_states": {"hit": 1, "stale": 1, "verified-empty": 0, "miss": 0},
+                "accounts": "1+",
+                "cache_states": {"hit": "1+", "stale": "1+", "miss": "0"},
                 "completeness": {
-                    "complete": 2,
-                    "complete_empty": 0,
-                    "partial": 0,
-                    "legacy_unverified": 0,
-                    "not_recorded": 0,
+                    "complete": "1+",
+                    "partial": "0",
+                    "legacy_unverified": "0",
+                    "not_recorded": "0",
                 },
                 "freshness": "warn",
                 "rolled_back": False,
             }
         ],
-        warnings=[{"code": "stale", "message": "no newer accepted generation"}],
+        warnings=[{"code": "stale", "message": pdp_status.WARNING_MESSAGES[3]}],
     )
     out.update(overrides)
     return out
+
+
+def _with_coverage(**fields):
+    summary = _available_summary()
+    cov = dict(summary["coverage"][0])
+    for key, value in fields.items():
+        if "." in key:
+            outer, inner = key.split(".")
+            cov[outer] = {**cov[outer], inner: value}
+        else:
+            cov[key] = value
+    summary["coverage"] = [cov]
+    return summary
 
 
 # -- schema contract ----------------------------------------------------------
@@ -146,13 +157,81 @@ def test_model_forbids_extra_keys_and_free_text():
         adapter.PdpStatus.model_validate(_available_summary(blocked_reason=CANARY))
 
 
+@pytest.mark.parametrize(
+    "summary",
+    [
+        # #1736 L1: a well-formed code that is not a gate reason
+        pytest.param(_available_summary(blocked_reason="acme_bank"), id="reason"),
+        # #1736 L1: free text in a warning message
+        pytest.param(
+            _available_summary(warnings=[{"code": "stale", "message": "AAPL 10"}]),
+            id="message",
+        ),
+        # #1736 L3: the exact erasure count is gone
+        pytest.param(_available_summary(erased_bindings=0), id="erased_bindings"),
+        # #1736 L2: exact counts and the dropped keys are refused
+        pytest.param(_with_coverage(accounts=2), id="accounts-int"),
+        pytest.param(_with_coverage(accounts="2"), id="accounts-str"),
+        pytest.param(_with_coverage(**{"cache_states.hit": 1}), id="hit-int"),
+        pytest.param(
+            _with_coverage(**{"cache_states.verified-empty": "0"}), id="verified-empty"
+        ),
+        pytest.param(
+            _with_coverage(**{"completeness.complete_empty": "0"}), id="complete-empty"
+        ),
+        pytest.param(_with_coverage(**{"completeness.partial": 3}), id="partial-int"),
+    ],
+)
+def test_model_refuses_widened_fields(summary):
+    # positive control: the unmodified summary validates, so a refusal is
+    # caused by the widened field alone
+    assert adapter.PdpStatus.model_validate(_available_summary()).configured is True
+    with pytest.raises(ValueError):
+        adapter.PdpStatus.model_validate(summary)
+    assert adapter.build_pdp_status(lambda: summary).availability == "unavailable"
+
+
+def _enum(prop):
+    """Return the enum of a (possibly nullable) schema property."""
+    if "enum" in prop:
+        return prop["enum"]
+    for option in prop.get("anyOf", ()):
+        if "enum" in option:
+            return option["enum"]
+    raise AssertionError(f"not an enum: {prop}")
+
+
+def test_schema_pins_closed_enums_and_buckets():
+    """Contract (#1736): fails if any of these fields is widened again."""
+    schema = adapter.PdpStatus.model_json_schema(by_alias=True)
+    top, defs = schema["properties"], schema["$defs"]
+    assert "erased_bindings" not in _property_names(schema)
+    assert tuple(_enum(top["blocked_reason"])) == pdp_status.BLOCKED_REASONS
+    warning = defs["PdpWarning"]["properties"]
+    assert tuple(_enum(warning["message"])) == pdp_status.WARNING_MESSAGES
+    for name in ("PdpResourceCoverage", "PdpCacheStates", "PdpCompleteness"):
+        for key, prop in defs[name]["properties"].items():
+            assert prop.get("type") != "integer", (name, key)
+    cov = defs["PdpResourceCoverage"]["properties"]
+    assert tuple(_enum(cov["accounts"])) == pdp_status.COUNT_BUCKETS == ("0", "1+")
+    for name in ("PdpCacheStates", "PdpCompleteness"):
+        for key, prop in defs[name]["properties"].items():
+            assert tuple(_enum(prop)) == pdp_status.COUNT_BUCKETS, (name, key)
+    assert set(defs["PdpCompleteness"]["properties"]) == {
+        "complete",
+        "partial",
+        "legacy_unverified",
+        "not_recorded",
+    }
+
+
 def test_vocabulary_is_shared_with_freshness_rule_and_read_api():
     schema = adapter.PdpStatus.model_json_schema(by_alias=True)
     defs = schema["$defs"]
     cov = defs["PdpResourceCoverage"]["properties"]
     assert tuple(cov["freshness"]["enum"]) == freshness.STATES
     states = defs["PdpCacheStates"]["properties"]
-    assert set(states) == {"hit", "stale", "verified-empty", "miss"}
+    assert set(states) == {"hit", "stale", "miss"}
 
 
 def test_invalid_summary_fails_closed_to_unavailable():
@@ -162,12 +241,18 @@ def test_invalid_summary_fails_closed_to_unavailable():
     assert OWNER not in out.model_dump_json()
 
 
-def test_route_returns_summary_with_read_api_alias():
+def test_route_returns_summary_with_buckets():
     app = adapter.compose_pdp_status_app(FastAPI())
     body = TestClient(app).get(PATH).json()
     assert body["availability"] == "not_configured"
+    assert "erased_bindings" not in body
     body = adapter.build_pdp_status(_available_summary).model_dump(by_alias=True)
-    assert body["coverage"][0]["cache_states"]["verified-empty"] == 0
+    assert body["availability"] == "available"
+    assert body["coverage"][0]["cache_states"] == {
+        "hit": "1+",
+        "stale": "1+",
+        "miss": "0",
+    }
 
 
 # -- policy and traceability ----------------------------------------------------
@@ -242,7 +327,8 @@ async def test_available_summary_round_trips_through_mcp(monkeypatch):
     mcp = create_mcp_server(_settings("portfolio-read"), FastAPI(), auth=CREDENTIALS)
     text = _text(await mcp.call_tool("pdp_status", {}))
     assert '"connection_state": "ready"' in text or "ready" in text
-    assert "verified-empty" in text
+    assert "verified-empty" not in text and "erased_bindings" not in text
+    assert "1+" in text
 
 
 @pytest.mark.asyncio

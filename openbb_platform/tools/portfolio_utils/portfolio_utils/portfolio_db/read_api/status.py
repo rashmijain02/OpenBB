@@ -19,20 +19,33 @@ Vocabulary is shared, not restated:
 * freshness classes come from :mod:`..freshness` (#1691), computed per
   effective generation exactly as the read API does (``retrieved_at`` or else
   ``published_at``), and the summary reports the most severe class;
-* per-resource ``cache_states`` count accounts by the read API envelope's
-  ``cache_state`` (``hit``, ``stale``, ``verified-empty``, ``miss``);
+* per-resource ``cache_states`` bucket accounts by the read API envelope's
+  ``cache_state`` (``hit``, ``stale``, ``miss``); a ``verified-empty``
+  generation is reported as a ``hit`` and ``complete_empty`` as ``complete``,
+  so the summary never shows that an account holds nothing (#1736);
+* every coverage count is a :data:`COUNT_BUCKETS` bucket (``"0"`` or
+  ``"1+"``), never an exact number, so comparing resources does not reveal
+  how many accounts are of which kind (#1736);
 * ``warnings[]`` use the envelope's codes (``rolled_back``,
   ``incomplete_generation``, ``legacy_unverified``, ``stale``,
-  ``stale_escalated``);
+  ``stale_escalated``) with the fixed :data:`WARNING_MESSAGES`;
 * ``blocked`` / ``blocked_reason`` come from :meth:`ConnectorControl.gate`,
-  the gate the worker and the wizard use.
+  the gate the worker and the wizard use; the reason is one of
+  :data:`BLOCKED_REASONS`.
+
+``configured`` says a connector binding row exists, ``connection_state`` is
+that row's state (``unconfigured`` when there is no row), and ``blocked`` is
+the shared gate's verdict. A binding still in its DDL default state therefore
+reads ``configured=True``, ``connection_state="unconfigured"``, and is blocked
+only if the gate blocks it (with active consent it does not; #1736).
 
 ``pending_approvals`` counts connector bindings waiting on an owner approval
 (consent or account mapping). Per-account mapping review items and
 reconciliation reviews live in tables ``pdp_reader`` cannot read, so they are
 not counted. ``erasure_fence`` is ``active`` when the owner has at least one
 erasure tombstone (publication and reconnect of an erased binding are refused)
-and ``None`` when the tombstones cannot be read.
+and ``None`` when the tombstones cannot be read. The number of tombstones is
+not reported (#1736).
 
 Fails closed: missing or refused settings or owner give
 ``availability="not_configured"`` without connecting; a store failure or any
@@ -51,6 +64,7 @@ from typing import Any
 
 from .. import freshness
 from ..connector_control import (
+    BLOCKING_STATES,
     Binding,
     ConnectorControl,
     ConsentRecord,
@@ -93,26 +107,45 @@ PENDING_APPROVAL_STATES = (
     "mapping_required",
 )
 CONSENT_STATES = ("active", "expired", "invalid", "revoked", "none")
+#: Every reason :meth:`ConnectorControl.gate` can give (#1736: a closed set).
+BLOCKED_REASONS = (
+    "unsupported_provider",
+    "unconfigured",
+    "wrong_owner",
+    *sorted(BLOCKING_STATES),
+    "consent_required",
+    "consent_invalid",
+    "consent_expired",
+)
+#: Coverage counts are reported as buckets only (#1736).
+COUNT_BUCKETS = ("0", "1+")
 ERASURE_FENCES = ("active", "none")
 #: Resources reported (orders are capability-gated, D6, and never published).
 RESOURCES = tuple(r for r, kinds in SUPPORTED_KINDS.items() if kinds)
-#: Read API envelope ``cache_state`` words counted per resource.
-CACHE_STATES = ("hit", "stale", "verified-empty", "miss")
-#: ``account_snapshots.completeness`` plus ``not_recorded`` (activities).
+#: Read API envelope ``cache_state`` words bucketed per resource
+#: (``verified-empty`` is reported as ``hit``, #1736).
+CACHE_STATES = ("hit", "stale", "miss")
+#: ``account_snapshots.completeness`` plus ``not_recorded`` (activities);
+#: ``complete_empty`` is reported as ``complete`` (#1736).
 COMPLETENESS = (
     "complete",
-    "complete_empty",
     "partial",
     "legacy_unverified",
     "not_recorded",
 )
-WARNING_CODES = (
-    "rolled_back",
-    "incomplete_generation",
-    "legacy_unverified",
-    "stale",
-    "stale_escalated",
-)
+_STALE_SUBJECT = "accepted generation"
+#: Warning codes and their fixed messages, in the envelope's order (#1736).
+_WARNINGS: dict[str, str] = {
+    "rolled_back": "owner rollback: an earlier accepted generation is in force",
+    "incomplete_generation": "generation is partial",
+    "legacy_unverified": "legacy import, unverified",
+    **{
+        w["code"]: w["message"]
+        for w in freshness.stale_warnings(freshness.ESCALATE, subject=_STALE_SUBJECT)
+    },
+}
+WARNING_CODES = tuple(_WARNINGS)
+WARNING_MESSAGES = tuple(_WARNINGS.values())
 #: Top-level keys of every summary, available or not.
 STATUS_FIELDS = (
     "availability",
@@ -130,7 +163,6 @@ STATUS_FIELDS = (
     "last_publication_at",
     "rolled_back",
     "erasure_fence",
-    "erased_bindings",
     "coverage",
     "warnings",
 )
@@ -290,6 +322,10 @@ def _worst(states: list[str]) -> str:
     return max(states, key=_severity) if states else freshness.UNKNOWN
 
 
+def _bucket(count: int) -> str:
+    return COUNT_BUCKETS[1] if count > 0 else COUNT_BUCKETS[0]
+
+
 def empty_status(availability: str) -> dict[str, Any]:
     """Return a fail-closed summary: every key present, nothing reported."""
     out: dict[str, Any] = dict.fromkeys(STATUS_FIELDS)
@@ -352,7 +388,6 @@ class StatusService:  # pylint: disable=too-few-public-methods
             erasure_fence=(
                 None if tombstones is None else ("active" if tombstones else "none")
             ),
-            erased_bindings=tombstones,
             coverage=coverage,
             warnings=self._warnings(flags, overall["freshness"]),
         )
@@ -376,17 +411,14 @@ class StatusService:  # pylint: disable=too-few-public-methods
             rolled_back = False
             for g in rows:
                 done = g.get("completeness") or "not_recorded"
+                if done == "complete_empty":
+                    done = "complete"  # never show that an account holds nothing
                 completeness[done if done in completeness else "not_recorded"] += 1
                 cls = freshness.classify(
                     g.get("retrieved_at") or g.get("published_at"), now
                 )
                 classes.append(cls)
-                if freshness.is_stale(cls):
-                    states["stale"] += 1
-                elif done == "complete_empty":
-                    states["verified-empty"] += 1
-                else:
-                    states["hit"] += 1
+                states["stale" if freshness.is_stale(cls) else "hit"] += 1
                 rolled_back = rolled_back or bool(g.get("newer_published"))
             states["miss"] = max(accounts - len(rows), 0)
             flags["rolled_back"] = flags["rolled_back"] or rolled_back
@@ -396,9 +428,9 @@ class StatusService:  # pylint: disable=too-few-public-methods
             coverage.append(
                 {
                     "resource": resource,
-                    "accounts": accounts,
-                    "cache_states": states,
-                    "completeness": completeness,
+                    "accounts": _bucket(accounts),
+                    "cache_states": {k: _bucket(v) for k, v in states.items()},
+                    "completeness": {k: _bucket(v) for k, v in completeness.items()},
                     "freshness": _worst(classes),
                     "rolled_back": rolled_back,
                 }
@@ -412,30 +444,20 @@ class StatusService:  # pylint: disable=too-few-public-methods
 
     @staticmethod
     def _warnings(flags, overall_class) -> list[dict[str, str]]:
-        warnings = []
-        if flags["rolled_back"]:
-            warnings.append(
-                {
-                    "code": "rolled_back",
-                    "message": "owner rollback: an earlier accepted generation "
-                    "is in force",
-                }
+        codes = [
+            code
+            for code, flag in (
+                ("rolled_back", "rolled_back"),
+                ("incomplete_generation", "partial"),
+                ("legacy_unverified", "legacy"),
             )
-        if flags["partial"]:
-            warnings.append(
-                {"code": "incomplete_generation", "message": "generation is partial"}
-            )
-        if flags["legacy"]:
-            warnings.append(
-                {"code": "legacy_unverified", "message": "legacy import, unverified"}
-            )
-        warnings.extend(
-            {"code": w["code"], "message": w["message"]}
-            for w in freshness.stale_warnings(
-                overall_class, subject="accepted generation"
-            )
+            if flags[flag]
+        ]
+        codes.extend(
+            w["code"]
+            for w in freshness.stale_warnings(overall_class, subject=_STALE_SUBJECT)
         )
-        return warnings
+        return [{"code": code, "message": _WARNINGS[code]} for code in codes]
 
 
 def read_status(
@@ -462,11 +484,15 @@ def read_status(
 
 
 __all__ = [
+    "BLOCKED_REASONS",
+    "COUNT_BUCKETS",
     "OWNER_ENV",
     "STATUS_FIELDS",
     "STATUS_QUERIES",
     "StatusService",
     "StatusSession",
+    "WARNING_CODES",
+    "WARNING_MESSAGES",
     "empty_status",
     "read_status",
 ]

@@ -84,17 +84,32 @@ public segment universes and an abstract account size.
 
 `pdp_status` (`GET /api/v1/pdp/status`, rule `pdp-status-only`) is the one
 portfolio data platform tool, in `portfolio-read` and `portfolio-ops`. It
-returns status only: availability, connection state, blocked reason, policy
-epoch, consent state (`active`, `expired`, `invalid`, `revoked`, `none`; no
-dates or ids), pending approvals (bindings waiting on an owner consent or
-mapping decision), the freshness class of the shared rule (#1691), the last
-retrieval and publication instants, per-resource coverage counts in the read
-API's `cache_state` words, the erasure fence (`active` when a tombstone
-exists), the rolled-back flag and the read API's warning codes. It never
+returns status only: availability, connection state, blocked reason (one of
+the shared gate's reason codes), policy epoch, consent state (`active`,
+`expired`, `invalid`, `revoked`, `none`; no dates or ids), pending approvals
+(bindings waiting on an owner consent or mapping decision), the freshness class
+of the shared rule (#1691), the last retrieval and publication instants,
+per-resource coverage in the read API's `cache_state` words (`hit`, `stale`,
+`miss`), the erasure fence (`active` when a tombstone exists), the rolled-back
+flag and the read API's warning codes with their fixed messages. It never
 returns an amount, symbol, quantity, account or owner identifier, label or
 institution. The response model forbids extra keys;
 `tests/app/test_pdp_status_tool_1690.py` fails if any property of its schema
 names a fact.
+
+Coverage is coarse (#1736). Every coverage count is a bucket, `"0"` or `"1+"`,
+so comparing resources does not show how many accounts are not investment
+accounts. A verified-empty generation is reported as `hit` (and
+`complete_empty` as `complete`), so the tool never shows that an account holds
+no positions. The number of erasure tombstones is not reported; the erasure
+fence covers it. The blocked reason and warning messages are closed enums, and
+the contract test fails if any of these fields is widened again.
+
+`configured` means a connector binding row exists, `connection_state` is that
+row's state, and `blocked` is the shared sync gate's verdict. A binding still
+in its default state therefore reads `configured: true`,
+`connection_state: "unconfigured"`, and `blocked: false` when consent is active,
+because the gate does not block that state.
 
 It reads through the read API's `pdp_reader` settings
 (`PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD/NAME`, owner `PDP_READ_API_OWNER_ID`)

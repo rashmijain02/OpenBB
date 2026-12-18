@@ -126,7 +126,9 @@ def test_available_status_reports_connector_freshness_coverage_and_flags():
     assert out["policy_epoch"] == 7
     assert out["consent_state"] == "active"
     assert out["pending_approvals"] == 0
-    assert out["erasure_fence"] == "none" and out["erased_bindings"] == 0
+    assert out["erasure_fence"] == "none"
+    # #1736 L3: the exact erasure count is not reported; the fence covers it
+    assert "erased_bindings" not in out
     # one balances generation is in force after an owner rollback
     assert out["rolled_back"] is True
     # worst class across generations, from the shared rule (80 h escalates)
@@ -144,34 +146,67 @@ def test_available_status_reports_connector_freshness_coverage_and_flags():
     ]
 
 
-def test_coverage_per_resource_uses_read_api_cache_state_vocabulary():
+def test_coverage_per_resource_reports_zero_or_one_plus_buckets():
     cov = {c["resource"]: c for c in _status()["coverage"]}
     assert list(cov) == ["positions", "balances", "activities"]
     pos = cov["positions"]
-    # two investment accounts can carry positions; the deposit cannot
-    assert pos["accounts"] == 2
-    assert pos["cache_states"] == {"hit": 1, "stale": 1, "verified-empty": 0, "miss": 0}
-    assert pos["completeness"]["complete"] == 1
-    assert pos["completeness"]["complete_empty"] == 1
+    # #1736 L2: counts are 0 / 1+ buckets, never exact account numbers
+    assert pos["accounts"] == "1+"
+    assert pos["cache_states"] == {"hit": "1+", "stale": "1+", "miss": "0"}
+    assert pos["completeness"] == {
+        "complete": "1+",
+        "partial": "0",
+        "legacy_unverified": "0",
+        "not_recorded": "0",
+    }
     assert pos["freshness"] == freshness.WARN
     assert pos["rolled_back"] is False
     bal = cov["balances"]
-    assert bal["accounts"] == 3
-    assert bal["cache_states"] == {"hit": 1, "stale": 1, "verified-empty": 0, "miss": 1}
-    assert bal["completeness"]["partial"] == 1
+    assert bal["accounts"] == "1+"
+    assert bal["cache_states"] == {"hit": "1+", "stale": "1+", "miss": "1+"}
+    assert bal["completeness"]["partial"] == "1+"
     assert bal["rolled_back"] is True and bal["freshness"] == freshness.ESCALATE
     act = cov["activities"]
     # activities have no snapshot: completeness is not recorded, and freshness
     # falls back to the publication instant exactly like the read API
-    assert act["completeness"]["not_recorded"] == 1
-    assert act["cache_states"]["hit"] == 1 and act["cache_states"]["miss"] == 2
+    assert act["completeness"]["not_recorded"] == "1+"
+    assert act["cache_states"] == {"hit": "1+", "stale": "0", "miss": "1+"}
     assert act["freshness"] == freshness.FRESH
 
 
-def test_verified_empty_fresh_generation_is_counted_as_verified_empty():
-    data = _data(generations=[_gen("investment", "positions", "complete_empty", 1)])
-    pos = _status(data)["coverage"][0]
-    assert pos["cache_states"]["verified-empty"] == 1
+def _bucket_values(cov):
+    yield cov["accounts"]
+    yield from cov["cache_states"].values()
+    yield from cov["completeness"].values()
+
+
+@pytest.mark.parametrize("n_accounts", [0, 1, 2, 3, 7, 250])
+def test_coverage_never_reveals_exact_account_counts(n_accounts):
+    gens = [_gen("investment", "positions", "complete", 1)] * min(n_accounts, 3)
+    data = _data(
+        account_kinds={"investment": n_accounts, "deposit": n_accounts + 1},
+        generations=gens,
+    )
+    for cov in _status(data)["coverage"]:
+        assert set(_bucket_values(cov)) <= set(status_mod.COUNT_BUCKETS)
+    # account counts per resource cannot be compared to find non-investment ones
+    first = _status(data)["coverage"]
+    other = _status(
+        _data(account_kinds={"investment": n_accounts, "deposit": 1}, generations=gens)
+    )["coverage"]
+    if n_accounts:
+        assert first == other
+
+
+def test_verified_empty_generation_is_not_distinguishable_from_a_hit():
+    """#1736 L2: no output shows that an account holds no positions."""
+    empty = _data(generations=[_gen("investment", "positions", "complete_empty", 1)])
+    full = _data(generations=[_gen("investment", "positions", "complete", 1)])
+    assert _status(empty) == _status(full)
+    pos = _status(empty)["coverage"][0]
+    assert "verified-empty" not in pos["cache_states"]
+    assert "complete_empty" not in pos["completeness"]
+    assert pos["cache_states"]["hit"] == "1+"
 
 
 def test_no_generation_reads_unknown_freshness_not_fresh():
@@ -215,6 +250,56 @@ def test_paused_binding_blocks_with_its_state_and_counts_nothing_private():
     assert out["consent_state"] == "active"
 
 
+def test_binding_in_its_default_state_is_configured_but_unconfigured_state():
+    """#1736 clarity: a binding row still in the DDL default state.
+
+    ``configured`` says a binding row exists; ``connection_state`` is the row's
+    state; ``blocked`` is the shared gate's verdict, which does not block the
+    default state when consent is active.
+    """
+    out = _status(_data(binding_state="unconfigured"))
+    assert out["configured"] is True
+    assert out["connection_state"] == "unconfigured"
+    assert out["blocked"] is False and out["blocked_reason"] is None
+
+
+@pytest.mark.parametrize("state", [None, *status_mod.CONNECTION_STATES])
+@pytest.mark.parametrize("consent", [None, "revoked", "expired", "invalid", "active"])
+def test_blocked_reason_is_always_a_known_gate_reason(state, consent):
+    consents = {
+        None: None,
+        "revoked": (NOW - timedelta(days=10), NOW - timedelta(days=1)),
+        "expired": (NOW - timedelta(days=400), None),
+        "invalid": (NOW + timedelta(days=1), None),
+        "active": (NOW - timedelta(days=1), None),
+    }
+    out = _status(_data(binding_state=state, consent=consents[consent]))
+    assert out["blocked_reason"] in (None, *status_mod.BLOCKED_REASONS)
+    assert out["blocked"] is (out["blocked_reason"] is not None)
+
+
+def test_blocked_reasons_cover_every_gate_reason():
+    from portfolio_utils.portfolio_db import connector_control
+
+    assert set(connector_control.BLOCKING_STATES) <= set(status_mod.BLOCKED_REASONS)
+    for reason in ("unconfigured", "consent_required", "consent_expired"):
+        assert reason in status_mod.BLOCKED_REASONS
+
+
+def test_warning_messages_are_the_fixed_set():
+    data = _data(
+        generations=[
+            _gen("investment", "positions", "legacy_unverified", 100, newer=1),
+            _gen("investment", "balances", "partial", 40),
+        ]
+    )
+    out = _status(data)
+    codes = {w["code"] for w in out["warnings"]}
+    assert codes == set(status_mod.WARNING_CODES)
+    for w in out["warnings"]:
+        assert w["message"] in status_mod.WARNING_MESSAGES
+
+
 def test_unconfigured_connector():
     out = _status(_data(binding_state=None, consent=None))
     assert out["configured"] is False
@@ -226,13 +311,15 @@ def test_pending_approvals_and_erasure_fence():
     out = _status(_data(pending_bindings=1, erasure_tombstones=2))
     assert out["pending_approvals"] == 1
     assert out["erasure_fence"] == "active"
-    assert out["erased_bindings"] == 2
+    assert "erased_bindings" not in out
+    # one tombstone or many reads the same
+    assert out == _status(_data(pending_bindings=1, erasure_tombstones=1))
 
 
 def test_unreadable_tombstones_report_unknown_fence_not_none():
     out = _status(_data(erasure_tombstones=None))
     assert out["availability"] == "available"
-    assert out["erasure_fence"] is None and out["erased_bindings"] is None
+    assert out["erasure_fence"] is None
 
 
 # -- fail closed -------------------------------------------------------------
