@@ -1377,7 +1377,7 @@
     "agents": {
       "disposition": "direct",
       "access_class": "private_portfolio_read",
-      "reason": "Separate stdio surface; admission is controlled by its own explicit registry and sanitized handlers.",
+      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry and sanitized handlers. PENDING #1699: its Portfolio Q&A tools answer from Fidelity positions, which the #1689 owner rule withholds from MCP; do not register this server with MCP clients until #1699 withholds or redacts them. Disposition stays direct because it describes the unchanged server.",
       "verification_level": "real_stdio_tested",
       "verification_evidence": [
         "openbb_platform/extensions/agents/tests/test_mcp_server.py",

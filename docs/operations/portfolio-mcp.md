@@ -54,9 +54,18 @@ The only paths admitted under those prefixes are:
 | Ops status, coverage, freshness (FMP cache, jobs, MCP reachability) | `/pi/ops/cache/kpis`, `/pi/ops/cache/summary`, `/pi/ops/coverage`, `/pi/ops/freshness`, `/pi/ops/jobs`, `/pi/ops/mcp`, `/pi/ops/plan-limited`, `/pi/ops/readiness`, `/pi/ops/warming` | `portfolio-ops` |
 | Public per-symbol market data (caller's ticker; no basket, account or owner input) | `/pi/context/symbol` and 24 `/pi/equity/*` reads (not `basket-analyst-consensus`) | all three |
 
+The cache-job tools in `portfolio-ops` warm caches for the held symbols.
+`cache_jobs_run` and the two trigger tools return a status-only run view (state,
+timestamps, error class, warning count, readiness data status), never the held
+symbols, parameters, warning text or holdings-derived counts; see
+[the cache-job runbook](./mcp-cache-jobs.md).
+
 `tests/app/test_fidelity_private_withheld_1689.py` enumerates the policy
 catalog and every tool a real server lists per profile, and fails if any tool
-outside that list can reach portfolio, ESPP, PI or `/tt/position` data. A
+outside that list can reach portfolio, ESPP, PI or `/tt/position` data. Every
+other listed tool (cache jobs, cache observability, prompts, story tools) must
+be classified; the cache-job and status tools are called against fixture runs
+carrying sentinel held tickers, which must not appear in any response. A
 status tool for the portfolio data platform (connector state, freshness,
 coverage) is a separate follow-up from the parity audit (#1687).
 

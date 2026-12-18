@@ -12,15 +12,22 @@ The tests enumerate the real surfaces instead of a hand list of tools:
 * every tool a real MCP server registers and lists, per profile, with the
   Portfolio and Intelligence adapters enabled;
 * the handler of every listed Portfolio and Intelligence tool, inspected
-  through its AST for portfolio-scope parameters and position readers.
+  through its AST for portfolio-scope parameters and position readers;
+* every other listed tool (core scope: cache jobs, cache observability,
+  prompts, story tools), classified and, where it can return job or cache
+  state, called against a fixture job store whose runs carry sentinel held
+  tickers and holdings counts.
 
 Only the allowlists below may be admitted under the withheld prefixes.
 """
 
 import ast
 import inspect
+import json
 import os
 import textwrap
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +36,13 @@ from fastapi.routing import APIRoute
 
 os.environ.setdefault("PI_WIDGET_BACKEND_AUTH_MODE", "loopback-dev")
 
+from openbb_core.api.auth.user import authenticate_user  # noqa: E402
+from openbb_core.api.dependency.jobs import get_job_service  # noqa: E402
+from openbb_core.app.jobs.models import JobResult  # noqa: E402
+from openbb_core.app.jobs.registry import JobRegistry  # noqa: E402
+from openbb_core.app.jobs.sqlite_store import SqliteJobStore  # noqa: E402
+from openbb_core.app.service.job_service import JobService  # noqa: E402
+from openbb_mcp_server import story_adapters  # noqa: E402
 from openbb_mcp_server.adapters.portfolio import (  # noqa: E402
     APPROVED_PORTFOLIO_PATHS,
     compose_portfolio_app,
@@ -43,6 +57,7 @@ from openbb_portfolio import canonical, portfolio_router  # noqa: E402
 from openbb_portfolio_intel.widget_backend.main import (  # noqa: E402
     app as intelligence_app,
 )
+from portfolio_utils.jobs import get_job_definitions  # noqa: E402
 
 PROFILES = ("platform-standard", "portfolio-read", "portfolio-ops")
 PORTFOLIO_PROFILES = ("portfolio-read", "portfolio-ops")
@@ -163,6 +178,24 @@ AUDIT_NAMED_TOOLS = {
 }
 SENTINEL = "SYNTHFIDELITY"
 CREDENTIALS = ("synthetic-user", "x" * 32)
+# Holdings-derived counts planted in the fixture job results.
+SENTINEL_COUNTS = ("987651", "987652", "987653")
+
+# Listed tools that map to no Portfolio or Intelligence route, by review.
+CACHE_JOB_TOOLS = frozenset(
+    {
+        "cache_jobs_definitions",
+        "cache_jobs_health",
+        "cache_jobs_run",
+        "cache_jobs_trigger_position_history",
+        "cache_jobs_trigger_etf_holdings",
+    }
+)
+# Aggregate cache metadata and prompt plumbing: no portfolio input.
+STATUS_TOOLS = frozenset({"cache_health", "cache_coverage", "list_prompts"})
+PROMPT_TOOLS = frozenset({"get_prompt"})
+# Story tools compute over caller-supplied inputs; their modules are scanned.
+STORY_PREFIX = "story_"
 
 
 def _withheld(path: str) -> bool:
@@ -209,6 +242,12 @@ def _reads_positions(route: APIRoute) -> set[str]:
     """Return scope parameters and position readers in a handler's AST."""
     found = set(inspect.signature(route.endpoint).parameters) & SCOPE_PARAMETERS
     tree = ast.parse(textwrap.dedent(inspect.getsource(route.endpoint)))
+    return found | _position_readers(tree)
+
+
+def _position_readers(tree: ast.AST) -> set[str]:
+    """Return position-reader names referenced anywhere in a syntax tree."""
+    found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in POSITION_READERS:
             found.add(node.id)
@@ -378,3 +417,201 @@ async def test_audit_named_tool_is_refused(profile, tool):
         with pytest.raises(Exception) as caught:
             await mcp.call_tool(tool, {})
     assert SENTINEL not in str(caught.value)
+
+
+# --- every listed tool, core scope included ---------------------------------
+
+FIXTURE_TIME = datetime(2026, 12, 16, 6, 0, tzinfo=timezone.utc)
+
+
+def _fixture_job_service(tmp_path: Path) -> tuple[JobService, dict[str, str]]:
+    """Return a job store whose finished runs carry sentinel holdings."""
+    service = JobService(
+        store=SqliteJobStore(tmp_path / "jobs.db"),
+        registry=JobRegistry(get_job_definitions()),
+        schedules_enabled=False,
+        reconcile_now=FIXTURE_TIME,
+    )
+    runs: dict[str, str] = {}
+
+    def _finish(name: str, key: str, params: dict, result=None, error=None) -> str:
+        queued = service.enqueue(name, params, idempotency_key=f"mcp:{name}:{key}")
+        claimed = service.claim_next("fixture-worker")
+        assert claimed is not None and claimed.run_id == queued.run_id
+        if error is not None:
+            service.fail(queued.run_id, error)
+        else:
+            service.complete(queued.run_id, result)
+        return queued.run_id
+
+    runs["position_history"] = _finish(
+        "portfolio.position_history",
+        "sentinel",
+        {"symbols": [SENTINEL], "years": 5, "skip_holiday_prestep": False},
+        JobResult(
+            summary={
+                "requested_symbols": int(SENTINEL_COUNTS[0]),
+                "success_count": int(SENTINEL_COUNTS[1]),
+                "failed_count": 1,
+                "readiness": {
+                    "target_date": "2026-12-15",
+                    "missing_price_symbol_count": 1,
+                    "stale_price_symbol_count": 0,
+                    "data_status": "STALE",
+                },
+            },
+            warnings=[
+                f"{SENTINEL}: HTTP 500",
+                f"1 symbol(s) with missing price data: {SENTINEL}",
+            ],
+        ),
+    )
+    runs["etf_holdings"] = _finish(
+        "portfolio.etf_holdings",
+        "sentinel",
+        {"etfs": [SENTINEL], "skip_portfolio": False},
+        JobResult(
+            summary={
+                "spdr_count": 11,
+                "portfolio_etf_count": int(SENTINEL_COUNTS[2]),
+                "requested": int(SENTINEL_COUNTS[2]) + 11,
+            },
+            warnings=[f"1 of 12 ETF(s) failed to refresh: {SENTINEL}"],
+        ),
+    )
+    runs["failed"] = _finish(
+        "portfolio.position_history",
+        "sentinel-failed",
+        {"symbols": [SENTINEL]},
+        error=RuntimeError(f"price fetch failed for {SENTINEL}"),
+    )
+    return service, runs
+
+
+def _source_app(service: JobService) -> FastAPI:
+    source = FastAPI()
+    source.dependency_overrides[get_job_service] = lambda: service
+    source.dependency_overrides[authenticate_user] = lambda: None
+    return source
+
+
+def _text(result) -> str:
+    """Serialize every part of an MCP tool result."""
+    parts = [str(result)]
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        parts.append(json.dumps(structured, default=str))
+    for item in getattr(result, "content", None) or []:
+        parts.append(str(getattr(item, "text", item)))
+    return "\n".join(parts)
+
+
+def _assert_no_holdings(text: str, tool: str) -> None:
+    assert SENTINEL not in text, tool
+    for count in SENTINEL_COUNTS:
+        assert count not in text, (tool, count)
+
+
+def _story_modules_reading_positions() -> dict[str, set[str]]:
+    root = Path(story_adapters.__file__).parent
+    found: dict[str, set[str]] = {}
+    for path in sorted(root.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imports = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        } | {
+            node.module or ""
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+        }
+        hits = _position_readers(tree) | {
+            name
+            for name in imports
+            if name == "openbb_portfolio"
+            or name.startswith(("openbb_portfolio.", "portfolio_utils"))
+        }
+        if hits:
+            found[path.name] = hits
+    return found
+
+
+def test_story_tools_read_no_positions():
+    """No story adapter module reads positions or imports the portfolio stores."""
+    assert not _story_modules_reading_positions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", PROFILES)
+async def test_every_listed_tool_is_reviewed_and_withholds_holdings(profile, tmp_path):
+    """Every listed tool is classified; job/cache tools never return holdings.
+
+    Routed Portfolio/Intelligence tools are covered by the path and AST checks
+    above and story tools by the module scan. Every other listed tool is
+    called here against fixture runs carrying sentinel held tickers and
+    holdings counts, including a trigger whose idempotency key resolves to a
+    finished run.
+    """
+    service, runs = _fixture_job_service(tmp_path)
+    with (
+        patch("openbb_portfolio_intel.widget_backend._app._warm_openbb"),
+        patch("openbb_portfolio_intel.widget_backend._app._register_health_probers"),
+    ):
+        mcp = create_mcp_server(
+            _settings(profile), _source_app(service), auth=CREDENTIALS
+        )
+        names = {tool.name for tool in await mcp.list_tools()}
+        routed = set(_route_by_tool())
+        unreviewed = {
+            name
+            for name in names
+            if name not in routed
+            and name not in CACHE_JOB_TOOLS | STATUS_TOOLS | PROMPT_TOOLS
+            and not name.startswith(STORY_PREFIX)
+        }
+        assert not unreviewed
+
+        calls: list[tuple[str, dict]] = [
+            (name, {}) for name in sorted(names & (STATUS_TOOLS | CACHE_JOB_TOOLS))
+        ]
+        if "cache_jobs_run" in names:
+            calls = [c for c in calls if c[0] != "cache_jobs_run"]
+            calls += [("cache_jobs_run", {"run_id": rid}) for rid in runs.values()]
+        for name in names & {
+            "cache_jobs_trigger_position_history",
+            "cache_jobs_trigger_etf_holdings",
+        }:
+            calls.append((name, {"params": {}, "idempotency_key": "sentinel"}))
+        responses: dict[tuple[str, str], str] = {}
+        for name, arguments in calls:
+            try:
+                text = _text(await mcp.call_tool(name, arguments))
+            except Exception as error:  # noqa: BLE001  pylint: disable=broad-except
+                text = f"ERROR {error!r}"
+            _assert_no_holdings(text, name)
+            responses[(name, json.dumps(arguments, sort_keys=True))] = text
+
+    if profile != "portfolio-ops":
+        assert not names & CACHE_JOB_TOOLS
+        return
+    # Not vacuous: the job tools ran and returned the fixture runs' status.
+    assert names >= CACHE_JOB_TOOLS
+    for rid in runs.values():
+        text = responses[("cache_jobs_run", json.dumps({"run_id": rid}))]
+        assert rid in text and not text.startswith("ERROR"), text
+    finished = responses[
+        ("cache_jobs_run", json.dumps({"run_id": runs["position_history"]}))
+    ]
+    assert "succeeded_with_warnings" in finished and "STALE" in finished
+    assert (
+        "RuntimeError"
+        in responses[("cache_jobs_run", json.dumps({"run_id": runs["failed"]}))]
+    )
+    for name, rid in (
+        ("cache_jobs_trigger_position_history", runs["position_history"]),
+        ("cache_jobs_trigger_etf_holdings", runs["etf_holdings"]),
+    ):
+        key = json.dumps({"idempotency_key": "sentinel", "params": {}})
+        assert rid in responses[(name, key)], name
