@@ -414,6 +414,58 @@ Forbidden in any log, metric, label, trace, ticket or dashboard:
 If a metric needs a dimension, use a closed enum (state, resource kind,
 reason class), never a free-text or id-valued label.
 
+### Metrics exporter (#1647)
+
+`portfolio_utils.portfolio_db.metrics_exporter` turns the two shipped surfaces
+into Prometheus text format (0.0.4). It reads only:
+
+- the worker health file (`$SNAPTRADE_WORKER_STATE_DIR/health.json`, or
+  `--health-file`), read-only, at most 64 KiB, known fields only; and
+- with `--control`, the connector status (`ConnectorControl.status`, the call
+  behind the wizard status route and `connector_cli status`). It reads the
+  binding, consent and policy epoch, never a fact table. It needs
+  `IMPORT_WIZARD_OWNER_ID` and the `PDP_PORTFOLIO_DB_*` settings, as the CLI
+  does. `queued_jobs` and the last retrieval/publication timestamps are not
+  exported: that call has no job queue and always reports `0`/`null`.
+
+It does not import the SnapTrade adapter, makes no SnapTrade or brokerage
+call, writes nothing and never enqueues a job.
+
+Label keys allowed in code (anything else is refused with `LabelRefused`):
+`source`, `provider`, `state`, `outcome`, `freshness`, `window`, `counter`,
+`connection_state`, `reason`, `blocked_reason`. Each key has a closed enum
+(`LABEL_ALLOWLIST` in the module). Before the enum check, every value is
+refused if it looks like an email, an amount, an account number (four or more
+digits), a symbol (any upper-case letter), a hex id or UUID, a path or URL, or
+contains whitespace. The collectors map codes they do not know to `other`, so
+a new reason code shows up as `other`, never as free text. Owner ids, binding
+ids, secret references and timestamps are never labels; ages are exported as
+values (`*_age_seconds`, `*_in_seconds`).
+
+Run it on the host that holds the health file (the worker's state dir is
+mode 700; run as the same user or inside the worker container):
+
+```bash
+# one exposition on stdout (manual check or a node_exporter textfile collector)
+SNAPTRADE_WORKER_STATE_DIR=<state-dir> \
+  python -m portfolio_utils.portfolio_db.metrics_exporter --once
+
+# serve GET /metrics on loopback (default 127.0.0.1:9647)
+python -m portfolio_utils.portfolio_db.metrics_exporter --host 127.0.0.1 --port 9647
+
+# add the connector status (owner-control DB credentials, as connector_cli)
+IMPORT_WIZARD_OWNER_ID=<owner-uuid> \
+  python -m portfolio_utils.portfolio_db.metrics_exporter --control --once
+```
+
+`--host` accepts `localhost`, `127.0.0.0/8` and `::1` only; any other address
+or host name (including `0.0.0.0`) is refused with `{"refused":
+"bind_not_loopback"}` and exit 2 before a socket is opened. Ports below 1024
+are refused (`port_invalid`). Only `/metrics` is served; request lines are not
+logged. A source that cannot be read reports
+`snaptrade_exporter_source_up{source="..."} 0`; a database error is logged by
+class name only. Exit codes: 0 ok, 2 refused, 1 failure.
+
 ## 8. Known gaps
 
 | Id | Item | Status |
@@ -422,5 +474,5 @@ reason class), never a free-text or id-valued label.
 | G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
 | G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
-| G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
+| G-4 | A metrics exporter with an enforced label allowlist | Resolved by #1647: `python -m portfolio_utils.portfolio_db.metrics_exporter` (section 7, "Metrics exporter"). Label keys and values are limited in code to the allowlist; it binds to loopback only. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
