@@ -44,8 +44,9 @@ from ..steps import ActionKind, Step, StepResult
 #: ``<repo>/openbb_platform`` when the harness runs from a checkout.
 _PLATFORM_ROOT = Path(__file__).resolve().parents[5]
 #: Extension packages the backend imports; the child must load the checkout's
-#: copy, not an editable install of another checkout (#1721).
-_CHECKOUT_PACKAGES = ("portfolio_intel", "techtrade", "backtest")
+#: copy, not an editable install of another checkout (#1721). ``fmp_trading``
+#: provides the intraday journal reader, alert model and risk gates (#1746).
+_CHECKOUT_PACKAGES = ("portfolio_intel", "techtrade", "backtest", "fmp_trading")
 
 
 #: OS plumbing a data-path child keeps from the parent (compared upper-case).

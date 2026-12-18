@@ -1,92 +1,92 @@
 {
   "body": [
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G1",
       "last_veto": null,
       "name": "flat_by_close",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "no new opens after 15:50 ET (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G2",
       "last_veto": null,
       "name": "max_open_positions",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "at most 5 open positions (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G3",
       "last_veto": null,
       "name": "day_dd_pct_breach",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "day drawdown above -2.0% (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G4",
       "last_veto": null,
       "name": "per_symbol_cooldown",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "30 min after a stopout (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G5",
-      "last_veto": null,
+      "last_veto": "SYN3: sector Synthetic at cap 2/2",
       "name": "sector_cap",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "at most 2 per sector (fmp_trading default)",
+      "state": "\u274c rejected 1\u00d7",
+      "vetoes": 1
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G6",
       "last_veto": null,
       "name": "max_position_size",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "position \u2264 10.0% of equity (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G7",
       "last_veto": null,
       "name": "total_notional_cap",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "total notional \u2264 30.0% of equity (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     },
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
+      "data_state": "stale",
       "gate": "G8",
       "last_veto": null,
       "name": "duplicate_position",
-      "rule": "unknown (fmp_trading default)",
-      "state": "unknown",
-      "vetoes": null
+      "rule": "no second entry on a held symbol (fmp_trading default)",
+      "state": "\u2705 no veto this session",
+      "vetoes": 0
     }
   ],
   "endpoint": "tt/intraday/gates",
