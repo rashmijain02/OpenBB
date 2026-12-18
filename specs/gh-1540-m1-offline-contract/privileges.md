@@ -176,8 +176,11 @@ before it can be granted on, so phase 1 has the owner create it):
    which #1611 stopped granting but never revoked, so a database provisioned before #1611 no longer lets the control
    plane rewrite `approved_at` / `approved_resources`, move a binding to another owner or provider, or rewrite a
    link's `owner_id`, `account_id` or `source_kind`. Table-level `SELECT, INSERT` stay (current code grants them).
-   Apply the whole phase-2 text: on MySQL 8.4 the table-level revoke also drops the column UPDATE grants, which the
-   following GRANT restores. On a newer database the revoke only warns. Verify with
+   On MySQL 8.4 the table-level revoke also silently drops the column UPDATE grants (no warning), on a newer
+   database too; only the following GRANT restores them. Apply the tables text as one script that stops on the first
+   error; if anything fails, re-run the whole text. Between REVOKE and GRANT the control plane gets 1142/1143, and if
+   the GRANT is never applied, consent revocation, disconnect, link close and the mapping `lock_owner` read break. On
+   a newer database the end state equals the start state. Verify with
    `SHOW GRANTS FOR 'pdp_owner_control'`: each line for those three tables contains no table-level UPDATE (only
    `UPDATE (<columns>)`).
 

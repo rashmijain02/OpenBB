@@ -12,17 +12,22 @@ owner or provider, or rewrite a source link's ``owner_id``, ``account_id`` or
 ``source_kind`` (the #1630 source-link fence).
 
 ``SELECT`` and ``INSERT`` stay: the legacy text granted exactly what current
-code grants (the control plane creates consents, bindings and links). Only the
-table-level ``UPDATE`` differs, so only it is revoked.
+``migrate_core`` grants. Only the table-level ``UPDATE`` differs, so only it is
+revoked. No current code inserts into ``connector_bindings`` as
+``pdp_owner_control``; that table-level ``INSERT`` is kept to match
+``migrate_core`` and is tracked for narrowing in a follow-up.
 
 Phase 2 text (after ``--apply``), per table: ``REVOKE IF EXISTS UPDATE ...
-IGNORE UNKNOWN USER`` (MySQL 8.0.30+; warns instead of failing on a database
-provisioned after #1611 or when the role was never created), then the column
-``UPDATE`` from ``OWNER_COLUMN_UPDATES`` again. The re-grant is required: on
-MySQL 8.4 a table-level ``REVOKE UPDATE`` also drops the role's column
-``UPDATE`` grants on that table (the live test shows it), and without them
-the control plane could no longer revoke consent, disconnect or close a link.
-Re-running it changes nothing. ``revoked_at``, ``connector_bindings.secret_ref``
+IGNORE UNKNOWN USER`` (MySQL 8.0.30+; does not fail when the role was never
+created), then the column ``UPDATE`` from ``OWNER_COLUMN_UPDATES`` again. The
+re-grant is required: on MySQL 8.4 a table-level ``REVOKE UPDATE`` also
+silently drops the role's column ``UPDATE`` grants on that table, with no
+warning, even on a database provisioned after #1611 (the live test shows it);
+only the following ``GRANT`` restores them. Between the two the control plane
+gets 1142/1143, and without the ``GRANT`` it could no longer revoke consent,
+disconnect, close a link or take the mapping ``lock_owner`` read. Apply the
+phase-2 text as one script that stops on the first error; if anything fails,
+re-run the whole text. The end state is the same on every run. ``revoked_at``, ``connector_bindings.secret_ref``
 and the link state columns stay writable by design (current grants; the #1630
 triggers guard the ``secret_ref`` reset). There is no DDL:
 ``--apply`` as ``pdp_migrator`` only records the version row, after

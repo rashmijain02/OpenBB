@@ -269,7 +269,8 @@ def test_legacy_owner_update_is_revoked_and_rerun_is_noop(applied: Schemas):
     _assert_narrowed(s, r, 2)
     grants = _owner_grants(s)
 
-    # re-run: REVOKE IF EXISTS warns, --apply finds its version row
+    # re-run: the REVOKE drops the column grants again (silently), the GRANT
+    # restores them; --apply finds its version row
     _revoke(s)
     assert _owner_grants(s) == grants
     _assert_narrowed(s, r, 3)
