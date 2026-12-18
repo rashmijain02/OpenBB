@@ -87,6 +87,15 @@ PROBE_OPERATIONS: tuple[str, ...] = (
 ORDERS_OPERATION = "get_orders_all"
 
 RESOURCES = ("positions", "balances", "activities", "orders", "options")
+#: Consent resources (``approved_resources``) the probe reads; orders are added
+#: with ``--include-orders`` and can never be approved (D6), so that refuses.
+CONSENT_RESOURCES: tuple[str, ...] = (
+    "accounts",
+    "balances",
+    "positions",
+    "transactions",
+)
+ORDERS_RESOURCE = "orders"
 
 EXIT_OK = 0
 EXIT_PROBE_FAILED = 1
@@ -669,7 +678,7 @@ _FROM_ENV: Any = object()  # sentinel: build the consent store from the env
 
 def _g0_refusal(
     store: Any,
-    record_id: str,
+    args: argparse.Namespace,
     environ: Mapping[str, str],
     clock: Callable[[], float] | None,
 ) -> str | None:
@@ -682,7 +691,11 @@ def _g0_refusal(
             if clock is not None
             else dt.datetime.now(dt.timezone.utc)
         )
-        verify_g0_consent(store, record_id, now=now)
+        resources = [
+            *CONSENT_RESOURCES,
+            *([ORDERS_RESOURCE] if args.include_orders else []),
+        ]
+        verify_g0_consent(store, args.g0_consent, now=now, required_resources=resources)
     except G0ConsentRefused as exc:
         return exc.reason
     except Exception:  # pylint: disable=broad-exception-caught
@@ -735,12 +748,13 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
             "No network call made.\n"
         )
         return EXIT_REFUSED
-    refusal = _g0_refusal(consent_store, args.g0_consent, environ, clock)
+    refusal = _g0_refusal(consent_store, args, environ, clock)
     if refusal is not None:
         stderr.write(
             f"Refused: the G0 consent record did not verify ({refusal}). "
             "It must be an unrevoked G0 approval in the durable consent store, "
-            "unexpired, for the current policy version. No network call made.\n"
+            "unexpired, for the current policy version, approving every resource "
+            "read (orders cannot be approved). No network call made.\n"
         )
         return EXIT_REFUSED
     try:

@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from portfolio_utils.portfolio_db.connector_control import (
+    APPROVABLE_RESOURCES,
     CONSENT_MAX_AGE,
     InMemoryControlRepository,
 )
@@ -109,7 +110,7 @@ def test_stale_policy_version_is_refused():
 # -- other refusals ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("gate_ref", [None, "G1", "G0-decline", "g0"])
+@pytest.mark.parametrize("gate_ref", [None, "G0", "G1", "G0-decline", "g0-1543"])
 def test_record_for_another_gate_is_refused(gate_ref):
     other = g0_record(gate_ref=gate_ref)
     out = _refused(FakeConsentStore({CONSENT_ID: other}))
@@ -129,6 +130,38 @@ def test_future_dated_record_is_refused():
 def test_store_returning_a_different_row_is_refused():
     store = FakeConsentStore({CONSENT_ID: g0_record(record_id="G0-other-record")})
     assert "unknown_record" in _refused(store)
+
+
+def test_constants_match_the_g0_disclosure_packet():
+    assert g0_consent.G0_GATE_REF == "G0-1543"
+    assert g0_consent.G0_POLICY_VERSION == "g0-pdp-2026-12-18.1"
+
+
+# -- resources: every resource read must be approved -----------------------
+
+
+@pytest.mark.parametrize("missing", probe.CONSENT_RESOURCES)
+def test_record_missing_a_read_resource_is_refused(missing):
+    kept = tuple(r for r in probe.CONSENT_RESOURCES if r != missing)
+    narrow = g0_record(approved_resources=kept)
+    out = _refused(FakeConsentStore({CONSENT_ID: narrow}))
+    assert "resource_not_approved" in out
+
+
+def test_include_orders_is_refused_with_any_approvable_consent():
+    # the widest consent the control plane can record still lacks orders (D6)
+    widest = g0_record(approved_resources=tuple(sorted(APPROVABLE_RESOURCES)))
+    store = FakeConsentStore({CONSENT_ID: widest})
+    out = _refused(store, ["--live", *CONSENT, "--include-orders"])
+    assert "resource_not_approved" in out
+    # the same consent passes the gate without orders
+    code, _, err, _ = run(["--live", *CONSENT], stdin="no\n", consent_store=store)
+    assert code == probe.EXIT_REFUSED and probe.CONFIRM_PHRASE in err
+
+
+def test_probe_consent_resources_are_all_approvable():
+    assert set(probe.CONSENT_RESOURCES) <= APPROVABLE_RESOURCES
+    assert probe.ORDERS_RESOURCE not in APPROVABLE_RESOURCES
 
 
 # -- the store fails closed ------------------------------------------------

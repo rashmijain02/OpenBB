@@ -34,6 +34,7 @@ from .test_ddl_live_smoke import (
 )
 
 pytestmark = pytest.mark.integration
+_ALL = '["accounts", "balances", "positions", "transactions"]'
 
 
 def _insert(s: Schemas, owner: str, *, version: str, gate: str | None, **kw) -> str:
@@ -45,8 +46,16 @@ def _insert(s: Schemas, owner: str, *, version: str, gate: str | None, **kw) -> 
             f"INSERT INTO `{s.core_db}`.consent_policies (id, owner_id, provider,"
             " policy_version, mode, approved_resources, approved_at, revoked_at,"
             " gate_ref) VALUES (%s,%s,'snaptrade',%s,'personal_key_read_only',"
-            " '[\"positions\"]', %s, %s, %s)",
-            (cid, owner, version, kw["approved_at"], kw.get("revoked_at"), gate),
+            " %s, %s, %s, %s)",
+            (
+                cid,
+                owner,
+                version,
+                kw.get("resources", _ALL),
+                kw["approved_at"],
+                kw.get("revoked_at"),
+                gate,
+            ),
         )
     finally:
         admin.close()
@@ -76,24 +85,45 @@ def test_g0_check_against_real_consent_rows(applied: Schemas):
     now = datetime.now(timezone.utc).replace(microsecond=0)
     naive = now.replace(tzinfo=None)
     current = g0_consent.G0_POLICY_VERSION
-    ok = _insert(s, owner, version=current, gate="G0", approved_at=naive)
+    ok = _insert(
+        s, owner, version=current, gate=g0_consent.G0_GATE_REF, approved_at=naive
+    )
     declined = _insert(
         s,
         owner,
         version="g0-declined",
-        gate="G0",
+        gate=g0_consent.G0_GATE_REF,
         approved_at=naive - timedelta(days=2),
         revoked_at=naive - timedelta(days=1),
     )
     expired = _insert(
-        s, owner, version="g0-old", gate="G0", approved_at=naive - timedelta(days=400)
+        s,
+        owner,
+        version="g0-old",
+        gate=g0_consent.G0_GATE_REF,
+        approved_at=naive - timedelta(days=400),
     )
     stale = _insert(
-        s, owner, version="g0-prev", gate="G0", approved_at=naive - timedelta(days=3)
+        s,
+        owner,
+        version="g0-prev",
+        gate=g0_consent.G0_GATE_REF,
+        approved_at=naive - timedelta(days=3),
+    )
+    narrow = _insert(
+        s,
+        owner,
+        version="g0-narrow",
+        gate=g0_consent.G0_GATE_REF,
+        approved_at=naive,
+        resources='["positions"]',
     )
     store = _store(s, user)
+    probe_reads = ("accounts", "balances", "positions", "transactions")
 
-    result = g0_consent.verify_g0_consent(store, ok, now=now + timedelta(seconds=1))
+    result = g0_consent.verify_g0_consent(
+        store, ok, now=now + timedelta(seconds=1), required_resources=probe_reads
+    )
     assert result.policy_version == current
     cases = {
         _uid(): "unknown_record",
@@ -101,6 +131,15 @@ def test_g0_check_against_real_consent_rows(applied: Schemas):
         expired: "consent_expired",
         stale: "stale_policy_version",
     }
+    with pytest.raises(g0_consent.G0ConsentRefused) as info:
+        g0_consent.verify_g0_consent(
+            store,
+            narrow,
+            now=now,
+            required_resources=probe_reads,
+            policy_version="g0-narrow",
+        )
+    assert info.value.reason == "resource_not_approved"
     for record_id, reason in cases.items():
         with pytest.raises(g0_consent.G0ConsentRefused) as info:
             g0_consent.verify_g0_consent(store, record_id, now=now)

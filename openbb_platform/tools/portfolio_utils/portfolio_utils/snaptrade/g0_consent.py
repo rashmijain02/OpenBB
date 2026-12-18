@@ -6,12 +6,18 @@ refused unless that row:
 
 * exists in a durable store (the MySQL control repository; an in-memory or
   unreachable store fails closed);
-* is a G0 approval: provider ``snaptrade``, ``gate_ref`` exactly ``G0``, the
-  read-only personal-key mode, and not revoked (the store records a decline
-  or withdrawal as a revocation; only an approval creates a row);
+* is a G0 approval: provider ``snaptrade``, ``gate_ref`` exactly
+  :data:`G0_GATE_REF` (``G0-1543``, as the #1543 disclosure packet tells the
+  owner to record it), the read-only personal-key mode, and not revoked;
 * is unexpired (:data:`~..portfolio_db.connector_control.CONSENT_MAX_AGE`,
   365 days) and not dated in the future;
-* is for :data:`G0_POLICY_VERSION`, the current policy version.
+* is for :data:`G0_POLICY_VERSION`, the current policy version;
+* approves every resource the probe will read (orders can never be
+  approved, so a probe with orders is always refused).
+
+Decline convention: the store has no decision column and only an approval
+creates a row. A revoked row, or a row with any other ``gate_ref``, is
+treated as a decline (or withdrawal) and refused.
 
 Refusals carry a fixed reason token only. The record id, owner id and every
 other stored value are never put into a message.
@@ -19,7 +25,7 @@ other stored value are never put into a message.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
@@ -44,11 +50,12 @@ __all__ = [
 #: Same switch as the import-wizard routes; anything but ``mysql`` is memory.
 CONTROL_STORE_ENV = "IMPORT_WIZARD_CONTROL_STORE"
 G0_PROVIDER = "snaptrade"
-G0_GATE_REF = "G0"
+G0_GATE_REF = "G0-1543"
 G0_MODE = "personal_key_read_only"
-#: The G0 disclosure/policy version the owner must have approved. Bump it when
-#: the disclosure packet changes; older approvals are then refused.
-G0_POLICY_VERSION = "g0-2026-12"
+#: Names the G0 disclosure version the owner approves (the #1543 packet's
+#: ``policy_version``). Changing the disclosure means bumping this constant,
+#: which refuses every older approval and so forces a fresh consent.
+G0_POLICY_VERSION = "g0-pdp-2026-12-18.1"
 
 
 class ConsentLookup(Protocol):  # pylint: disable=too-few-public-methods
@@ -99,6 +106,7 @@ def verify_g0_consent(
     record_id: str,
     *,
     now: datetime,
+    required_resources: Iterable[str] = (),
     policy_version: str = G0_POLICY_VERSION,
 ) -> G0Consent:
     """Return the verified approval or raise :class:`G0ConsentRefused`."""
@@ -129,4 +137,6 @@ def verify_g0_consent(
         raise G0ConsentRefused("consent_expired")
     if record.policy_version != policy_version:
         raise G0ConsentRefused("stale_policy_version")
+    if not set(required_resources) <= set(record.approved_resources):
+        raise G0ConsentRefused("resource_not_approved")
     return G0Consent(record.policy_version, tuple(record.approved_resources))

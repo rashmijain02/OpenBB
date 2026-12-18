@@ -127,7 +127,7 @@ def g0_record(record_id: str = CONSENT_ID, **changes: Any) -> ConsentRecord:
         "policy_version": g0_consent.G0_POLICY_VERSION,
         "approved_resources": ("accounts", "balances", "positions", "transactions"),
         "approved_at": NOW_DT - dt.timedelta(days=30),
-        "gate_ref": "G0",
+        "gate_ref": g0_consent.G0_GATE_REF,
         **changes,
     }
     return ConsentRecord(**fields)
@@ -148,6 +148,16 @@ class FakeConsentStore:
 
 def approved_store() -> FakeConsentStore:
     return FakeConsentStore({CONSENT_ID: g0_record()})
+
+
+def orders_store() -> FakeConsentStore:
+    """Return a store whose row also lists orders.
+
+    Not producible through the real control plane (orders are not approvable,
+    D6); used only to exercise the matrix rendering of the orders column.
+    """
+    resources = (*probe.CONSENT_RESOURCES, probe.ORDERS_RESOURCE)
+    return FakeConsentStore({CONSENT_ID: g0_record(approved_resources=resources)})
 
 
 _DEFAULT_STORE: Any = object()
@@ -386,7 +396,11 @@ def test_live_run_sends_only_probe_read_operations():
 
 
 def test_matrix_states_counts_and_support():
-    code, out, _, _ = run(["--live", *CONSENT, "--include-orders"], stdin=CONFIRM)
+    code, out, _, _ = run(
+        ["--live", *CONSENT, "--include-orders"],
+        stdin=CONFIRM,
+        consent_store=orders_store(),
+    )
     assert code == 0
     rows = _rows(out)
     a_pos = rows[("A", "positions")]
@@ -537,7 +551,11 @@ def _all_fixture_strings() -> set[str]:
 @pytest.fixture
 def live_output(caplog):
     caplog.set_level(logging.DEBUG)
-    code, out, err, _ = run(["--live", *CONSENT, "--include-orders"], stdin=CONFIRM)
+    code, out, err, _ = run(
+        ["--live", *CONSENT, "--include-orders"],
+        stdin=CONFIRM,
+        consent_store=orders_store(),
+    )
     assert code == 0
     return out, err, caplog.text
 
