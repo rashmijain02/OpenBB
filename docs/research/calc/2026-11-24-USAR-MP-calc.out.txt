@@ -1,0 +1,43 @@
+USAR par-derived shares (M): {'Q2-25': 100.0, 'Q3-25': 110.0, 'Q4-25': 150.0, 'Q1-26': 220.0, 'Q2-26': 240.0, 'Q3-26': 380.0}
+vendor/filing ratio 0.349 -> understated 2.86x; float/outstanding(vendor) 145.9%
+mktcap filing 2538.4M vs vendor 886.0M
+USAR EV = 2538.4 + 305.6 + 362.2 + 3.3 + 11.1 - 1090.9 = 2129.8M
+BVPS 12.67 P/B 0.53 ; TBVPS 11.70 P/TB 0.57
+cash/share 2.87 = 43% of price
+runway quarters: 4.8 (Q3 burn) to 8.6 (Q2 burn); 3q avg burn 136.6 -> 8.0
+Q4-25 GM -47.4%  oploss/rev 15.9x
+Q1-26 GM -35.1%  oploss/rev 6.4x
+Q2-26 GM -69.8%  oploss/rev 8.0x
+Q3-26 GM -662.3%  oploss/rev 47.1x
+9M rev 14.521; 9M oploss/rev 15.5x
+FY26 cons avg 57.0 -> implied Q4 42.4 (14.1x Q3)
+FY26 cons low 50.8 -> implied Q4 36.3 (12.1x Q3)
+FY26 cons high 62.9 -> implied Q4 48.4 (16.1x Q3)
+ Q4 needs 1414 t TREO at $30/kg -> 5657 tpa annualised
+ Q4 needs 707 t TREO at $60/kg -> 2829 tpa annualised
+ Q4 needs 424 t TREO at $100/kg -> 1697 tpa annualised
+share growth YoY (period-end, par) 245%; 5q (Q2-25 wtd 92.769 -> 380) 4.10x
+EV/FY26 sales 37.4x ; EV/FY27 sales 4.0x
+Serra Verde close px 17.69 / now 6.68 = 2.65x
+Blitzer buys $3.00M avg 6.659
+Humpton sale $1.22M
+tech: vs50 -39.8% vs200 -62.3% dd from 32.80 -79.6% vol/avg 1.03
+PT median/price 5.8x consensus/price 5.0x
+
+MP mktcap 6401.6 EV = 6401.6+936.3+413.6-1337.9 = 6413.6
+MP par-implied issued 190M (incl treasury); weighted Q3 178.50; vendor 178.27; diff 0.13%
+common BVPS 10.94 P/B 3.28
+cash/share 7.51 = 20.9%
+Q1-26 GM exD&A 18.1% inclD&A -17.4% PPA 42.3 op -24.1 op exPPA -66.4
+Q2-26 GM exD&A 33.4% inclD&A 0.8% PPA 17.6 op -32.0 op exPPA -49.6
+Q3-26 GM exD&A 42.0% inclD&A 17.5% PPA 8.1 op -22.1 op exPPA -30.2
+runway 6.0-16.9 q; avg burn 142.7 -> 9.4 q
+FY26 avg 464.8 -> Q4 118.0 (-20.1% vs Q3)
+FY26 low 460.4 -> Q4 113.7 (-23.0% vs Q3)
+FY26 high 471.7 -> Q4 124.9 (-15.4% vs Q3)
+EV/FY26 13.8x EV/FY27 9.2x  EV/FY27 EBITDA 21.5x
+share growth wtd YoY 2.5%
+{'Corbett': 0.419, 'Rosenthal': 1.175, 'Weisenburger': 1.98} total 3.57M
+Litinsky sales shown $14.3M
+tech: vs50 -14.2% vs200 -32.2% dd from 76.80 -53.2% vol/avg 1.00
+PT consensus/price 1.89x median 1.99x
