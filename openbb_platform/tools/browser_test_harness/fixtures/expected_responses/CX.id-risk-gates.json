@@ -1,0 +1,95 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G1",
+      "last_veto": null,
+      "name": "flat_by_close",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G2",
+      "last_veto": null,
+      "name": "max_open_positions",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G3",
+      "last_veto": null,
+      "name": "day_dd_pct_breach",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G4",
+      "last_veto": null,
+      "name": "per_symbol_cooldown",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G5",
+      "last_veto": null,
+      "name": "sector_cap",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G6",
+      "last_veto": null,
+      "name": "max_position_size",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G7",
+      "last_veto": null,
+      "name": "total_notional_cap",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    },
+    {
+      "data_as_of": "unknown",
+      "data_source": "intraday-session",
+      "data_state": "unavailable",
+      "gate": "G8",
+      "last_veto": null,
+      "name": "duplicate_position",
+      "rule": "unknown (fmp_trading default)",
+      "state": "unknown",
+      "vetoes": null
+    }
+  ],
+  "endpoint": "tt/intraday/gates",
+  "params": {},
+  "status_code": 200
+}
