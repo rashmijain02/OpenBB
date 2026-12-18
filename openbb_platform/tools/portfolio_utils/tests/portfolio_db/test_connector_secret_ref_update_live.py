@@ -58,7 +58,9 @@ BAD_REFS = [
     "\u212a-kelvin-ref",  # KELVIN SIGN: matches [A-Z] only case-insensitively
     "café",
     "locked:someone-else",  # not the lock of the old value
+    None,  # NULL: a ``<>`` change check is NULL and would skip the pattern
 ]
+NON_STRICT_REFS = [None, ""]  # sql_mode='' stores NULL on a NOT NULL column as ''
 
 
 def _migrate_run(w: World) -> list[str]:
@@ -156,7 +158,45 @@ def test_malformed_ref_update_is_refused_for_every_account(world: World, ref):
         conn.close()
         admin.close()
     assert _ref(w) == "synthetic-key-ref"
-    assert not cc._SECRET_REF_RE.fullmatch(ref)  # pylint: disable=protected-access
+    assert not cc._SECRET_REF_RE.fullmatch(ref or "")  # pylint: disable=W0212
+
+
+@pytest.mark.parametrize("ref", NON_STRICT_REFS)
+def test_null_or_empty_ref_is_refused_in_a_non_strict_session(world: World, ref):
+    w = world
+    _apply(w)
+    conn = _owner_control_conn(control_for(w))
+    admin = w.admin()
+    try:
+        for c in (conn, admin):
+            _exec(c, "SET SESSION sql_mode = ''")
+            msg = _rejected(c, SET_REF, (ref, w.binding), ER_SIGNAL)
+            assert msg == msu.MESSAGE
+    finally:
+        conn.close()
+        admin.close()
+    assert _ref(w) == "synthetic-key-ref"
+
+
+def test_preflight_refuses_a_live_binding_with_an_empty_ref(world: World):
+    w = world
+    _apply_creation(w)
+    admin = w.admin()
+    try:
+        _exec(admin, SET_REF, ("", w.binding))  # legacy row, before the migration
+    finally:
+        admin.close()
+    out = _migrate_run(w)
+    assert out[-1] == "2", out
+    assert any("empty_secret_ref_not_disconnected: 1 row(s)" in ln for ln in out)
+    assert _update_triggers(w) == ["trg_connector_bindings_bu"]
+    admin = w.admin()
+    try:  # the remedy: repair the ref (or disconnect the binding) first
+        _exec(admin, SET_REF, ("repaired-ref", w.binding))
+    finally:
+        admin.close()
+    _apply(w)
+    assert _update_triggers(w) == [msu.NEW_TRIGGER]
 
 
 def test_case_only_change_to_an_invalid_ref_is_refused(world: World):

@@ -236,13 +236,21 @@ before it can be granted on, so phase 1 has the owner create it):
    `pdp_eraser` on the lifecycle table), then deploy the eraser. See "Erasure and lifecycle guard hardening (#1703,
    #1704)".
 18. `migrate_connector_secret_ref_update` (#1726, G-7, after step 16; runbook row 19): no new grants;
-   `--emit-grants=roles` only repeats the definer's `SELECT (secret_ref)` on `connector_bindings`, then `--apply` as
-   `pdp_migrator`. It replaces `trg_connector_bindings_bu` with `trg_connector_bindings_bu_v2` (new first, then the
+   `--emit-grants=roles` only repeats the migrator's `SELECT (secret_ref, state)` on `connector_bindings`, then
+   `--apply` as `pdp_migrator`. Before `--apply`, count the live bindings with an empty ref (counts only):
+   `SELECT COUNT(*) FROM connector_bindings WHERE (secret_ref = '' OR secret_ref IS NULL) AND NOT (state <=>
+   'disconnected');`. Such a row could not be disconnected afterwards (a disconnect writes `locked:<binding id>`,
+   which the v2 trigger refuses), so repair it first (a valid `secret_ref` name, or disconnect it before this step);
+   `--apply` refuses (exit 2, preflight `empty_secret_ref_not_disconnected`, count only) while the count is non-zero.
+   It replaces `trg_connector_bindings_bu` with `trg_connector_bindings_bu_v2` (new first, then the
    old one dropped). The v2 trigger refuses, for every account including the admin, an UPDATE that changes
-   `secret_ref` (byte comparison, so a case-only or ICU-folded change counts) to anything but a name matching
+   `secret_ref` (byte comparison, null-safe `<=>`, so a case-only or ICU-folded change counts, and a NULL written
+   under a non-strict `sql_mode` is refused rather than stored as `''`) to anything but a name matching
    `^[A-Za-z0-9._-]{1,64}\z` (case-sensitive) or exactly `locked:` plus the old value's first 64 characters (the
    disconnect lock), and keeps the #1630 rule (a locked ref cannot be reset to the ref it locked). An UPDATE that
-   leaves `secret_ref` unchanged is not checked. Messages are fixed and carry no value. Re-run is a no-op.
+   leaves `secret_ref` unchanged is not checked. Messages are fixed and carry no value. Known limit (from #1630,
+   unchanged): the rule is one lock deep, so a ref locked twice by direct SQL (`locked:locked:X`) may be updated to
+   `X`. Re-run is a no-op.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 

@@ -195,3 +195,27 @@ def test_tables_without_retired_names_issue_no_version_queries():
     assert rc == 0, out
     # only the migration's own version row is looked up
     assert conn.version_queries == [("probe_1754", "1")]
+
+
+def test_every_drop_trigger_ddl_is_recognised():
+    """A drop the regex misses would silently keep a retired name admitted."""
+    seen = 0
+    for mig in m.portfolio_migrations():
+        for t in mig.tables:
+            if "drop trigger" in t.ddl.lower():
+                seen += 1
+                assert m._DROP_TRIGGER_DDL.fullmatch(t.ddl.strip()), (mig.name, t.name)
+    assert seen >= 8
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "drop trigger if exists trg_x",
+        "DROP TRIGGER IF EXISTS `trg_x`",
+        "Drop  Trigger\nIf Exists trg_x",
+    ],
+)
+def test_drop_trigger_regex_is_case_and_backtick_tolerant(ddl):
+    found = m._DROP_TRIGGER_DDL.fullmatch(ddl)
+    assert found and found.group("name") == "trg_x"

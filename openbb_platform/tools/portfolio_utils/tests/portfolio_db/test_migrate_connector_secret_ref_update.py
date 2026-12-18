@@ -60,7 +60,10 @@ def test_v2_is_a_guarded_verified_before_update_trigger():
 def test_v2_checks_a_changed_ref_against_the_bi_pattern():
     ddl = _ddl()
     # byte comparison: a case-only / ICU-folded change is still a change
-    assert "CAST(NEW.secret_ref AS BINARY) <> CAST(OLD.secret_ref AS BINARY)" in ddl
+    assert (
+        "IF NOT (CAST(NEW.secret_ref AS BINARY) <=> CAST(OLD.secret_ref AS BINARY))"
+        in ddl
+    )
     assert (
         "NOT (REGEXP_LIKE(NEW.secret_ref, '^[A-Za-z0-9._-]{1,64}\\\\z', 'c') <=> 1)"
         in ddl
@@ -70,6 +73,14 @@ def test_v2_checks_a_changed_ref_against_the_bi_pattern():
     pattern = re.search(r"REGEXP_LIKE\(NEW\.secret_ref, '([^']*)'", bi).group(1)
     assert f"'{pattern}'" in ddl
     assert "$'" not in ddl
+
+
+def test_v2_change_check_is_null_safe():
+    """A NULL NEW ref is a change (``<>`` would be NULL and skip the check)."""
+    ddl = _ddl()
+    assert " <> " not in ddl and "!=" not in ddl
+    # a NULL or empty NEW ref fails the pattern (NULL <=> 1 is false, {1,64})
+    assert "NOT (REGEXP_LIKE(NEW.secret_ref, " in ddl and "{1,64}" in ddl
 
 
 def test_v2_allows_exactly_the_disconnect_lock_of_the_old_ref():
@@ -98,7 +109,7 @@ def test_grants_add_nothing_beyond_the_definer_secret_ref_read():
     assert msu.run(["--emit-grants=roles"], out=lines.append) == 0
     grants = [ln for ln in "\n".join(lines).splitlines() if ln.startswith("GRANT")]
     assert grants == [
-        "GRANT SELECT (secret_ref) ON openbb_portfolio.connector_bindings "
+        "GRANT SELECT (secret_ref, state) ON openbb_portfolio.connector_bindings "
         "TO 'pdp_migrator';"
     ]
     assert msu.MIGRATION.table_grants is None
@@ -127,3 +138,82 @@ def test_dry_run_prints_the_trigger_and_never_connects():
     assert msu.run([], connect=no_connect, out=out.append) == 0
     text = "\n".join(out)
     assert msu.NEW_TRIGGER in text and "DROP TRIGGER IF EXISTS" in text
+
+
+# ---- preflight: an empty ref on a live binding cannot be disconnected -------------
+
+
+def test_preflight_counts_live_bindings_with_an_empty_ref():
+    (check,) = msu.MIGRATION.checks
+    assert check.code == "empty_secret_ref_not_disconnected"
+    assert check.sql == (
+        "SELECT COUNT(*) FROM connector_bindings WHERE "
+        "(secret_ref = '' OR secret_ref IS NULL) "
+        "AND NOT (state <=> 'disconnected')"
+    )
+
+
+class _Cur:
+    def __init__(self, state: dict) -> None:
+        self.state = state
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.state["sql"].append(sql)
+        if sql == "SELECT DATABASE()":
+            self._row = ("openbb_portfolio",)
+        elif sql.startswith("SELECT 1 FROM schema_migrations"):
+            self._row = (1,) if params != (msu.MIGRATION_NAME, "1") else None
+        elif sql == msu.MIGRATION.checks[0].sql:
+            self._row = (self.state["empty"],)
+        else:
+            self._row = None
+
+    def fetchone(self):
+        return self._row
+
+
+class _Conn:
+    def __init__(self, state: dict) -> None:
+        self.state = state
+
+    def cursor(self):
+        return _Cur(self.state)
+
+    def commit(self):
+        self.state["committed"] = True
+
+    def close(self):
+        pass
+
+
+def _apply(empty: int) -> tuple[dict, str]:
+    state = {"sql": [], "empty": empty, "committed": False}
+    lines: list[str] = []
+    state["code"] = msu.run(
+        ["--apply", "--yes"], connect=lambda _d: _Conn(state), out=lines.append
+    )
+    return state, "\n".join(lines)
+
+
+def test_apply_refuses_while_a_live_binding_has_an_empty_ref():
+    state, text = _apply(2)
+    assert state["code"] == 2 and not state["committed"]
+    assert "empty_secret_ref_not_disconnected: 2 row(s)" in text
+    assert not any(s.startswith(("CREATE TRIGGER", "DROP")) for s in state["sql"])
+
+
+def test_apply_proceeds_without_empty_refs():
+    state, _ = _apply(0)
+    assert state["code"] == 0 and state["committed"]
+    assert any(s.startswith("CREATE TRIGGER") for s in state["sql"])
+
+
+def test_dry_run_shows_the_preflight():
+    out: list[str] = []
+    assert msu.run([], connect=lambda _d: 1 / 0, out=out.append) == 0
+    assert "-- preflight empty_secret_ref_not_disconnected" in "\n".join(out)
+
+
+def test_docstring_records_the_double_lock_limit():
+    assert "locked:locked:" in (msu.__doc__ or "")

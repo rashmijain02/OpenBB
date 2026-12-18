@@ -156,7 +156,10 @@ _TRIGGER_DEFINITION = (
 )
 _SESSION_IDENTITY = "SELECT CURRENT_USER(), @@SESSION.sql_mode"
 _LINE_COMMENT_MARKERS = ("--", "#")
-_DROP_TRIGGER_DDL = re.compile(r"DROP TRIGGER IF EXISTS (\w+)")
+# any case and spacing, optionally back-quoted; a test holds every migration to it
+_DROP_TRIGGER_DDL = re.compile(
+    r"DROP\s+TRIGGER\s+IF\s+EXISTS\s+(?P<q>`?)(?P<name>\w+)(?P=q)", re.IGNORECASE
+)
 _TRIGGER_DDL = re.compile(
     r"CREATE TRIGGER (\w+) (BEFORE|AFTER) (INSERT|UPDATE|DELETE) ON (\w+) "
     r"FOR EACH ROW\n(BEGIN\n.*\nEND)",
@@ -361,8 +364,8 @@ def _retired_triggers(
         own = {t.name for t in mig.tables if t.expect is not None}
         for t in mig.tables:
             found = _DROP_TRIGGER_DDL.fullmatch(t.ddl.strip())
-            if found and found.group(1) not in own:
-                out.setdefault(found.group(1), set()).add((mig.name, mig.version))
+            if found and found.group("name") not in own:
+                out.setdefault(found.group("name"), set()).add((mig.name, mig.version))
     return {k: frozenset(v) for k, v in out.items()}
 
 
