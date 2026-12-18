@@ -28,13 +28,10 @@ from openbb_portfolio_intel.widget_backend.main import (  # noqa: E402
     app as intelligence_app,
 )
 
-# Every Plotly chart widget endpoint the portfolio-read profile admits: all
-# 16 chart widgets, including the two TechTrade charts made Plotly in #1271
-# and the two backtest lab charts (#1512).
+# Every Plotly chart widget endpoint the portfolio-read profile admits. Since
+# #1689 the position-derived charts (x-ray, attribution, risk vol, paper
+# performance, backtest lab, /tt/position/simulate) are withheld from MCP.
 EXPECTED_CHART_PATHS = {
-    "/pi/attribution",
-    "/pi/backtest/lab/equity",
-    "/pi/backtest/lab/walkforward",
     "/pi/equity/charting",
     "/pi/equity/financials",
     "/pi/equity/price-history",
@@ -42,11 +39,6 @@ EXPECTED_CHART_PATHS = {
     "/pi/equity/revenue-business-line",
     "/pi/equity/revenue-geography",
     "/pi/equity/stock-ownership",
-    "/pi/paper/performance",
-    "/pi/risk/vol",
-    "/pi/xray/country",
-    "/pi/xray/sector",
-    "/tt/position/simulate",
     "/tt/scan/segment-movers",
 }
 DEMO_PARAMS = {"account_id": "demo", "symbol": "AAPL"}
@@ -147,7 +139,9 @@ async def test_mcp_chart_tool_call_returns_rows():
         default_skills_dir=None,
     )
     mcp = create_mcp_server(settings, _compose(), auth=("synthetic-user", "x" * 32))
-    result = str(await mcp.call_tool("intelligence_pi_xray_country", DEMO_PARAMS))
+    result = str(
+        await mcp.call_tool("intelligence_pi_equity_price_history", {"symbol": "AAPL"})
+    )
     assert "data_state" in result
     assert "layout" not in result
 
@@ -181,7 +175,7 @@ async def test_middleware_replaces_raw_once_and_keeps_other_params():
     assert seen["query"] == b"raw=false"
 
 
-@pytest.mark.parametrize("path", ["/tt/scan/segment-movers", "/tt/position/simulate"])
+@pytest.mark.parametrize("path", ["/tt/scan/segment-movers"])
 def test_techtrade_chart_tools_are_forced_to_rows(path):
     """#1271: the TechTrade Plotly charts are rows through MCP, raw=false or not."""
     composed = _compose()
