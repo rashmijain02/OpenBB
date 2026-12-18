@@ -17,6 +17,15 @@ stale generation, an outage or an unknown resource alike.
 * ``hit``: a fresh published generation;
 * ``unavailable``: the store cannot be read (raised as ``Unavailable``).
 
+As-of reads (``as_of``, positions and balances) return the generation that was
+in force at that instant according to the recorded in-force intervals (#1643),
+so a generation made effective again by an owner rollback or an erasure
+restore never answers for a period when another one was in force. When the
+generation in force at ``as_of`` was erased since (FS-039), the answer is
+``miss`` (``data`` and coverage null) with the warning ``generation_erased``:
+erased data is not served and no other generation stands in for it. An instant
+before the chain's first recorded interval is a plain ``miss``.
+
 Pagination is generation bound: a cursor carries the generation id it was cut
 from, and a later page whose generation in force differs is refused with
 ``generation_changed`` instead of mixing two generations.
@@ -64,6 +73,10 @@ SUPPORTED_KINDS: dict[str, frozenset[str]] = {
     "balances": _ALL_KINDS,
     "activities": _ALL_KINDS,
     "orders": frozenset(),  # D6: deferred, capability-gated
+}
+_ERASED_WARNING = {
+    "code": "generation_erased",
+    "message": "the generation in force at as_of was erased; no data is served",
 }
 _SNAPSHOT_RESOURCES = frozenset({"positions", "balances"})
 _POSITION_VALUES = (
@@ -172,6 +185,14 @@ def _generation_meta(gen: dict[str, Any]) -> dict[str, Any]:
         "superseded_at": codec.instant(gen["superseded_at"]),
         # #1640: an owner rollback put this older generation in force
         "rolled_back": bool(gen.get("newer_published")),
+        **(
+            {
+                "in_force_from": codec.instant(gen["in_force_from"]),
+                "in_force_to": codec.instant(gen.get("in_force_to")),
+            }
+            if gen.get("in_force_from") is not None
+            else {}
+        ),
     }
 
 
@@ -328,6 +349,11 @@ class ReadService:
             if account["account_kind"] not in SUPPORTED_KINDS[resource]:
                 return _envelope(None, "unsupported", meta)
             gen = s.generation(owner_id, account_id, resource, as_of_db)
+            if gen is not None and gen.get("erased_generation"):
+                # #1643: the generation in force then was erased (FS-039)
+                if after is not None:
+                    raise GenerationChanged()
+                return _envelope(None, "miss", meta, warnings=[dict(_ERASED_WARNING)])
             if gen is not None and resource == "activities":
                 # Activities have no immutable snapshot: pin the generation
                 # AND the effective revision set, so a correction published

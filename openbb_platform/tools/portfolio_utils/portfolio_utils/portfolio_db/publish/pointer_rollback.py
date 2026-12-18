@@ -11,11 +11,12 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   decisions are untouched. Only the two pointer columns move: the current
   generation gets ``effective_marker = NULL, superseded_at = now`` and the
   target ``effective_marker = 1, superseded_at = NULL`` (its previous
-  ``superseded_at`` is kept in the decision row). As-known-at reads of the read
-  API (``published_at``/``superseded_at`` windows, newest generation number
-  first) keep answering the history correctly, because a move that would make
-  the target's reopened window cover a lower generation's time in force is
-  refused (``history_conflict``; general fix tracked in #1643).
+  ``superseded_at`` is kept in the decision row). The chain's in-force history
+  is recorded in ``canonical_generation_intervals`` in the same transaction
+  (#1643): the current generation's open interval is closed at the decision
+  instant and the target's opened there. As-known-at reads of the read API use
+  those intervals, so any sequence of rollbacks keeps the history exact (the
+  earlier ``history_conflict`` refusal is no longer needed and was removed).
 * **Refusals (codes, nothing written):** ``unsupported_resource`` (activities
   have per-activity revision pointers, not a snapshot generation; out of
   scope), ``no_effective_generation``, ``stale_pointer`` (the caller's
@@ -25,8 +26,7 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   ``target_not_earlier``, ``target_erased`` (its receipt is ``erased``),
   ``target_not_accepted`` (receipt not ``committed``, approval missing or not
   ``accepted``, or a later hold or rejection of the same candidate),
-  ``history_conflict`` (a lower generation was in force after the target was
-  first superseded, see above), for a SnapTrade target the erasure fence of
+  for a SnapTrade target the erasure fence of
   the publishers (``restore_fence_closed``, ``connector_erased``, ledger
   codes): erased data is never resurrected, and ``connector_fence_open`` (PRD
   21 steps 1-2: the generation rolled away from, or a newer one, is SnapTrade
@@ -50,6 +50,8 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   every check, then rolls back). Callers: the import wizard's owner route
   (owner session + CSRF + bearer token, channel ``owner_session``) and this
   module's CLI (channel ``operator_cli``). MCP profiles cannot reach the route.
+  Also SELECT/INSERT and column UPDATE ``(in_force_to)`` on the intervals
+  (``migrate_generation_intervals``).
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -71,6 +73,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .. import intervals as _intervals
 from .._migrate import default_connect
 from . import snapshots as _snap
 
@@ -113,17 +116,6 @@ SQL_APPROVAL = (
 SQL_REF_DECISIONS = (
     "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
     "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
-)
-# History guard (review of #1640; the general fix is #1643). Making the target
-# effective again sets its superseded_at to NULL, so its as-known-at window
-# becomes open-ended from its original published_at. That is only correct while
-# no LOWER generation of the chain was in force after the target was first
-# superseded (i.e. after an earlier rollback below it). Count such generations;
-# the chain head lock keeps the chain still while this runs.
-SQL_HISTORY_CONFLICTS = (
-    "SELECT COUNT(*) FROM canonical_generations WHERE owner_id = %s "
-    "AND account_id = %s AND resource = %s AND generation_no < %s "
-    "AND superseded_at > %s"
 )
 # PRD 21 steps 1-2: source kinds of the generation being rolled away from and of
 # every newer generation of the chain (the head lock keeps the chain still).
@@ -318,26 +310,6 @@ def _check_accepted(cur: Any, owner: str, receipt: tuple) -> None:
         raise RollbackRefused("target_not_accepted")
 
 
-def _check_history(
-    cur: Any, req: RollbackRequest, target_no: int, prior_superseded: Any
-) -> None:
-    """Refuse a move that would rewrite as-known-at history (``history_conflict``).
-
-    See :data:`SQL_HISTORY_CONFLICTS`. A non-effective target always has a
-    ``superseded_at``; a NULL one is inconsistent and refused too (fail closed).
-    Tracked for a general fix (also erasure's ``_restore_effective``) in #1643.
-    """
-    if prior_superseded is None:
-        raise RollbackRefused("history_conflict")
-    cur.execute(
-        SQL_HISTORY_CONFLICTS,
-        (req.owner_id, req.account_id, req.resource, target_no, prior_superseded),
-    )
-    row = cur.fetchone()
-    if row is None or int(row[0]) != 0:
-        raise RollbackRefused("history_conflict")
-
-
 def _check_connector_fence(cur: Any, req: RollbackRequest, current_no: int) -> None:
     """PRD 21 steps 1-2 before step 3 (``connector_fence_open``).
 
@@ -401,7 +373,6 @@ def _rollback_txn(  # pylint: disable=too-many-locals
     if receipt is None:
         raise RollbackRefused("target_not_accepted")
     _check_accepted(cur, owner, receipt)
-    _check_history(cur, req, int(tno), prior_superseded)
     source_kind = str(receipt[0])
     provider = _snap.FENCED_SOURCES.get(source_kind)
     if provider is not None:
@@ -447,6 +418,15 @@ def _rollback_txn(  # pylint: disable=too-many-locals
     cur.execute(SQL_SET_TARGET, (owner, tid))
     if cur.rowcount != 1:
         raise RollbackFailed("target_pointer_moved")
+    # #1643: the in-force history (as-of reads), same transaction
+    _intervals.move(
+        cur,
+        (owner, req.account_id, req.resource),
+        stamp,
+        "rollback",
+        (tid, int(tno)),
+        RollbackFailed,
+    )
     cur.execute(
         SQL_INSERT_DECISION,
         (

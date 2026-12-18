@@ -50,6 +50,30 @@ _GENERATION_SELECT = (
     "ON s.owner_id = %s AND s.owner_id = g.owner_id AND s.id = g.snapshot_id "
     "WHERE g.owner_id = %s AND g.account_id = %s AND g.resource = %s"
 )
+# #1643: as-known-at reads resolve the generation in force from the recorded
+# in-force intervals (``canonical_generation_intervals``), never from the
+# published_at/superseded_at window: a generation made effective again by a
+# rollback or an erasure restore would reopen its window over later periods.
+# An interval whose generation was erased has ``generation_id`` NULL: the row
+# comes back with ``id`` NULL and ``erased_generation`` = 1.
+_AS_OF_SELECT = (
+    "SELECT g.id, g.generation_no, g.snapshot_id, g.valid_as_of, g.published_at, "
+    "g.superseded_at, s.completeness, s.row_count, s.source_kind, "
+    "s.observed_at AS retrieved_at, s.valid_as_of AS source_as_of, "
+    "(SELECT COUNT(*) FROM canonical_generations n WHERE n.owner_id = %s "
+    "AND n.owner_id = i.owner_id AND n.account_id = i.account_id "
+    "AND n.resource = i.resource AND n.generation_no > g.generation_no "
+    "AND n.published_at <= %s) AS newer_published, "
+    "i.in_force_from, i.in_force_to, "
+    "(i.generation_id IS NULL) AS erased_generation "
+    "FROM canonical_generation_intervals i LEFT JOIN canonical_generations g "
+    "ON g.owner_id = %s AND g.owner_id = i.owner_id AND g.id = i.generation_id "
+    "LEFT JOIN account_snapshots s "
+    "ON s.owner_id = %s AND s.owner_id = g.owner_id AND s.id = g.snapshot_id "
+    "WHERE i.owner_id = %s AND i.account_id = %s AND i.resource = %s "
+    "AND i.in_force_from <= %s AND (i.in_force_to IS NULL OR i.in_force_to > %s) "
+    "ORDER BY i.in_force_from DESC, i.id DESC LIMIT 1"
+)
 _VSTATE_POSITION = ", ".join(
     f"p.{c}, p.{c}_state"
     for c in (
@@ -78,9 +102,7 @@ QUERIES: dict[str, str] = {
     "AND a.id > %s ORDER BY a.id LIMIT %s",
     "account": f"SELECT {_ACCOUNT_COLUMNS} {_ACCOUNT_FROM} AND a.id = %s",
     "generation_effective": f"{_GENERATION_SELECT} AND g.effective_marker = 1",
-    "generation_as_of": f"{_GENERATION_SELECT} AND g.published_at <= %s "
-    "AND (g.superseded_at IS NULL OR g.superseded_at > %s) "
-    "ORDER BY g.generation_no DESC LIMIT 1",
+    "generation_as_of": _AS_OF_SELECT,
     "positions": "SELECT p.instrument_id, p.position_discriminator, p.row_kind, "
     f"{_VSTATE_POSITION}, p.currency, p.cash_equivalent, p.counted_in_cash, "
     "p.acquired_date, p.term, i.primary_symbol, i.kind AS instrument_kind, "
@@ -150,14 +172,28 @@ class SqlSession:
         resource: str,
         as_of: datetime | None,
     ) -> dict[str, Any] | None:
-        """Return the effective generation, or the one in force at ``as_of``."""
+        """Return the effective generation, or the one in force at ``as_of``.
+
+        For ``as_of`` the in-force interval decides (#1643). None when no
+        generation was in force; a row with ``erased_generation`` true (and no
+        ``id``) when the generation in force then was erased since.
+        """
         horizon = _MAX_INSTANT if as_of is None else as_of
         base = (owner_id, horizon, owner_id, owner_id, account_id, resource)
         if as_of is None:
             rows = self._rows("generation_effective", base)
         else:
-            rows = self._rows("generation_as_of", (*base, as_of, as_of))
-        return rows[0] if rows else None
+            rows = self._rows(
+                "generation_as_of",
+                (owner_id, as_of, owner_id, owner_id, owner_id, account_id)
+                + (resource, as_of, as_of),
+            )
+        if not rows:
+            return None
+        row = rows[0]
+        if as_of is not None:
+            row["erased_generation"] = bool(row.get("erased_generation"))
+        return row
 
     def positions(self, owner_id, snapshot_id, after, limit):
         """Position rows of one snapshot, keyset by instrument/discriminator."""

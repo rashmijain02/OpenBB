@@ -319,9 +319,9 @@ def test_rollback_fences_readers_and_resume(world: World):
         "UPDATE ingest_receipts SET status='committed' WHERE id=%s",
         (receipt2,),
     )
-    # g1 was in force (rollback .. r3) after g2 was first superseded: making g2
-    # effective again would rewrite that history (#1643 tracks the general fix)
-    assert e.refused(g2, r3.generation_id) == "history_conflict"
+    # #1643: the in-force intervals keep history exact, so g2 (superseded before
+    # g1's rollback period) is refused only by the open connector fence here
+    assert e.refused(g2, r3.generation_id) == "connector_fence_open"
 
     # ---- owner excludes the account: the rollback then stays in place -----------
     assert e.refused(g1, r3.generation_id) == "connector_fence_open"
@@ -333,8 +333,11 @@ def test_rollback_fences_readers_and_resume(world: World):
     assert w.count(mr.TABLE) == 2
 
 
-def test_second_rollback_below_an_earlier_one_is_refused(world: World):
-    """Review finding: a reopened window must not shadow a lower generation."""
+def test_second_rollback_below_an_earlier_one_keeps_history(world: World):
+    """#1640 review finding, fixed by #1643: a generation made effective again
+    must not shadow a lower one in as-of reads. The interval table records each
+    period in force, so the move is allowed and history stays exact.
+    """
     e = Env(world)
     g1 = e.publish(0, source="csv_import").generation_id
     g2 = e.publish(1, source="csv_import").generation_id
@@ -347,13 +350,13 @@ def test_second_rollback_below_an_earlier_one_is_refused(world: World):
     g4 = e.publish(3).generation_id  # supersedes g1
     assert e.effective_id() == g4
     e.connector("paused")
-    # without the guard this succeeds and the as-of read at T returns g2
-    assert e.refused(g2, g4) == "history_conflict"
+    # before #1643 this was refused (history_conflict): the reopened window of
+    # g2 would have answered the as-of read at T
+    assert e.rollback(g2, g4).to_generation_no == 2
     assert e.as_of(instant) == g1
-    assert e.as_of(None) == g4
-    # rolling back to g1 again is consistent (nothing below it)
-    assert e.rollback(g1, g4).to_generation_no == 1
-    assert e.as_of(instant) == g1
+    assert e.as_of(None) == g2
+    assert e.rollback(g1, g2).to_generation_no == 1
+    assert e.as_of(instant) == g1 and e.as_of(None) == g1
 
 
 def test_a_newer_snaptrade_generation_keeps_the_connector_fence(world: World):
