@@ -86,7 +86,12 @@ from portfolio_utils.pm.rollup import use_canonical
 from portfolio_utils.pm.widgets import render as pm_render
 from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 from portfolio_utils.portfolio_db.erasure import ErasureService
-from portfolio_utils.portfolio_db.wire_contract import error_headers, error_object
+from portfolio_utils.portfolio_db.wire_contract import (
+    NOT_CONFIGURED,
+    UNAVAILABLE,
+    error_headers,
+    error_object,
+)
 
 from . import (
     IMPORTER_VERSION,
@@ -168,6 +173,16 @@ OPEN_PATHS = (
 )
 
 
+def _not_configured(message: str) -> dict[str, Any]:
+    """503 detail: settings are missing; an operator must act (not retryable)."""
+    return {"message": message, "code": NOT_CONFIGURED, "retryable": False}
+
+
+def _unavailable(message: str) -> dict[str, Any]:
+    """503 detail: a store could not be read and nothing changed (retryable)."""
+    return {"message": message, "code": UNAVAILABLE, "retryable": True}
+
+
 def configured_token() -> str:
     """Return the bearer token (file wins, read per request), or ``""``."""
     path = os.environ.get(TOKEN_FILE_ENV, "").strip()
@@ -203,7 +218,7 @@ def pm_render_source(target: Any, view: str, params: dict[str, str]) -> Any:
     try:
         source = pm_canonical.from_env()
     except pm_canonical.CanonicalConfigError as exc:
-        raise HTTPException(503, {"message": str(exc)}) from exc
+        raise HTTPException(503, _not_configured(str(exc))) from exc
     if source is None:
         return pm_render(target, view, params)
     with use_canonical(source):
@@ -222,7 +237,7 @@ def advisor_source(as_of: Any) -> advisor_canonical.AdvisorRead | None:
     try:
         source = advisor_canonical.from_env()
     except pm_canonical.CanonicalConfigError as exc:
-        raise HTTPException(503, {"message": str(exc)}) from exc
+        raise HTTPException(503, _not_configured(str(exc))) from exc
     return None if source is None else source.read(as_of)
 
 
@@ -298,15 +313,16 @@ def create_app(
         if isinstance(detail, dict):
             message = str(detail.get("message") or "")
             code = detail.get("code") or detail.get("reason")
+            retryable = detail.get("retryable")
         else:
-            message, code = str(detail), None
-        body = error_object(exc.status_code, message, code)
+            message, code, retryable = str(detail), None, None
+        body = error_object(exc.status_code, message, code, retryable)
         body["detail"] = detail
         headers = {**(exc.headers or {}), **error_headers(exc.status_code)}
         return JSONResponse(body, exc.status_code, headers=headers)
 
-    def gate_error(status: int, message: str) -> JSONResponse:
-        body = error_object(status, message)
+    def gate_error(status: int, message: str, code: str | None = None) -> JSONResponse:
+        body = error_object(status, message, code)
         body["detail"] = message  # deprecated alias, one release
         return JSONResponse(body, status, headers=error_headers(status))
 
@@ -314,7 +330,9 @@ def create_app(
         if state["wizard"] is None:
             root = os.environ.get("IMPORT_WIZARD_EVIDENCE_DIR", "").strip()
             if not root:
-                raise HTTPException(503, "evidence store is not configured")
+                raise HTTPException(
+                    503, _not_configured("evidence store is not configured")
+                )
             limits = Limits(
                 max_bytes=int(
                     os.environ.get("IMPORT_WIZARD_MAX_BYTES", str(10 * 1024 * 1024))
@@ -360,7 +378,7 @@ def create_app(
             return await call_next(request)
         expected = configured_token()
         if not expected:
-            return gate_error(503, "import wizard token not configured")
+            return gate_error(503, "import wizard token not configured", NOT_CONFIGURED)
         scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(
             supplied.strip().encode(), expected.encode()
@@ -385,7 +403,8 @@ def create_app(
             "token_gate": bool(configured_token()),
         }
         if not ready:
-            raise HTTPException(503, body)
+            code = NOT_CONFIGURED if target == "unconfigured" else UNAVAILABLE
+            raise HTTPException(503, {**body, "code": code})
         return body
 
     @app.get("/widgets.json")
@@ -518,7 +537,7 @@ def create_app(
         wiz, snap, scope = account_context(snapshot_date, as_of, account)
         rows = recon_rows(wiz, snap.as_of, scope)
         if rows is None:
-            raise HTTPException(503, "evidence store is not ready")
+            raise HTTPException(503, _unavailable("evidence store is not ready"))
         return rows
 
     @app.get("/advisor/accounts/refresh_log")
@@ -609,8 +628,9 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, {"message": "unknown view"}) from exc
         except PMConfigError as exc:
-            # A bad owner input (e.g. a non-numeric tax_input): fail closed.
-            raise HTTPException(503, {"message": str(exc)}) from exc
+            # A bad owner input (e.g. a non-numeric tax_input): fail closed;
+            # the owner must fix it, so a repeat cannot succeed.
+            raise HTTPException(503, _not_configured(str(exc))) from exc
         except ValueError as exc:
             raise HTTPException(422, {"message": str(exc)}) from exc
 
@@ -660,7 +680,9 @@ def create_app(
             known = config_store.households(read_target())
         except Exception as exc:  # pylint: disable=broad-except
             LOG.warning("household options unavailable: %s", type(exc).__name__)
-            raise HTTPException(503, "owner configuration unavailable") from exc
+            raise HTTPException(
+                503, _unavailable("owner configuration unavailable")
+            ) from exc
         LOG.info("household options: %d", len(known))
         return [
             {"label": mask_label(h), "value": config_store.household_ref(h)}

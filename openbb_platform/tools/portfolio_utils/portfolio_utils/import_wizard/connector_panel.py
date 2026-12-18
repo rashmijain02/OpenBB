@@ -403,7 +403,13 @@ def review_rows(
     now = now or datetime.now(timezone.utc)
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
-        raise HTTPException(503, {"message": "account mapping review not configured"})
+        raise HTTPException(
+            503,
+            {
+                "message": "account mapping review not configured",
+                **wc.NOT_CONFIGURED_503,
+            },
+        )
     body = _mirror_read(sources, "coverage")
     coverage = _latest_coverage(body)
     labels = {a.id: a.masked_label for a in engine.accounts(owner_id)}
@@ -479,7 +485,13 @@ def _next_action(state: str, item: Any) -> str:
 def _find(sources: PanelSources, owner_id: str, ref: str) -> DiscoveredAccount:
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
-        raise HTTPException(503, {"message": "account mapping review not configured"})
+        raise HTTPException(
+            503,
+            {
+                "message": "account mapping review not configured",
+                **wc.NOT_CONFIGURED_503,
+            },
+        )
     if not _REF.fullmatch(ref):
         raise HTTPException(404, {"message": "unknown account"})
     for rec in engine.discoveries(owner_id):
@@ -656,7 +668,11 @@ def register(
         engine = sources.mapping
         if engine is None:  # _find already checked; keeps the type narrow
             raise HTTPException(
-                503, {"message": "account mapping review not configured"}
+                503,
+                {
+                    "message": "account mapping review not configured",
+                    **wc.NOT_CONFIGURED_503,
+                },
             )
         control = sources.control()
         # Fence ordering (#1558/#1569). The mapping engine and the control plane
@@ -677,7 +693,11 @@ def register(
         except Exception as exc:  # noqa: BLE001  # store outage: no decision
             LOG.warning("connector panel: epoch fence failed (%s)", type(exc).__name__)
             raise HTTPException(
-                503, {"message": "policy fence unavailable; no decision recorded"}
+                503,
+                {
+                    "message": "policy fence unavailable; no decision recorded",
+                    **wc.UNAVAILABLE_503,
+                },
             ) from exc
         at = now()
         try:
@@ -699,6 +719,10 @@ def register(
                     "message": "decision recorded; second policy fence failed, retry "
                     "a read before publishing",
                     "decision_id": decision.id,
+                    # #1695 review: the decision stands, so repeating the
+                    # POST is not safe; the client must re-read instead.
+                    "code": wc.PARTIALLY_APPLIED,
+                    "retryable": False,
                 },
             ) from exc
         state = engine.link_state(who, rec.source_key)

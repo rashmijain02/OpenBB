@@ -644,6 +644,33 @@ def test_epoch_bump_failure_leaves_no_decision(h, monkeypatch) -> None:
     assert res.status_code == 503
     assert not h.engine.decisions(OWNER)
     assert "store down" not in res.text
+    # #1695 review: nothing was recorded, so a repeat is safe
+    assert res.json()["code"] == "unavailable"
+    assert res.json()["retryable"] is True
+
+
+def test_second_fence_failure_is_partially_applied_and_not_retryable(
+    h, monkeypatch
+) -> None:
+    """#1695 review: the decision stands, so the 503 must not invite a repeat."""
+    original = h.control_repo.commit_change
+    calls = {"n": 0}
+
+    def second_fails(change):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("store down")
+        return original(change)
+
+    monkeypatch.setattr(h.control_repo, "commit_change", second_fails)
+    owner = h.login()
+    res = _decide(h, owner, {"action": "exclude"})
+    assert res.status_code == 503
+    assert h.engine.decisions(OWNER)  # recorded before the second fence
+    body = res.json()
+    assert body["code"] == "partially_applied"
+    assert body["retryable"] is False
+    assert "store down" not in res.text
 
 
 def test_decision_is_bracketed_by_two_epoch_bumps(h: Harness) -> None:

@@ -56,6 +56,7 @@ from portfolio_utils.portfolio_db.connector_control import (
 )
 from portfolio_utils.portfolio_db.erasure import ErasureRefused, ErasureService
 from portfolio_utils.portfolio_db.erasure_ledger import LedgerError, ledger_from_env
+from portfolio_utils.portfolio_db.wire_contract import NOT_CONFIGURED_503
 
 from . import owner_auth
 
@@ -289,7 +290,10 @@ def register(
     def erasure() -> ErasureService:
         svc = get_erasure() if get_erasure is not None else None
         if svc is None:
-            raise HTTPException(503, {"message": "local erasure is not configured"})
+            raise HTTPException(
+                503,
+                {"message": "local erasure is not configured", **NOT_CONFIGURED_503},
+            )
         return svc
 
     @app.post("/connectors/{provider}/erasure/preview")

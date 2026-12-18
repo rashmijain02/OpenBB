@@ -11,6 +11,7 @@ field names. Synthetic values only; no database, broker or SnapTrade access.
 
 from __future__ import annotations
 
+import ast
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from portfolio_utils.import_wizard import (
+    app as wizard_app,
     connector_panel as cp,
     owner_auth,
 )
@@ -26,6 +28,7 @@ from portfolio_utils.import_wizard.publish import sandbox_target
 from portfolio_utils.import_wizard.service import Wizard
 from portfolio_utils.import_wizard.store import EvidenceStore
 from portfolio_utils.import_wizard.widgets import widgets_manifest
+from portfolio_utils.pm import canonical as pm_canonical
 from portfolio_utils.portfolio_db import (
     connector_control as cc,
     wire_contract as wc,
@@ -37,6 +40,7 @@ from portfolio_utils.portfolio_db.read_api.router import (
     create_app as create_read_app,
 )
 from portfolio_utils.portfolio_db.read_api.service import ReadService
+from portfolio_utils.snaptrade_cache.read_api import router as mirror_router
 from portfolio_utils.snaptrade_cache.read_api.service import MirrorScope
 
 from ..portfolio_db.read_api_fakes import (
@@ -152,6 +156,124 @@ def test_a_refusal_reason_becomes_the_code(client):
     assert res.status_code == 409
     assert res.json()["code"] == "policy_epoch_changed"
     assert res.json()["message"] == "policy change refused"
+
+
+# -- 503 codes are explicit (#1695 review) ---------------------------------
+
+
+def test_an_unclassified_503_is_never_inferred_or_retryable():
+    # the message no longer picks the code: no "not configured" sniffing
+    body = wc.error_object(503, "token not configured")
+    assert body == {
+        "code": "unavailable",
+        "message": "token not configured",
+        "retryable": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [("not_configured", False), ("unavailable", True), ("partially_applied", False)],
+)
+def test_an_explicit_503_code_sets_retryable(code, retryable):
+    assert wc.error_object(503, "m", code)["retryable"] is retryable
+
+
+def test_an_explicit_retryable_wins_over_the_code():
+    assert wc.error_object(503, "m", "unavailable", False)["retryable"] is False
+
+
+def _raise_canonical_config_error(env=None):
+    del env
+    raise pm_canonical.CanonicalConfigError("PDP_READ_API_OWNER_ID is missing")
+
+
+@pytest.mark.parametrize("path", ["/contract-test/pm", "/contract-test/advisor"])
+def test_canonical_settings_missing_is_not_configured(client, monkeypatch, path):
+    """``app.py`` pm/advisor sources: a message without "not configured"."""
+    monkeypatch.setattr(pm_canonical, "from_env", _raise_canonical_config_error)
+    monkeypatch.setattr(
+        wizard_app.advisor_canonical, "from_env", _raise_canonical_config_error
+    )
+
+    @client.app.get("/contract-test/pm")
+    def pm_route() -> None:
+        wizard_app.pm_render_source(None, "view", {})
+
+    @client.app.get("/contract-test/advisor")
+    def advisor_route() -> None:
+        wizard_app.advisor_source(None)
+
+    res = client.get(path, headers=AUTH)
+    assert res.status_code == 503
+    assert res.headers["Retry-After"] == wc.RETRY_AFTER_S
+    body = res.json()
+    assert body["code"] == "not_configured"
+    assert body["retryable"] is False
+    assert body["message"] == "PDP_READ_API_OWNER_ID is missing"
+
+
+def _is_explicit_503_detail(node: ast.expr) -> bool:
+    if isinstance(node, ast.Call):  # app.py _not_configured / _unavailable
+        return getattr(node.func, "id", "") in {"_not_configured", "_unavailable"}
+    if not isinstance(node, ast.Dict):
+        return False
+    for key, value in zip(node.keys, node.values):
+        if isinstance(key, ast.Constant) and key.value == "code":
+            return True
+        name = getattr(value, "id", None) or getattr(value, "attr", "")
+        if key is None and name.endswith("_503"):
+            return True
+    return False
+
+
+def test_every_wizard_503_names_its_code():
+    """No 503 in the import wizard falls back to the default code."""
+    root = Path(wizard_app.__file__).parent
+    missing = []
+    for path in sorted(root.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", "") in {"HTTPException", "gate_error"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == 503
+            ):
+                continue
+            if getattr(node.func, "id", "") == "gate_error":
+                ok = len(node.args) == 3
+            else:
+                ok = len(node.args) > 1 and _is_explicit_503_detail(node.args[1])
+            if not ok:
+                missing.append(f"{path.name}:{node.lineno}")
+    assert not missing, missing
+
+
+# -- 401 names the scheme (#1695 review) ------------------------------------
+
+
+@pytest.mark.parametrize("headers", [{}, BAD])
+def test_wizard_401_carries_www_authenticate_bearer(client, headers):
+    res = client.get("/w/history", headers=headers)
+    assert res.status_code == 401
+    assert res.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_read_api_401_carries_www_authenticate_bearer(monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, "synthetic-read-token-0001")
+    monkeypatch.delenv(TOKEN_FILE_ENV, raising=False)
+    monkeypatch.setenv(OWNER_ENV, READ_OWNER)
+    svc = ReadService(FakeRepository(seeded_store()))
+    with TestClient(create_read_app(service=svc)) as c:
+        res = c.get("/api/v1/portfolio/accounts", headers=BAD)
+    assert res.status_code == 401
+    assert res.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_mirror_read_api_401_carries_www_authenticate_bearer():
+    assert mirror_router._response({}, 401).headers["WWW-Authenticate"] == "Bearer"
+    assert "WWW-Authenticate" not in mirror_router._response({}, 503).headers
 
 
 # -- instants and names ------------------------------------------------------

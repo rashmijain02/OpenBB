@@ -67,7 +67,10 @@ def test_503_carries_retry_after_and_not_configured(client, monkeypatch):
     assert res.status_code == 503
     assert res.headers["Retry-After"] == wc.RETRY_AFTER_S
     (error,) = res.json()["errors"]
-    assert error == wc.error_object(503, "read API is not configured")
+    assert error == wc.error_object(
+        503, "read API is not configured", wc.NOT_CONFIGURED
+    )
+    assert error["retryable"] is False
 
 
 def test_status_code_mapping_matches_the_contract(client):
