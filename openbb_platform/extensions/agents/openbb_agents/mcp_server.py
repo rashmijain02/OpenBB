@@ -2,8 +2,18 @@ r"""stdio MCP server for OpenBB Agents.
 
 Discovers explicitly marked synchronous functions in the owned ``tools/``
 modules and exposes them as MCP tools over a stdio JSON-RPC transport. This
-lets Claude Code, VS Code Copilot Chat, and other MCP clients call the two
-implemented portfolio tools without knowing the Python call path.
+lets Claude Code, VS Code Copilot Chat, and other MCP clients reach the tool
+layer without knowing the Python call path.
+
+Fidelity data is withheld (#1699)
+---------------------------------
+Owner rule (2026-12-17, #1689): MCP exposes only status, coverage and
+freshness for Fidelity data. Positions and every analytic derived from them
+are private facts. The Portfolio Q&A tools in ``WITHHELD_FIDELITY_TOOLS``
+stay listed (so the hermes-finance gate, its probes and the capability
+inventory keep a stable surface), but over MCP they answer with a fixed
+status-only payload and never run their data body. The ADK agents are not
+given these tools at all (#1723, ``openbb_agents.fidelity_privacy``).
 
 Entry point
 -----------
@@ -57,6 +67,33 @@ logger = logging.getLogger(__name__)
 from openbb_agents.tools import portfolio_tools  # noqa: E402
 
 _TOOL_MODULES = [portfolio_tools]  # extend as more tool modules are added
+
+# ── Fidelity-private tools: status only over MCP (#1699) ────────────────────
+# Each name answers with ``_withheld_status`` instead of its data body. The
+# set and payload are shared with the ADK agents (#1723).
+from openbb_agents.fidelity_privacy import (  # noqa: E402
+    WITHHELD_FIDELITY_TOOLS,
+    withheld_status,
+)
+
+_WITHHELD_DESCRIPTION = (
+    "Withheld: Fidelity positions and derived analytics are private and "
+    "not served over MCP; returns status only."
+)
+
+
+def _withheld_status(tool_name: str) -> Any:
+    """Return a status-only handler for a withheld Fidelity tool.
+
+    The handler ignores every argument (so callers cannot inject a data
+    seam) and never touches the basket, profile or any database.
+    """
+
+    def _handler(**_ignored: Any) -> dict[str, str]:
+        return withheld_status(tool_name)
+
+    return _handler
+
 
 # ── type → JSON Schema primitive map ────────────────────────────────────────
 _TYPE_MAP: dict[Any, dict] = {
@@ -173,12 +210,17 @@ def collect_tools(modules: list | None = None) -> list[dict]:
             seen.add(name)
             doc = inspect.getdoc(fn) or ""
             first_line = doc.splitlines()[0] if doc else ""
+            handler = fn
+            if name in WITHHELD_FIDELITY_TOOLS:
+                # #1699: never expose the data body over MCP.
+                first_line = _WITHHELD_DESCRIPTION
+                handler = _withheld_status(name)
             tools.append(
                 {
                     "name": name,
                     "description": first_line,
                     "schema": build_input_schema(fn),
-                    "fn": fn,
+                    "fn": handler,
                 }
             )
 

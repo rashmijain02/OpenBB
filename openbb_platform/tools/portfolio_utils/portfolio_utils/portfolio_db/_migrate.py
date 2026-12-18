@@ -119,14 +119,16 @@ def fk_guard(table: str, constraint: str) -> tuple[str, tuple[str, ...]]:
     return (_FK_EXISTS, (table, constraint))
 
 
-def trigger(name: str, table: str, event: str, body: str) -> Table:
-    """Build a guarded ``BEFORE <event>`` row trigger (``body`` is the BEGIN..END content).
+def trigger(
+    name: str, table: str, event: str, body: str, timing: str = "BEFORE"
+) -> Table:
+    """Build a guarded ``<timing> <event>`` row trigger (``body`` is the BEGIN..END content).
 
     Triggers run as their definer (the migrator account), which therefore needs
     SELECT on every column the body reads, including ``OLD.``/``NEW.`` columns.
     """
     ddl = (
-        f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW\n"
+        f"CREATE TRIGGER {name} {timing} {event} ON {table} FOR EACH ROW\n"
         f"BEGIN\n{body}\nEND"
     )
     return Table(name, ddl, (_TRIGGER_EXISTS, (name,)))

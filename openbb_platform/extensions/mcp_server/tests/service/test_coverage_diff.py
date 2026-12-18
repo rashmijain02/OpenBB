@@ -722,3 +722,83 @@ def test_new_family_over_unchanged_existing_files_is_not_changed(tmp_path):
     )
     assert grant.evidence_complete
     assert not _mapped_content_changed(grant)
+
+
+_QUOTE = "operation:GET:/api/v1/equity/price/quote"
+
+
+def _denied_grant(**changes) -> AccessGrant:
+    """Head grant that denies the quote to every profile (#1689)."""
+    values = {
+        "disposition": "restricted",
+        "access_class": "private_portfolio_read",
+        "admitted_profiles": (),
+        "rule_id": "deny-fidelity-derived-default",
+        "family": "fidelity-private-withheld",
+        "test_evidence": {"tests/test_withheld.py": "c" * 64},
+        "baseline_test_evidence": {"tests/test_withheld.py": "0" * 64},
+    }
+    values.update(changes)
+    return _snapshot().access_grants[_QUOTE].model_copy(update=values)
+
+
+def _withdrawn_head(grant: AccessGrant) -> CoverageSnapshot:
+    return _snapshot(
+        approved_capabilities=(),
+        reviewed_policy_capabilities=(),
+        approved_tools=(),
+        access_grants={_QUOTE: grant},
+    )
+
+
+def test_explicitly_denied_capability_is_a_reviewed_withdrawal():
+    """A policy deny with changed regression evidence withdraws its tool too."""
+    base = _snapshot(tool_capabilities={"equity_price_quote": (_QUOTE,)})
+
+    report = compare_snapshots(base, _withdrawn_head(_denied_grant()))
+
+    assert not report.blocking
+    assert report.reviewed_withdrawals == (_QUOTE,)
+    assert report.lost_capabilities == ()
+    assert report.lost_tools == ()
+    assert report.unreviewed_widening == ()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"tests_verified": False},
+        {"evidence_complete": False},
+        {"baseline_test_evidence": {"tests/test_withheld.py": "c" * 64}},
+        {"admitted_profiles": ("portfolio-ops",)},
+        {"disposition": "metadata_only"},
+    ],
+)
+def test_withdrawal_without_reviewed_deny_stays_blocking(changes):
+    """Unverified, unchanged-test or still-admitted removals keep blocking."""
+    base = _snapshot(tool_capabilities={"equity_price_quote": (_QUOTE,)})
+
+    report = compare_snapshots(base, _withdrawn_head(_denied_grant(**changes)))
+
+    assert report.blocking
+    assert report.reviewed_withdrawals == ()
+    assert report.lost_capabilities == (_QUOTE,)
+    assert report.lost_tools == ("equity_price_quote",)
+
+
+def test_lost_tool_without_traced_capability_stays_blocking():
+    """A tool not traced to withdrawn capabilities cannot vanish silently."""
+    report = compare_snapshots(_snapshot(), _withdrawn_head(_denied_grant()))
+
+    assert report.reviewed_withdrawals == (_QUOTE,)
+    assert report.blocking
+    assert report.lost_tools == ("equity_price_quote",)
+
+
+def test_denying_a_capability_to_every_profile_is_not_widening():
+    """A higher sensitivity label on a fully denied grant is a narrowing."""
+    head = _snapshot(access_grants={_QUOTE: _denied_grant()})
+
+    report = compare_snapshots(_snapshot(), head)
+
+    assert report.unreviewed_widening == ()

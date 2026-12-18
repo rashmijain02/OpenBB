@@ -323,7 +323,10 @@ def test_unavailable_register_is_not_zero(env) -> None:
     # The sandbox recreates its tables on connect; simulate a broken source.
     wizard.target.read_rows = lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
     cards = client.get("/advisor/accounts/health", headers=AUTH).json()
-    assert cards == [{"label": "Account register", "value": "unavailable"}]
+    plain = [{k: c[k] for k in ("label", "value")} for c in cards]
+    assert plain == [{"label": "Account register", "value": "unavailable"}]
+    # #1692: no PDP settings, so the legacy card says it is not canonical
+    assert cards[0]["cache_state"] == "not_configured"
 
 
 def test_widgets_are_served_without_mock_labels(env) -> None:

@@ -1,0 +1,21 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "sec-nport-local",
+      "data_state": "unavailable",
+      "fund": null,
+      "fund_ticker": null,
+      "note": "blocked: the server has no token configured",
+      "period": null,
+      "state": "unavailable",
+      "value_usd_m": null,
+      "weight_pct": null
+    }
+  ],
+  "endpoint": "pi/nport",
+  "params": {
+    "symbol": "AAPL"
+  },
+  "status_code": 200
+}
