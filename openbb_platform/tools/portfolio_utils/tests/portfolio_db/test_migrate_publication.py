@@ -62,7 +62,7 @@ class Cur:
         elif s.startswith("SELECT 1 FROM INFORMATION_SCHEMA"):
             self._row = (1,) if tuple(params) in self.conn.fks else None
         elif s.startswith("SELECT CURRENT_USER"):
-            self._row = ("pdp_migrator@%",)
+            self._row = ("pdp_migrator@%", "STRICT_TRANS_TABLES")
         elif s.startswith("SELECT ACTION_STATEMENT"):
             # what information_schema.TRIGGERS holds for a created trigger (#1681)
             self._row = self.conn.triggers.get(params[0])
@@ -76,7 +76,14 @@ class Cur:
             mt = re.match(r"CREATE TRIGGER (\w+) (\w+) (\w+) ON (\w+)", sql)
             name, timing, event, table = mt.groups()
             body = sql[sql.index("BEGIN") :]
-            self.conn.triggers[name] = (body, timing, event, table, "pdp_migrator@%")
+            self.conn.triggers[name] = (
+                body,
+                timing,
+                event,
+                table,
+                "pdp_migrator@%",
+                "STRICT_TRANS_TABLES",
+            )
 
     def fetchone(self):
         return self._row

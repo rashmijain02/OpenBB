@@ -102,6 +102,43 @@ Other modules: `migrate_mapping` and `migrate_compat` require
 Check what is recorded: `schema_migrations` in each schema holds
 `(name, version)` rows; a re-run of `--apply` skips a recorded migration.
 
+### Trigger-mismatch refusal (#1681, #1727)
+
+`--apply` never trusts a trigger by its name alone. This applies to every
+`openbb_portfolio` migration and to both mirror migrations
+(`migrate_source_mirror`, `migrate_mirror_erasure`). It refuses with exit 2 and
+does not record the version in two cases:
+
+- **A trigger exists under an expected name, but its definition differs.**
+  Output: `aborted: <trigger> exists but differs from this migration (<fields>)`.
+  The mirror modules print `refusing: ...` on stderr instead. `<fields>` lists
+  only field names: `statement` (the body, compared with whitespace collapsed),
+  `timing`, `event`, `table`, `definer` (must be the applying account,
+  `CURRENT_USER()`), `sql_mode` (must equal the applying session's
+  `@@SESSION.sql_mode`) or `missing`.
+- **An undeclared trigger is on a guarded table.** Output: `unexpected trigger
+  <trigger> on <table>: no migration declares it`. The table must carry only
+  the triggers that the migrations declare for it. A trigger under any other
+  name is refused, for example one ordered with `FOLLOWS` that rewrites `NEW`
+  after the guard has run.
+
+Remedy (owner, as admin, after a backup):
+
+1. Inspect the trigger without changing it: `SHOW CREATE TRIGGER <trigger>;`.
+   Note its definer and `sql_mode`, and where it came from. A trigger nobody
+   created on purpose is a security event, so keep its text with the incident
+   notes before you drop it.
+2. Drop it: `DROP TRIGGER <trigger>;`.
+3. Re-run the same migration's `--apply` as `pdp_migrator` (for the mirror, as
+   the account that applies the mirror migrations). The migration then creates
+   the trigger it declares, with the right definer and `sql_mode`.
+
+A `sql_mode`-only difference means the trigger was created by a session whose
+`sql_mode` differs from the migrator's (for example a client that sets its own
+mode). Apply migrations from the documented client with the server default
+`sql_mode`. Do not change the session mode to match a trigger you did not
+create.
+
 Erasure prerequisites on the Docker host (once, before `compose up` of the
 import wizard and the worker):
 
@@ -335,7 +372,15 @@ environment, never on the command line). Like `connector_cli`, it refuses unless
 `--owner` equals `IMPORT_WIZARD_OWNER_ID` (so do `erasure_ledger --owner` and
 `rebuild_verifier`). The reason is read from a file and only its SHA-256 is
 stored (#1696). The removed inline `--reason` is refused with
-`{"refused": "reason_flag_removed"}` without echoing its text (#1714):
+`{"refused": "reason_flag_removed"}` without echoing its text (#1714). Any other
+argument error (a mistyped flag, a bad choice) prints only
+`{"refused": "arguments_invalid"}` on stderr, here and in `connector_cli`
+(#1740). A reason is one line on every channel: the route and every reason
+file refuse an interior line break or other control character
+(`reason_invalid`; a final newline is fine) (#1740). **Rule:** the reason is
+stored as an unsalted SHA-256 digest, which can be guessed with a dictionary, so
+a reason must never contain secrets, credentials, account numbers or personal
+data (owner decision, #1740):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
@@ -343,6 +388,32 @@ python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback rollback \
     --owner <owner-uuid> --account "$A" --resource "$RES" \
     --to "$TO" --expect-current "$CUR" --reason-file reason.txt       # add --apply
+```
+
+**Redacting pre-#1714 raw reasons (#1740, one-off, owner).** Decisions the
+owner route wrote before #1714 (and older operator CLI rows) may hold the reason
+text. `redact_rollback_reasons` rewrites each reason that is not already
+`sha256:<hex>` to the hash the CLI and route store today, printing counts only.
+It is an owner-approved exception to the append-only rule: as the migrator
+(`PDP_PORTFOLIO_DB_*`, the trigger's definer) it checks
+`trg_pointer_rollback_decisions_bu` is exactly the migration's, drops it,
+updates `reason` only in one transaction, and re-creates and re-verifies the
+same trigger (`trigger_restore_failed`, exit 1, if it cannot: recreate it from
+the `migrate_pointer_rollback` dry-run DDL at once). The rollback role has no
+UPDATE, but the trigger guards every owner's and account's decisions, so run
+the script with no other admin or root session open and the rollback route idle
+(wizard stopped, no operator CLI running); it takes no table lock. If a run is
+killed between the drop and the re-create, a re-run refuses `trigger_missing`;
+then run `redact_rollback_reasons --restore-trigger`, which re-creates and
+verifies the migration's exact trigger and refuses `trigger_present` if one
+exists. `decision_sha256` is left as written: it still commits to the original
+decision but can no longer be recomputed from a redacted row. Take a backup
+first:
+
+```bash
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --emit-grants  # run the GRANT
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons               # counts only
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --apply       # then the REVOKE
 ```
 
 The rollback stays in place only while SnapTrade stays stopped for the account:

@@ -274,7 +274,8 @@ def test_reason_is_hashed_never_printed(tmp_path):
 
 
 def test_reason_hash_normalises_line_endings_and_unicode(tmp_path):
-    lf = "Pause for drill\nstep 1: Z\u00fcrich (synthetic)"  # precomposed u-umlaut
+    # one line (#1740: a reason is a single line on every channel)
+    lf = "Pause for drill, step 1: Z\u00fcrich (synthetic)"  # precomposed u-umlaut
     crlf_nfd = unicodedata.normalize("NFD", lf).replace("\n", "\r\n")
     assert crlf_nfd != lf
     a, b = tmp_path / "a.txt", tmp_path / "b.txt"
