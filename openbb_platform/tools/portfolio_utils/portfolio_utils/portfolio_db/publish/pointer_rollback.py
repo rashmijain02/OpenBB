@@ -59,8 +59,11 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   ``reason`` column; the text never reaches the row, the output or the logs
   (an unsalted hash can still confirm a guessed reason). The removed inline
   ``--reason`` is refused (``reason_flag_removed``) before parsing, so its
-  text is never echoed by an argparse error (#1714). The owner route stores
-  the same ``sha256:<hex>`` for the same reason.
+  text is never echoed by an argparse error (#1714). Any other argparse error
+  (a mistyped flag, a bad choice) prints only ``{"refused":
+  "arguments_invalid"}`` (#1740). The reason file must hold one line, as the
+  owner route requires (#1740). The owner route stores the same
+  ``sha256:<hex>`` for the same reason.
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -84,7 +87,13 @@ from typing import Any
 
 from .. import intervals as _intervals
 from .._migrate import default_connect
-from ..operator_auth import OWNER_ID_ENV, Refused, check_owner, reason_digest
+from ..operator_auth import (
+    OWNER_ID_ENV,
+    QuietArgumentParser,
+    Refused,
+    check_owner,
+    reason_digest,
+)
 from . import snapshots as _snap
 
 logger = logging.getLogger(__name__)
@@ -694,7 +703,8 @@ def _has_legacy_reason(argv: Sequence[str]) -> bool:
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    # argparse errors print a fixed code, never the offending token (#1740)
+    p = QuietArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.publish.pointer_rollback",
         allow_abbrev=False,
         description=(
