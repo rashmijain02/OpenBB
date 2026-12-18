@@ -317,7 +317,7 @@ def test_grant_phases_split_and_bare_prints_both(capsys):
 
 EXACT_OWNER_CONTROL = {
     "consent_policies": "SELECT, INSERT",
-    "connector_bindings": "SELECT, INSERT",
+    "connector_bindings": "SELECT",  # no INSERT (#1678)
     "account_source_links": "SELECT, INSERT",
     "account_classifications": "SELECT, INSERT, UPDATE",
     "account_annotations": "SELECT, INSERT, UPDATE",

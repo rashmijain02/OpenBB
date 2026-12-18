@@ -480,6 +480,10 @@ OWNER_COLUMN_UPDATES = {
     "account_source_links": ("effective_to", "link_state", "active_marker"),
     "policy_epochs": ("changed_at",),
 }
+# No table INSERT for the control plane: no code inserts a binding as
+# pdp_owner_control (#1678); migrate_owner_control_binding_insert_revoke
+# revokes the INSERT the first text granted.
+OWNER_NO_INSERT = ("connector_bindings",)
 TRIGGERS = (
     trigger(
         "trg_policy_epochs_bu",
@@ -536,9 +540,8 @@ def _tables_sql() -> str:
         lines.append(f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_publisher';")
     for table in TABLE_NAMES:
         if table in OWNER_COLUMN_UPDATES:
-            lines.append(
-                f"GRANT SELECT, INSERT ON {DB}.{table} TO 'pdp_owner_control';"
-            )
+            privs = "SELECT" if table in OWNER_NO_INSERT else "SELECT, INSERT"
+            lines.append(f"GRANT {privs} ON {DB}.{table} TO 'pdp_owner_control';")
             lines.append(
                 f"GRANT UPDATE ({', '.join(OWNER_COLUMN_UPDATES[table])}) ON "
                 f"{DB}.{table} TO 'pdp_owner_control';"
