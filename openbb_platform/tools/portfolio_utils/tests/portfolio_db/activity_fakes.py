@@ -157,6 +157,11 @@ class Cursor:
             owner, decision = params
             row = s.decisions.get((owner, decision))
             self._rows = [row[:4]] if row else []
+        elif sql == ap.SQL_OWNER_REVIEW:
+            owner, decision = params
+            row = s.decisions.get((owner, decision))
+            if row:
+                self._rows = [(row[4], row[6])]
         elif sql == ap.SQL_DECISION_POLICY:
             owner, decision = params
             row = s.decisions.get((owner, decision))
@@ -336,8 +341,13 @@ class FakeConn:
         discrepancy_class: str = "none",
         decided_by: str | None = None,
         policy: str | None = None,
+        review: str | None = None,
     ) -> None:
-        """Seed a decision; the outcome is always explicit (no silent accept)."""
+        """Seed a decision; the outcome is always explicit (no silent accept).
+
+        ``review`` is the ``owner_review_sha256`` (#1626): the batch hash the
+        owner reviewed; ``None`` on automatic rows.
+        """
         if decided_by is None:  # FS-027 records source cancellations itself
             cancel = discrepancy_class == "cancelled_at_source"
             decided_by = "auto_policy" if cancel else "owner"
@@ -348,6 +358,7 @@ class FakeConn:
             discrepancy_class,
             decided_by,
             (policy or DEFAULT_POLICY) if decided_by == "auto_policy" else None,
+            review,
         )
 
     def counts(self) -> dict[str, int]:

@@ -101,6 +101,27 @@ def publish(conn, c, **kw):
     return sp.publish_snapshot(conn, c, **kw)
 
 
+# ---- owner review binding (#1626) ----------------------------------------------
+
+
+@pytest.mark.parametrize("review", [None, "0" * 64])
+def test_owner_approval_must_carry_the_candidate_hash(conn, review):
+    c = cand()
+    did = approve(conn, c)
+    conn.review[did] = review
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=did)
+    assert info.value.code == "approval_hash_mismatch"
+    assert not conn.committed.receipts
+
+
+def test_owner_approval_with_the_reviewed_hash_publishes(conn):
+    c = cand()
+    did = approve(conn, c)
+    conn.review[did] = c.candidate_sha256
+    assert sp.publish_snapshot(conn, c, approval_ref=did).generation_no == 1
+
+
 # ---- candidate identity ------------------------------------------------------
 
 

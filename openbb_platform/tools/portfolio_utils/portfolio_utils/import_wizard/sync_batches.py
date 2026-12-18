@@ -41,8 +41,16 @@ Routes (behind the app's widget-token gate)::
 A hold is final for that exact candidate (an owner hold always wins and a
 later approval is refused), so it is labelled "hold (final for this
 candidate)" and the route asks for ``confirm_final: true`` before writing it.
-:func:`_find` resolves a handle to the first staged batch the source yields for
-it; a source must yield at most one batch per handle (newest first).
+:func:`_find` resolves a handle to the newest staged candidate in its slot
+(latest retrieval time), whatever order the source yields batches in (#1626).
+An older candidate in the same slot is superseded: deciding on it answers 409
+``candidate_changed``. Two different candidates with the same newest retrieval
+time are ambiguous and the route answers 409 ``ambiguous_batch`` without
+writing. The list applies the same slot rule (:func:`_slot_states`): it shows a
+superseded candidate as "superseded" and both ambiguous ones as "ambiguous",
+with no approve action. A retrieval time without a timezone is never read as
+local time: its whole slot is "not reviewable" in the list and the route
+answers 409 ``naive_timestamp``.
 
 Staged batches come from a :class:`BatchSource`. No production stager exists
 yet, so the default is ``None`` and the list answers 503 (fail closed).
@@ -97,6 +105,9 @@ _SHA = re.compile(r"[0-9a-f]{64}")
 BODY_LIMIT = 4096
 FINAL = "final for this candidate"
 HOLD_LABEL = f"hold ({FINAL})"
+SUPERSEDED = "superseded: a newer candidate was retrieved for this batch"
+AMBIGUOUS = "ambiguous: several different newest candidates for this batch"
+NOT_REVIEWABLE = "not reviewable: a retrieval time has no timezone"
 UNMATCHED_CLASSES = frozenset({CLASS_SOURCE_ONLY, CLASS_FALLBACK_ONLY, CLASS_AMBIGUOUS})
 PUBLISHABLE_COMPLETENESS = frozenset({_snap.COMPLETE, _snap.COMPLETE_EMPTY})
 
@@ -295,16 +306,23 @@ def _next_action(state: str) -> str:
 
 
 def batch_row(
-    batch: StagedBatch, state: od.DecisionState | None, now: datetime | None = None
+    batch: StagedBatch,
+    state: od.DecisionState | None,
+    now: datetime | None = None,
+    slot_state: str | None = None,
 ) -> dict[str, Any]:
-    """One review row: masked label, dates, counts and classes only."""
+    """One review row: masked label, dates, counts and classes only.
+
+    ``slot_state`` (from :func:`_slot_states`) replaces the review state of a
+    superseded, ambiguous or unreviewable candidate; such a row offers no action.
+    """
     del now  # rows carry provider and retrieval times, never "now"
     c = batch.candidate
     is_snap = isinstance(c, _snap.SnapshotCandidate)
     rows = c.rows
     classes = Counter(d.discrepancy_class for d in batch.decisions)
     discrepancies = "; ".join(f"{k}: {n}" for k, n in sorted(classes.items()))
-    st = review_state(batch, state)
+    st = slot_state or review_state(batch, state)
     corrections = (
         0 if is_snap else sum(1 for r in c.rows if r.supersedes_content_sha256)
     )
@@ -322,7 +340,7 @@ def batch_row(
         "resource": _resource(c),
         "scope": f"{_resource(c)} for one account",
         "data_as_of": c.valid_as_of.astimezone(timezone.utc).date().isoformat(),
-        "retrieved_at": _iso(c.observed_at),
+        "retrieved_at": _iso(c.observed_at) if _aware(c.observed_at) else "unknown",
         "coverage": coverage,
         "rows": len(rows),
         "corrections": corrections,
@@ -356,11 +374,19 @@ def review_rows(sources: ReviewSources, owner_id: str) -> list[dict[str, Any]]:
     """Return the owner's batch review rows, stamped private/no-model."""
     if sources.batches is None:
         raise HTTPException(503, {"message": "API sync batch staging not configured"})
-    batches: Sequence[StagedBatch] = list(sources.batches.staged_batches(owner_id))
-    rows = [
-        batch_row(b, _state(sources, owner_id, b))
-        for b in batches
+    batches: Sequence[StagedBatch] = [
+        b
+        for b in sources.batches.staged_batches(owner_id)
         if b.candidate.owner_id == owner_id
+    ]
+    slots = _slot_states(batches)
+    rows = [
+        (
+            batch_row(b, None, slot_state=slots[i])
+            if i in slots
+            else batch_row(b, _state(sources, owner_id, b))
+        )
+        for i, b in enumerate(batches)
     ]
     LOG.info("sync batches: review rows=%d", len(rows))
     if not rows:
@@ -443,10 +469,72 @@ def _find(sources: ReviewSources, owner_id: str, handle: str) -> StagedBatch:
         raise HTTPException(503, {"message": "API sync batch review not configured"})
     if not BATCH_ID.fullmatch(handle):
         raise HTTPException(404, {"message": "unknown batch"})
-    for b in sources.batches.staged_batches(owner_id):
-        if b.candidate.owner_id == owner_id and batch_id(b.candidate) == handle:
-            return b
-    raise HTTPException(404, {"message": "unknown batch"})
+    slot = [
+        b
+        for b in sources.batches.staged_batches(owner_id)
+        if b.candidate.owner_id == owner_id and batch_id(b.candidate) == handle
+    ]
+    if not slot:
+        raise HTTPException(404, {"message": "unknown batch"})
+    # newest retrieval wins, independent of the source's order (#1626)
+    states = _slot_states(slot)
+    if NOT_REVIEWABLE in states.values():
+        LOG.info("sync batches: decision refused (naive_timestamp)")
+        raise _refused("naive_timestamp")
+    latest = {
+        b.candidate.candidate_sha256: b for i, b in enumerate(slot) if i not in states
+    }
+    if len(latest) != 1:
+        LOG.info("sync batches: decision refused (ambiguous_batch)")
+        raise _refused("ambiguous_batch")
+    return next(iter(latest.values()))
+
+
+class _NaiveTimestamp(ValueError):
+    """A retrieval time without a timezone (never read as local time)."""
+
+
+def _aware(value: Any) -> bool:
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+def _retrieved(batch: StagedBatch) -> datetime:
+    at = batch.candidate.observed_at
+    if not _aware(at):
+        raise _NaiveTimestamp("naive_timestamp")
+    return at.astimezone(timezone.utc)
+
+
+def _slot_states(batches: Sequence[StagedBatch]) -> dict[int, str]:
+    """Return the slot state of every non-current batch, by index (#1626).
+
+    Batches share a slot when they share a :func:`batch_id`. In each slot the
+    newest retrieval time is current; an older candidate is :data:`SUPERSEDED`;
+    two different candidates at the newest time are both :data:`AMBIGUOUS`
+    (the same candidate listed twice is not). A slot with a naive retrieval
+    time is :data:`NOT_REVIEWABLE` as a whole. Indexes not in the result are
+    current. :func:`_find` and :func:`review_rows` both use this rule.
+    """
+    slots: dict[str, list[int]] = {}
+    for i, b in enumerate(batches):
+        slots.setdefault(batch_id(b.candidate), []).append(i)
+    out: dict[int, str] = {}
+    for members in slots.values():
+        try:
+            at = {i: _retrieved(batches[i]) for i in members}
+        except _NaiveTimestamp:
+            out.update(dict.fromkeys(members, NOT_REVIEWABLE))
+            continue
+        newest = max(at.values())
+        hashes = {
+            batches[i].candidate.candidate_sha256 for i in members if at[i] == newest
+        }
+        for i in members:
+            if at[i] != newest:
+                out[i] = SUPERSEDED
+            elif len(hashes) > 1:
+                out[i] = AMBIGUOUS
+    return out
 
 
 def _refused(code: str) -> HTTPException:

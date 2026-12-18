@@ -115,8 +115,8 @@ def approve(  # pylint: disable=too-many-arguments
             w.admin(),
             "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
             " compared_source_kind, discrepancy_class, outcome, decided_by,"
-            " approval_policy_id, decided_at, policy_epoch) VALUES"
-            " (%s,%s,%s,'snaptrade',%s,%s,%s,%s,NOW(6),%s)",
+            " approval_policy_id, decided_at, policy_epoch, owner_review_sha256)"
+            " VALUES (%s,%s,%s,'snaptrade',%s,%s,%s,%s,NOW(6),%s,%s)",
             (
                 did,
                 w.owner,
@@ -126,6 +126,8 @@ def approve(  # pylint: disable=too-many-arguments
                 decided_by,
                 policy,
                 c.policy_epoch,
+                # the owner reviewed this exact batch (#1626)
+                c.candidate_sha256 if decided_by == "owner" else None,
             ),
         )
         out[r.lineage_key] = did

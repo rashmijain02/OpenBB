@@ -51,7 +51,10 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
 * **Policy epoch and approvals re-checked inside the transaction** with locking
   reads (``FOR SHARE``), exactly like the snapshot publisher (FS-028). Any hold or
   rejection naming the same ref refuses the batch (``approval_overridden``, #1606),
-  so an owner decision recorded after the approval wins.
+  so an owner decision recorded after the approval wins. An owner approval of a
+  row must carry this batch's ``candidate_sha256`` as its ``owner_review_sha256``
+  (``approval_hash_mismatch``, #1626), so a subset of a reviewed batch never
+  publishes on its own.
 * Runs as ``pdp_publisher`` with the grants the migrations already emit:
   SELECT/INSERT on facts, lineage, receipts and generations; column UPDATE
   ``(status, effective_revision_id)`` on ``activities`` and
@@ -177,6 +180,7 @@ SQL_APPROVAL = (
 SQL_REF_DECISIONS = _snap.SQL_REF_DECISIONS
 SQL_DECISION_POLICY = _snap.SQL_DECISION_POLICY  # #1578 open-policy check
 SQL_POLICY_OPEN = _snap.SQL_POLICY_OPEN
+SQL_OWNER_REVIEW = _snap.SQL_OWNER_REVIEW  # #1626 owner review binding
 SQL_REPLAY_GENERATION = _snap.SQL_REPLAY_GENERATION
 SQL_SUPERSEDE = _snap.SQL_SUPERSEDE
 SQL_RECEIPT = (
@@ -769,6 +773,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     for r in c.rows:
         ref = approvals[r.lineage_key]
         _check_approval(cur, c, r, ref, epoch)
+        _snap.check_owner_review(cur, owner, ref, sha)
         _snap.check_auto_policy_open(cur, owner, ref)
         plans.append(_plan_row(cur, c, r, ref))
     fault("checked")
