@@ -1,6 +1,6 @@
 # Design: as-of and as-known-at reads for activities (#1653)
 
-Status: **Draft for owner review (revision 2, after an independent review returned FIX FIRST).** Design only: no
+Status: **Draft for owner review (revision 3, after two independent reviews).** Design only: no
 DDL, code or grant is changed by this document. Parent epic #1540; gap from the acceptance matrix (#1586): AT-33 and
 FR-054 are `partial` because the canonical read API refuses `as_of` on activities
 (`readapi::activities_as_of_is_refused_not_answered_with_todays_revisions`). Builds on #1643
@@ -53,7 +53,7 @@ Decisions:
   generation's revisions are gone, so they need no rule. Generation numbers play no part, so number reuse after an
   erasure cannot make a later publish look known earlier.
   - **Invariant check.** A surviving generation of the chain with no interval at all (history not yet backfilled)
-    would silently be "never known". Step 3 counts them; any such generation makes the read `history_unavailable`.
+    would silently be "never known". Step 3 counts them; any such generation makes the request `history_unavailable`.
 - **D4. The revision of an activity at K** is the known revision with the highest `revision_no` (the publisher
   appends `n+1`, so revision order is publish order). Its `lifecycle` decides inclusion: `cancelled` means the
   activity was rejected at K and is not returned.
@@ -97,9 +97,10 @@ the asymmetry in the API description. Alternative for Q8: when only `as_of` is g
    - Pick erased (`generation_id` NULL): `miss` + warning `generation_erased`, data null (parity with snapshots;
      owner question Q1).
 3. **Horizon** (SQL 5.1): the interval count `c(K)` and erased count `e(K)` of the chain at `in_force_from <= K`,
-   and the count `u` of the chain's surviving generations with no interval. `u > 0` gives `history_unavailable`
-   (HTTP 409, below): the backfill of #1643 has not run for this chain, and generations without an interval would
-   otherwise be silently unknown.
+   the count `u` of the chain's surviving generations with no interval, and the flag `p` "erased before intervals"
+   (3.5). `u > 0` gives `history_unavailable` (below): the backfill of #1643 has not run for this chain (or dropped a
+   zero-length interval, 3.5), and generations without an interval would otherwise be silently unknown. `p = 1`
+   forces `erased_revisions_omitted` on every resolved answer and forbids `verified-empty` (3.5).
 4. **Page** (SQL 5.2): activities of the account in the business bounds whose revision at K (D4) exists, is not
    cancelled, and is not possibly superseded by an erased revision (3.4), keyset `(trade_date, id)`.
 5. **Envelope.** `meta.as_of` (UTC instant or null), `meta.as_known_at` (UTC instant), `meta.business_date`
@@ -107,10 +108,15 @@ the asymmetry in the API description. Alternative for Q8: when only `as_of` is g
    `meta.coverage` null (activity checkpoints carry no completeness), `pagination.generation_id` = picked id.
    Each row carries the revision's `revision_no`, `valid_as_of`, `observed_at` as today.
 
+**`history_unavailable`** (HTTP 409, "as-known-at history is not complete for this cut"): one scope everywhere in
+this design, **the whole request**. The request (one page) returns no data and no partial page; nothing is cached or
+remembered, so another request (another K, business window or cursor) is evaluated on its own. Triggers: `u > 0`
+(step 3), a picked revision without a recorded lifecycle (4.1), an unexplained revision gap on a returned row (3.4).
+
 `cache_state` of a resolved read: `hit`; `verified-empty` only when the page is the first, empty, has no business
-cut at all (neither `as_of` nor dates) **and** `e(K) = 0`. Never `stale` (historical reads have no freshness
-reference, as for snapshot `as_of`). Warnings: `erased_revisions_omitted` when `e(K) > 0` ("revisions published by
-as_known_at were erased since; they are not served"); `as_known_at_unsettled` when `K` is within the settle horizon
+cut at all (neither `as_of` nor dates), `e(K) = 0` **and** `p = 0`. Never `stale` (historical reads have no freshness
+reference, as for snapshot `as_of`). Warnings: `erased_revisions_omitted` when `e(K) > 0` or `p = 1` ("revisions
+published by as_known_at were erased since; they are not served"); `as_known_at_unsettled` when `K` is within the settle horizon
 `H` of the reader's clock (3.6).
 
 **`rolled_back` / `newer_published` do not apply to activities.** No rollback exists for the chain, and the snapshot
@@ -152,6 +158,11 @@ Erasure deletes SnapTrade generations and their revisions and clears `generation
   Any omission implies such an erased interval with start `<= K`, so `e(K) > 0` and `erased_revisions_omitted` is
   always on the response: **an activity is never omitted silently.** Revision numbers are contiguous otherwise
   (the publisher appends `n+1`; legacy rows are revision 1), so a gap means erasure.
+- **Unexplained gap: fail closed.** If there is a gap but **no** erased interval of the chain starts anywhere in
+  `[start(gen(r)), start(gen(n))]`, the erasure that made the gap left no interval trace (it ran before #1643, 3.5),
+  so it is unknown whether the missing revision was known at K. Serving `r` could let it stand in for erased data;
+  omitting it would be silent. The request answers `history_unavailable`. SQL 5.2 returns such rows with
+  `unexplained_gap = 1` instead of filtering them, and the service refuses the request when any returned row has it.
   - Today's writers cannot produce a shared activity with a SnapTrade-only middle revision (the publisher links only
     its own source), so this rule is defensive; it matters once a writer links a second source.
 - **Erasure restore** interval (`opened_by='erasure_restore'`): an ordinary non-erased pick; the generation it
@@ -164,8 +175,25 @@ Erasure deletes SnapTrade generations and their revisions and clears `generation
   to that event (step 2 answers `miss` + `generation_erased` there); a restore dated at the owner's first tombstone may
   move the boundary of an erased period. For activities the surviving set is unaffected either way, only whether a
   period answers `miss`.
-- Generations erased before #1643 whose bounds were deleted are attributed by the backfill to the previous generation;
-  for activities that changes nothing because those revisions are gone.
+- **Erasures before #1643 leave no trace in the intervals.** Example: g1 (CSV) at `t1`, g2 (SnapTrade) at `t2`; a
+  pre-#1643 erasure at `E` deletes g2 and `_restore_effective` makes g1 effective again (`superseded_at` NULL). The
+  #1643 backfill (`plan_chain`) then writes g1 `[t1, open)` and no erased interval. At K in `[t2, E)` SnapTrade
+  activities were known, yet they are absent with `e(K) = 0`: without a further rule the answer would be silently
+  short, possibly `verified-empty`, and a shared activity's revision gap would serve the older revision silently.
+  Rule (default): the flag `p` is 1 when the owner has any `erasure_tombstones` row with `erased_at` earlier than the
+  start of the chain's first interval with `opened_by <> 'backfill'` (any tombstone if the chain has only backfill
+  intervals). With `p = 1`, every resolved answer at a K at or after the chain's first interval carries
+  `erased_revisions_omitted` and is never `verified-empty`; revision gaps with no erased interval are already
+  `history_unavailable` (3.4). Rationale: the surviving rows are correct and labelled incomplete, and the only case
+  that could serve a wrong revision fails closed. Alternative (Q6): `history_unavailable` for every K at or after the
+  chain's first interval while `p = 1`, which makes as-known-at unusable for such an owner until an owner-approved
+  repair.
+- **Equal `published_at` in the backfill.** `plan_chain` keeps only intervals with `end > start`
+  (`migrate_generation_intervals.py`), so two pre-#1643 generations of one chain with the same `published_at` leave
+  one of them with no interval: `u > 0`, and that chain answers `history_unavailable` permanently. I1 changes
+  `plan_chain` to keep zero-length intervals for `activities` chains (they read like the same-microsecond case in
+  section 8). If the #1643 backfill is already closed on the live database, such chains stay `history_unavailable`
+  and need an owner decision (Q6).
 - Until the backfill runs, cuts before a chain's first interval are `miss`, and cuts after it are
   `history_unavailable` when the chain has surviving generations without an interval (step 3). Never today's
   revisions, never a silently short set.
@@ -194,10 +222,21 @@ the read rule.
 - Table `(owner_id, revision_id PK, lifecycle ENUM('active','cancelled') NOT NULL, recorded_by
   ENUM('publisher','backfill') NOT NULL, recorded_at)`, owner-scoped FK to `activity_revisions`. Added to
   `IMMUTABLE_TABLES` (refuse every UPDATE). `BEFORE INSERT`: the revision must have non-NULL `generation_id`;
-  `cancelled` needs `supersedes_revision_id`; a `publisher` row's revision must belong to the chain's newest
-  generation by number (the publisher inserts in its own publish transaction; this holds under number reuse,
-  because the new generation is the head); a `backfill` row needs the gate below.
-- Publisher inserts one row per new revision in the same transaction (INSERT grant for `pdp_publisher`).
+  `cancelled` needs `supersedes_revision_id`; a `backfill` row needs the gate below; a `publisher` row must pass
+  three checks that tie it to state the publisher has already committed in the same transaction:
+  1. the revision belongs to the chain's newest generation by number (holds under number reuse: the new generation
+     is the head);
+  2. the revision is its activity's `effective_revision_id` (so it is inserted **after** the pointer
+     compare-and-set; a created activity points at its revision 1 from its insert);
+  3. the lifecycle matches the status the publisher set (`publish/activities.py`, `SQL_SET_EFFECTIVE`:
+     `ROW_CANCELLED` sets `rejected`, everything else `effective`): `cancelled` iff `activities.status =
+     'rejected'`, `active` iff `status = 'effective'`.
+  So a role holding INSERT cannot record a lifecycle for an older revision, or one that contradicts the status
+  the same transaction wrote; only the gated, hash-verified backfill records lifecycles of older revisions.
+- Publisher inserts one row per new revision in the same transaction, after the pointer compare-and-set (INSERT grant
+  for `pdp_publisher`; the trigger reads `activities (id, owner_id, effective_revision_id, status)` and
+  `canonical_generations (id, owner_id, account_id, resource, generation_no)` as its definer, column SELECTs for
+  `pdp_migrator`).
 - Erasure deletes the side rows of the revisions it deletes, before them (new entry in the `erasure_mysql.py` delete
   list and plan, DELETE for `pdp_eraser`, an erasure guard in the `migrate_erasure_hardening` style).
 - Cost: one PK join (`LEFT JOIN ... ON l.revision_id = r.id`) in 5.2, one table in the erasure plan. No UPDATE grant
@@ -239,8 +278,8 @@ amounts, currency, description and lifecycle, all stored. The migration pins the
 `PUBLISHER_VERSION` of `publish/activities.py` (today only `portfolio-db-activity-publisher/1`; a test fails if the
 current constant is missing from the tuple). For each published revision without a recorded lifecycle it recomputes
 the hash for every (version, lifecycle) pair; it records the lifecycle iff the matching pairs all name **one**
-lifecycle. No match, or matches for both, is `lifecycle_unprovable`: that revision stays unrecorded, the account's
-as-known-at reads stay `history_unavailable`, and the backfill reports the count (no values). Legacy revisions
+lifecycle. No match, or matches for both, is `lifecycle_unprovable`: that revision stays unrecorded, every request
+whose page picks it is `history_unavailable` (3.2), and the backfill reports the count (no values). Legacy revisions
 (`generation_id` NULL) are never recorded; they are never known (D3).
 
 **Backfill gate (both options).** Same pattern as #1643: a session table `activity_lifecycle_backfill_sessions`
@@ -250,13 +289,13 @@ visible to another connection; a `BEFORE UPDATE` trigger lets a session close on
 `activity_lifecycle_backfill_closed` set by `--emit-revokes` (UPDATE and DELETE refused). The backfill write (A: the
 narrowed UPDATE; B: a `backfill` row) needs an open session of the **calling** connection and no closed flag.
 
-**Read rule.** A picked revision without a recorded lifecycle (A: NULL column; B: no side row) fails closed with
-`history_unavailable` (HTTP 409, "as-known-at history is not complete for this account"), never a guess.
+**Read rule.** A picked revision without a recorded lifecycle (A: NULL column; B: no side row) fails the request
+closed with `history_unavailable` (3.2), never a guess.
 
 ### 4.2 Nothing else
 
 - No new column on intervals, generations or activities, and no change to how publishers number generations
-  (alternative in Q9).
+  (follow-up note in section 13).
 - Indexes used by the page query: `idx_activities_account_trade_date (account_id, trade_date)` (InnoDB appends the PK
   `id`, so it orders `(trade_date, id)`), `uq_activity_revisions (activity_id, revision_no)` for the per-activity
   probes, the intervals' FK index on `generation_id` for `known(...)` and the first-start lookups,
@@ -284,7 +323,16 @@ FROM canonical_generations g
 WHERE g.owner_id = %s AND g.account_id = %s AND g.resource = %s
   AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals i
                   WHERE i.owner_id = %s AND i.owner_id = g.owner_id AND i.generation_id = g.id);
+
+SELECT EXISTS (                                     -- p: an erasure before the chain's first written interval
+  SELECT 1 FROM erasure_tombstones t
+  WHERE t.owner_id = %s
+    AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals w
+                    WHERE w.owner_id = %s AND w.account_id = %s AND w.resource = %s
+                      AND w.opened_by <> 'backfill' AND w.in_force_from <= t.erased_at)) AS erased_before;
 ```
+
+(`p` is evaluated only when the chain has at least one interval; otherwise step 2 already answers `miss`.)
 
 The pick uses the existing `generation_as_of` statement unchanged (its `newer_published` column is ignored, 3.2).
 
@@ -298,7 +346,19 @@ x.generation_id)`.
 ```sql
 SELECT a.id, a.activity_class, a.trade_date, a.trade_at, a.time_precision, a.settle_date,
        a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, r.original_type,
-       <vstate columns of r>, r.currency, r.description, l.lifecycle
+       <vstate columns of r>, r.currency, r.description, l.lifecycle,
+       EXISTS (                                              -- 3.4: gap with no erased interval at all
+         SELECT 1 FROM activity_revisions n
+         WHERE n.owner_id = %s AND n.activity_id = a.id
+           AND n.revision_no = (SELECT MIN(r6.revision_no) FROM activity_revisions r6
+                                WHERE r6.owner_id = %s AND r6.activity_id = a.id
+                                  AND r6.revision_no > r.revision_no)
+           AND n.revision_no > r.revision_no + 1
+           AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals x
+                           WHERE x.owner_id = %s AND x.account_id = a.account_id AND x.resource = %s
+                             AND x.generation_id IS NULL
+                             AND x.in_force_from >= START(r)
+                             AND x.in_force_from <= START(n))) AS unexplained_gap
 FROM activities a
 JOIN activity_revisions r
   ON r.owner_id = %s AND r.owner_id = a.owner_id AND r.activity_id = a.id
@@ -337,6 +397,8 @@ LIMIT %s;                                                    -- limit + 1
 
 Notes:
 
+- `unexplained_gap = 1` on any returned row makes the service answer `history_unavailable` (3.4). Such a gap can only
+  come from a pre-#1643 erasure, so `p = 1` for that chain as well.
 - `a.status` is deliberately absent (3.3). Legacy staged activities never match (their revision has no generation).
 - Activities created after K are scanned and rejected by `KNOWN(r)`; the cost is bounded by the business window.
   Acceptance A18 sets a budget.
@@ -347,7 +409,8 @@ Notes:
 - Cursor scope (the string `codec.encode_cursor` binds) becomes
   `resource|account|as_of_utc|business_date|as_known_at_utc|start|end`. Cursors issued before the change have a
   different scope and are refused as `InvalidCursor` (they live for one paging session; acceptable).
-- Pin of an as-known-at page: `k:{picked_generation_id}:{c(K)}:{e(K)}`. Derivation under D3: the known set at K is
+- Pin of an as-known-at page: `k:{picked_generation_id}:{c(K)}:{e(K)}:{p}` (`p` can flip only when a new tombstone
+  lands on a chain whose intervals are all backfill rows). Derivation under D3: the known set at K is
   the set of generations referenced by an interval with `in_force_from <= K`. Intervals are never deleted, so that set
   changes only if an interval with start `<= K` is inserted or has its `generation_id` cleared. For a settled K this
   happens only by
@@ -359,8 +422,8 @@ Notes:
   A publish after K never changes the pin, whatever number it reuses, so paging a historical cut is not disturbed by
   ongoing syncs (unlike the current read, whose pin includes the live watermark). The former `N(K)` component is
   dropped: it is not meaningful under number reuse.
-- A lifecycle recorded by the backfill between two pages cannot mix data either: a page that touched an unrecorded
-  lifecycle was refused (`history_unavailable`) rather than served.
+- A lifecycle recorded by the backfill between two pages cannot mix data either: a request whose page touched an
+  unrecorded lifecycle was refused (`history_unavailable`) rather than served.
 - The keyset `(trade_date, id)` is unique and immutable (header fields never change), so no row is repeated or skipped
   inside one pin.
 - The current-read pin (generation id + effective-revision watermark) is unchanged.
@@ -368,7 +431,8 @@ Notes:
 ## 7. Privileges
 
 - `pdp_reader` already has table-level SELECT on `activities`, `activity_revisions`, `canonical_generations` and
-  `canonical_generation_intervals`. Option A: the new column is covered, **no new reader grant**. Option B: SELECT on
+  `canonical_generation_intervals`. New for both options: column SELECT `erasure_tombstones (owner_id, erased_at)`
+  for the flag `p` (3.5; times only, never `erased_counts`). Option A: the new column is covered. Option B: SELECT on
   `activity_revision_lifecycles`.
 - `pdp_publisher`: A: nothing new (INSERT on `activity_revisions`). B: INSERT on the side table.
 - `pdp_eraser`: A: unchanged (it deletes revisions, never updates them). B: DELETE on the side table.
@@ -392,7 +456,8 @@ Notes:
 | **K after an erasure, outside erased periods** | Surviving revisions known at K + `erased_revisions_omitted`. |
 | **Shared activity lost a middle revision** | Omitted at K only if an erased interval starts between its revision's start and `min(K, next survivor's start)`; then `e(K) > 0` and the warning is present (3.4). Otherwise the earlier revision is served. |
 | **K before the chain's first interval** (new account, or history not yet backfilled) | `miss`. |
-| **Surviving generation without an interval** (backfill not run) | `history_unavailable` (409). |
+| **Surviving generation without an interval** (backfill not run, or two pre-#1643 generations with equal `published_at`) | `history_unavailable` (409, 3.5). |
+| **Erasure before #1643** (tombstone before the chain's first written interval) | Every resolved answer carries `erased_revisions_omitted`, never `verified-empty`; a revision gap with no erased interval is `history_unavailable` (3.4, 3.5; alternative in Q6). |
 | **Future K** (explicit, or via `as_of` alone) | `InvalidRequest` (asymmetry with snapshot `as_of`, Q8). |
 | **K within `H` of now** | Answered, warning `as_known_at_unsettled`, page-stable via the pin. |
 | **Reader clock behind the DB stamps** | A K accepted as "not future" may lie after the newest interval start; the answer equals the current set at that moment and is flagged unsettled. No wrong data, only the warning. |
@@ -471,11 +536,16 @@ Unit tests use the fake repository and SQL-text assertions; live tests use a thr
 - **A14** Cursor from a current read, or one with another `as_known_at` / `as_of` / date bound, is `InvalidCursor`.
 - **A15** Future K (explicit, and via `as_of` alone) is `InvalidRequest`; K within `H` carries
   `as_known_at_unsettled`.
-- **A16** A picked revision without a recorded lifecycle gives `history_unavailable` for the whole request; a chain
-  with a surviving generation that has no interval gives `history_unavailable` at a K after its first interval.
+- **A16** `history_unavailable` is request-scoped (3.2) for each trigger: a picked revision without a recorded
+  lifecycle, a chain with a surviving generation that has no interval (at a K after its first interval), and a
+  returned row with an unexplained gap. In each case the response has no data and no partial page, and a following
+  request whose page does not touch the cause (another business window, or a K before it) succeeds.
 - **A17** Lifecycle backfill and gate: the pinned version tuple contains the current `PUBLISHER_VERSION`; the
   recomputed hash names exactly one lifecycle for every published revision in the fixtures (fixtures under every
-  pinned version); a tampered row stops with `lifecycle_unprovable` and stays unrecorded; while a migrator session
+  pinned version) **at the maximum stored precision**: every amount at the full DECIMAL scale of its column (and at
+  zero scale, negative, and with trailing zeros), `valid_as_of` and `trade_at` with non-zero microseconds, `trade_at`
+  NULL and non-NULL, values read back from MySQL rather than from the publisher's in-memory rows, so a
+  normalisation mismatch fails this test instead of making every live revision unprovable; a tampered row stops with `lifecycle_unprovable` and stays unrecorded; while a migrator session
   of connection 1 is open, connection 2 (also as migrator, and as publisher) cannot write a backfill lifecycle
   (A: update; B: `backfill` row); after the closed flag, the backfill write is refused for every connection; any
   other update of `activity_revisions` is refused at every point of the apply order (A: the table is never
@@ -497,18 +567,27 @@ Unit tests use the fake repository and SQL-text assertions; live tests use a thr
   CSV correction that takes the erased number (asserted), then a cut between the erasure and the new interval's
   start returns the previous revision and a cut after it returns the correction. Reverse-verified: the test fails if
   `KNOWN` is replaced by `generation_no <= MAX(generation_no at <= K)`.
+- **A24** Erasure before #1643 (live): publish g1 (CSV) and g2 (SnapTrade, plus a SnapTrade-only middle revision of
+  a shared activity), erase with the pre-#1643 eraser path (no interval writes), run the #1643 backfill. At K in
+  `[t2, E)`: the answer carries `erased_revisions_omitted` and is never `verified-empty` (also on an otherwise empty
+  first page with no business cut), and the shared activity with the gap is `history_unavailable`. Reverse-verified:
+  the test fails if `p` is forced to 0 or the unexplained-gap check is removed.
+- **A25** Backfill with two pre-#1643 generations of one chain at the same `published_at`: with the I1 `plan_chain`
+  change both get an interval and K at that instant includes both; without it, `u > 0` and the read is
+  `history_unavailable` (never a silently short set).
+- **A26** Option B only: a `publisher` side row is refused when its revision is not the activity's effective
+  revision, when its generation is not the chain head, and when `cancelled` / `active` contradicts `activities.status`.
 
 ## 11. Proposed implementation issues (not filed)
 
 | # | Title | Size | Depends on | Scope |
 |---|---|---|---|---|
-| I1 | `feat(portfolio-db): record activity revision lifecycle (#1653)` | M | none | Option chosen in Q5. Migration `migrate_activity_lifecycle` (B: side table, its triggers, erasure delete and guard; A: column, INSERT trigger, `_v2` UPDATE trigger then drop of the old one), backfill session and closed-flag tables, apply order, grants and revokes text, publisher (and B: eraser) writes, hash-verified backfill CLI over the pinned publisher versions (dry run default), data-model 3.6 and privileges.md. Tests A16 (repository side), A17. |
-| I2 | `feat(read-api): activity as-of and as-known-at reads over in-force intervals (#1653)` | M | I1 | Router param, service semantics (3.1-3.6), repository SQL 5.1/5.2 with the interval-based `KNOWN`, unplaced-generation check, gap rule, `newer_published` ignored for activities, cursor scope and pin, new warnings and `history_unavailable`, settle horizon setting. Unit tests A1-A16, A19-A21. |
-| I3 | `test(read-api): live MySQL acceptance for activity as-known-at (AT-33)` | S | I2 | Throwaway-schema tests A2, A8-A11, A13, A18 (with the p95 budget), A23; acceptance matrix update A22. Could be batched into I2's PR if the PR stays reviewable. |
+| I1 | `feat(portfolio-db): record activity revision lifecycle (#1653)` | M | none | Option chosen in Q5. Migration `migrate_activity_lifecycle` (B: side table, its triggers, erasure delete and guard; A: column, INSERT trigger, `_v2` UPDATE trigger then drop of the old one), backfill session and closed-flag tables, apply order, grants and revokes text (incl. the reader's column SELECT on `erasure_tombstones`), publisher (and B: eraser) writes, B's publisher-row trigger checks, hash-verified backfill CLI over the pinned publisher versions (dry run default), `plan_chain` keeps zero-length intervals for `activities` chains, data-model 3.6 and privileges.md. Tests A16 (repository side), A17, A25, A26. |
+| I2 | `feat(read-api): activity as-of and as-known-at reads over in-force intervals (#1653)` | M | I1 | Router param, service semantics (3.1-3.6), repository SQL 5.1/5.2 with the interval-based `KNOWN`, unplaced-generation check, pre-#1643 erasure flag `p`, gap rule with unexplained-gap refusal, `newer_published` ignored for activities, cursor scope and pin, new warnings and `history_unavailable`, settle horizon setting. Unit tests A1-A16, A19-A21. |
+| I3 | `test(read-api): live MySQL acceptance for activity as-known-at (AT-33)` | S | I2 | Throwaway-schema tests A2, A8-A11, A13, A18 (with the p95 budget), A23, A24; acceptance matrix update A22. Could be batched into I2's PR if the PR stays reviewable. |
 | I4 | `feat(snaptrade-cached): pass as_known_at through the DB-only provider and PM readers` | S | I2 | Only if the owner wants the parameter in OpenBB provider and PM/advisor callers now (Q2); otherwise deferred. |
 
-Suggested batching (local CI is the gate): I1 alone (migration review), then I2 + I3 in one PR. If the owner picks
-Q9's alternative, it is a separate issue before I2 (it changes the shared snapshot publisher path).
+Suggested batching (local CI is the gate): I1 alone (migration review), then I2 + I3 in one PR.
 
 ## 12. Open owner questions
 
@@ -525,21 +604,30 @@ Q9's alternative, it is a separate issue before I2 (it changes the shared snapsh
 - **Q5. Lifecycle storage.** Option B, insert-only side table (recommended: no UPDATE on evidence, no trigger swap,
   one PK join, one more table in the erasure plan), or Option A, column with a narrowed immutability trigger
   (insert-time enforcement, UPDATE grant on an evidence table during the backfill)?
-- **Q6. Live data.** Has the activities publisher written to the live `openbb_portfolio` yet? If not, the I1 backfill
-  is a no-op and can ship as a guard that refuses to run on a non-empty set until reviewed.
+- **Q6. Live data.** (a) Has the activities publisher written to the live `openbb_portfolio` yet? If not, the I1
+  backfill is a no-op and can ship as a guard that refuses to run on a non-empty set until reviewed. (b) Were any
+  SnapTrade activities erased before #1643 was deployed (any `erasure_tombstones` row before the first written
+  interval)? If so, the default (3.5) labels every as-known-at answer on those chains with `erased_revisions_omitted`
+  and refuses unexplained revision gaps; the alternative is `history_unavailable` for every K on those chains until an
+  owner-approved repair. (c) Has the #1643 backfill already been closed on the live database? If so, chains with two
+  pre-#1643 generations at the same `published_at` stay `history_unavailable` unless the owner approves a one-off
+  repair (3.5).
 - **Q7. Settle horizon.** Is `H = 5 minutes` acceptable?
 - **Q8. Business date zone and future instants.** (a) `D(T)` uses the caller's offset; should it instead use the
   account's or the exchange's zone (needs a stored zone per account or per instrument)? (b) With `as_of` alone,
   `K := T`, so a slightly-future `as_of` is refused for activities but accepted for snapshots. Keep the refusal
   (this design), or clamp `K` to the reader's clock with `as_known_at_unsettled` when only `as_of` is given? Should
   an explicit future `as_known_at` also be clamped rather than refused?
-- **Q9. Generation numbering.** This design makes knowledge time independent of `generation_no`. Alternative: number
-  new publishes from `MAX(generation_no)` over the chain's intervals and generations (`+1`), so numbers are never
-  reused after an erasure, and add a uniqueness check on numbered intervals per chain. That changes the shared
-  `SQL_LOCK_CHAIN` path, so every snapshot publisher too; not needed for #1653.
 
-## 13. Out of scope
+## 13. Out of scope and follow-up notes
 
+**Generation numbering (follow-up note, not a #1653 decision).** This design makes knowledge time independent of
+`generation_no`, so #1653 does not need numbers to be unique. A separate change could number new publishes from
+`MAX(generation_no)` over the chain's intervals and generations (`+1`), so numbers are never reused after an erasure,
+and add a uniqueness check on numbered intervals per chain. It changes the shared `SQL_LOCK_CHAIN` path, so every
+snapshot publisher too; it would be its own issue if wanted.
+
+**Erasure FK bug.** 
 The latent erasure foreign-key bug (`activity_revisions.supersedes_revision_id` referencing a SnapTrade-only revision
 that erasure deletes) is tracked as #1673 (erasure fails with 1451 when a kept activity revision supersedes an erased
 SnapTrade-only revision). It is not part of #1653; the gap rule in 3.4 is written for the state after that fix.
