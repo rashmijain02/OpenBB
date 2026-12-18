@@ -456,7 +456,10 @@ def coverage_markdown(snap: Snapshot) -> str:
         f"Included in net worth: {len(included)} accounts  ",
         f"Excluded by the register: {len(excluded)} ({names(excluded)})  ",
         f"Stale: {len(stale)} ({names(stale, True)})  ",
-        f"Unknown (no data on file): {len(unknown)} ({names(unknown)})  ",
+        (
+            f"Unknown (no data on file or dated in the future): {len(unknown)} "
+            f"({names(unknown)})  "
+        ),
     ]
     if unavailable:
         lines.append(f"Unavailable (source unreadable): {len(unavailable)}  ")

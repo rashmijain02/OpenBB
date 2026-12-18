@@ -16,7 +16,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from portfolio_utils.import_wizard import advisor_accounts, connector_panel
+from portfolio_utils.import_wizard import advisor_accounts, connector_panel, networth
 from portfolio_utils.portfolio_db import freshness, metrics_exporter
 from portfolio_utils.portfolio_db.read_api.service import ReadService
 from portfolio_utils.snaptrade_cache.read_api.service import (
@@ -286,3 +286,42 @@ def test_metrics_exporter_labels_each_shared_class(tmp_path, age, label):
 def test_metrics_exporter_maps_non_vocabulary_freshness_to_other(tmp_path, legacy):
     exported = _exported_freshness(tmp_path, legacy)
     assert [k for k, v in exported.items() if v == "1"] == ["other"]
+
+
+@pytest.mark.parametrize("month_start", [None, date(2026, 12, 1)])
+def test_networth_future_dated_line_is_unknown_like_advisor_cards(month_start):
+    # #1717: net-worth lines and advisor cards use one rule for future dates.
+    at = date(2026, 12, 9)
+    assert networth._status("2026-12-10", at, 7, month_start) == "unknown"
+    state = advisor_accounts.AccountState(
+        "Synth (****0001)", "Synth", "brokerage", True, False, 7
+    )
+    advisor_accounts.apply_freshness(state, "2026-12-10", at)
+    assert state.status == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("day", "month_start", "status"),
+    [
+        ("2026-12-09", None, "fresh"),
+        ("2026-12-01", None, "stale"),  # 8 days on a 7-day cadence
+        ("2026-12-01", date(2026, 12, 1), "fresh"),
+        ("2026-11-30", date(2026, 12, 1), "stale"),
+    ],
+)
+def test_networth_past_lines_keep_their_status(day, month_start, status):
+    assert networth._status(day, date(2026, 12, 9), 7, month_start) == status
+
+
+def test_coverage_names_future_dated_rows_as_unknown():
+    at = date(2026, 12, 9)
+    state = advisor_accounts.AccountState(
+        "Synth (****0001)", "Synth", "brokerage", True, False, 7
+    )
+    advisor_accounts.apply_freshness(state, "2026-12-10", at)
+    text = advisor_accounts.coverage_markdown(
+        advisor_accounts.Snapshot(as_of=at, register=[state])
+    )
+    assert (
+        "Unknown (no data on file or dated in the future): 1 (Synth (****0001))" in text
+    )
