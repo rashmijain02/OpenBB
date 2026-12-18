@@ -4,7 +4,7 @@
   "family": "techtrade/01",
   "variant": "techtrade",
   "notebook_path": "notebooks/techtrade/01-foundations-techtrade-and-analysis.ipynb",
-  "source_sha256": "dfc500b1d1bff77bed70e37de80a75125ffb189200302f813330c0f0b0955993",
+  "source_sha256": "fb638b77acb74c7a77d5d55870381f81e78df0bc126d796946d3697796d3c018",
   "stages": [
     {
       "id": "what-this-notebook-is",
@@ -113,14 +113,22 @@
         30,
         31,
         32,
-        33
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
       ],
       "depends_on": [
         "3-fundamentals-the-analysis-7-phase-pipeline"
       ],
       "capabilities": [
+        "platform:story_actionable_plans",
         "platform:story_artifact_read",
         "platform:story_artifact_techtrade_workbook",
+        "platform:story_round_trip_pnl",
         "platform:techtrade_plan",
         "platform:techtrade_scan",
         "platform:techtrade_signals"
@@ -136,10 +144,10 @@
       "title": "5. The Robustness Gate \u2014 `obb.techtrade.validate` (issue #82)",
       "kind": "job",
       "cells": [
-        34,
-        35,
-        36,
-        37
+        40,
+        41,
+        42,
+        43
       ],
       "depends_on": [
         "4-technical-setup-the-techtrade-engine"
@@ -160,7 +168,7 @@
       "title": "6. Roadmap \u2014 what's shipped and what's next",
       "kind": "narrative",
       "cells": [
-        38
+        44
       ],
       "depends_on": [
         "5-the-robustness-gate-obb-techtrade-validate-iss"
@@ -177,7 +185,7 @@
       "title": "7. This Notebook as a Verification Harness",
       "kind": "narrative",
       "cells": [
-        39
+        45
       ],
       "depends_on": [
         "6-roadmap-what-s-shipped-and-what-s-next"
@@ -194,10 +202,10 @@
       "title": "Appendix A \u2014 File map",
       "kind": "narrative",
       "cells": [
-        40,
-        41,
-        42,
-        43
+        46,
+        47,
+        48,
+        49
       ],
       "depends_on": [
         "7-this-notebook-as-a-verification-harness"

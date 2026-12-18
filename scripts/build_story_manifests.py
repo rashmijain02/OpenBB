@@ -275,6 +275,8 @@ REVIEWED_BINDINGS: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {
                 "3-fundamentals-the-analysis-7-phase-pipeline",
                 (_SINGLE_NAME, _WEATHER, _INSTITUTIONAL),
             ),
+            # Section 4.6: limit-entry plans and an offline paper fill of them.
+            ("techtrade/01", "4-technical-setup-the-techtrade-engine", (_PLANS, _PNL)),
             ("techtrade/02", "5-quick-look-ranking", (_PLANS,)),
             ("techtrade/02", "6-filter-to-today-s-actionable-list", (_PLANS,)),
             (
@@ -528,6 +530,9 @@ PAPER_BINDINGS: dict[tuple[str, str], tuple[str, ...]] = {
     },
     ("portfolio/05", "7-low-bp-alert-deliberately-trigger-one"): _ACT,
     ("portfolio_yfinance/05", "6-low-bp-alert-deliberately-trigger-one"): _ACT,
+    # Chapter 1 section 4.6 paper-fills a limit entry offline against synthetic
+    # bars with the in-process PaperBroker; it submits nothing, so no tool.
+    ("techtrade/01", "4-technical-setup-the-techtrade-engine"): (),
     # Chapter 7 builds tickets and batches and writes the paired CSV and XLSX.
     ("techtrade/07", "2-orderticket-the-executable-unit"): (_ORDER_BATCH,),
     ("techtrade/07", "3-orderbatch-a-set-of-tickets-provenance"): (_ORDER_BATCH,),
