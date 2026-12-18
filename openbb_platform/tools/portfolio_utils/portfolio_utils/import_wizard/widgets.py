@@ -30,6 +30,7 @@ from .export_routes import EXPORT_WIDGETS
 from .fidelity_history import staged_summary as history_summary
 from .importers import DOC_TYPES, FACT_TABLES, HISTORY_TABLES, INSTITUTION_LABELS
 from .intake_widgets import INTAKE_WIDGETS
+from .owner_controls import OWNER_CONTROLS_WIDGETS
 from .report_routes import REPORT_WIDGETS
 from .service import STEPS
 from .sync_batches import BATCH_WIDGETS
@@ -519,6 +520,13 @@ def widgets_manifest() -> dict[str, Any]:
     # Fidelity connection panel (#1566): status and mapping review.
     out.update(
         {wid: dict(spec, source="import-wizard") for wid, spec in PANEL_WIDGETS.items()}
+    )
+    # Owner controls link (#1694): constant markdown, Settings & Health.
+    out.update(
+        {
+            wid: dict(spec, source="import-wizard")
+            for wid, spec in OWNER_CONTROLS_WIDGETS.items()
+        }
     )
     # API sync batch review (#1571): Documents & Review, apart from uploads.
     out.update(

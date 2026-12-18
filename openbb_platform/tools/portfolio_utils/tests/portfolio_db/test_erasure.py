@@ -503,9 +503,18 @@ def test_reconnect_stuck_in_verifying_is_recovered_by_reconnecting_again():
 # -- operator CLI (#1580 review) --------------------------------------------------
 
 
-def _cli(argv, repo=None, store=None):
+OWNER_ENV = {"IMPORT_WIZARD_OWNER_ID": OWNER}
+
+
+def _cli(argv, repo=None, store=None, environ=None):
     lines: list[str] = []
-    code = el.main(argv, repo=repo, store=store, out=lines.append)
+    code = el.main(
+        argv,
+        repo=repo,
+        store=store,
+        out=lines.append,
+        environ=OWNER_ENV if environ is None else environ,
+    )
     return code, lines
 
 
@@ -551,3 +560,38 @@ def test_cli_refuses_bad_input_and_damaged_ledgers(tmp_path, monkeypatch):
         2,
         ["refused: ledger_unconfigured"],
     )
+
+
+# -- #1696: the operator CLI is bound to the configured owner ----------------------
+
+
+@pytest.mark.parametrize(
+    ("environ", "code"),
+    [({}, "owner_unconfigured"), ({"IMPORT_WIZARD_OWNER_ID": OTHER}, "owner_mismatch")],
+)
+@pytest.mark.parametrize("extra", [[], ["--reapply", "--apply"], ["--anchor"]])
+def test_cli_requires_the_owner_binding(tmp_path, monkeypatch, environ, code, extra):
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    store.fail = True
+    confirm(svc, svc.preview(OWNER, "snaptrade", "owner"))
+    store.fail = False
+    before = len(store.canonical)
+    assert _cli(["--owner", OWNER, *extra], repo, store, environ) == (
+        2,
+        [f"refused: {code}"],
+    )
+    assert repo.erasures == [] and len(store.canonical) == before
+
+
+def test_cli_create_needs_no_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv(el.LEDGER_ENV, str(tmp_path / "new.ledger"))
+    assert _cli(["--create"], environ={}) == (0, ["ledger created (0 tombstones)"])
+
+
+def test_cli_provider_has_fixed_choices(tmp_path, monkeypatch):
+    _, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    with pytest.raises(SystemExit) as info:
+        _cli(["--owner", OWNER, "--provider", "bogus"], repo, store)
+    assert info.value.code == 2
