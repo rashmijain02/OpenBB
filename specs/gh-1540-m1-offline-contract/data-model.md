@@ -404,6 +404,8 @@ child row whose header is `complete_empty`.
 
 A correction never edits a revision: it adds revision n+1 and moves `effective_revision_id` in the same transaction
 as its receipt. As-known-at reads select the revision whose generation was effective at the requested time.
+Exact semantics (knowledge horizon over `canonical_generation_intervals`, business cut, erasure, pagination): draft
+design [specs/gh-1653-activity-asof/design.md](../gh-1653-activity-asof/design.md) (#1653).
 
 ### 3.7 Orders (D6, capability-gated; empty in M1)
 
