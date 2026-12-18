@@ -34,6 +34,10 @@ from portfolio_utils.portfolio_db.policy import (
     auto_publish as ap,
     owner_policies as op,
 )
+from portfolio_utils.portfolio_db.wire_contract import (
+    NOT_CONFIGURED_503,
+    UNAVAILABLE_503,
+)
 
 from . import owner_auth
 
@@ -88,7 +92,9 @@ def _refused(code: str) -> HTTPException:
 
 def _unavailable(exc: Exception) -> HTTPException:
     LOG.warning("auto publish policies: store failed (%s)", type(exc).__name__)
-    return HTTPException(503, {"message": "policy store unavailable; nothing changed"})
+    return HTTPException(
+        503, {"message": "policy store unavailable; nothing changed", **UNAVAILABLE_503}
+    )
 
 
 def _strings(value: Any, field: str) -> tuple[str, ...]:
@@ -130,7 +136,11 @@ def register(
         store = get_store()
         if store is None:
             raise HTTPException(
-                503, {"message": "auto-publish policies not configured"}
+                503,
+                {
+                    "message": "auto-publish policies not configured",
+                    **NOT_CONFIGURED_503,
+                },
             )
         return store
 

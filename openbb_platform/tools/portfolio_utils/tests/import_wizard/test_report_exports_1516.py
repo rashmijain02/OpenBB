@@ -115,15 +115,15 @@ def files(wiz: Wizard) -> list[str]:
 def test_routes_are_token_gated(client: TestClient, wiz: Wizard, monkeypatch) -> None:
     rid = run_id(client, wiz)
     for route in (PREVIEW, QUEUE, "/options/export_reports"):
-        assert client.get(route, params={"report_id": rid}).status_code == 403
-        assert client.get(route, headers=BAD).status_code == 403, route
+        assert client.get(route, params={"report_id": rid}).status_code == 401
+        assert client.get(route, headers=BAD).status_code == 401, route
         res = client.get(route, params={"report_id": rid}, headers=AUTH)
         assert res.status_code == 200, route
     for route, body in ((REQUEST, {"report_id": rid}), (APPROVE, {"export_id": "x"})):
-        assert client.post(route, json=body).status_code == 403, route
-        assert client.post(route, json=body, headers=BAD).status_code == 403, route
-    assert client.get(DOWNLOAD, params={"export_id": "x"}).status_code == 403
-    assert client.get(DOWNLOAD, headers=BAD).status_code == 403
+        assert client.post(route, json=body).status_code == 401, route
+        assert client.post(route, json=body, headers=BAD).status_code == 401, route
+    assert client.get(DOWNLOAD, params={"export_id": "x"}).status_code == 401
+    assert client.get(DOWNLOAD, headers=BAD).status_code == 401
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     assert client.get(PREVIEW, headers=AUTH).status_code == 503
     assert (

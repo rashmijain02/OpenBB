@@ -48,6 +48,10 @@ from fastapi.responses import JSONResponse
 
 from portfolio_utils.portfolio_db.operator_auth import Refused, reason_text_digest
 from portfolio_utils.portfolio_db.publish import pointer_rollback as pr
+from portfolio_utils.portfolio_db.wire_contract import (
+    NOT_CONFIGURED_503,
+    UNAVAILABLE_503,
+)
 
 from . import owner_auth
 from .masking import mask_label_in_place
@@ -100,7 +104,8 @@ async def _body(request: Request) -> dict[str, Any]:
 def _unavailable(exc: Exception) -> HTTPException:
     LOG.warning("pointer rollback: store failed (%s)", type(exc).__name__)
     return HTTPException(
-        503, {"message": "rollback store unavailable; nothing changed"}
+        503,
+        {"message": "rollback store unavailable; nothing changed", **UNAVAILABLE_503},
     )
 
 
@@ -133,7 +138,10 @@ def register(
     def store_or_503() -> RollbackStore:
         store = get_store()
         if store is None:
-            raise HTTPException(503, {"message": "pointer rollback not configured"})
+            raise HTTPException(
+                503,
+                {"message": "pointer rollback not configured", **NOT_CONFIGURED_503},
+            )
         return store
 
     @app.get(PATH)

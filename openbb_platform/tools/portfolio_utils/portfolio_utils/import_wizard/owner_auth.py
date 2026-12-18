@@ -63,6 +63,8 @@ from pathlib import Path
 
 from fastapi import HTTPException, Request
 
+from portfolio_utils.portfolio_db.wire_contract import NOT_CONFIGURED_503
+
 LOG = logging.getLogger("portfolio_utils.import_wizard.owner_auth")
 
 SECRET_ENV = "IMPORT_WIZARD_OWNER_SECRET"  # noqa: S105  # nosec B105 - env name
@@ -359,7 +361,10 @@ def check_login(secret: str, widget_token: str) -> None:
         # A missing, weak or widget-equal owner secret (or no owner id) gives
         # no authority beyond the widget token: fail closed.
         LOG.warning("owner login refused (503): %s", problem)
-        raise HTTPException(503, {"message": "owner authentication not configured"})
+        raise HTTPException(
+            503,
+            {"message": "owner authentication not configured", **NOT_CONFIGURED_503},
+        )
     expected = configured_owner_secret()
     if not hmac.compare_digest(secret.encode(), expected.encode()):
         raise HTTPException(403, {"message": "owner authentication failed"})

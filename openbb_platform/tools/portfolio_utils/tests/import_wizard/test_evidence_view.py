@@ -74,9 +74,9 @@ def _accept(client, upload_id: str) -> None:
 def test_token_gate_on_both_routes(env, monkeypatch) -> None:
     client, _ = env
     for path in ("/w/field_review", "/w/evidence"):
-        assert client.get(path).status_code == 403
+        assert client.get(path).status_code == 401
         assert (
-            client.get(path, headers={"Authorization": "Bearer x"}).status_code == 403
+            client.get(path, headers={"Authorization": "Bearer x"}).status_code == 401
         )
         assert client.get(path, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")

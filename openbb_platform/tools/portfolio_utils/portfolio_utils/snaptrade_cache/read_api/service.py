@@ -33,6 +33,7 @@ from ... import ai_privacy
 from ...portfolio_db import freshness
 from ...portfolio_db.read_api import codec
 from ...portfolio_db.read_api.errors import InvalidCursor, InvalidRequest, NotFound
+from ...portfolio_db.wire_contract import LAST_RETRIEVAL
 
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
@@ -389,6 +390,9 @@ class MirrorReadService:
                 "provider": PROVIDER,
                 "read_only": True,
                 "state_counts": counts,
+                # #1695: the canonical name; ``last_success_at`` is a
+                # deprecated alias kept for one release.
+                LAST_RETRIEVAL: codec.instant(summary["last_success_at"]),
                 "last_success_at": codec.instant(summary["last_success_at"]),
                 "freshness": state,
             },

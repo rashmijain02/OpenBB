@@ -1,6 +1,6 @@
 """JSON routes for the ``openbb-import`` CLI and MCP clients (#1519).
 
-Registered on the import-wizard app, so the token middleware gates them (403
+Registered on the import-wizard app, so the token middleware gates them (401
 without or with a wrong token, 503 when no token is configured).
 
 * ``GET /api/uploads/{upload_id}/summary``: counts, hashes, masked account

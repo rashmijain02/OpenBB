@@ -75,8 +75,8 @@ def receipt_ids(wiz: Wizard) -> list[str]:
 def test_routes_are_token_gated(client: TestClient, monkeypatch) -> None:
     bad = {"Authorization": "Bearer wrong"}
     for route in ROUTES + ("/options/reports", "/options/report_views"):
-        assert client.get(route).status_code == 403, route
-        assert client.get(route, headers=bad).status_code == 403, route
+        assert client.get(route).status_code == 401, route
+        assert client.get(route, headers=bad).status_code == 401, route
         assert client.get(route, headers=AUTH).status_code == 200, route
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     for route in ROUTES:

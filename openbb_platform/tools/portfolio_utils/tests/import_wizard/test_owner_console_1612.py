@@ -119,11 +119,11 @@ def test_script_is_safe_keyboard_native_and_same_origin(h: Harness) -> None:
 
 
 def test_data_routes_still_need_the_widget_token(h: Harness) -> None:
-    assert h.client.get(cp.ACCOUNTS_PATH).status_code == 403
+    assert h.client.get(cp.ACCOUNTS_PATH).status_code == 401
     res = h.client.post(
         cp.DECISION_PATH.format(account_ref=h.ref()), json={"action": "exclude"}
     )
-    assert res.status_code == 403
+    assert res.status_code == 401
 
 
 def test_decision_refused_without_owner_session(h: Harness) -> None:

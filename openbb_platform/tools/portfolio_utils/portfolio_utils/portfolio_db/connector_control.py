@@ -84,6 +84,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
+from . import wire_contract
+
 LOG = logging.getLogger("portfolio_utils.portfolio_db.connector_control")
 
 PROVIDERS = frozenset({"snaptrade"})
@@ -390,7 +392,8 @@ def _utc(value: datetime) -> datetime:
 
 
 def _iso(value: datetime | None) -> str | None:
-    return _utc(value).isoformat() if value else None
+    # #1695: RFC 3339 UTC with ``Z``, like the read API (was ``+00:00``).
+    return wire_contract.instant(_utc(value)) if value else None
 
 
 def _now() -> datetime:

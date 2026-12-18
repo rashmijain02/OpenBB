@@ -1,7 +1,7 @@
 """Token-gated routes for the document intake register (#1498, AC-07).
 
 Registered on the import-wizard app (the token middleware covers every path
-except /health, /widgets.json and /apps.json, so these answer 403 without or
+except /health, /widgets.json and /apps.json, so these answer 401 without or
 with a wrong token and 503 when no token is configured).
 """
 
