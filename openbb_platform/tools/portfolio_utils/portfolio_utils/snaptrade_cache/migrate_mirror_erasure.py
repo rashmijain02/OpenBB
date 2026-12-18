@@ -42,6 +42,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
+from ..portfolio_db import _migrate
 from . import migrate_source_mirror as base
 
 MIGRATION_VERSION = "mirror_erasure_001"
@@ -158,10 +159,11 @@ def insert_guards() -> list[base.Statement]:
     out = []
     for table in BINDING_TABLES:
         name = f"trg_{table}_erased_bi"
+        body = _body(_erased("NEW.binding_id"), f"{table}: binding was erased")
+        _migrate.check_trigger_body(name, body)
         sql = (
             f"CREATE TRIGGER {name} BEFORE INSERT ON {table} FOR EACH ROW\n"
-            f"BEGIN\n{_body(_erased('NEW.binding_id'), f'{table}: binding was erased')}"
-            "\nEND"
+            f"BEGIN\n{body}\nEND"
         )
         out.append(base.Statement("trigger", name, table, sql))
     return out
@@ -245,6 +247,14 @@ def grant_statements(phase: str = "all") -> list[str]:
 
 
 def _apply(conn: Any, target: str) -> int:
+    try:
+        return _apply_checked(conn, target)
+    except _migrate.TriggerMismatch as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+
+
+def _apply_checked(conn: Any, target: str) -> int:
     cur = conn.cursor()
     cur.execute("SELECT DATABASE()")
     row = cur.fetchone()
@@ -261,7 +271,11 @@ def _apply(conn: Any, target: str) -> int:
     if cur.fetchone() is not None:
         print(f"{MIGRATION_VERSION} is up to date: nothing to do")
         return 0
+    # #1727: refuse undeclared triggers on the mirror tables before any DDL;
+    # name-guarded triggers below are verified by definition, not just name.
+    _migrate.refuse_unexpected_triggers(cur, base.declared_triggers())
     cur.execute(ERASURES_DDL)
+    identity: tuple[str, str] | None = None
     for st in erasure_table_triggers() + insert_guards():
         cur.execute(
             "SELECT 1 FROM information_schema.TRIGGERS "
@@ -270,6 +284,9 @@ def _apply(conn: Any, target: str) -> int:
         )
         if cur.fetchone() is None:
             cur.execute(st.sql)
+        else:
+            identity = identity or _migrate.session_identity(cur)
+            base.verify_existing_trigger(cur, st, identity)
     replaced = 0
     for st in delete_triggers():
         cur.execute(f"DROP TRIGGER IF EXISTS {st.name}")
