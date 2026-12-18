@@ -251,6 +251,7 @@ def _portfolio_migrations() -> list[Any]:
         migrate_decision_immutability,
         migrate_erasure,
         migrate_erasure_hardening,
+        migrate_erasure_lifecycle_guard,
         migrate_erasure_repoint,
         migrate_facts,
         migrate_generation_intervals,
@@ -289,6 +290,7 @@ def _portfolio_migrations() -> list[Any]:
             migrate_owner_control_binding_insert_revoke,
             migrate_erasure_repoint,
             migrate_activity_lifecycle,
+            migrate_erasure_lifecycle_guard,
             migrate_mapping,
             migrate_compat,
         )
