@@ -72,6 +72,16 @@ Legend:
 
 ## 3. Concrete inconsistencies
 
+**Update (#1695):** E1, E2, N2, N4 (panel text), U2 and the `erasure_ledger` part of
+U5 are resolved. One contract now lives in
+`PDB/wire_contract.py`: the `{code, message, retryable}` error object (wizard bodies
+keep `detail` for one release), 401 `unauthorized` for a bad token, `Retry-After` on
+every 503, RFC 3339 UTC instants with `Z`, and the names `last_successful_retrieval_at`
+and `last_publication_at`. `last_successful_publication_at` (panel) and
+`last_success_at` (MAPI summary) are still emitted as deprecated aliases. The API
+`meta.retrieved_at` / `published_at` stay: they describe the generation served, not the
+connector's last run.
+
 ### 3.1 Names
 
 | # | Concept | Spellings | Evidence |

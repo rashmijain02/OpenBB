@@ -334,7 +334,7 @@ def test_listing_stager_error_stays_an_error(h: Harness) -> None:
 
 
 def test_list_needs_the_widget_token(h: Harness) -> None:
-    assert h.client.get(sb.LIST_PATH).status_code == 403
+    assert h.client.get(sb.LIST_PATH).status_code == 401
 
 
 def test_get_never_writes(h: Harness) -> None:

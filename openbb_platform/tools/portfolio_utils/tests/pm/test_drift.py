@@ -627,8 +627,8 @@ ROUTES = [f"/pm/{v}" for v in drift.VIEWS if v != "target_drift"] + [
 
 @pytest.mark.parametrize("url", ROUTES)
 def test_routes_are_token_gated(client: TestClient, monkeypatch, url) -> None:
-    assert client.get(url).status_code == 403
-    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get(url, headers=AUTH, params={"as_of": AS_OF}).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     assert client.get(url, headers=AUTH).status_code == 503

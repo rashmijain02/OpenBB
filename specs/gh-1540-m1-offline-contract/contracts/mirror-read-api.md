@@ -32,7 +32,7 @@ is left to G2.
 |---|---|
 | `/api/v1/broker-cache/capabilities` | latest observed revision per account/resource: `account_ref`, `resource`, `observed_revision`, `support_state`, `supported_fields` (identifier-shaped names only), `history_limit_days`, `evidence_kind`, `evidence_at` |
 | `/api/v1/broker-cache/coverage[?resource=]` | coverage records newest first: windows (sentinel = `null`), returned range, `state`, `complete_through`, `page_count`, `initial_sync_state`, `receipt_id`, `sync_run_id`, `error_class`, `recorded_at` |
-| `/api/v1/broker-cache/sync-status` | sync runs newest first: `id`, `requested_by`, `state`, `attempts`, `policy_epoch`, allowlisted integer `counters`, `error_class`, timestamps. `meta.summary`: provider, `read_only=true`, per-state counts, `last_success_at` |
+| `/api/v1/broker-cache/sync-status` | sync runs newest first: `id`, `requested_by`, `state`, `attempts`, `policy_epoch`, allowlisted integer `counters`, `error_class`, timestamps. `meta.summary`: provider, `read_only=true`, per-state counts, `last_successful_retrieval_at` (#1695; `last_success_at` kept one release as a deprecated alias) |
 | `/api/v1/broker-cache/receipts/{id}` | one snapshot batch: resource, `account_ref`, run id, as-of/retrieved/committed times, `completion_state`, page and row counts, schema/adapter versions, `has_payload_set` |
 
 Pages: `limit` 1..500 (default 100), opaque scope-bound `cursor`.

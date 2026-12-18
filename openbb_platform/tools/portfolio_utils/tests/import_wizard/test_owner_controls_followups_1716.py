@@ -157,7 +157,7 @@ def h(tmp_path: Path, monkeypatch) -> H:
 
 
 def test_accounts_need_token_session_and_csrf(h):
-    assert h.client.get(ACCOUNTS_PATH).status_code == 403
+    assert h.client.get(ACCOUNTS_PATH).status_code == 401
     assert h.client.get(ACCOUNTS_PATH, headers=AUTH).status_code == 403
     headers = h.login()
     bogus = {**headers, "Cookie": f"{owner_auth.COOKIE_NAME}=not-a-session"}
@@ -167,7 +167,7 @@ def test_accounts_need_token_session_and_csrf(h):
     wrong = {**headers, owner_auth.CSRF_HEADER: "wrong-csrf"}
     assert h.client.get(ACCOUNTS_PATH, headers=wrong).status_code == 403
     no_bearer = {k: v for k, v in headers.items() if k != "Authorization"}
-    assert h.client.get(ACCOUNTS_PATH, headers=no_bearer).status_code == 403
+    assert h.client.get(ACCOUNTS_PATH, headers=no_bearer).status_code == 401
     assert h.store.calls == []
     assert h.client.get(ACCOUNTS_PATH, headers=headers).status_code == 200
 
@@ -299,7 +299,7 @@ def test_trailing_slash_page_redirects_to_the_page_without_data(h):
 )
 def test_other_slash_forms_still_meet_the_token_gate(h, method, path):
     res = h.client.request(method, path, follow_redirects=False)
-    assert res.status_code == 403, (method, path, res.status_code)
+    assert res.status_code == 401, (method, path, res.status_code)
     assert h.store.calls == []
 
 

@@ -86,6 +86,7 @@ from portfolio_utils.pm.rollup import use_canonical
 from portfolio_utils.pm.widgets import render as pm_render
 from portfolio_utils.portfolio_db.connector_control import ConnectorControl
 from portfolio_utils.portfolio_db.erasure import ErasureService
+from portfolio_utils.portfolio_db.wire_contract import error_headers, error_object
 
 from . import (
     IMPORTER_VERSION,
@@ -289,10 +290,25 @@ def create_app(
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
-        # Workspace forms show ``message`` in their toast.
+        # #1695: the read API's ``{code, message, retryable}`` error object.
+        # Workspace forms show ``message`` in their toast. A route's refusal
+        # ``reason`` (or ``code``) becomes ``code``; ``detail`` repeats the
+        # raw detail for one release (deprecated).
         detail = exc.detail
-        message = detail.get("message") if isinstance(detail, dict) else str(detail)
-        return JSONResponse({"message": message, "detail": detail}, exc.status_code)
+        if isinstance(detail, dict):
+            message = str(detail.get("message") or "")
+            code = detail.get("code") or detail.get("reason")
+        else:
+            message, code = str(detail), None
+        body = error_object(exc.status_code, message, code)
+        body["detail"] = detail
+        headers = {**(exc.headers or {}), **error_headers(exc.status_code)}
+        return JSONResponse(body, exc.status_code, headers=headers)
+
+    def gate_error(status: int, message: str) -> JSONResponse:
+        body = error_object(status, message)
+        body["detail"] = message  # deprecated alias, one release
+        return JSONResponse(body, status, headers=error_headers(status))
 
     def get_wizard() -> Wizard:
         if state["wizard"] is None:
@@ -344,12 +360,13 @@ def create_app(
             return await call_next(request)
         expected = configured_token()
         if not expected:
-            return JSONResponse({"detail": "import wizard token not configured"}, 503)
+            return gate_error(503, "import wizard token not configured")
         scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(
             supplied.strip().encode(), expected.encode()
         ):
-            return JSONResponse({"detail": "authorized connection required"}, 403)
+            # #1695: 401 like the read API (403 is the owner-session refusal).
+            return gate_error(401, "authorized connection required")
         return await call_next(request)
 
     @app.get("/health")

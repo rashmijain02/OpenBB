@@ -385,10 +385,15 @@ def test_status_timestamps_must_be_real_ascii_datetimes(stamp):
     assert "last_successful_retrieval_at" not in out
 
 
-def test_status_timestamps_keep_real_values():
+@pytest.mark.parametrize(
+    # #1695: canonical ``last_publication_at`` plus the deprecated alias
+    "key",
+    ["last_publication_at", "last_successful_publication_at"],
+)
+def test_status_timestamps_keep_real_values(key):
     for stamp in ("2026-12-16", "2026-12-16T10:00:00Z", "2026-12-16T10:00:00+05:30"):
-        out = privacy.status_summary({"last_successful_publication_at": stamp})
-        assert out == {"last_successful_publication_at": stamp}
+        out = privacy.status_summary({key: stamp})
+        assert out == {key: stamp}
 
 
 @pytest.mark.parametrize("bad", [["snaptrade"], {"snaptrade": 1}, 7])

@@ -138,9 +138,9 @@ Preconditions:
   disconnect locks a name for good). It is a secret-store **name**, never the
   key.
 - The erasure fence is open: `python -m portfolio_utils.portfolio_db.erasure_ledger
-  --owner <owner-uuid>` answers `fence: open`. If the ledger or the database holds any
-  SnapTrade tombstone for the owner, stop: reconnecting after an erasure is an
-  open owner decision (privileges.md, "Erasure (#1580)").
+  --owner <owner-uuid>` prints one JSON object with `"fence": "open"` (#1695). If the
+  ledger or the database holds any SnapTrade tombstone for the owner, stop: reconnecting
+  after an erasure is an open owner decision (privileges.md, "Erasure (#1580)").
 
 Three guards are operator preconditions that the SQL cannot check: the owner
 UUID equals `IMPORT_WIZARD_OWNER_ID`, `@ref` equals
@@ -379,7 +379,7 @@ source dates and the last committed receipt/checkpoint.
 1. Check the erasure fence (after any database restore, before enabling jobs):
 
    ```bash
-   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # fence: open|closed
+   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # {"fence": "open"|"closed", ...}
    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply  # dry run
    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply --apply
    ```

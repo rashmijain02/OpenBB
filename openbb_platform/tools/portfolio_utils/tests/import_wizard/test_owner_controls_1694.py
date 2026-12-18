@@ -63,7 +63,7 @@ def test_shell_has_the_console_hardening_headers(h: Harness, path) -> None:
 def test_only_the_shell_is_open_the_link_widget_needs_the_token(h: Harness) -> None:
     assert set(ASSETS) <= wizard_app.OPEN_PATHS
     assert ctl.LINK_PATH not in wizard_app.OPEN_PATHS
-    assert h.client.get(ctl.LINK_PATH).status_code == 403
+    assert h.client.get(ctl.LINK_PATH).status_code == 401
     res = h.client.get(ctl.LINK_PATH, headers=AUTH)
     assert res.status_code == 200
     assert "owner/controls" in res.text

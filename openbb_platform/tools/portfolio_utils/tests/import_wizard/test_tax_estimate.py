@@ -376,8 +376,8 @@ def client(wizard: Wizard, monkeypatch) -> TestClient:
 
 @pytest.mark.parametrize("route", ROUTES)
 def test_tax_year_routes_are_token_gated(client: TestClient, monkeypatch, route):
-    assert client.get(route).status_code == 403
-    assert client.get(route, headers={"Authorization": "Bearer x"}).status_code == 403
+    assert client.get(route).status_code == 401
+    assert client.get(route, headers={"Authorization": "Bearer x"}).status_code == 401
     assert client.get(route, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     blocked = client.get(route, headers=AUTH)

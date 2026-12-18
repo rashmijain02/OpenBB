@@ -85,10 +85,10 @@ def test_new_widgets_are_in_the_manifest_and_gated(client: TestClient) -> None:
         assert not served[wid]["name"].startswith("MOCK")
     bad = {"Authorization": "Bearer wrong"}
     for route in ROUTES:
-        assert client.get(f"/w/{route}").status_code == 403
-        assert client.get(f"/w/{route}", headers=bad).status_code == 403
+        assert client.get(f"/w/{route}").status_code == 401
+        assert client.get(f"/w/{route}", headers=bad).status_code == 401
         assert client.get(f"/w/{route}", headers=AUTH).status_code == 200
-    assert client.get("/options/owners").status_code == 403
+    assert client.get("/options/owners").status_code == 401
     assert client.get("/options/owners", headers=AUTH).status_code == 200
 
 

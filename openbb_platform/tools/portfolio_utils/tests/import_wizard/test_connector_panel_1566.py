@@ -384,7 +384,7 @@ def test_routes_are_registered_as_provider_templates(h: Harness) -> None:
 
 def test_read_routes_need_the_widget_token(h: Harness) -> None:
     for path in (cp.STATUS_PATH, cp.ACCOUNTS_PATH):
-        assert h.client.get(path).status_code == 403
+        assert h.client.get(path).status_code == 401
 
 
 # -- owner-gated decisions ----------------------------------------------------
@@ -459,7 +459,7 @@ def test_decision_refused_without_the_widget_token(h: Harness) -> None:
     owner = h.login()
     owner.pop("Authorization")
     res = _decide(h, owner, {"action": "include_new", "household_id": "hh-1"})
-    assert res.status_code == 403 and not h.engine.decisions(OWNER)
+    assert res.status_code == 401 and not h.engine.decisions(OWNER)
 
 
 def test_decision_refused_when_owner_controls_are_not_configured(h, monkeypatch):
