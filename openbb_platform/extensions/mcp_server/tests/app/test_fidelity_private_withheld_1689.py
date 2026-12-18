@@ -694,7 +694,9 @@ async def test_every_listed_tool_is_reviewed_and_withholds_holdings(
             listed = names & set(core)
             families = {core[name].path.split("/")[3] for name in listed}
             assert families >= CORE_FAMILIES, sorted(CORE_FAMILIES - families)
-            assert len(listed) > 100
+            # Relative to the same venv's core, so a silent shrink of the
+            # listing fails in every environment (about 411 of 429 today).
+            assert len(listed) >= 0.9 * len(core), (len(listed), len(core))
 
         calls: list[tuple[str, dict]] = [
             (name, {}) for name in sorted(names & (STATUS_TOOLS | CACHE_JOB_TOOLS))
