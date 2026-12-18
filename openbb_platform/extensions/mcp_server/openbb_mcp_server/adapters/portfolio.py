@@ -10,16 +10,12 @@ from openbb_mcp_server.models.settings import MCPSettings
 from openbb_mcp_server.utils.fastapi import get_mcp_route_identity
 
 PORTFOLIO_PROFILES = frozenset({"portfolio-read", "portfolio-ops"})
+# #1689: MCP is status/coverage/freshness only. Every /portfolio/ and /espp/
+# route returns Fidelity facts or analytics derived from them, so none is
+# composed into any MCP profile, whatever PORTFOLIO_WIDGETS_CANONICAL says.
+# Only public market and stock reads remain.
 APPROVED_PORTFOLIO_PATHS = frozenset(
     {
-        "/portfolio/positions",
-        "/portfolio/summary",
-        "/portfolio/allocation",
-        "/portfolio/cost_basis",
-        "/portfolio/tax_summary",
-        "/portfolio/performance",
-        "/portfolio/snapshots",
-        "/espp/purchases",
         "/equity/historical",
         "/market/quote",
         "/market/historical",
@@ -67,9 +63,6 @@ def compose_portfolio_app(
     """Return an isolated MCP composition of approved Portfolio routes."""
     # Imported only for Portfolio profiles so the standard MCP stays optional.
     try:
-        from openbb_portfolio import (  # pylint: disable=import-outside-toplevel
-            canonical,
-        )
         from openbb_portfolio.portfolio_router import (  # pylint: disable=import-outside-toplevel
             router as portfolio_router,
         )
@@ -77,17 +70,7 @@ def compose_portfolio_app(
         raise RuntimeError(
             "Portfolio MCP profiles require the openbb_portfolio extension"
         ) from exc
-    # #1624: with PORTFOLIO_WIDGETS_CANONICAL on, the portfolio_* widgets serve
-    # private_no_model canonical facts; a static policy cannot follow the flag,
-    # so this composition withholds those routes from every MCP profile.
-    withheld = (
-        frozenset(
-            "/portfolio/" + w.removeprefix("portfolio_") for w in canonical.WIDGET_IDS
-        )
-        if canonical.enabled()
-        else frozenset()
-    )
-    approved_paths = APPROVED_PORTFOLIO_PATHS - withheld
+    approved_paths = APPROVED_PORTFOLIO_PATHS
 
     composed = copy.copy(source_app)
     composed.router = copy.copy(source_app.router)

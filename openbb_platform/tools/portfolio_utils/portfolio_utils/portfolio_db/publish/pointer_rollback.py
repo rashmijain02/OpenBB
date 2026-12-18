@@ -52,6 +52,12 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   module's CLI (channel ``operator_cli``). MCP profiles cannot reach the route.
   Also SELECT/INSERT and column UPDATE ``(in_force_to)`` on the intervals
   (``migrate_generation_intervals``).
+* **Operator CLI (#1696).** Bound to the owner like ``connector_cli`` (#1646):
+  ``--owner`` must equal ``IMPORT_WIZARD_OWNER_ID`` or the CLI refuses before
+  any connection. The reason comes from ``--reason-file`` and only
+  ``sha256:<hex>`` of its normalised text is stored in the decision's
+  ``reason`` column; the text never reaches the row, the output or the logs
+  (an unsalted hash can still confirm a guessed reason).
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -68,13 +74,14 @@ import logging
 import os
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from .. import intervals as _intervals
 from .._migrate import default_connect
+from ..operator_auth import OWNER_ID_ENV, Refused, check_owner, reason_digest
 from . import snapshots as _snap
 
 logger = logging.getLogger(__name__)
@@ -643,15 +650,19 @@ def store_from_env() -> MySqlPointerRollbackStore | None:
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.publish.pointer_rollback",
+        allow_abbrev=False,
         description=(
             "Owner-approved rollback of one account/resource's effective "
             "generation (#1640). Dry run unless --apply. Needs the "
-            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user."
+            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user "
+            f"and {OWNER_ID_ENV}."
         ),
     )
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("list", "rollback"):
-        s = sub.add_parser(name)
+        # no prefix matching: the removed inline ``--reason`` must not be taken
+        # as an abbreviation of ``--reason-file`` (#1696)
+        s = sub.add_parser(name, allow_abbrev=False)
         s.add_argument("--owner", required=True)
         s.add_argument("--account", required=True)
         s.add_argument("--resource", required=True, choices=RESOURCES)
@@ -662,7 +673,11 @@ def _parser() -> argparse.ArgumentParser:
                 required=True,
                 help="generation id the operator saw as effective",
             )
-            s.add_argument("--reason", required=True)
+            s.add_argument(
+                "--reason-file",
+                required=True,
+                help="file with the reason (only its SHA-256 is stored)",
+            )
             s.add_argument("--apply", action="store_true")
     return p
 
@@ -672,9 +687,24 @@ def main(
     *,
     connect: Callable[[], Any] | None = None,
     out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
-    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes)."""
+    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes).
+
+    Refuses before connecting unless ``--owner`` is the configured owner
+    (``IMPORT_WIZARD_OWNER_ID``) and, for ``rollback``, the reason file is
+    readable and valid. ``environ`` defaults to ``os.environ``.
+    """
     args = _parser().parse_args(argv)
+    env = os.environ if environ is None else environ
+    reason: str | None = None
+    try:
+        check_owner(args.owner, env)
+        if args.command == "rollback":
+            reason = f"sha256:{reason_digest(args.reason_file)}"
+    except Refused as exc:
+        out(json.dumps({"refused": exc.code}))
+        return 2
     try:
         conn = (connect or connect_rollback)()
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
@@ -690,7 +720,7 @@ def main(
                 resource=args.resource,
                 to_generation_id=args.to,
                 expected_current_generation_id=args.expect_current,
-                reason=args.reason,
+                reason=reason or "",
                 channel="operator_cli",
             )
             body = rollback_pointer(conn, req, apply=args.apply).as_dict()

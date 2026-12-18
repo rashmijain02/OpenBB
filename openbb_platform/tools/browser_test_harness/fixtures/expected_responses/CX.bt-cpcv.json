@@ -1,0 +1,24 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "backtest-run-store",
+      "data_state": "unavailable",
+      "embargo": null,
+      "expected_folds": null,
+      "fold_check": null,
+      "folds": null,
+      "groups": null,
+      "median_oos_sharpe": null,
+      "p5_oos_sharpe": null,
+      "paths": null,
+      "run_id": null,
+      "state": "blocked: the server has no token configured",
+      "strategy": null,
+      "test_groups": null
+    }
+  ],
+  "endpoint": "pi/backtest/lab/cpcv",
+  "params": {},
+  "status_code": 200
+}

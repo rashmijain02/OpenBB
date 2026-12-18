@@ -67,9 +67,9 @@ def test_all_317_audited_operations_classify_exactly_once(policy):
         decision.rule_id.startswith("deny-unreviewed") for decision in decisions
     )
     assert Counter(decision.disposition for decision in decisions) == {
-        "direct": 298,
+        "direct": 271,
         "metadata_only": 10,
-        "restricted": 9,
+        "restricted": 36,
     }
 
 
@@ -172,15 +172,15 @@ def test_watchlist_snapshot_reads_classify_like_tt_scan_reads(policy, path):
     assert decision.admitted_profiles == scan.admitted_profiles
 
 
-def test_watchlist_signals_with_held_flag_is_a_private_read(policy):
-    """AC-18 (#1509): the held flag comes from positions, so not platform-standard."""
+def test_watchlist_signals_with_held_flag_is_withheld(policy):
+    """AC-18 (#1509) held flag comes from Fidelity positions: no profile (#1689)."""
     decision = policy.classify_operation(
         "live-intelligence-custom", "GET", "/tt/watchlist/signals"
     )
-    assert decision.rule_id == "techtrade-watchlist-snapshot-reads"
-    assert decision.disposition == "direct"
+    assert decision.rule_id == "deny-fidelity-derived-default"
+    assert decision.disposition == "restricted"
     assert decision.access_class == "private_portfolio_read"
-    assert set(decision.admitted_profiles) == {"portfolio-read", "portfolio-ops"}
+    assert decision.admitted_profiles == ()
 
 
 @pytest.mark.parametrize(
@@ -216,12 +216,11 @@ def test_fmp_trading_alert_writes_are_ops_only(policy, path):
     assert decision.admitted_profiles == ("portfolio-ops",)
 
 
-def test_private_reads_require_portfolio_profile(policy):
-    """Private book/lookthrough data does not enter the standard profile."""
+def test_fidelity_derived_reads_are_withheld_from_every_profile(policy):
+    """Book/lookthrough data computes from Fidelity positions (#1689)."""
     record = capability("/pi/context/book")
-    assert not policy.evaluate_exposure(record, "platform-standard")
-    assert policy.evaluate_exposure(record, "portfolio-read")
-    assert policy.evaluate_exposure(record, "portfolio-ops")
+    for profile in ("platform-standard", "portfolio-read", "portfolio-ops"):
+        assert not policy.evaluate_exposure(record, profile)
 
 
 def test_raw_portfolio_routes_remain_permanently_restricted(policy):
@@ -274,9 +273,6 @@ def test_route_level_restriction_is_an_unconditional_deny(policy):
     [
         ("/tt/execute/paper-status", "GET"),
         ("/tt/execute/paper-status/markdown", "GET"),
-        ("/tt/position/plan-card", "GET"),
-        ("/pi/risk/dashboard", "GET"),
-        ("/pi/alerts", "GET"),
         ("/api/v1/portfolio_intel/paper/alerts", "POST"),
     ],
 )
@@ -285,6 +281,16 @@ def test_account_scoped_reads_do_not_leak_into_standard(policy, path, method):
     record = capability(path, method)
     assert not policy.evaluate_exposure(record, "platform-standard")
     assert policy.evaluate_exposure(record, "portfolio-read")
+
+
+@pytest.mark.parametrize(
+    "path", ["/tt/position/plan-card", "/pi/risk/dashboard", "/pi/alerts"]
+)
+def test_fidelity_scoped_reads_reach_no_profile(policy, path):
+    """Position-derived reads are withheld from every profile (#1689)."""
+    record = capability(path)
+    for profile in ("platform-standard", "portfolio-read", "portfolio-ops"):
+        assert not policy.evaluate_exposure(record, profile)
 
 
 def test_side_effect_policy_does_not_depend_on_transport_method(policy):

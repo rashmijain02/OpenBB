@@ -1,0 +1,22 @@
+{
+  "body": [
+    {
+      "data_as_of": "unknown",
+      "data_source": "backtest-run-store",
+      "data_state": "unavailable",
+      "deflated_sharpe": null,
+      "method": null,
+      "note": null,
+      "oos_sharpe": null,
+      "pbo": null,
+      "result": null,
+      "run_id": null,
+      "state": "blocked: the server has no token configured",
+      "strategy": null,
+      "verdict": null
+    }
+  ],
+  "endpoint": "pi/backtest/lab/verdicts",
+  "params": {},
+  "status_code": 200
+}
