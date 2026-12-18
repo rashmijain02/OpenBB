@@ -202,6 +202,9 @@ STATUS_TOOLS = frozenset({"cache_health", "cache_coverage", "list_prompts"})
 PROMPT_TOOLS = frozenset({"get_prompt"})
 # Story tools compute over caller-supplied inputs; their modules are scanned.
 STORY_PREFIX = "story_"
+# Core command families present in every environment that runs this module
+# (it imports portfolio_intel and techtrade; Portfolio profiles need fmp_cached).
+CORE_FAMILIES = {"fmp_cached", "portfolio_intel", "techtrade"}
 # Core OpenBB commands whose handler takes a scope parameter, by review.
 # Every entry names the store it reads; none is a Fidelity position store.
 REVIEWED_CORE_SCOPED = {
@@ -685,7 +688,13 @@ async def test_every_listed_tool_is_reviewed_and_withholds_holdings(
         _assert_core_commands_read_no_positions(names, core)
         if source == "core":
             # Not vacuous: the real core commands were listed and bucketed.
-            assert len(names & set(core)) > 300
+            # The total depends on which optional extensions and providers the
+            # environment installs (299 in the CI metadata venv, ~400 in a full
+            # dev venv), so pin the families every Portfolio venv carries.
+            listed = names & set(core)
+            families = {core[name].path.split("/")[3] for name in listed}
+            assert families >= CORE_FAMILIES, sorted(CORE_FAMILIES - families)
+            assert len(listed) > 100
 
         calls: list[tuple[str, dict]] = [
             (name, {}) for name in sorted(names & (STATUS_TOOLS | CACHE_JOB_TOOLS))
