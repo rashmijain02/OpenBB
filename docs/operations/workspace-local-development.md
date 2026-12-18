@@ -140,6 +140,29 @@ Never print `.env.sqlite`, `.env.local`, the admin credential file, login
 responses, or application data. `user_create.json`, SQLite data, and folder
 storage also remain ignored.
 
+### Optional local SitePing feedback
+
+For #1262 ([dev-env] Add local SitePing feedback and triage inbox to Workspace),
+the owned sibling `SitePing` checkout provides a local feedback service and
+Chrome launcher. Follow its `integrations\openbb\README.md` to build and start
+the service, then select the opt-in overlay:
+
+```powershell
+.\scripts\run_self_hosted_workspace.ps1 -SitePing
+.\scripts\test_self_hosted_workspace.ps1
+```
+
+For an already running Workspace, use the supported stop script first.
+The enabled launcher checks SitePing at `127.0.0.1:1425` before changing the
+stack. Without `-SitePing`, frontend behavior is unchanged. The overlay uses
+a parent-owned Vite configuration and does not edit the pinned submodule.
+
+Use the SitePing Chrome launcher to unlock the private inbox at
+<http://127.0.0.1:1425> and open Workspace in the same dedicated browser
+profile. Reports stay in protected local storage; no GitHub autosync is
+configured. Screenshots and diagnostics are disabled. The SitePing runbook
+documents retained metadata and the stock browser retry-queue privacy caveat.
+
 ### Remaining source boundaries
 
 - `lite/Dockerfile` still expects `package-lock.json`; the supported path uses

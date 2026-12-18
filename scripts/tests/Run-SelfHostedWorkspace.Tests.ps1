@@ -33,6 +33,16 @@ Describe "Self-hosted Workspace launcher" {
         $ScriptText | Should Match '"run",\s*"dev",\s*"--",\s*"--host",\s*"127\.0\.0\.1",\s*"--port",\s*"1420",\s*"--strictPort"'
     }
 
+    It "enables the SitePing Vite overlay only when explicitly selected" {
+        $defaultArguments = @(Get-WorkspaceFrontendArguments)
+        $feedbackArguments = @(Get-WorkspaceFrontendArguments -SitePing)
+        $defaultArguments | Should Not Contain "--config"
+        $feedbackArguments | Should Contain "--config"
+        $feedbackArguments[-1] | Should Be (
+            Join-Path (Split-Path -Parent $ScriptPath) "workspace_siteping.vite.mjs"
+        )
+    }
+
     It "uses finite sanitized health checks" {
         Mock Invoke-WebRequest { throw "sensitive response body" }
 
@@ -147,5 +157,24 @@ Describe "Self-hosted Workspace launcher" {
                 $CaptureOutput -and
                 $ArgumentList -contains "scripts.init_users"
             }
+    }
+
+}
+
+Describe "SitePing-enabled Workspace launch gate" {
+    BeforeAll {
+        $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        . (Join-Path $RepoRoot "scripts\run_self_hosted_workspace.ps1")
+    }
+
+    It "refuses unavailable feedback before changing the Workspace stack" {
+        Mock Invoke-WorkspaceHealthCheck { throw "SitePing health check failed." }
+        Mock Invoke-WorkspaceCompose {}
+
+        { Invoke-SelfHostedWorkspaceRun -SitePing } | Should Throw "SitePing health check failed."
+        Assert-MockCalled Invoke-WorkspaceCompose -Times 0 -Exactly -Scope It
+        Assert-MockCalled Invoke-WorkspaceHealthCheck -Times 1 -Exactly -Scope It -ParameterFilter {
+            $Name -eq "SitePing" -and $Attempts -eq 1
+        }
     }
 }
