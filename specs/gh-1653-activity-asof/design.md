@@ -1,8 +1,9 @@
 # Design: as-of and as-known-at reads for activities (#1653)
 
-Status: **Draft for owner review.** Design only: no DDL, code or grant is changed by this document. Parent epic #1540;
-gap from the acceptance matrix (#1586): AT-33 and FR-054 are `partial` because the canonical read API refuses
-`as_of` on activities (`readapi::activities_as_of_is_refused_not_answered_with_todays_revisions`). Builds on #1643
+Status: **Draft for owner review (revision 2, after an independent review returned FIX FIRST).** Design only: no
+DDL, code or grant is changed by this document. Parent epic #1540; gap from the acceptance matrix (#1586): AT-33 and
+FR-054 are `partial` because the canonical read API refuses `as_of` on activities
+(`readapi::activities_as_of_is_refused_not_answered_with_todays_revisions`). Builds on #1643
 (`canonical_generation_intervals`), which already answers snapshot as-of reads.
 
 Companion documents: [data-model.md](../gh-1540-m1-offline-contract/data-model.md) sections 3.6 (events) and 3.11
@@ -10,18 +11,20 @@ Companion documents: [data-model.md](../gh-1540-m1-offline-contract/data-model.m
 (FR-031, FR-054, FR-059, AT-33, the "common query semantics" of the canonical API) are to the owner's local PRD,
 which is not copied here.
 
-All examples are synthetic: placeholder ids, invented amounts and dates.
+All examples are synthetic: placeholder ids, invented amounts and dates. Code paths below are relative to
+`openbb_platform/tools/portfolio_utils/portfolio_utils/portfolio_db/`.
 
 ## 1. What exists today
 
 | Piece | Behaviour relevant here |
 |---|---|
-| `publish/activities.py` (FS-029) | One InnoDB transaction per batch: receipt, one `canonical_generations` row for resource `activities` (a *publication checkpoint*, `snapshot_id` NULL), appended `activity_revisions` (each with `generation_id` = that checkpoint), compare-and-set of `activities.effective_revision_id`, and `intervals.move(..., 'publish')`. One source per batch; one revision per activity per batch (`duplicate_lineage_key`). Corrections append revision `n+1`; a cancellation is a correction with `lifecycle='cancelled'` and sets `activities.status='rejected'`; a later active correction reinstates. Header fields (class, dates, instrument) are immutable (`header_change_unsupported`). |
-| `activity_revisions` | Immutable (`BEFORE UPDATE` trigger refuses every update). Holds values, `valid_as_of`, `observed_at`, `content_sha256`, `supersedes_revision_id`, `generation_id`. **Does not store `lifecycle`**: it is only inside `content_sha256`. |
-| `intervals.py` / `migrate_generation_intervals` (#1643) | Half-open `[in_force_from, in_force_to)` per chain `(owner, account, resource)`, written in the same transaction as every pointer move. A writer's start is clamped to the open interval's start (clock step back). Erasure clears `generation_id` (bounds and `generation_no` kept) and opens an `erasure_restore` interval. Backfill rows (`opened_by='backfill'`) fill history before each chain's first interval; erased periods the backfill cannot number have `generation_no` NULL. Index `idx_..._from (owner_id, account_id, resource, in_force_from)`. |
-| `publish/pointer_rollback.py` (#1640) | Refuses `activities` (`unsupported_resource`). The activities chain therefore only moves by publish and erasure restore, and **generation numbers of the activities chain are monotonic in in-force time** apart from restore intervals of an older number. |
-| `erasure_mysql.py` (FS-039) | Deletes SnapTrade activity generations, the revisions only SnapTrade links carried and activities with no other source. Refuses when a shared activity's *effective* revision is SnapTrade (`shared_activity_effective`), so erasure never moves an effective pointer. |
-| `read_api/service.py` + `repository.py` | Snapshot `as_of` = the generation in force at that instant (interval pick `ORDER BY in_force_from DESC, id DESC LIMIT 1` among `from <= T < to`); erased pick answers `miss` + `generation_erased`. Activities without `as_of`: effective revisions of `status='effective'` activities, keyset `(trade_date, id)`, page pin = generation id + a digest of the effective revision set. Activities with `as_of`: `InvalidRequest`. |
+| `publish/activities.py` (FS-029) | One InnoDB transaction per batch: receipt, one `canonical_generations` row for resource `activities` (a *publication checkpoint*, `snapshot_id` NULL), appended `activity_revisions` (each with `generation_id` = that checkpoint), compare-and-set of `activities.effective_revision_id`, and `intervals.move(..., 'publish')`. One source per batch, and the publisher links only its own source; one revision per activity per batch (`duplicate_lineage_key`). Corrections append revision `n+1`; a cancellation is a correction with `lifecycle='cancelled'` and sets `activities.status='rejected'`; a later active correction reinstates. Header fields (class, dates, instrument) are immutable (`header_change_unsupported`). |
+| Generation numbers | A publish locks the chain head (`publish/snapshots.py` `SQL_LOCK_CHAIN`: `ORDER BY generation_no DESC LIMIT 1 FOR UPDATE`, used by the activity publisher) and takes `head + 1`. The head is the newest **surviving** generation. |
+| `activity_revisions` | Immutable (`trg_activity_revisions_bu`, from `migrate_facts.IMMUTABLE_TABLES`, refuses every update). Holds values, `valid_as_of`, `observed_at`, `content_sha256`, `supersedes_revision_id`, `generation_id`. **Does not store `lifecycle`**: it is only inside `content_sha256`. |
+| `intervals.py` / `migrate_generation_intervals` (#1643) | Half-open `[in_force_from, in_force_to)` per chain `(owner, account, resource)`, written in the same transaction as every pointer move. A writer's start is clamped to the open interval's start (clock step back). Erasure clears `generation_id` (bounds and `generation_no` kept) and opens an `erasure_restore` interval. Backfill rows (`opened_by='backfill'`) fill history before each chain's first interval; every surviving generation's publish is a backfill event; erased periods the backfill cannot number have `generation_no` NULL. No uniqueness on `generation_no`. Intervals are never deleted (`BEFORE DELETE` refuses). Index `idx_..._from (owner_id, account_id, resource, in_force_from)`; the FK on `generation_id` gives an index on that column. |
+| `publish/pointer_rollback.py` (#1640) | Refuses `activities` (`unsupported_resource`). The activities chain only moves by publish and erasure restore. |
+| `erasure_mysql.py` (FS-039) | Deletes **every** SnapTrade activity generation (the chain head included), the revisions only SnapTrade links carried and activities with no other source, after clearing `generation_id` on their intervals. Refuses when a shared activity's *effective* revision is SnapTrade (`shared_activity_effective`), so erasure never moves an effective pointer. Because the head can be deleted, **the next publish reuses the erased head's number** while the erased interval keeps that `generation_no`: generation numbers are *not* monotonic in in-force time. |
+| `read_api/service.py` + `repository.py` | Snapshot `as_of` = the generation in force at that instant (interval pick `ORDER BY in_force_from DESC, id DESC LIMIT 1` among `from <= T < to`); erased pick answers `miss` + `generation_erased`; `newer_published` (newer-numbered generations with `published_at <= T`) drives `rolled_back`. Activities without `as_of`: effective revisions of `status='effective'` activities, keyset `(trade_date, id)`, page pin = generation id + a digest of the effective revision set. Activities with `as_of`: `InvalidRequest`. |
 | Legacy import | Writes activities with `status='staged'`, revision 1 with `generation_id` NULL. Never served (not published). |
 
 ## 2. The two time axes
@@ -29,26 +32,31 @@ All examples are synthetic: placeholder ids, invented amounts and dates.
 | Axis | Columns | Meaning | Query parameter |
 |---|---|---|---|
 | **Business (valid) time** | `activities.trade_date` (DATE, the axis); `settle_date`, `trade_at` (metadata) | When the economic event happened. Immutable per activity (header). | `as_of` (its calendar date, see 3.1), `start_date` / `end_date` (existing, inclusive) |
-| **Knowledge (transaction) time** | `canonical_generation_intervals.in_force_from` of the activities chain, joined to `activity_revisions.generation_id` | When the canonical store *published* a revision, i.e. when readers could first see it. | `as_known_at` (new), and the knowledge part of `as_of` |
+| **Knowledge (transaction) time** | `canonical_generation_intervals.in_force_from` of the interval(s) of `activity_revisions.generation_id` | When the canonical store *published* a revision, i.e. when readers could first see it. | `as_known_at` (new), and the knowledge part of `as_of` |
 
 Decisions:
 
-- **D1. Knowledge time is the interval timeline, never `published_at`, `observed_at` or `valid_as_of`.**
-  `observed_at` is when the source was fetched (an approved row may publish hours later); `valid_as_of` is the
-  source's as-of; `published_at` is the publisher's wall clock, which can be earlier than the interval start after a
-  clock step back (the interval is clamped forward, `published_at` is not). Snapshot as-of reads already use the
-  intervals; activities use the same source of truth so the two never disagree about "what was in force at K".
+- **D1. Knowledge time is the interval timeline, never `published_at`, `observed_at`, `valid_as_of` or
+  `generation_no`.** `observed_at` is when the source was fetched (an approved row may publish hours later);
+  `valid_as_of` is the source's as-of; `published_at` is the publisher's wall clock, which can be earlier than the
+  interval start after a clock step back (the interval is clamped forward, `published_at` is not); `generation_no` is
+  reused after a head erasure (section 1). Snapshot as-of reads already use the intervals; activities use the same
+  source of truth so the two never disagree about "what was in force at K".
 - **D2. Business time is day-granular on `trade_date`.** `trade_at` exists only for some rows and has mixed
   precision; using it would make "occurred by T" depend on `time_precision`. `settle_date` is not a filter axis in
   this design (owner question Q4).
-- **D3. The knowledge horizon of the chain at K** is
-  `N(K) = MAX(generation_no)` over the chain's intervals with `in_force_from <= K` (NULL numbers ignored).
-  Because the activities chain has no rollback and a publish always takes `head + 1`, `N(K)` is the highest-numbered
-  generation published by K, whether still present or erased since. A revision is **known at K** iff its generation
-  belongs to the same chain and `generation_no <= N(K)`.
-- **D4. The revision of an activity at K** is the known revision with the highest `revision_no` (equivalently the
-  highest generation number: one revision per activity per batch). Its `lifecycle` decides inclusion: `cancelled`
-  means the activity was rejected at K and is not returned.
+- **D3. A generation is known at K** iff it has an interval of the chain that starts at or before K:
+  `known(g, K) := EXISTS (interval i WHERE i.generation_id = g AND i.in_force_from <= K)`.
+  A revision is known at K iff its generation belongs to the same chain and is known at K. This holds because
+  every surviving activities generation has the interval its publish opened (or the backfill wrote for that publish),
+  starting when it became visible; erasure restore intervals only ever reopen a generation *later*. An erased
+  generation's revisions are gone, so they need no rule. Generation numbers play no part, so number reuse after an
+  erasure cannot make a later publish look known earlier.
+  - **Invariant check.** A surviving generation of the chain with no interval at all (history not yet backfilled)
+    would silently be "never known". Step 3 counts them; any such generation makes the read `history_unavailable`.
+- **D4. The revision of an activity at K** is the known revision with the highest `revision_no` (the publisher
+  appends `n+1`, so revision order is publish order). Its `lifecycle` decides inclusion: `cancelled` means the
+  activity was rejected at K and is not returned.
 
 ## 3. Read semantics
 
@@ -59,7 +67,7 @@ same parsing and errors as `as_of`). Definitions, with `T = as_of`, `K = as_know
 
 - `D(T)` = the calendar date of `T` **in the offset the caller supplied** (`2026-01-31T23:30:00-05:00` gives
   `2026-01-31`). No stored zone is needed and the caller's intent is preserved. The cursor scope records both the
-  UTC instant and `D(T)`.
+  UTC instant and `D(T)`. Whether the account's or exchange's zone should be used instead is owner question Q8.
 - Effective business bounds: `lo = start_date`, `hi = min(end_date, D(T))` (missing bounds open).
 
 | Request | Knowledge cut | Business cut | Answer |
@@ -72,19 +80,28 @@ same parsing and errors as `as_of`). Definitions, with `T = as_of`, `K = as_know
 Snapshot resources: `as_known_at` on positions or balances is refused (`InvalidRequest`) in this design; their
 `as_of` keeps its #1643 meaning, which is already a knowledge cut (owner question Q3).
 
+**Future instants (asymmetry, Q8).** Because `as_of` alone sets `K := T`, a slightly-future `as_of` is refused on
+activities by the future-K rule (3.2 step 1), while the same `as_of` on positions or balances is accepted today (it
+picks the open interval). This design keeps the refusal for activities (a future cut is not reproducible) and states
+the asymmetry in the API description. Alternative for Q8: when only `as_of` is given and `T > reader_now`, clamp
+`K := reader_now` (business cut still `D(T)`) and answer with `as_known_at_unsettled`; an explicit future
+`as_known_at` stays refused either way.
+
 ### 3.2 Resolution at K (steps, all in the request's consistent-snapshot transaction)
 
 1. **Validate.** `K` timezone-qualified and representable. `K` later than the reader's clock is refused
-   (`InvalidRequest`, "as_known_at is in the future"): a future cut is not reproducible.
+   (`InvalidRequest`, "as_known_at is in the future"; for `as_of` alone, "as_of is in the future for activities").
 2. **Pick** the interval in force at K with the existing `generation_as_of` query (resource `activities`).
    - No interval at or before K: `miss` (data and coverage null). Covers "before the chain's first interval",
      including chains whose history the backfill has not filled yet.
    - Pick erased (`generation_id` NULL): `miss` + warning `generation_erased`, data null (parity with snapshots;
      owner question Q1).
-3. **Horizon**: `N(K)`, the interval count `c(K)` and erased count `e(K)` of the chain at `in_force_from <= K`
-   (SQL 5.1). `N(K)` NULL with a non-erased pick cannot happen (integrity: `Unavailable`).
+3. **Horizon** (SQL 5.1): the interval count `c(K)` and erased count `e(K)` of the chain at `in_force_from <= K`,
+   and the count `u` of the chain's surviving generations with no interval. `u > 0` gives `history_unavailable`
+   (HTTP 409, below): the backfill of #1643 has not run for this chain, and generations without an interval would
+   otherwise be silently unknown.
 4. **Page** (SQL 5.2): activities of the account in the business bounds whose revision at K (D4) exists, is not
-   cancelled, and is not ambiguous after an erasure (3.4), keyset `(trade_date, id)`.
+   cancelled, and is not possibly superseded by an erased revision (3.4), keyset `(trade_date, id)`.
 5. **Envelope.** `meta.as_of` (UTC instant or null), `meta.as_known_at` (UTC instant), `meta.business_date`
    (`D(T)` or null), `meta.generation` = the picked generation (its `in_force_from` / `in_force_to`),
    `meta.coverage` null (activity checkpoints carry no completeness), `pagination.generation_id` = picked id.
@@ -94,13 +111,19 @@ Snapshot resources: `as_known_at` on positions or balances is refused (`InvalidR
 cut at all (neither `as_of` nor dates) **and** `e(K) = 0`. Never `stale` (historical reads have no freshness
 reference, as for snapshot `as_of`). Warnings: `erased_revisions_omitted` when `e(K) > 0` ("revisions published by
 as_known_at were erased since; they are not served"); `as_known_at_unsettled` when `K` is within the settle horizon
-`H` of the reader's clock (3.6). `rolled_back` never fires for activities (no rollback exists); a non-zero
-`newer_published` on an activities pick is an integrity failure (`Unavailable`).
+`H` of the reader's clock (3.6).
+
+**`rolled_back` / `newer_published` do not apply to activities.** No rollback exists for the chain, and the snapshot
+rule (`newer_published` counts newer-numbered generations with `published_at <= K`) is wrong here twice: after a
+clock step back a generation has `published_at <= K` while its interval starts after K (8, A9), and after number
+reuse "newer-numbered" means nothing (D1). The activities path ignores `newer_published` entirely; it is neither a
+warning nor an integrity failure. No interval-based replacement is needed: the pick is by definition the interval
+with the latest start at or before K.
 
 ### 3.3 Corrections, cancellations, reversals
 
-- A **correction** published in generation `g` changes the answer only for `K >= in_force_from(g)`. Earlier cuts keep
-  the previous revision: no later correction changes a reproducible report (FR-059).
+- A **correction** published in generation `g` changes the answer only for `K >= in_force_from(g)` (its first
+  interval). Earlier cuts keep the previous revision: no later correction changes a reproducible report (FR-059).
 - A **cancellation** (revision with `lifecycle='cancelled'`) removes the activity from cuts at or after its
   generation's start; earlier cuts still return the prior active revision. A later active correction (reinstatement)
   brings it back from that correction's generation on.
@@ -116,16 +139,23 @@ Erasure deletes SnapTrade generations and their revisions and clears `generation
 
 - **Erased pick** (K inside an erased period): `miss` + `generation_erased` (step 2).
 - **Non-erased pick with erased history** (`e(K) > 0`): surviving revisions known at K are served with warning
-  `erased_revisions_omitted`. Erased activities simply do not appear. `N(K)` still counts the erased generation's
-  number, which is harmless: its revisions no longer exist.
+  `erased_revisions_omitted`. Erased activities simply do not appear.
+- **Number reuse.** The next publish after a head erasure reuses the erased number (section 1). D3 does not read
+  numbers, so a later publish is known only from its own interval start (worked example step 7, A23).
 - **No stand-in revision.** A shared activity can lose a SnapTrade revision in the middle of its chain (the
-  effective one is never erased). If the revision at K is `k` and revision `k+1` is missing while a later revision
-  survives, then `k+1` may have been the one known at K; serving `k` would let an earlier revision stand in for
-  erased data. Such an activity is **omitted** at that K (it is covered by the `erased_revisions_omitted` warning,
-  since its erased revision's generation interval was cleared). Revision numbers are contiguous otherwise (the
-  publisher appends `n+1`; legacy rows are revision 1), so a gap means erasure.
-- **Erasure restore** interval (`opened_by='erasure_restore'`): an ordinary non-erased pick; `N(K)` keeps the
-  higher erased number, the surviving set is the same.
+  effective one, the highest, is never erased). Let `r` be the revision at K (D4) and `n` the next *surviving*
+  revision above it. If `n.revision_no > r.revision_no + 1`, the missing revisions were published after `r` and
+  no later than `n`, i.e. by generations whose first interval started in `[start(gen(r)), start(gen(n))]`; they
+  could have been known at K only if that start is `<= K`. The activity is therefore **omitted** at K iff an erased
+  interval of the chain (`generation_id` NULL) starts in `[start(gen(r)), min(K, start(gen(n)))]` (inclusive,
+  conservative on ties). Otherwise `r` is served: the missing revision was published after K and cannot stand in.
+  Any omission implies such an erased interval with start `<= K`, so `e(K) > 0` and `erased_revisions_omitted` is
+  always on the response: **an activity is never omitted silently.** Revision numbers are contiguous otherwise
+  (the publisher appends `n+1`; legacy rows are revision 1), so a gap means erasure.
+  - Today's writers cannot produce a shared activity with a SnapTrade-only middle revision (the publisher links only
+    its own source), so this rule is defensive; it matters once a writer links a second source.
+- **Erasure restore** interval (`opened_by='erasure_restore'`): an ordinary non-erased pick; the generation it
+  reopens was already known from its first interval, so the surviving set is the same.
 
 ### 3.5 Backfilled intervals
 
@@ -135,8 +165,10 @@ Erasure deletes SnapTrade generations and their revisions and clears `generation
   move the boundary of an erased period. For activities the surviving set is unaffected either way, only whether a
   period answers `miss`.
 - Generations erased before #1643 whose bounds were deleted are attributed by the backfill to the previous generation;
-  for activities that lowers `N(K)` in that period, which again changes nothing because those revisions are gone.
-- Until the backfill runs, cuts before a chain's first interval are `miss`, never today's revisions.
+  for activities that changes nothing because those revisions are gone.
+- Until the backfill runs, cuts before a chain's first interval are `miss`, and cuts after it are
+  `history_unavailable` when the chain has surviving generations without an interval (step 3). Never today's
+  revisions, never a silently short set.
 
 ### 3.6 Settled cuts and reproducibility
 
@@ -149,96 +181,156 @@ transaction time and lock waits, configurable in `ReadApiSettings`). Unsettled c
 
 ## 4. Schema changes
 
-### 4.1 `activity_revisions.lifecycle` (required)
+### 4.1 Revision lifecycle (required)
 
 The cancellation state of a non-effective revision is not stored anywhere readable: `activities.status` reflects only
 the current effective revision, and FS-027 decisions identify cancellations only for source cancellations (an owner
 approval of a cancelled revision is a plain `accepted`). Without it D4 cannot exclude an activity that was cancelled
-at K and reinstated later.
+at K and reinstated later. Two storage options; the owner chooses (Q5). Both share the backfill rule, the gate and
+the read rule.
 
-Proposal (migration `migrate_activity_lifecycle`, dry run by default, same two-phase grant text pattern as #1643):
+**Option B (recommended): insert-only side table `activity_revision_lifecycles`.**
+
+- Table `(owner_id, revision_id PK, lifecycle ENUM('active','cancelled') NOT NULL, recorded_by
+  ENUM('publisher','backfill') NOT NULL, recorded_at)`, owner-scoped FK to `activity_revisions`. Added to
+  `IMMUTABLE_TABLES` (refuse every UPDATE). `BEFORE INSERT`: the revision must have non-NULL `generation_id`;
+  `cancelled` needs `supersedes_revision_id`; a `publisher` row's revision must belong to the chain's newest
+  generation by number (the publisher inserts in its own publish transaction; this holds under number reuse,
+  because the new generation is the head); a `backfill` row needs the gate below.
+- Publisher inserts one row per new revision in the same transaction (INSERT grant for `pdp_publisher`).
+- Erasure deletes the side rows of the revisions it deletes, before them (new entry in the `erasure_mysql.py` delete
+  list and plan, DELETE for `pdp_eraser`, an erasure guard in the `migrate_erasure_hardening` style).
+- Cost: one PK join (`LEFT JOIN ... ON l.revision_id = r.id`) in 5.2, one table in the erasure plan. No UPDATE grant
+  on the evidence table, no trigger swap, `activity_revisions` stays absolutely immutable. A publisher that forgets
+  the row is caught at read time (missing row = `history_unavailable`), not at insert time.
+- Apply order: dry run, `--emit-grants=roles`, `--apply` (side table, its triggers, gate tables),
+  `--emit-grants=tables`, **deploy the publisher and the eraser together**, stop every old writer, `--backfill`
+  (counts), `--backfill --apply`, `--emit-revokes`. The backfill covers every published revision without a row, so
+  revisions an old publisher wrote between `--apply` and the deploy are covered too.
+
+**Option A: column `activity_revisions.lifecycle` with a narrowed immutability trigger.**
 
 - `ALTER TABLE activity_revisions ADD COLUMN lifecycle ENUM('active','cancelled') NULL` (NULL = not yet recorded).
-  `ALTER` is DDL; the immutability trigger does not fire.
-- Publisher writes `lifecycle` on every new revision (part of `REVISION_COLUMNS`; content hash unchanged).
-- `BEFORE INSERT` trigger: a revision with non-NULL `generation_id` must have non-NULL `lifecycle`; a `cancelled`
-  revision must have `supersedes_revision_id` (mirrors the publisher rule that a cancellation is never revision 1).
-- **Backfill of existing published revisions, hash-verified.** `content_sha256` covers publisher version, header,
-  `valid_as_of`, type, amounts, currency, description and lifecycle, all stored. For each revision with
-  `generation_id` NOT NULL and `lifecycle` NULL, recompute the hash with `active` and with `cancelled`; exactly one
-  must match, else the backfill stops for that account with a code (`lifecycle_unprovable`) and the as-known-at read
-  stays refused there (below). The `BEFORE UPDATE` trigger is replaced by one that still refuses every update except
-  `lifecycle` from NULL to a value with every other column unchanged, and only while a migrator backfill session of
-  the calling connection is open (the `CONNECTION_ID()` session pattern of #1643). A closed flag row then refuses it
-  forever. Legacy revisions (`generation_id` NULL) stay NULL; they are never known (D3).
-- Read rule: a picked revision with `lifecycle` NULL fails closed with a new error `history_unavailable` (HTTP 409,
-  "as-known-at history is not complete for this account"), never a guess.
+  `ALTER` is DDL; no trigger fires. The publisher writes it on every new revision (`REVISION_COLUMNS`; hash
+  unchanged).
+- New `BEFORE INSERT` trigger `trg_activity_revisions_lifecycle_bi`: non-NULL `generation_id` needs non-NULL
+  `lifecycle`; `cancelled` needs `supersedes_revision_id`.
+- **Trigger swap, never unguarded.** `_migrate.py` only creates *missing* triggers, so the narrowed trigger gets a new
+  name, as in `migrate_erasure_hardening` (`_v2` guards created first, `_drop_old_guards` after): create
+  `trg_activity_revisions_bu_v2` (refuses every update except `lifecycle` NULL -> value with every other column
+  unchanged, under the gate below), then `DROP TRIGGER IF EXISTS trg_activity_revisions_bu`. MySQL runs both
+  `BEFORE UPDATE` triggers while both exist, so the table refuses every update until the drop. A later re-run of
+  `migrate_facts` would recreate the old refuse-all trigger; that is fail-closed (it only blocks the backfill again).
+- Apply order (binding, as #1643): dry run, `--emit-grants=roles`, `--apply` (column, gate tables,
+  `trg_activity_revisions_bu_v2`, drop of the old trigger, `trg_activity_revisions_lifecycle_bi`),
+  `--emit-grants=tables`, deploy the publisher that writes `lifecycle`, `--backfill` (counts),
+  `--backfill --apply`, `--emit-revokes`. The INSERT trigger is created **before** the deploy so that no published
+  revision with NULL lifecycle can be written after `--apply`: between `--apply` and the deploy the old publisher's
+  inserts are refused (publishes pause, fail closed, no wrong data), and the set of NULL rows the backfill must
+  prove is frozen at `--apply`. Before `--apply` the new publisher fails closed (unknown column).
+- Cost: UPDATE grant on an evidence table and an amended immutability trigger; no join.
 
-Alternative considered: an insert-only side table `activity_revision_lifecycles`. It avoids touching the revision
-trigger but adds a join to every page and a second invariant to keep in step; rejected unless the owner prefers not
-to amend the immutability trigger (Q5).
+**Recommendation: Option B.** Both are fail-closed and equally testable; B keeps the "committed evidence is never
+updated" rule of `activity_revisions` without exception and reuses the plain insert-gate pattern of #1643, for one
+PK join at personal scale. A is preferable only if the owner wants the lifecycle enforced at revision insert time.
+
+**Backfill (both options), hash-verified.** `content_sha256` covers publisher version, header, `valid_as_of`, type,
+amounts, currency, description and lifecycle, all stored. The migration pins the tuple of every historical
+`PUBLISHER_VERSION` of `publish/activities.py` (today only `portfolio-db-activity-publisher/1`; a test fails if the
+current constant is missing from the tuple). For each published revision without a recorded lifecycle it recomputes
+the hash for every (version, lifecycle) pair; it records the lifecycle iff the matching pairs all name **one**
+lifecycle. No match, or matches for both, is `lifecycle_unprovable`: that revision stays unrecorded, the account's
+as-known-at reads stay `history_unavailable`, and the backfill reports the count (no values). Legacy revisions
+(`generation_id` NULL) are never recorded; they are never known (D3).
+
+**Backfill gate (both options).** Same pattern as #1643: a session table `activity_lifecycle_backfill_sessions`
+(`connection_id`, `opened_at`, `closed_at`) that **only `pdp_migrator`** may INSERT into, opened with
+`CONNECTION_ID()` at the start of each account's transaction and closed before the commit (so an open session is never
+visible to another connection; a `BEFORE UPDATE` trigger lets a session close once), and a one-row closed flag
+`activity_lifecycle_backfill_closed` set by `--emit-revokes` (UPDATE and DELETE refused). The backfill write (A: the
+narrowed UPDATE; B: a `backfill` row) needs an open session of the **calling** connection and no closed flag.
+
+**Read rule.** A picked revision without a recorded lifecycle (A: NULL column; B: no side row) fails closed with
+`history_unavailable` (HTTP 409, "as-known-at history is not complete for this account"), never a guess.
 
 ### 4.2 Nothing else
 
-- No new column on intervals, generations or activities. `generation_no` on intervals and the existing
-  `idx_canonical_generation_intervals_from` serve the horizon query.
+- No new column on intervals, generations or activities, and no change to how publishers number generations
+  (alternative in Q9).
 - Indexes used by the page query: `idx_activities_account_trade_date (account_id, trade_date)` (InnoDB appends the PK
   `id`, so it orders `(trade_date, id)`), `uq_activity_revisions (activity_id, revision_no)` for the per-activity
-  probes, `canonical_generations` PK for `generation_id`. No new index is required at personal scale. If EXPLAIN on
-  the live schema (A18) shows a revision scan per probe, add `INDEX (activity_id, generation_id)` on
-  `activity_revisions` in the same migration.
+  probes, the intervals' FK index on `generation_id` for `known(...)` and the first-start lookups,
+  `idx_canonical_generation_intervals_from` for 5.1 and the erased-interval probe, `canonical_generations` PK. No new
+  index is required at personal scale. If EXPLAIN on the live schema (A18) shows a revision scan per probe, add
+  `INDEX (activity_id, generation_id)` on `activity_revisions` in the same migration.
 
 ## 5. SQL shape
 
 Every statement is parameterised and filters every table on `owner_id = %s`, like the existing `QUERIES`. Resource is a
-parameter (`'activities'`).
+parameter (`'activities'`). Shown with Option B; for Option A replace `l.lifecycle` by `r.lifecycle` and drop the
+join.
 
 ### 5.1 Horizon at K
 
 ```sql
-SELECT MAX(i.generation_no)                       AS known_no,
-       COUNT(*)                                   AS intervals,
+SELECT COUNT(*)                                   AS intervals,
        COALESCE(SUM(i.generation_id IS NULL), 0)  AS erased
 FROM canonical_generation_intervals i
 WHERE i.owner_id = %s AND i.account_id = %s AND i.resource = %s
   AND i.in_force_from <= %s;                       -- K
+
+SELECT COUNT(*) AS unplaced                         -- u: surviving generations with no interval
+FROM canonical_generations g
+WHERE g.owner_id = %s AND g.account_id = %s AND g.resource = %s
+  AND NOT EXISTS (SELECT 1 FROM canonical_generation_intervals i
+                  WHERE i.owner_id = %s AND i.owner_id = g.owner_id AND i.generation_id = g.id);
 ```
 
-The pick uses the existing `generation_as_of` statement unchanged.
+The pick uses the existing `generation_as_of` statement unchanged (its `newer_published` column is ignored, 3.2).
 
 ### 5.2 One page at K
+
+`KNOWN(x)` abbreviates `EXISTS (SELECT 1 FROM canonical_generation_intervals ki WHERE ki.owner_id = %s AND
+ki.generation_id = x.generation_id AND ki.in_force_from <= %s)` (K), and `START(x)` abbreviates
+`(SELECT MIN(si.in_force_from) FROM canonical_generation_intervals si WHERE si.owner_id = %s AND si.generation_id =
+x.generation_id)`.
 
 ```sql
 SELECT a.id, a.activity_class, a.trade_date, a.trade_at, a.time_precision, a.settle_date,
        a.instrument_id, r.revision_no, r.valid_as_of, r.observed_at, r.original_type,
-       <vstate columns of r>, r.currency, r.description, r.lifecycle
+       <vstate columns of r>, r.currency, r.description, l.lifecycle
 FROM activities a
 JOIN activity_revisions r
   ON r.owner_id = %s AND r.owner_id = a.owner_id AND r.activity_id = a.id
-JOIN canonical_generations g
+JOIN canonical_generations g                                 -- r's generation is of this chain
   ON g.owner_id = %s AND g.owner_id = r.owner_id AND g.id = r.generation_id
  AND g.account_id = a.account_id AND g.resource = %s
+LEFT JOIN activity_revision_lifecycles l
+  ON l.owner_id = %s AND l.owner_id = r.owner_id AND l.revision_id = r.id
 WHERE a.owner_id = %s AND a.account_id = %s
   AND a.trade_date >= %s AND a.trade_date <= %s              -- lo, hi (3.1)
   AND (a.trade_date, a.id) > (%s, %s)                        -- keyset
-  AND g.generation_no <= %s                                  -- N(K)
+  AND KNOWN(r)                                               -- D3
   -- D4: r is the newest revision known at K
   AND NOT EXISTS (
         SELECT 1 FROM activity_revisions r2
-        JOIN canonical_generations g2
-          ON g2.owner_id = %s AND g2.owner_id = r2.owner_id AND g2.id = r2.generation_id
         WHERE r2.owner_id = %s AND r2.activity_id = a.id
-          AND r2.revision_no > r.revision_no AND g2.generation_no <= %s)
-  -- 3.4: no erased revision right after r while a later one survives
-  AND NOT (
-        NOT EXISTS (SELECT 1 FROM activity_revisions r3
-                    WHERE r3.owner_id = %s AND r3.activity_id = a.id
-                      AND r3.revision_no = r.revision_no + 1)
-        AND EXISTS (SELECT 1 FROM activity_revisions r4
-                    WHERE r4.owner_id = %s AND r4.activity_id = a.id
-                      AND r4.revision_no > r.revision_no + 1))
-  -- D4: cancelled at K is not returned; NULL is returned and fails closed in the service
-  AND (r.lifecycle IS NULL OR r.lifecycle = 'active')
+          AND r2.revision_no > r.revision_no AND KNOWN(r2))
+  -- 3.4: omit iff an erased revision between r and the next survivor n may have been known at K
+  AND NOT EXISTS (
+        SELECT 1 FROM activity_revisions n
+        WHERE n.owner_id = %s AND n.activity_id = a.id
+          AND n.revision_no = (SELECT MIN(r5.revision_no) FROM activity_revisions r5
+                               WHERE r5.owner_id = %s AND r5.activity_id = a.id
+                                 AND r5.revision_no > r.revision_no)
+          AND n.revision_no > r.revision_no + 1
+          AND EXISTS (SELECT 1 FROM canonical_generation_intervals x
+                      WHERE x.owner_id = %s AND x.account_id = a.account_id AND x.resource = %s
+                        AND x.generation_id IS NULL
+                        AND x.in_force_from >= START(r)
+                        AND x.in_force_from <= LEAST(%s, START(n))))   -- K
+  -- D4: cancelled at K is not returned; a missing lifecycle is returned and fails closed in the service
+  AND (l.lifecycle IS NULL OR l.lifecycle = 'active')
 ORDER BY a.trade_date, a.id
 LIMIT %s;                                                    -- limit + 1
 ```
@@ -246,8 +338,8 @@ LIMIT %s;                                                    -- limit + 1
 Notes:
 
 - `a.status` is deliberately absent (3.3). Legacy staged activities never match (their revision has no generation).
-- Activities created after K are scanned and rejected by `g.generation_no <= N(K)`; the cost is bounded by the
-  business window. Acceptance A18 sets a budget.
+- Activities created after K are scanned and rejected by `KNOWN(r)`; the cost is bounded by the business window.
+  Acceptance A18 sets a budget.
 - The current (no-cut) query is unchanged.
 
 ## 6. Pagination stability
@@ -255,14 +347,20 @@ Notes:
 - Cursor scope (the string `codec.encode_cursor` binds) becomes
   `resource|account|as_of_utc|business_date|as_known_at_utc|start|end`. Cursors issued before the change have a
   different scope and are refused as `InvalidCursor` (they live for one paging session; acceptable).
-- Pin of an as-known-at page: `k:{picked_generation_id}:{N(K)}:{c(K)}:{e(K)}`. For a settled K the page set can only
-  change by
-  - an erasure (clears `generation_id`: `e(K)` changes; or deletes the picked generation: the pick changes),
-  - a backfill row before the chain's first interval (`c(K)` changes),
-  - an unsettled publish committing at `<= K` (`N(K)` and `c(K)` change).
-  Each changes the pin, and the next page is refused with `generation_changed`, never mixed. A new publish after K
-  never changes the pin, so paging a historical cut is not disturbed by ongoing syncs (unlike the current read,
-  whose pin includes the live watermark).
+- Pin of an as-known-at page: `k:{picked_generation_id}:{c(K)}:{e(K)}`. Derivation under D3: the known set at K is
+  the set of generations referenced by an interval with `in_force_from <= K`. Intervals are never deleted, so that set
+  changes only if an interval with start `<= K` is inserted or has its `generation_id` cleared. For a settled K this
+  happens only by
+  - an erasure: clears `generation_id` (`e(K)` changes) or deletes the picked generation (the pick changes);
+  - a backfill row before the chain's first interval (`c(K)` changes);
+  - an unsettled publish committing with start `<= K` (`c(K)` changes; the pick changes too).
+  Closing an interval (`in_force_to`) does not change the known set; it changes the pick only together with a new
+  interval at `<= K`. Each change alters the pin, and the next page is refused with `generation_changed`, never mixed.
+  A publish after K never changes the pin, whatever number it reuses, so paging a historical cut is not disturbed by
+  ongoing syncs (unlike the current read, whose pin includes the live watermark). The former `N(K)` component is
+  dropped: it is not meaningful under number reuse.
+- A lifecycle recorded by the backfill between two pages cannot mix data either: a page that touched an unrecorded
+  lifecycle was refused (`history_unavailable`) rather than served.
 - The keyset `(trade_date, id)` is unique and immutable (header fields never change), so no row is repeated or skipped
   inside one pin.
 - The current-read pin (generation id + effective-revision watermark) is unchanged.
@@ -270,13 +368,16 @@ Notes:
 ## 7. Privileges
 
 - `pdp_reader` already has table-level SELECT on `activities`, `activity_revisions`, `canonical_generations` and
-  `canonical_generation_intervals`; the new `lifecycle` column is covered. **No new reader grant.**
-- `pdp_publisher`: INSERT on `activity_revisions` already; the new column needs nothing more.
-- `pdp_migrator`: ALTER and TRIGGER (existing); for the backfill only, column UPDATE `(lifecycle)` on
-  `activity_revisions`, column SELECT on the hashed columns of `activity_revisions` and `activities` (header), INSERT
-  and column UPDATE `(closed_at)` on the new backfill session table, all revoked by the required `--emit-revokes`
-  step that also sets the closed flag. No DELETE, no table UPDATE, no `*.*`.
-- `pdp_eraser`: unchanged (it deletes revisions, never updates them).
+  `canonical_generation_intervals`. Option A: the new column is covered, **no new reader grant**. Option B: SELECT on
+  `activity_revision_lifecycles`.
+- `pdp_publisher`: A: nothing new (INSERT on `activity_revisions`). B: INSERT on the side table.
+- `pdp_eraser`: A: unchanged (it deletes revisions, never updates them). B: DELETE on the side table.
+- `pdp_migrator`: ALTER and TRIGGER (existing); column SELECTs its triggers read as definer; for the backfill only,
+  INSERT and column UPDATE `(closed_at)` on the session table, SELECT on both gate tables, column SELECT on the hashed
+  columns of `activity_revisions` and `activities` (header), and A: column UPDATE `(lifecycle)` on
+  `activity_revisions`, or B: INSERT on the side table. All backfill-only grants are revoked by the required
+  `--emit-revokes` step, which first sets the closed flag. No DELETE, no table UPDATE, no `*.*`. No writer role gets
+  any grant on the gate tables.
 - privileges.md gets a "Activity revision lifecycle (#1653)" section in the same style as "Generation in-force
   intervals".
 
@@ -284,17 +385,19 @@ Notes:
 
 | Case | Behaviour |
 |---|---|
-| **Clock step back at publish** (stamp `s2` earlier than the open interval's start `s1`) | Interval of the new generation starts at `s1` (clamped), `published_at = s2`. For `s2 <= K < s1` the new revisions are *not* known (D1): the same answer as the snapshot pick. |
-| **Same-microsecond close/open** (two publishes stamped `t`, or a clamp to the same start) | Intervals `g2 [t, t)` and `g3 [t, ...)`. At `K = t`, `N = 3` (both start at `t`) and the pick is `g3`; `g2`'s revisions are included, which is correct because `g2` committed before `g3`. For `K < t` neither. `g2` alone is never observable, as for snapshots. |
+| **Clock step back at publish** (stamp `s2` earlier than the open interval's start `s1`) | Interval of the new generation starts at `s1` (clamped), `published_at = s2`. For `s2 <= K < s1` the new revisions are *not* known (D1) and the read is a normal `hit` (no `newer_published` failure, 3.2): the same answer as the snapshot pick. |
+| **Generation number reused after a head erasure** | The new publish is known only from its own interval start; cuts between the erasure and that start are unchanged (section 9 step 7). |
+| **Same-microsecond close/open** (two publishes stamped `t`, or a clamp to the same start) | Intervals `g2 [t, t)` and `g3 [t, ...)`. At `K = t` both generations have an interval starting at `t`, so both are known and the pick is `g3`; `g2`'s revisions are included, which is correct because `g2` committed before `g3`. For `K < t` neither. `g2` alone is never observable, as for snapshots. |
 | **K inside an erased period** | `miss` + `generation_erased`, data null (Q1). |
 | **K after an erasure, outside erased periods** | Surviving revisions known at K + `erased_revisions_omitted`. |
-| **Shared activity lost a middle revision** | Omitted at cuts whose revision at K precedes the gap (3.4). |
+| **Shared activity lost a middle revision** | Omitted at K only if an erased interval starts between its revision's start and `min(K, next survivor's start)`; then `e(K) > 0` and the warning is present (3.4). Otherwise the earlier revision is served. |
 | **K before the chain's first interval** (new account, or history not yet backfilled) | `miss`. |
-| **Future K** | `InvalidRequest`. |
+| **Surviving generation without an interval** (backfill not run) | `history_unavailable` (409). |
+| **Future K** (explicit, or via `as_of` alone) | `InvalidRequest` (asymmetry with snapshot `as_of`, Q8). |
 | **K within `H` of now** | Answered, warning `as_known_at_unsettled`, page-stable via the pin. |
 | **Reader clock behind the DB stamps** | A K accepted as "not future" may lie after the newest interval start; the answer equals the current set at that moment and is flagged unsettled. No wrong data, only the warning. |
 | **Cancelled then reinstated** | Excluded between the cancellation's start and the reinstatement's start; included before and after. |
-| **Revision with `lifecycle` NULL picked** | `history_unavailable` (409), whole request; no partial page. |
+| **Picked revision without recorded lifecycle** | `history_unavailable` (409), whole request; no partial page. |
 | **Business cut excludes every row** | `hit` with `[]` (a date cut never proves completeness), never `verified-empty`. |
 | **`as_known_at` on positions/balances** | `InvalidRequest` (Q3). |
 | **Account kind without activities** | Every kind supports activities (`SUPPORTED_KINDS`); `unsupported` is unchanged for other resources. |
@@ -302,7 +405,8 @@ Notes:
 
 ## 9. Worked example (synthetic)
 
-Account `A` (placeholder id), source `csv_import` (C) and `snaptrade` (S). Instants are UTC.
+Account `A` (placeholder id), source `csv_import` (C) and `snaptrade` (S). Instants are UTC. `gN` has
+`generation_no` N, except g6.
 
 | Step | Instant | Generation | Content |
 |---|---|---|---|
@@ -312,23 +416,28 @@ Account `A` (placeholder id), source `csv_import` (C) and `snaptrade` (S). Insta
 | 4 | `t4` 2026-02-04T10:00Z | g4 (C) | Y r2: cancelled |
 | 5 | `t5` 2026-02-05T10:00Z | g5 (S) | Z r2: units corrected to 4 |
 | 6 | `E` 2026-02-06T10:00Z | erasure of S | g3, g5, Z deleted; g4 restored |
+| 7 | `t7` 2026-02-07T10:00Z | g6 (C), **`generation_no` 5** (head is g4 after the erasure, so `4 + 1`) | X r3: units corrected to 15 |
 
-Intervals after step 6: g1 `[t1,t2)`, g2 `[t2,t3)`, erased(3) `[t3,t4)`, g4 `[t4,t5)`, erased(5) `[t5,E)`,
-g4 `[E, -)` (`erasure_restore`).
+Intervals after step 7: g1 `[t1,t2)`, g2 `[t2,t3)`, erased(no 3) `[t3,t4)`, g4 `[t4,t5)`, erased(no 5) `[t5,E)`,
+g4 `[E,t7)` (`erasure_restore`), g6(no 5) `[t7,-)`. Two intervals now carry number 5.
 
-| `as_known_at` | Answer after step 6 | Answer before step 6 |
-|---|---|---|
-| `< t1` | `miss` | `miss` |
-| `[t1, t2)` | X r1, Y r1 | same |
-| `[t2, t3)` | X r2, Y r1 | same |
-| `[t3, t4)` | `miss` + `generation_erased` | X r2, Y r1, Z r1 |
-| `[t4, t5)` | X r2 + `erased_revisions_omitted` | X r2, Z r1 |
-| `[t5, E)` | `miss` + `generation_erased` | X r2, Z r2 |
-| `>= E` | X r2 + `erased_revisions_omitted` | n/a |
+| `as_known_at` | Before step 6 | After step 6 | After step 7 |
+|---|---|---|---|
+| `< t1` | `miss` | `miss` | `miss` |
+| `[t1, t2)` | X r1, Y r1 | same | same |
+| `[t2, t3)` | X r2, Y r1 | same | same |
+| `[t3, t4)` | X r2, Y r1, Z r1 | `miss` + `generation_erased` | same as after step 6 |
+| `[t4, t5)` | X r2, Z r1 | X r2 + `erased_revisions_omitted` | same as after step 6 |
+| `[t5, E)` | X r2, Z r2 | `miss` + `generation_erased` | same as after step 6 |
+| `[E, t7)` | n/a | X r2 + `erased_revisions_omitted` | X r2 + `erased_revisions_omitted` (**not** X r3: g6 is not known before `t7`, although an interval numbered 5 starts at `t5`) |
+| `>= t7` | n/a | n/a | X r3 + `erased_revisions_omitted` |
 
-Business cut: `as_of=2026-01-25T12:00:00-05:00, as_known_at=t2+1s` returns X r2 and Y r1 (`D(T)` 2026-01-25);
-`as_of=2026-01-25T12:00:00-05:00` alone (K is after step 5, before step 6) returns X r2 only (Y is cancelled at that
-K, Z trades after `D(T)`).
+Business cuts (answers after step 7 unless stated):
+
+- `as_of=2026-01-25T12:00:00-05:00, as_known_at=t2+1s`: `D(T)` 2026-01-25, K in `[t2,t3)`: X r2 and Y r1.
+- `as_of=2026-01-25T12:00:00-05:00` alone: `K := T` = 2026-01-25T17:00Z, before `t1`: `miss`.
+- `as_of=2026-02-04T12:00:00-05:00` alone: `K := T` = 2026-02-04T17:00Z in `[t4,t5)`, `D(T)` 2026-02-04. Before
+  step 6: X r2 and Z r1 (Y cancelled at K). After step 6 or 7: X r2 + `erased_revisions_omitted`.
 
 ## 10. Acceptance (testable)
 
@@ -336,33 +445,46 @@ Unit tests use the fake repository and SQL-text assertions; live tests use a thr
 `DB_*` / `MYSQL_*` (repo rule), synthetic rows only.
 
 - **A1** `as_known_at` before the chain's first interval answers `miss`, data and coverage null.
-- **A2** Every row of the section 9 table, both columns, as a parametrised test (fake repo and live).
-- **A3** A correction changes cuts at or after its generation's interval start and no earlier cut (FR-059).
+- **A2** Every row of the section 9 table, all three columns, and the three business-cut examples (including the
+  `miss` for `as_of=2026-01-25T12:00:00-05:00` alone), as a parametrised test (fake repo and live).
+- **A3** A correction changes cuts at or after its generation's first interval start and no earlier cut (FR-059).
 - **A4** Cancelled then reinstated: excluded exactly between the two interval starts.
 - **A5** `as_of` alone equals `as_known_at = as_of` plus `end_date = D(as_of)` in the caller's offset; two offsets
   of the same instant across midnight give different business dates and different scopes.
 - **A6** Both parameters with K earlier than T and with K later than T.
 - **A7** Erased pick answers `miss` + `generation_erased`; non-erased pick with `e(K) > 0` serves survivors with
   `erased_revisions_omitted` and never `verified-empty`.
-- **A8** Shared activity with an erased middle revision is omitted at the earlier cut, present at later cuts.
-- **A9** Clock step back: publish with a stamp before the open interval's start; reads at `s2 <= K < s1` exclude it;
-  the snapshot pick and the activity horizon agree.
+- **A8** Shared activity with an erased middle revision: omitted at a cut where the erased interval starts at or
+  before K (with `erased_revisions_omitted`), served at the earlier revision at a cut before the erased interval's
+  start (`e(K) = 0`, no omission), present at the newer revision after the next survivor's start.
+- **A9** Clock step back: publish with a stamp before the open interval's start; reads at `s2 <= K < s1` exclude it
+  and answer `hit` (not `Unavailable`) although `newer_published` of the pick is 1; the snapshot pick and the
+  activity known set agree.
 - **A10** Same-microsecond intervals: `K = t` includes both generations' revisions; `K = t - 1µs` neither.
 - **A11** Backfilled intervals answer like written ones; a backfill row inserted between two pages refuses the next
   page with `generation_changed`.
 - **A12** Consistency: for a settled K after the newest interval start, the as-known-at set equals the current read
   (same ids, revision numbers and values).
 - **A13** Pagination: walking a settled cut at limit 1..3 yields the full set with no gap or repeat while publishes of
-  the same account commit between pages; an erasure between pages refuses the next page.
+  the same account commit between pages (including one that reuses an erased number); an erasure between pages
+  refuses the next page.
 - **A14** Cursor from a current read, or one with another `as_known_at` / `as_of` / date bound, is `InvalidCursor`.
-- **A15** Future K is `InvalidRequest`; K within `H` carries `as_known_at_unsettled`.
-- **A16** A picked revision with `lifecycle` NULL gives `history_unavailable` for the whole request.
-- **A17** Lifecycle backfill: recomputed hash matches exactly one lifecycle for every published revision in the
-  fixtures; a tampered row stops with `lifecycle_unprovable`; after the closed flag, an UPDATE of `lifecycle` is
-  refused by the trigger; any other column update is still refused.
-- **A18** Live EXPLAIN of 5.2 uses `idx_activities_account_trade_date` and `uq_activity_revisions` (no full scan of
-  `activity_revisions`); a synthetic account with 20k activities and 3 revisions each answers a 100-row page within
-  the read API's existing latency budget on the owner PC.
+- **A15** Future K (explicit, and via `as_of` alone) is `InvalidRequest`; K within `H` carries
+  `as_known_at_unsettled`.
+- **A16** A picked revision without a recorded lifecycle gives `history_unavailable` for the whole request; a chain
+  with a surviving generation that has no interval gives `history_unavailable` at a K after its first interval.
+- **A17** Lifecycle backfill and gate: the pinned version tuple contains the current `PUBLISHER_VERSION`; the
+  recomputed hash names exactly one lifecycle for every published revision in the fixtures (fixtures under every
+  pinned version); a tampered row stops with `lifecycle_unprovable` and stays unrecorded; while a migrator session
+  of connection 1 is open, connection 2 (also as migrator, and as publisher) cannot write a backfill lifecycle
+  (A: update; B: `backfill` row); after the closed flag, the backfill write is refused for every connection; any
+  other update of `activity_revisions` is refused at every point of the apply order (A: the table is never
+  unguarded during the trigger swap; B: the table's trigger is never changed).
+- **A18** Live EXPLAIN of 5.2 uses `idx_activities_account_trade_date`, `uq_activity_revisions` and the intervals'
+  `generation_id` index (no full scan of `activity_revisions` or the intervals); a synthetic account with 20k
+  activities, 3 revisions each and 2k generations answers a 100-row page at a mid-history K with **p95 <= 300 ms**
+  server side (repository + service, 50 warm runs) on the owner PC. No latency budget exists in
+  `read_api/settings.py` today (only `READ_TIMEOUT_S = 15`); the test defines this one as a module constant.
 - **A19** SQL-text test: every table in the new statements has the `owner_id = %s` predicate; another owner's account
   is `not found`.
 - **A20** Envelope labelled `private_no_model`; `rolled_back` never appears on an activities read; no provider or
@@ -371,17 +493,22 @@ Unit tests use the fake repository and SQL-text assertions; live tests use a thr
   #1643 tests pass untouched).
 - **A22** Acceptance matrix: AT-33 and FR-054 rows move to `covered` for activities, citing these tests; the
   `activities_as_of_is_refused...` test is replaced.
+- **A23** Number reuse after a head erasure (live, real publisher and eraser): erase the SnapTrade head, publish a
+  CSV correction that takes the erased number (asserted), then a cut between the erasure and the new interval's
+  start returns the previous revision and a cut after it returns the correction. Reverse-verified: the test fails if
+  `KNOWN` is replaced by `generation_no <= MAX(generation_no at <= K)`.
 
 ## 11. Proposed implementation issues (not filed)
 
 | # | Title | Size | Depends on | Scope |
 |---|---|---|---|---|
-| I1 | `feat(portfolio-db): record activity revision lifecycle (#1653)` | M | none | Migration `migrate_activity_lifecycle` (column, INSERT trigger, narrowed UPDATE trigger, backfill session and closed flag, grants and revokes text), publisher writes `lifecycle`, hash-verified backfill CLI (dry run default), data-model 3.6 and privileges.md. Tests A16 (repository side), A17. |
-| I2 | `feat(read-api): activity as-of and as-known-at reads over in-force intervals (#1653)` | M | I1 | Router param, service semantics (3.1-3.6), repository SQL 5.1/5.2, cursor scope and pin, new warnings and `history_unavailable`, settle horizon setting. Unit tests A1-A16, A19-A21 on the fake repo and SQL text. |
-| I3 | `test(read-api): live MySQL acceptance for activity as-known-at (AT-33)` | S | I2 | Throwaway-schema tests A2, A8-A11, A13, A18; acceptance matrix update A22. Could be batched into I2's PR if the PR stays reviewable. |
+| I1 | `feat(portfolio-db): record activity revision lifecycle (#1653)` | M | none | Option chosen in Q5. Migration `migrate_activity_lifecycle` (B: side table, its triggers, erasure delete and guard; A: column, INSERT trigger, `_v2` UPDATE trigger then drop of the old one), backfill session and closed-flag tables, apply order, grants and revokes text, publisher (and B: eraser) writes, hash-verified backfill CLI over the pinned publisher versions (dry run default), data-model 3.6 and privileges.md. Tests A16 (repository side), A17. |
+| I2 | `feat(read-api): activity as-of and as-known-at reads over in-force intervals (#1653)` | M | I1 | Router param, service semantics (3.1-3.6), repository SQL 5.1/5.2 with the interval-based `KNOWN`, unplaced-generation check, gap rule, `newer_published` ignored for activities, cursor scope and pin, new warnings and `history_unavailable`, settle horizon setting. Unit tests A1-A16, A19-A21. |
+| I3 | `test(read-api): live MySQL acceptance for activity as-known-at (AT-33)` | S | I2 | Throwaway-schema tests A2, A8-A11, A13, A18 (with the p95 budget), A23; acceptance matrix update A22. Could be batched into I2's PR if the PR stays reviewable. |
 | I4 | `feat(snaptrade-cached): pass as_known_at through the DB-only provider and PM readers` | S | I2 | Only if the owner wants the parameter in OpenBB provider and PM/advisor callers now (Q2); otherwise deferred. |
 
-Suggested batching (local CI is the gate): I1 alone (migration review), then I2 + I3 in one PR.
+Suggested batching (local CI is the gate): I1 alone (migration review), then I2 + I3 in one PR. If the owner picks
+Q9's alternative, it is a separate issue before I2 (it changes the shared snapshot publisher path).
 
 ## 12. Open owner questions
 
@@ -395,16 +522,24 @@ Suggested batching (local CI is the gate): I1 alone (migration review), then I2 
   knowledge-cut `as_of` for a uniform client contract?
 - **Q4. Settle-date basis.** Is a `date_basis=settle` option needed (cash-ledger views), or is trade date enough for
   M6?
-- **Q5. Lifecycle storage.** Column on `activity_revisions` with a narrowed immutability trigger (recommended) or an
-  insert-only side table?
+- **Q5. Lifecycle storage.** Option B, insert-only side table (recommended: no UPDATE on evidence, no trigger swap,
+  one PK join, one more table in the erasure plan), or Option A, column with a narrowed immutability trigger
+  (insert-time enforcement, UPDATE grant on an evidence table during the backfill)?
 - **Q6. Live data.** Has the activities publisher written to the live `openbb_portfolio` yet? If not, the I1 backfill
   is a no-op and can ship as a guard that refuses to run on a non-empty set until reviewed.
-- **Q7. Settle horizon.** Is `H = 5 minutes` acceptable, and should future cuts be refused (this design) or clamped to
-  now with the unsettled warning?
+- **Q7. Settle horizon.** Is `H = 5 minutes` acceptable?
+- **Q8. Business date zone and future instants.** (a) `D(T)` uses the caller's offset; should it instead use the
+  account's or the exchange's zone (needs a stored zone per account or per instrument)? (b) With `as_of` alone,
+  `K := T`, so a slightly-future `as_of` is refused for activities but accepted for snapshots. Keep the refusal
+  (this design), or clamp `K` to the reader's clock with `as_known_at_unsettled` when only `as_of` is given? Should
+  an explicit future `as_known_at` also be clamped rather than refused?
+- **Q9. Generation numbering.** This design makes knowledge time independent of `generation_no`. Alternative: number
+  new publishes from `MAX(generation_no)` over the chain's intervals and generations (`+1`), so numbers are never
+  reused after an erasure, and add a uniqueness check on numbered intervals per chain. That changes the shared
+  `SQL_LOCK_CHAIN` path, so every snapshot publisher too; not needed for #1653.
 
-## 13. Observation outside scope (to verify, not changed here)
+## 13. Out of scope
 
-`activity_revisions.supersedes_revision_id` is a foreign key to `activity_revisions`. Erasure deletes SnapTrade
-revisions of shared activities that no other source link keeps (3.4). If a kept revision supersedes a deleted one, the
-delete would hit that key. Worth a targeted erasure test with a shared activity whose middle revision is SnapTrade-only;
-if it fails, that is an erasure issue, not part of #1653.
+The latent erasure foreign-key bug (`activity_revisions.supersedes_revision_id` referencing a SnapTrade-only revision
+that erasure deletes) is tracked as #1673 (erasure fails with 1451 when a kept activity revision supersedes an erased
+SnapTrade-only revision). It is not part of #1653; the gap rule in 3.4 is written for the state after that fix.
