@@ -312,17 +312,28 @@ the container (only if the script started it; the name is unique per run) and
 deletes the temporary password file. The script exports the isolation variables
 (temp `HOME`, dead `DB_*`/`MYSQL_*`) itself.
 
-What it proves with synthetic data: CSV and SnapTrade position snapshots and
-activities are published; the connector is paused then disconnected through the
-real control plane; stale-epoch, paused and disconnected SnapTrade batches
-(snapshots and activities) are refused; every column of every row in the
-snapshot, position, generation, receipt, lineage and activity tables is
-unchanged (full-row comparison), as are the rows of the legacy compat view; new
-CSV snapshot and CSV activity publishes still succeed and the earlier rows are
-still present. It makes no SnapTrade or brokerage call.
+What it proves with synthetic data: CSV and SnapTrade position snapshots,
+balances and activities are published, and synthetic Bank of America checking and
+card files are imported through the import wizard (`extract_bofa` and
+`SqlTarget.publish`) into a scratch legacy schema; the connector is paused then disconnected through
+the real control plane; stale-epoch, paused and disconnected SnapTrade batches
+(position snapshots, balances and activities) are refused; every column of every
+row in the snapshot, position, balance, generation, receipt, lineage and activity
+tables is unchanged (full-row comparison), as is every row of every table in the
+scratch legacy schema (including `bank_transactions`, the BofA flows) and of every
+compat view (`compat_portfolio_positions`, `compat_portfolio_basket` and each
+`legacy_*` view); new CSV snapshot, CSV balances and CSV activity publishes still
+succeed, the earlier rows are still present, and a BofA re-import still works
+(all rows skipped as duplicates). It makes no SnapTrade or brokerage call.
 
-Scope limit: this is partial SC-014/AT-25 coverage. Balances, BofA flows and the
-legacy compat tables are not exercised (gap G-5).
+BofA note: Bank of America is a CSV import source of the wizard, not a
+connector. Its transactions live only in the legacy `bank_transactions` table
+(read through `legacy_bank_transactions`); the PDP canonical schema has no BofA
+fact table, so the connector control plane cannot touch it. The drill therefore
+asserts the legacy rows are unchanged; no PDP-DB BofA path is invented.
+
+Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical);
+it is not part of the drill.
 
 ## 7. Allowed and forbidden operational metrics
 
@@ -369,4 +380,4 @@ reason class), never a free-text or id-valued label.
 | G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Not implemented; pause, resume and disconnect are wizard HTTP routes only. |
 | G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
-| G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Not covered by the drill; extend `test_rollback_drill_live.py`. |
+| G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
