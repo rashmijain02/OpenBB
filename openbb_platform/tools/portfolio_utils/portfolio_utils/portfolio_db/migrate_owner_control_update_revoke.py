@@ -11,11 +11,11 @@ rewrite ``approved_at`` / ``approved_resources``, move a binding to another
 owner or provider, or rewrite a source link's ``owner_id``, ``account_id`` or
 ``source_kind`` (the #1630 source-link fence).
 
-``SELECT`` and ``INSERT`` stay: the legacy text granted exactly what current
-``migrate_core`` grants. Only the table-level ``UPDATE`` differs, so only it is
-revoked. No current code inserts into ``connector_bindings`` as
-``pdp_owner_control``; that table-level ``INSERT`` is kept to match
-``migrate_core`` and is tracked for narrowing in a follow-up.
+``SELECT`` and ``INSERT`` stay: apart from the table-level ``UPDATE`` the
+legacy text granted what ``migrate_core`` granted at #1611, so only that
+``UPDATE`` is revoked. The unused ``INSERT`` on ``connector_bindings`` is
+revoked separately by ``migrate_owner_control_binding_insert_revoke`` (#1678);
+the two apply in either order.
 
 Phase 2 text (after ``--apply``), per table: ``REVOKE IF EXISTS UPDATE ...
 IGNORE UNKNOWN USER`` (MySQL 8.0.30+; does not fail when the role was never

@@ -380,27 +380,42 @@ INSERT_BINDING = (
 
 
 def test_owner_control_cannot_insert_a_binding_with_a_locked_ref(world: World):
-    """#1630: a new row cannot reuse the ref a disconnect locked (same owner)."""
+    """#1630: a new row cannot reuse the ref a disconnect locked (same owner).
+
+    Since #1678 ``pdp_owner_control`` has no INSERT on ``connector_bindings``
+    at all (1142); the trigger still refuses a locked ref for every inserter,
+    so it is exercised as the scratch admin.
+    """
     w = world
     control = control_for(w)
     control.disconnect(w.owner, "snaptrade", confirm="disconnect")
     conn = _owner_control_conn(control)
     try:
+        _rejected(
+            conn,
+            INSERT_BINDING,
+            (w.owner, "snaptrade", "synthetic-key-ref-new"),
+            code=1142,
+        )
+    finally:
+        conn.close()
+    admin = w.admin()
+    try:
         for name in ("synthetic-key-ref", "Synthetic-Key-Ref"):
             msg = _rejected(
-                conn, INSERT_BINDING, (w.owner, "snaptrade", name), code=1644
+                admin, INSERT_BINDING, (w.owner, "snaptrade", name), code=1644
             )
             assert "synthetic" not in msg.lower()
         long = "k" * 64
         _exec(
-            w.admin(),
+            admin,
             INSERT_BINDING,
             (w.owner, "snaptrade", f"{cc.LOCKED_SECRET_PREFIX}{long}"),
         )
-        _rejected(conn, INSERT_BINDING, (w.owner, "snaptrade", long + "-x"), code=1644)
+        _rejected(admin, INSERT_BINDING, (w.owner, "snaptrade", long + "-x"), code=1644)
         # a new name, or another owner's locked ref, is fine
-        _exec(conn, INSERT_BINDING, (w.owner, "snaptrade", "synthetic-key-ref-new"))
-        other = _owner(w.admin(), w.s.core_db, f"o2{w.s.tag}")
-        _exec(conn, INSERT_BINDING, (other, "snaptrade", "synthetic-key-ref"))
+        _exec(admin, INSERT_BINDING, (w.owner, "snaptrade", "synthetic-key-ref-new"))
+        other = _owner(admin, w.s.core_db, f"o2{w.s.tag}")
+        _exec(admin, INSERT_BINDING, (other, "snaptrade", "synthetic-key-ref"))
     finally:
-        conn.close()
+        admin.close()
