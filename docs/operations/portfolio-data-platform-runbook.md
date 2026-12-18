@@ -63,6 +63,7 @@ Order and the special cases:
 | 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
 | 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (no grants). Two guarded `ALTER TABLE` statements, each a no-op on re-run: an INSTANT `ADD COLUMN` of `channel` and `reason_sha256` on `connector_lifecycle_events`, then `ADD CONSTRAINT chk_lifecycle_reason_sha256 CHECK`, which on MySQL 8.4 **copies the table** (`ALGORITHM=COPY`; INPLACE fails with 1845) and blocks writes to it while it runs. The table is small; run this step in the maintenance window. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
+| 9 | `migrate_generation_intervals` (#1643) | Requires `migrate_pointer_rollback` (7). Owner, after a backup, in this order only: (a) `--emit-grants=roles`; (b) `--apply`; (c) `--emit-grants=tables`; (d) deploy the code that writes and reads the in-force intervals, with every old publisher, rollback and erasure process stopped (the new code fails closed until (c): no publish, rollback or erasure commits); (e) `--backfill` (dry run: counts only); (f) `--backfill --apply`, immediately after (e); (g) **required, only after (f):** `--emit-revokes` and apply its text. It first sets the one-row closed flag (`generation_interval_backfill_closed`; from then on every `backfill` interval row is refused, by anyone, for good), then revokes the migrator's INSERT on `canonical_generation_intervals`, its INSERT and UPDATE on `generation_interval_backfill_sessions` and the backfill-only column SELECTs (SELECT on those tables and the trigger's chain columns stay, the INSERT trigger reads them as definer). Applied before (f), it closes the backfill without one. Until (g), only a migrator session can write a `backfill` row; no writer role has any grant on the gate tables. Never backfill before the deploy: old code moving a pointer after the backfill leaves a stale open interval that the new code closes late, and closed intervals cannot be corrected. The backfill only writes before each chain's first existing interval (the INSERT trigger refuses anything else), so re-running it writes nothing; until (f), as-of reads before a chain's first interval answer `miss`. Details: privileges.md, "Generation in-force intervals (#1643)". |
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -216,7 +217,7 @@ body false | curl -s -b jar -H @hdr -H 'Content-Type: application/json' \
 
 A refusal is HTTP 409 with a `reason` code: `stale_pointer` (list again),
 `target_not_earlier`, `target_not_accepted`, `target_erased`,
-`connector_fence_open` (finish steps 1-2), `history_conflict` (see below),
+`connector_fence_open` (finish steps 1-2),
 `restore_fence_closed` / `connector_erased` (SnapTrade target behind the
 erasure fence). Without the wizard, the operator CLI does the same with channel
 `operator_cli` (dry run unless `--apply`; `PDP_POINTER_ROLLBACK_DB_*` in the
@@ -234,12 +235,12 @@ The rollback stays in place only while SnapTrade stays stopped for the account:
 a later accepted publish supersedes it once the connector resumes and the link
 is included. Read paths label the generation `rolled_back`.
 
-History caveat (#1643): re-activating a generation reopens its as-of window.
-A rollback to a generation older than one that was itself restored by an
-earlier rollback would make as-of reads in between return the wrong
-generation, so it is refused (`history_conflict`); pick the generation the
-earlier rollback restored, or wait for #1643. Erasure's restore of the previous
-generation reopens a window the same way.
+As-of history (#1643): every pointer move records the period each generation was
+in force (`canonical_generation_intervals`), so as-of reads stay exact after any
+sequence of rollbacks, publishes and erasure restores. A rollback to a
+generation older than one an earlier rollback restored is allowed (the #1640
+`history_conflict` refusal is gone). An as-of instant when an erased generation
+was in force answers `miss` with the warning `generation_erased`.
 
 **Step 4: keep historical receipts and source versions.** Nothing to run.
 Do not run erasure, `DELETE` or any prune on `openbb_portfolio` or
@@ -420,7 +421,7 @@ reason class), never a free-text or id-valued label.
 |---|---|---|
 | G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | Resolved by #1640: `/owner/pointer-rollback` and the `pointer_rollback` CLI (section 3, step 3). |
 | G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
-| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
+| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Resolved by #1643: in-force intervals (section 2, step 9); erased periods answer `generation_erased`. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
 | G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |

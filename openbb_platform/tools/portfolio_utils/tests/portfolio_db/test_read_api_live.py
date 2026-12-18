@@ -114,6 +114,21 @@ def _publish(conn, db, owner, account, resource, snap, number, at, marker=1) -> 
         " published_at, effective_marker) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
         (gid, owner, account, resource, number, snap, rid, at, at, marker),
     )
+    if marker == 1:  # #1643: what the publisher records for as-of reads
+        _exec(
+            conn,
+            f"UPDATE `{db}`.canonical_generation_intervals SET in_force_to=%s"
+            " WHERE owner_id=%s AND account_id=%s AND resource=%s"
+            " AND in_force_to IS NULL",
+            (at, owner, account, resource),
+        )
+        _exec(
+            conn,
+            f"INSERT INTO `{db}`.canonical_generation_intervals (owner_id,"
+            " account_id, resource, generation_id, generation_no, in_force_from,"
+            " opened_by) VALUES (%s,%s,%s,%s,%s,%s,'publish')",
+            (owner, account, resource, gid, number, at),
+        )
     return gid
 
 
