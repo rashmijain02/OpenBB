@@ -149,6 +149,19 @@ def test_rollback_cli_refuses_a_multi_line_reason_file(tmp_path):
 
 TRIGGER = f"trg_{mr.TABLE}_bu"
 DEFINER = "migrator@%"
+SQL_MODE = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+
+
+def _migration_trigger(sql_mode: str = SQL_MODE) -> tuple:
+    """``information_schema.TRIGGERS`` row incl. ``SQL_MODE`` (#1727)."""
+    return (
+        rr.TRIGGER.expect.statement,
+        "BEFORE",
+        "UPDATE",
+        mr.TABLE,
+        DEFINER,
+        sql_mode,
+    )
 
 
 class Cursor:
@@ -163,8 +176,10 @@ class Cursor:
         db = self.db
         if s == "SELECT DATABASE()":
             self._result = [(db.database,)]
-        elif s == "SELECT CURRENT_USER()":
-            self._result = [(DEFINER,)]
+        elif s == "SELECT CURRENT_USER(), @@SESSION.sql_mode":
+            self._result = [(DEFINER, db.sql_mode)]
+        elif s.startswith("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE"):
+            self._result = [(n, mr.TABLE) for n in db.undeclared]
         elif s.startswith("SELECT ACTION_STATEMENT"):
             self._result = [db.trigger] if db.trigger else []
         elif s.startswith("SELECT COUNT(id)"):
@@ -178,13 +193,8 @@ class Cursor:
         elif s.startswith("CREATE TRIGGER"):
             if db.fail_create:
                 raise RuntimeError("create failed")
-            db.trigger = (
-                rr.TRIGGER.expect.statement,
-                "BEFORE",
-                "UPDATE",
-                mr.TABLE,
-                DEFINER,
-            )
+            # MySQL stores the creating session's definer and sql_mode
+            db.trigger = _migration_trigger(db.sql_mode)
         elif s.startswith("UPDATE"):
             if db.trigger:
                 raise RuntimeError("append-only")
@@ -210,13 +220,9 @@ class FakeDb:
         self.database = "openbb_portfolio"
         self.rows = dict(rows)
         self.pending: dict[str, str] = {}
-        self.trigger: tuple | None = (
-            rr.TRIGGER.expect.statement,
-            "BEFORE",
-            "UPDATE",
-            mr.TABLE,
-            DEFINER,
-        )
+        self.trigger: tuple | None = _migration_trigger()
+        self.sql_mode = SQL_MODE
+        self.undeclared: list[str] = []
         self.log: list[str] = []
         self.fail_update: Exception | None = None
         self.fail_create = False
@@ -326,17 +332,51 @@ def test_redaction_reports_a_trigger_that_could_not_be_restored():
     assert json.loads(lines[-1])["error"] == "trigger_restore_failed"
 
 
-@pytest.mark.parametrize("field", [0, 4])  # statement, definer
+@pytest.mark.parametrize("field", [0, 4, 5])  # statement, definer, sql_mode
 def test_redaction_refuses_when_the_trigger_is_not_the_migration_s(field):
     db = FakeDb(_rows())
     trig = list(db.trigger)
-    trig[field] = "BEGIN SET @x = 1; END" if field == 0 else "root@localhost"
+    trig[field] = {0: "BEGIN SET @x = 1; END", 4: "root@localhost", 5: ""}[field]
     db.trigger = tuple(trig)
     code, lines = _run(db, "--apply", "--yes")
     assert code == 2
     assert json.loads(lines[-1]) == {"refused": "trigger_mismatch"}
     assert db.rows == _rows()
     assert not any(s.startswith(("DROP", "UPDATE", "CREATE")) for s in db.log)
+
+
+def test_redaction_refuses_a_session_with_another_sql_mode():
+    db = FakeDb(_rows())
+    db.sql_mode = "NO_ENGINE_SUBSTITUTION"  # trigger stored under SQL_MODE
+    code, lines = _run(db, "--apply", "--yes")
+    assert (code, json.loads(lines[-1])) == (2, {"refused": "trigger_mismatch"})
+    assert db.rows == _rows() and _ddl(db) == []
+
+
+def test_redaction_sql_mode_compares_as_a_set_of_flags():
+    db = FakeDb(_rows())
+    db.sql_mode = "no_engine_substitution, STRICT_TRANS_TABLES"
+    code, _ = _run(db, "--apply", "--yes")
+    assert code == 0 and db.trigger[5] == db.sql_mode
+
+
+@pytest.mark.parametrize("argv", [(), ("--apply", "--yes")])
+def test_redaction_refuses_an_undeclared_trigger_on_the_table(argv):
+    db = FakeDb(_rows())
+    db.undeclared = ["trg_planted_1740"]  # e.g. FOLLOWS the guard (#1727)
+    code, lines = _run(db, *argv)
+    assert (code, json.loads(lines[-1])) == (2, {"refused": "trigger_unexpected"})
+    assert "trg_planted" not in "".join(lines)
+    assert db.rows == _rows() and _ddl(db) == []
+
+
+def test_restore_trigger_refuses_an_undeclared_trigger_on_the_table():
+    db = FakeDb(_rows())
+    db.trigger = None
+    db.undeclared = ["trg_planted_1740"]
+    code, lines = _run(db, "--restore-trigger", "--yes")
+    assert (code, json.loads(lines[-1])) == (2, {"refused": "trigger_unexpected"})
+    assert db.trigger is None and _ddl(db) == []
 
 
 def test_redaction_refuses_another_database():
@@ -400,13 +440,7 @@ def test_restore_trigger_recreates_the_exact_trigger_only_when_missing():
     assert _ddl(db) == [
         f"CREATE TRIGGER {TRIGGER} BEFORE UPDATE ON {mr.TABLE} FOR EACH ROW"
     ]
-    assert db.trigger == (
-        rr.TRIGGER.expect.statement,
-        "BEFORE",
-        "UPDATE",
-        mr.TABLE,
-        DEFINER,
-    )
+    assert db.trigger == _migration_trigger(SQL_MODE)
     code, lines = _run(db)  # verifies again; the redaction had committed
     assert code == 0 and json.loads(lines[-1])["raw_reasons"] == 0
 

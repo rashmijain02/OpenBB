@@ -14,19 +14,22 @@ UPDATE. With ``--apply`` the script, as the migrator (``PDP_PORTFOLIO_DB_*``,
 the trigger's definer):
 
 1. checks that the trigger is exactly the one ``migrate_pointer_rollback``
-   creates (statement, timing, event, table, definer = ``CURRENT_USER()``);
-   a missing trigger is refused ``trigger_missing`` and any other difference
-   ``trigger_mismatch``, both before any change;
+   creates (statement, timing, event, table, definer = ``CURRENT_USER()`` and
+   ``SQL_MODE`` = the session's, the same checks as ``_migrate`` (#1727)); a
+   missing trigger is refused ``trigger_missing``, any other difference
+   ``trigger_mismatch`` and a trigger on the table that no portfolio_db
+   migration declares ``trigger_unexpected``, all before any change;
 2. ``DROP TRIGGER``, then one transaction that updates only ``reason`` on the
    raw rows (``WHERE id = %s AND reason NOT REGEXP '^sha256:[0-9a-f]{64}$'``),
    then commit (rollback on any error);
-3. always re-creates the identical trigger and verifies it again
+3. always re-creates the identical trigger on the same session (so it stores
+   the session's definer and ``SQL_MODE``) and verifies it again
    (``trigger_restore_failed``, exit 1, if it cannot).
 
 If the run is killed between ``DROP`` and ``CREATE``, a re-run refuses
 ``trigger_missing``; ``--restore-trigger`` then re-creates and verifies the
 migration's exact trigger. It refuses ``trigger_present`` when any trigger of
-that name exists, so it never replaces one.
+that name exists, so it never replaces one, and ``trigger_unexpected`` as above.
 
 **Run window.** Between steps 2 and 3 the trigger is absent, and it guards
 every owner's and account's decisions, not only the rows being redacted. The
@@ -76,11 +79,15 @@ from ._migrate import (
     _TRIGGER_DEFINITION,
     MissingSettings,
     TargetRefused,
+    UnexpectedTrigger,
     _db_error_types,
     _describe,
     _trigger_differences,
+    declared_portfolio_triggers,
     default_connect,
+    refuse_unexpected_triggers,
     resolve_target,
+    session_identity,
 )
 from .operator_auth import normalise_reason
 
@@ -136,15 +143,25 @@ def _trigger_row(cur: Any) -> tuple | None:
     return cur.fetchone()
 
 
+def _refuse_unexpected(cur: Any) -> None:
+    """Refuse ``trigger_unexpected`` for an undeclared trigger on the table (#1727)."""
+    allowed = declared_portfolio_triggers().get(TABLE, frozenset()) | {TRIGGER.name}
+    try:
+        refuse_unexpected_triggers(cur, {TABLE: allowed})
+    except UnexpectedTrigger:
+        raise _Refused("trigger_unexpected") from None
+
+
 def _check_trigger(cur: Any) -> None:
-    """Refuse ``trigger_missing`` or ``trigger_mismatch`` unless it is the migration's."""
+    """Refuse unless the trigger is the migration's (``_migrate`` checks, #1727)."""
     row = _trigger_row(cur)
     if row is None:
         # e.g. a hard kill between DROP and CREATE: see --restore-trigger
         raise _Refused("trigger_missing")
-    definer = str(_scalar(cur, "SELECT CURRENT_USER()") or "")
-    if _trigger_differences(row, TRIGGER.expect, definer):
+    definer, sql_mode = session_identity(cur)
+    if _trigger_differences(row, TRIGGER.expect, definer, sql_mode):
         raise _Refused("trigger_mismatch")
+    _refuse_unexpected(cur)
 
 
 def _restore_missing(conn: Any, target: str) -> dict[str, Any]:
@@ -154,6 +171,7 @@ def _restore_missing(conn: Any, target: str) -> dict[str, Any]:
         raise _Refused("target_mismatch")
     if _trigger_row(cur) is not None:
         raise _Refused("trigger_present")
+    _refuse_unexpected(cur)
     _restore_trigger(cur)
     return {"restored": True, "trigger": TRIGGER.name}
 
