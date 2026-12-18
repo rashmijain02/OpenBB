@@ -111,5 +111,16 @@ def test_redaction_rewrites_raw_reasons_and_keeps_the_table_append_only(
     # a second --apply has nothing to do and runs no DDL
     assert run("--apply", "--yes")[1]["redacted"] == 0
 
+    # crash recovery: the trigger dropped and never re-created
+    assert run("--restore-trigger", "--yes") == (2, {"refused": "trigger_present"})
+    _exec(w.admin(), f"DROP TRIGGER {rr.TRIGGER.name}")
+    assert run() == (2, {"refused": "trigger_missing"})
+    assert run("--restore-trigger", "--yes") == (
+        0,
+        {"restored": True, "trigger": rr.TRIGGER.name},
+    )
+    assert run()[0] == 0  # verified identical again (definer = migrator)
+    _rejected(w.admin(), f"UPDATE {mr.TABLE} SET reason='x'", code=ER_SIGNAL)
+
     _exec(w.admin(), revoke)
     assert run()[0] == 1  # grants revoked again

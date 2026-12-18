@@ -369,3 +369,62 @@ def test_redaction_grants_are_column_scoped_and_revoked():
         in text
     )
     assert "DELETE" not in text and "*.*" not in text
+
+
+# ---- review LOW 1: crash between DROP and CREATE ----------------------------
+
+
+def _ddl(db: FakeDb) -> list[str]:
+    return [s for s in db.log if s.startswith(("DROP", "UPDATE", "CREATE"))]
+
+
+@pytest.mark.parametrize("argv", [(), ("--apply", "--yes")])
+def test_redaction_refuses_a_missing_trigger_distinctly(argv):
+    db = FakeDb(_rows())
+    db.trigger = None
+    code, lines = _run(db, *argv)
+    assert (code, json.loads(lines[-1])) == (2, {"refused": "trigger_missing"})
+    assert db.rows == _rows() and _ddl(db) == []
+
+
+def test_restore_trigger_recreates_the_exact_trigger_only_when_missing():
+    db = FakeDb(_rows())
+    db.fail_create = True
+    assert _run(db, "--apply", "--yes")[0] == 1  # "killed" before CREATE
+    assert db.trigger is None
+    db.fail_create = False
+    assert json.loads(_run(db)[1][-1]) == {"refused": "trigger_missing"}
+    db.log.clear()
+    code, lines = _run(db, "--restore-trigger", "--yes")
+    assert (code, json.loads(lines[-1])) == (0, {"restored": True, "trigger": TRIGGER})
+    assert _ddl(db) == [
+        f"CREATE TRIGGER {TRIGGER} BEFORE UPDATE ON {mr.TABLE} FOR EACH ROW"
+    ]
+    assert db.trigger == (
+        rr.TRIGGER.expect.statement,
+        "BEFORE",
+        "UPDATE",
+        mr.TABLE,
+        DEFINER,
+    )
+    code, lines = _run(db)  # verifies again; the redaction had committed
+    assert code == 0 and json.loads(lines[-1])["raw_reasons"] == 0
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_restore_trigger_refuses_when_a_trigger_is_present(matching):
+    db = FakeDb(_rows())
+    if not matching:
+        db.trigger = ("BEGIN SET @x = 1; END", *db.trigger[1:])
+    before = db.trigger
+    code, lines = _run(db, "--restore-trigger", "--yes")
+    assert (code, json.loads(lines[-1])) == (2, {"refused": "trigger_present"})
+    assert db.trigger == before and _ddl(db) == []
+
+
+def test_restore_trigger_asks_for_the_database_name(monkeypatch):
+    db = FakeDb(_rows())
+    db.trigger = None
+    monkeypatch.setattr("builtins.input", lambda _prompt: "nope")
+    code, _ = _run(db, "--restore-trigger")
+    assert code == 2 and db.trigger is None and db.log == []

@@ -15,17 +15,27 @@ the trigger's definer):
 
 1. checks that the trigger is exactly the one ``migrate_pointer_rollback``
    creates (statement, timing, event, table, definer = ``CURRENT_USER()``);
-   anything else is refused (``trigger_mismatch``) before any change;
+   a missing trigger is refused ``trigger_missing`` and any other difference
+   ``trigger_mismatch``, both before any change;
 2. ``DROP TRIGGER``, then one transaction that updates only ``reason`` on the
    raw rows (``WHERE id = %s AND reason NOT REGEXP '^sha256:[0-9a-f]{64}$'``),
    then commit (rollback on any error);
 3. always re-creates the identical trigger and verifies it again
-   (``trigger_restore_failed``, exit 1, if it cannot: recreate it from the
-   ``migrate_pointer_rollback`` dry-run DDL before anything else).
+   (``trigger_restore_failed``, exit 1, if it cannot).
 
-Between steps 2 and 3 the trigger is absent. The rollback role
-``pdp_pointer_rollback`` has no UPDATE or DELETE privilege on the table, so
-nothing else can change a row in that window; ``BEFORE DELETE`` stays in place.
+If the run is killed between ``DROP`` and ``CREATE``, a re-run refuses
+``trigger_missing``; ``--restore-trigger`` then re-creates and verifies the
+migration's exact trigger. It refuses ``trigger_present`` when any trigger of
+that name exists, so it never replaces one.
+
+**Run window.** Between steps 2 and 3 the trigger is absent, and it guards
+every owner's and account's decisions, not only the rows being redacted. The
+rollback role ``pdp_pointer_rollback`` has no UPDATE or DELETE privilege on the
+table and ``BEFORE DELETE`` stays in place, but an admin or root session could
+change a row unchecked. Run the script with no other admin or root session
+open and the rollback route idle (import wizard stopped, no operator CLI
+running). The script takes no table lock: ``LOCK TABLES`` would need an extra
+privilege and does not cover the ``DROP``/``CREATE TRIGGER`` statements.
 
 **``decision_sha256`` is left unchanged.** It is a SHA-256 over the decision
 including the reason as written (``publish.pointer_rollback.decision_sha256``).
@@ -63,12 +73,12 @@ from typing import Any
 
 from . import migrate_pointer_rollback as mr
 from ._migrate import (
+    _TRIGGER_DEFINITION,
     MissingSettings,
     TargetRefused,
-    TriggerMismatch,
     _db_error_types,
     _describe,
-    _verify_trigger,
+    _trigger_differences,
     default_connect,
     resolve_target,
 )
@@ -121,12 +131,31 @@ def _scalar(cur: Any, sql: str) -> Any:
     return row[0] if row else None
 
 
+def _trigger_row(cur: Any) -> tuple | None:
+    cur.execute(_TRIGGER_DEFINITION, (TRIGGER.name,))
+    return cur.fetchone()
+
+
 def _check_trigger(cur: Any) -> None:
+    """Refuse ``trigger_missing`` or ``trigger_mismatch`` unless it is the migration's."""
+    row = _trigger_row(cur)
+    if row is None:
+        # e.g. a hard kill between DROP and CREATE: see --restore-trigger
+        raise _Refused("trigger_missing")
     definer = str(_scalar(cur, "SELECT CURRENT_USER()") or "")
-    try:
-        _verify_trigger(cur, TRIGGER.name, TRIGGER.expect, definer)
-    except TriggerMismatch as exc:
-        raise _Refused("trigger_mismatch") from exc
+    if _trigger_differences(row, TRIGGER.expect, definer):
+        raise _Refused("trigger_mismatch")
+
+
+def _restore_missing(conn: Any, target: str) -> dict[str, Any]:
+    """Re-create the migration's exact trigger, only when it is missing."""
+    cur = conn.cursor()
+    if _scalar(cur, "SELECT DATABASE()") != target:
+        raise _Refused("target_mismatch")
+    if _trigger_row(cur) is not None:
+        raise _Refused("trigger_present")
+    _restore_trigger(cur)
+    return {"restored": True, "trigger": TRIGGER.name}
 
 
 def _redact(conn: Any, target: str, apply: bool) -> dict[str, Any]:
@@ -195,6 +224,11 @@ def run(  # pylint: disable=too-many-return-statements
     parser.add_argument("--apply", action="store_true", help="rewrite the reasons")
     parser.add_argument("--yes", action="store_true", help="skip the confirmation")
     parser.add_argument(
+        "--restore-trigger",
+        action="store_true",
+        help="re-create the append-only trigger only if it is missing",
+    )
+    parser.add_argument(
         "--emit-grants", action="store_true", help="print the owner's GRANT/REVOKE"
     )
     args = parser.parse_args(argv)
@@ -206,7 +240,7 @@ def run(  # pylint: disable=too-many-return-statements
     if args.emit_grants:
         out(grants_sql(target))
         return 0
-    if args.apply and not args.yes:
+    if (args.apply or args.restore_trigger) and not args.yes:
         typed = input(f"type the database name to redact in {target}: ")
         if typed.strip() != target:
             out(json.dumps({"refused": "confirmation_mismatch"}))
@@ -220,7 +254,12 @@ def run(  # pylint: disable=too-many-return-statements
         out(json.dumps({"error": _describe(exc)}))
         return 1
     try:
-        out(json.dumps(_redact(conn, target, args.apply), sort_keys=True))
+        body = (
+            _restore_missing(conn, target)
+            if args.restore_trigger
+            else _redact(conn, target, args.apply)
+        )
+        out(json.dumps(body, sort_keys=True))
         return 0
     except _Refused as exc:
         out(json.dumps({"refused": exc.code}))

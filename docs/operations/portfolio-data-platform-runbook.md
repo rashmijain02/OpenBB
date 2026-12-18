@@ -360,8 +360,13 @@ It is an owner-approved exception to the append-only rule: as the migrator
 updates `reason` only in one transaction, and re-creates and re-verifies the
 same trigger (`trigger_restore_failed`, exit 1, if it cannot: recreate it from
 the `migrate_pointer_rollback` dry-run DDL at once). The rollback role has no
-UPDATE, so nothing else can change a row while the trigger is absent.
-`decision_sha256` is left as written: it still commits to the original
+UPDATE, but the trigger guards every owner's and account's decisions, so run
+the script with no other admin or root session open and the rollback route idle
+(wizard stopped, no operator CLI running); it takes no table lock. If a run is
+killed between the drop and the re-create, a re-run refuses `trigger_missing`;
+then run `redact_rollback_reasons --restore-trigger`, which re-creates and
+verifies the migration's exact trigger and refuses `trigger_present` if one
+exists. `decision_sha256` is left as written: it still commits to the original
 decision but can no longer be recomputed from a redacted row. Take a backup
 first:
 
