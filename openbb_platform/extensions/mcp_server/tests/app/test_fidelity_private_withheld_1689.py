@@ -191,8 +191,10 @@ CACHE_JOB_TOOLS = frozenset(
         "cache_jobs_trigger_etf_holdings",
     }
 )
-# Aggregate cache metadata and prompt plumbing: no portfolio input.
-STATUS_TOOLS = frozenset({"cache_health", "cache_coverage", "list_prompts"})
+# Aggregate cache metadata, PDP status counts (#1690) and prompt plumbing.
+STATUS_TOOLS = frozenset(
+    {"cache_health", "cache_coverage", "pdp_status", "list_prompts"}
+)
 PROMPT_TOOLS = frozenset({"get_prompt"})
 # Story tools compute over caller-supplied inputs; their modules are scanned.
 STORY_PREFIX = "story_"
