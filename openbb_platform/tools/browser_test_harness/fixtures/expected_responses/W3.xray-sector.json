@@ -2,39 +2,49 @@
   "body": {
     "data": [
       {
-        "hoverinfo": "skip",
-        "meta": {
-          "placeholder": true
-        },
-        "mode": "markers",
-        "showlegend": false,
-        "type": "scatter",
-        "x": [],
-        "y": []
+        "hovertemplate": "%{label}<br>Weight: %{value:.1%} of the book<br>Share of chart: %{percent}<extra></extra>",
+        "labels": [
+          "Information Technology",
+          "Healthcare",
+          "Financials",
+          "Consumer Discretionary",
+          "Energy",
+          "Other"
+        ],
+        "name": "Sector Weight",
+        "sort": false,
+        "type": "pie",
+        "values": [
+          0.38,
+          0.22,
+          0.15,
+          0.12,
+          0.08,
+          0.05
+        ]
       }
     ],
     "layout": {
       "annotations": [
         {
           "showarrow": false,
-          "text": "Unavailable: no sector data, account resolver not wired: no account is selected; pick a household or account in the header.",
+          "text": "Demo: demo portfolio (synthetic); not your account.",
           "x": 0.5,
           "xref": "paper",
-          "y": 0.5,
+          "y": 1.08,
           "yref": "paper"
         }
       ],
+      "legend": {
+        "title": {
+          "text": "Sector"
+        }
+      },
       "meta": {
         "asOf": "unknown",
-        "reason": "account resolver not wired: no account is selected; pick a household or account in the header",
-        "source": "none",
-        "state": "unavailable"
-      },
-      "xaxis": {
-        "visible": false
-      },
-      "yaxis": {
-        "visible": false
+        "reason": "demo portfolio (synthetic); not your account",
+        "source": "stub",
+        "state": "demo"
       }
     }
   },

@@ -17,6 +17,7 @@ alongside the endpoint change so ``test_fixtures_are_current`` stays green.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
@@ -31,7 +32,7 @@ _FIXTURE_ROOT = _HARNESS_ROOT / "fixtures" / "expected_responses"
 _LAYOUT_ROOT = _HARNESS_ROOT / "fixtures" / "expected_layouts"
 
 
-async def _snapshot_all() -> int:
+async def _snapshot_all(only: frozenset[str] | None = None) -> int:
     # Extended step_timeout because pi/equity/analyst-forecasts hits the live
     # fmp_cached fetcher and can spike above the default 5s.
     driver = StandaloneDriver(step_timeout_s=30.0)
@@ -46,6 +47,8 @@ async def _snapshot_all() -> int:
         for story in STORIES.values():
             for step in story.steps:
                 if step.endpoint is None:
+                    continue
+                if only is not None and step.id not in only:
                     continue
                 key = f"{step.id}"
                 if key in seen:
@@ -74,6 +77,10 @@ async def _snapshot_all() -> int:
                 print(f"  wrote {out.relative_to(_FIXTURE_ROOT.parents[1])}")
                 n += 1
 
+        if only is not None:
+            print(f"\nSnapshot complete. {n} selected fixtures written.")
+            return 0
+
         # 2) apps.json snapshot for per-tab widget-id sets
         assert driver.client is not None
         apps_resp = await driver.client.get("/apps.json")
@@ -95,8 +102,16 @@ async def _snapshot_all() -> int:
         await driver.teardown()
 
 
-def main() -> int:
-    return asyncio.run(_snapshot_all())
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--only",
+        default="",
+        help="comma-separated step ids to re-record (skips apps.json layouts)",
+    )
+    args = parser.parse_args(argv)
+    only = frozenset(i.strip() for i in args.only.split(",") if i.strip())
+    return asyncio.run(_snapshot_all(only or None))
 
 
 if __name__ == "__main__":

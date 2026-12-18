@@ -1,5 +1,5 @@
 {
-  "body": "#### EOD report (PAPER ONLY)\n\nBlocked: blocked: the server has no token configured\n\n---\n\n**Data state:** Unavailable - blocked: the server has no token configured. Source: `intraday-session`; as of unknown.",
+  "body": "#### EOD report (PAPER ONLY)\n\n**Unavailable:** the fmp_trading session journal reader is not installed.\n\n---\n\n**Data state:** Unavailable - the fmp_trading session journal reader is not installed. Source: `intraday-session`; as of unknown.",
   "endpoint": "tt/intraday/eod",
   "params": {},
   "status_code": 200

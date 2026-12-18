@@ -254,7 +254,7 @@ _COVERAGE_STEPS: tuple[Step, ...] = (
         ),
         human_expected="Watchlist signal rows, or an empty state when no watchlist is configured.",
         endpoint="tt/watchlist/signals",
-        params={},
+        params={"owner": "demo-owner", "account": "demo-account"},
         tags=("coverage",),
     ),
     Step(

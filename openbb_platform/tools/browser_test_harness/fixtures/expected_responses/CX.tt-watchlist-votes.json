@@ -1,12 +1,16 @@
 {
   "body": [
     {
+      "as_of_session": null,
+      "computed_at": null,
       "data_as_of": "unknown",
       "data_source": "eod-snapshot",
       "data_state": "unavailable",
-      "note": "blocked: the server has no token configured",
-      "state": "unavailable",
-      "symbol": null
+      "freshness": "red",
+      "missed_sessions": null,
+      "note": "No watchlist snapshot for AAPL; run the techtrade.watchlist_signals job.",
+      "state": "unknown",
+      "symbol": "AAPL"
     }
   ],
   "endpoint": "tt/watchlist/votes",

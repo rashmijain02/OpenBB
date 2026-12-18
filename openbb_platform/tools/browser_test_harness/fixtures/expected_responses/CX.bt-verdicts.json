@@ -1,19 +1,34 @@
 {
   "body": [
     {
-      "data_as_of": "unknown",
+      "data_as_of": "<observed-at>",
       "data_source": "backtest-run-store",
-      "data_state": "unavailable",
-      "deflated_sharpe": null,
-      "method": null,
+      "data_state": "live",
+      "deflated_sharpe": 0.5,
+      "method": "cpcv",
       "note": null,
-      "oos_sharpe": null,
-      "pbo": null,
-      "result": null,
-      "run_id": null,
-      "state": "blocked: the server has no token configured",
-      "strategy": null,
-      "verdict": null
+      "oos_sharpe": 0.75,
+      "pbo": 0.25,
+      "result": "FAIL",
+      "run_id": "BT-0000000001",
+      "state": "stored",
+      "strategy": "synthetic_momentum",
+      "verdict": "pass"
+    },
+    {
+      "data_as_of": "<observed-at>",
+      "data_source": "backtest-run-store",
+      "data_state": "live",
+      "deflated_sharpe": 0.5,
+      "method": "wfo",
+      "note": null,
+      "oos_sharpe": 0.75,
+      "pbo": 0.25,
+      "result": "FAIL",
+      "run_id": "BT-0000000001",
+      "state": "stored",
+      "strategy": "synthetic_momentum",
+      "verdict": "pass"
     }
   ],
   "endpoint": "pi/backtest/lab/verdicts",

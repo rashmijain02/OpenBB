@@ -4,12 +4,15 @@
       "data_as_of": "unknown",
       "data_source": "eod-snapshot",
       "data_state": "unavailable",
-      "note": "blocked: the server has no token configured",
-      "state": "unavailable",
+      "note": "No watchlist configured: import watchlist.csv (owner config) or set TECHTRADE_WATCHLIST_SYMBOLS, then run the techtrade.watchlist_signals job.",
+      "state": "unknown",
       "symbol": null
     }
   ],
   "endpoint": "tt/watchlist/signals",
-  "params": {},
+  "params": {
+    "account": "demo-account",
+    "owner": "demo-owner"
+  },
   "status_code": 200
 }

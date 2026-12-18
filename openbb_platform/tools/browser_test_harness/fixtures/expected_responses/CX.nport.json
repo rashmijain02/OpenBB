@@ -1,16 +1,28 @@
 {
   "body": [
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2024-12-31",
       "data_source": "sec-nport-local",
-      "data_state": "unavailable",
-      "fund": null,
-      "fund_ticker": null,
-      "note": "blocked: the server has no token configured",
-      "period": null,
-      "state": "unavailable",
-      "value_usd_m": null,
-      "weight_pct": null
+      "data_state": "stale",
+      "fund": "Synthetic Fund A",
+      "fund_ticker": "SYNA",
+      "note": "",
+      "period": "2024-12-31",
+      "state": "stale",
+      "value_usd_m": 5.0,
+      "weight_pct": 5.0
+    },
+    {
+      "data_as_of": "2024-12-31",
+      "data_source": "sec-nport-local",
+      "data_state": "stale",
+      "fund": "Synthetic Fund B",
+      "fund_ticker": "SYNB",
+      "note": "",
+      "period": "2024-12-31",
+      "state": "stale",
+      "value_usd_m": 2.5,
+      "weight_pct": 2.5
     }
   ],
   "endpoint": "pi/nport",
