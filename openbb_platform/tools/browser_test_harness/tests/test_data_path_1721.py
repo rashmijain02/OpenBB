@@ -49,6 +49,138 @@ def test_child_env_with_switch_is_child_only(tmp_path: Path) -> None:
     assert dict(os.environ) == before  # never leaks into the parent
 
 
+#: Fake parent shell: personal home, live DB, provider keys and data roots.
+_FAKE_PARENT = {
+    "HOME": "/fake/parent-home",
+    "USERPROFILE": "C:/fake/parent-profile",
+    "HOMEDRIVE": "Q:",
+    "HOMEPATH": "/fake/parent-homepath",
+    "APPDATA": "C:/fake/parent-appdata",
+    "LOCALAPPDATA": "C:/fake/parent-localappdata",
+    "XDG_STATE_HOME": "/fake/parent-xdg-state",
+    "XDG_CONFIG_HOME": "/fake/parent-xdg-config",
+    "DB_HOST": "fake-parent-db-host",
+    "DB_PORT": "13306",
+    "DB_USER": "fake-parent-db-user",
+    "DB_PASSWORD": "fake-parent-db-secret",
+    "DB_NAME": "fake_parent_db",
+    "MYSQL_HOST": "fake-parent-mysql-host",
+    "MYSQL_PORT": "13307",
+    "MYSQL_USER": "fake-parent-mysql-user",
+    "MYSQL_PASSWORD": "fake-parent-mysql-secret",
+    "MYSQL_DATABASE": "fake_parent_mysql_db",
+    "FMP_API_KEY": "fake-parent-fmp-key",
+    "OPENBB_FMP_API_KEY": "fake-parent-openbb-fmp-key",
+    "ANTHROPIC_API_KEY": "fake-parent-anthropic-key",
+    "PI_PAPER_DB": "/fake/parent-paper.db",
+    "PI_PAPER_ENGINE": "mysql",
+    "PI_INTRADAY_JOURNAL_ROOT": "/fake/parent-journals",
+    "PI_T5_EXECUTION_AUDIT_DB": "/fake/parent-audit.db",
+    "PI_T5_EXECUTE_OUTPUT_DIR": "/fake/parent-order-batches",
+    "PI_PRINCIPAL_ACCOUNTS": "fake-parent-account",
+    "PI_PRINCIPAL_ACCOUNTS_FILE": "/fake/parent-principals.txt",
+    "PI_PORTFOLIO_API_URL": "http://fake-parent-portfolio-api",
+    "PORTFOLIO_API_TOKEN": "fake-parent-portfolio-token",
+    "PORTFOLIO_API_TOKEN_FILE": "/fake/parent-portfolio-token",
+    "PI_POSITIONS_SOURCE": "in-process",
+    "PI_OPS_DB_USER": "fake-parent-ops-user",
+    "PI_OPS_DB_PASSWORD_FILE": "/fake/parent-ops-password",
+    "PI_OPS_JOBS_DB": "/fake/parent-jobs.db",
+    "PI_OPS_MCP_TARGETS": "x=http://fake-parent-mcp",
+    "SYSTEMROOT": "C:/fake/windows",
+    "PATH": "/fake/bin",
+}
+
+
+def _data_path_env(tmp_path: Path) -> dict[str, str]:
+    return build_child_env(
+        dict(_FAKE_PARENT), test_switch=True, token="t" * 16, store_dir=tmp_path
+    )
+
+
+def test_data_path_child_env_carries_no_parent_home_or_secret(tmp_path: Path) -> None:
+    """The token-bearing child inherits no parent home, key or data root."""
+    env = _data_path_env(tmp_path)
+    leaked = {
+        key
+        for key, value in env.items()
+        if "fake-parent" in value or "fake/parent" in value or "fake_parent" in value
+    }
+    assert not leaked
+    for key in ("FMP_API_KEY", "OPENBB_FMP_API_KEY", "ANTHROPIC_API_KEY"):
+        assert key not in env
+    for key in (
+        "PI_PRINCIPAL_ACCOUNTS",
+        "PI_PRINCIPAL_ACCOUNTS_FILE",
+        "PI_PORTFOLIO_API_URL",
+        "PORTFOLIO_API_TOKEN",
+        "PORTFOLIO_API_TOKEN_FILE",
+        "PI_POSITIONS_SOURCE",
+        "PI_OPS_DB_USER",
+        "PI_OPS_DB_PASSWORD_FILE",
+        "PI_OPS_MCP_TARGETS",
+    ):
+        assert key not in env
+    # OS plumbing the interpreter needs is kept.
+    assert env["SYSTEMROOT"] == "C:/fake/windows"
+    assert env["PATH"] == "/fake/bin"
+
+
+def test_data_path_child_home_and_data_roots_are_scratch(tmp_path: Path) -> None:
+    """Home and every root the token unlocks live in the run's scratch dir."""
+    env = _data_path_env(tmp_path)
+    scratch = tmp_path.resolve()
+    for key in (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "PI_PAPER_DB",
+        "PI_INTRADAY_JOURNAL_ROOT",
+        "PI_T5_EXECUTION_AUDIT_DB",
+        "PI_T5_EXECUTE_OUTPUT_DIR",
+        "PI_OPS_JOBS_DB",
+    ):
+        assert Path(env[key]).resolve().is_relative_to(scratch), key
+    assert env["PI_PAPER_ENGINE"] == "sqlite"
+    assert not Path(env["PI_PAPER_DB"]).exists()
+    assert "HOMEDRIVE" not in env and "HOMEPATH" not in env
+
+
+def test_data_path_child_databases_point_at_a_dead_host(tmp_path: Path) -> None:
+    """DB_* and MYSQL_* point at a closed loopback port."""
+    env = _data_path_env(tmp_path)
+    for prefix in ("DB", "MYSQL"):
+        assert env[f"{prefix}_HOST"] == "127.0.0.1"
+        assert env[f"{prefix}_PORT"] == "1"
+        assert env[f"{prefix}_USER"] == "nobody"
+        assert env[f"{prefix}_PASSWORD"] == "x"  # noqa: S105
+    assert env["DB_NAME"] == "nonexistent"
+    assert env["MYSQL_DATABASE"] == "nonexistent"
+
+
+def test_data_path_child_needs_a_scratch_dir() -> None:
+    """The switch without a scratch dir is refused (no fallback to parent)."""
+    with pytest.raises(HarnessSetupError, match="scratch"):
+        build_child_env(dict(_FAKE_PARENT), test_switch=True, token="t" * 16)
+
+
+def test_seeded_backend_unknown_attribute_is_attribute_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only ``app`` is gated; other names raise AttributeError (hasattr-safe)."""
+    monkeypatch.delenv(_SWITCH, raising=False)
+    assert not hasattr(seeded_backend, "no_such_attribute")
+    with pytest.raises(AttributeError):
+        getattr(seeded_backend, "no_such_attribute")  # noqa: B009
+    with pytest.raises(seeded_backend.TestSwitchError):
+        getattr(seeded_backend, "app")  # noqa: B009
+
+
 @pytest.mark.parametrize(
     "name", ["PI_ALLOW_DEMO_ACCOUNT", "PI_WIDGET_BACKEND_TOKEN", _SWITCH]
 )

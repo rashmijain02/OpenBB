@@ -48,6 +48,48 @@ _PLATFORM_ROOT = Path(__file__).resolve().parents[5]
 _CHECKOUT_PACKAGES = ("portfolio_intel", "techtrade", "backtest")
 
 
+#: OS plumbing a data-path child keeps from the parent (compared upper-case).
+#: Everything else (home, credentials, provider keys, data roots) is dropped.
+_CHILD_ENV_ALLOW = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "PYTHONHASHSEED",
+    }
+)
+#: Every MySQL client setting the backend reads points at a closed port.
+_DEAD_DATABASE_ENV = {
+    "DB_HOST": "127.0.0.1",
+    "DB_PORT": "1",
+    "DB_USER": "nobody",
+    "DB_PASSWORD": "x",
+    "DB_NAME": "nonexistent",
+    "MYSQL_HOST": "127.0.0.1",
+    "MYSQL_PORT": "1",
+    "MYSQL_USER": "nobody",
+    "MYSQL_PASSWORD": "x",
+    "MYSQL_DATABASE": "nonexistent",
+}
+
+
 class HarnessSetupError(RuntimeError):
     """Raised when the harness cannot start safely."""
 
@@ -115,6 +157,42 @@ def checkout_pythonpath(existing: str = "") -> str:
     return os.pathsep.join(roots)
 
 
+def sandbox_env(parent: dict[str, str], scratch: Path) -> dict[str, str]:
+    """Return the data-path child's base env: OS plumbing only, home in scratch.
+
+    The test token unlocks routes (intraday journals, paper sizer, execution
+    audit, account scope) that read the user's home, MySQL or portfolio-api.
+    A recorded fixture must never hold personal data, so the child gets no
+    parent home, credentials, provider API keys or data-root overrides: home
+    and every home-derived root live in ``scratch`` and the databases point
+    at a closed port. Fixtures are synthetic and need no network data.
+    """
+    home = scratch / "home"
+    env = {k: v for k, v in parent.items() if k.upper() in _CHILD_ENV_ALLOW}
+    roots = {
+        "HOME": home,
+        "USERPROFILE": home,
+        "APPDATA": home / "AppData" / "Roaming",
+        "LOCALAPPDATA": home / "AppData" / "Local",
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "XDG_STATE_HOME": home / ".local" / "state",
+        "XDG_CACHE_HOME": home / ".cache",
+        "PI_INTRADAY_JOURNAL_ROOT": scratch / "journals",
+        "PI_T5_EXECUTE_OUTPUT_DIR": scratch / "order_batches",
+    }
+    for path in roots.values():
+        path.mkdir(parents=True, exist_ok=True)
+    env.update({key: str(path) for key, path in roots.items()})
+    # Paper account: an empty sqlite path reads as "no paper account yet".
+    env["PI_PAPER_ENGINE"] = "sqlite"
+    env["PI_PAPER_DB"] = str(scratch / "paper" / "paper.db")
+    env["PI_T5_EXECUTION_AUDIT_DB"] = str(scratch / "execution-audit" / "audit.db")
+    env["PI_OPS_JOBS_DB"] = str(scratch / "jobs.db")
+    env.update(_DEAD_DATABASE_ENV)
+    return env
+
+
 def build_child_env(
     parent: dict[str, str],
     *,
@@ -129,15 +207,25 @@ def build_child_env(
     exist only in the returned child env. Without the switch the child is the
     plain loopback-dev backend, with the token and demo account off.
 
+    With the switch the child env is built by :func:`sandbox_env` from OS
+    plumbing only, so the token never reaches the parent's home, databases,
+    provider keys or data roots.
+
     Raises:
-        HarnessSetupError: a token or store directory without the switch.
+        HarnessSetupError: a token or store directory without the switch, or
+            the switch without a scratch ``store_dir``.
     """
     if (token or store_dir) and not test_switch:
         raise HarnessSetupError(
             "a harness test token or seeded stores need the explicit test "
             f"switch ({seeded_backend.TEST_SWITCH_ENV}=1); refusing"
         )
-    env = dict(parent)
+    if test_switch and store_dir is None:
+        raise HarnessSetupError(
+            "the data-path child needs a scratch store_dir for its home and "
+            "data roots; refusing to inherit the parent's"
+        )
+    env = sandbox_env(parent, store_dir) if store_dir is not None else dict(parent)
     env["PI_WIDGET_BACKEND_AUTH_MODE"] = "loopback-dev"
     # Demo data is explicit (#1269).
     env["PI_DEMO_MODE"] = "fallback"
