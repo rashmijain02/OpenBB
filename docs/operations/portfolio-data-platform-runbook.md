@@ -327,14 +327,17 @@ A refusal is HTTP 409 with a `reason` code: `stale_pointer` (list again),
 `restore_fence_closed` / `connector_erased` (SnapTrade target behind the
 erasure fence). Without the wizard, the operator CLI does the same with channel
 `operator_cli` (dry run unless `--apply`; `PDP_POINTER_ROLLBACK_DB_*` in the
-environment, never on the command line):
+environment, never on the command line). Like `connector_cli`, it refuses unless
+`--owner` equals `IMPORT_WIZARD_OWNER_ID` (so do `erasure_ledger --owner` and
+`rebuild_verifier`). The reason is read from a file and only its SHA-256 is
+stored (#1696):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
     --owner <owner-uuid> --account "$A" --resource "$RES"
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback rollback \
     --owner <owner-uuid> --account "$A" --resource "$RES" \
-    --to "$TO" --expect-current "$CUR" --reason "<short reason>"      # add --apply
+    --to "$TO" --expect-current "$CUR" --reason-file reason.txt       # add --apply
 ```
 
 The rollback stays in place only while SnapTrade stays stopped for the account:

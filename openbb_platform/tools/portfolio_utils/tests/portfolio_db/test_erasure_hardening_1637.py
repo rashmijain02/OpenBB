@@ -159,7 +159,16 @@ def test_reapply_and_cli_refuse_a_tampered_ledger(tmp_path, monkeypatch, kind, c
     assert info.value.code == code
     monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
     lines: list[str] = []
-    assert el.main(["--owner", OWNER], repo=repo, store=store, out=lines.append) == 2
+    assert (
+        el.main(
+            ["--owner", OWNER],
+            repo=repo,
+            store=store,
+            out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": OWNER},
+        )
+        == 2
+    )
     assert lines == [f"refused: {code}"]
 
 
@@ -382,7 +391,13 @@ def _pre_1637_world(tmp_path, monkeypatch):
 
 def _cli(args, repo, store) -> tuple[int, list[str]]:
     lines: list[str] = []
-    code = el.main(["--owner", OWNER, *args], repo=repo, store=store, out=lines.append)
+    code = el.main(
+        ["--owner", OWNER, *args],
+        repo=repo,
+        store=store,
+        out=lines.append,
+        environ={"IMPORT_WIZARD_OWNER_ID": OWNER},
+    )
     return code, lines
 
 
