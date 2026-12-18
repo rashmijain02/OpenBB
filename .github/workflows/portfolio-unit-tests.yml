@@ -55,6 +55,7 @@ jobs:
             -e openbb_platform/providers/fmp_cached \
             -e openbb_platform/providers/fmp \
             -e openbb_platform/providers/yfinance \
+            -e openbb_platform/tools/portfolio_utils \
             pytest pytest-asyncio pytest-mock pyyaml
           .venv_portfolio/bin/python scripts/pi_install.py
 

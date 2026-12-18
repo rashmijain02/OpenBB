@@ -13,7 +13,10 @@ data exists; never counted as zero) and ``unavailable`` (a data source could
 not be read). Freshness itself comes from the shared rule
 (:mod:`portfolio_utils.portfolio_db.freshness`, #1691) with the account's
 cadence: ``AccountState.freshness`` carries the shared class (``fresh``,
-``warn``, ``escalate``) and ``stale`` is its display word for warn/escalate.
+``warn``, ``escalate``, ``unknown``) and ``stale`` is its display word for
+warn/escalate. A row dated after ``as_of`` is ``unknown``, never fresh. By
+owner default the cards keep one "Stale" count: escalation (2 x cadence + 1
+day) is carried in ``freshness`` but not shown as a separate card (#1717).
 A reconciliation break needs ``|delta| > 0.01``.
 
 Logs and responses carry masked labels, counts, ids and hashes only; no
@@ -77,7 +80,10 @@ def apply_freshness(state: AccountState, day: str, as_of: date) -> None:
     state.last_date = day
     state.age_days = (as_of - date.fromisoformat(day)).days
     state.freshness = day_freshness(day, as_of, state.cadence_days)
-    state.status = STALE if shared_freshness.is_stale(state.freshness) else FRESH
+    if state.freshness == shared_freshness.UNKNOWN:
+        state.status = UNKNOWN  # dated after as_of: not trusted (#1717)
+    else:
+        state.status = STALE if shared_freshness.is_stale(state.freshness) else FRESH
 
 
 @dataclass
@@ -450,7 +456,10 @@ def coverage_markdown(snap: Snapshot) -> str:
         f"Included in net worth: {len(included)} accounts  ",
         f"Excluded by the register: {len(excluded)} ({names(excluded)})  ",
         f"Stale: {len(stale)} ({names(stale, True)})  ",
-        f"Unknown (no data on file): {len(unknown)} ({names(unknown)})  ",
+        (
+            f"Unknown (no data on file or dated in the future): {len(unknown)} "
+            f"({names(unknown)})  "
+        ),
     ]
     if unavailable:
         lines.append(f"Unavailable (source unreadable): {len(unavailable)}  ")
