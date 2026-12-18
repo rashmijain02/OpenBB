@@ -6,16 +6,16 @@ held tickers (warnings such as ``"AAPL: <error>"``, ``params.symbols``) and
 holdings-derived counts (``requested_symbols``, ``portfolio_etf_count``) in
 its result. Owner rule (#1689): MCP shows status, coverage and freshness only.
 Every run this adapter returns is projected onto :class:`CacheJobRunStatus`,
-which keeps lifecycle state, timestamps, the error class, a warning count and
-the readiness data status, and drops parameters, warning text, error
-messages and result summaries. The core ``/api/v1/jobs`` API is unchanged;
-operators read the full run there or in the worker logs.
+which keeps lifecycle state, timestamps, the error class, a warning flag and
+the readiness data status, and drops parameters, warning text, warning
+counts, error messages and result summaries. The core ``/api/v1/jobs`` API is
+unchanged; operators read the full run there or in the worker logs.
 """
 
 import copy
 import re
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, get_args
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from openbb_core.api.dependency.jobs import get_authenticated_job_service
@@ -30,9 +30,17 @@ _ALLOWED_JOBS = {
     "portfolio.etf_holdings",
 }
 
-# Status tokens copied from a run result must be short upper-case enums
-# (``FRESH``, ``SKIPPED_BUSY``); anything else could carry a ticker list.
-_STATUS_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+# Tokens copied from a run result are admitted only from the explicit sets the
+# two allowlisted handlers produce (#1700). A pattern such as
+# ``^[A-Z][A-Z0-9_]*$`` would also admit a bare held ticker.
+# ``outcome``: ``portfolio_utils.jobs`` (lock busy). ``data_status``: the
+# readiness aggregate ``portfolio_utils.fmp_sync.checks.DATA_STATUSES``.
+CacheJobOutcome = Literal["SKIPPED_BUSY"]
+CacheJobDataStatus = Literal[
+    "BLOCKED", "CRITICAL", "UNKNOWN", "UNVALIDATED", "WARN", "VALIDATED"
+]
+_OUTCOMES = frozenset(get_args(CacheJobOutcome))
+_DATA_STATUSES = frozenset(get_args(CacheJobDataStatus))
 _ERROR_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,127}$")
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -41,7 +49,8 @@ class CacheJobRunStatus(BaseModel):
     """Status-only view of a portfolio-scoped cache-job run (#1689).
 
     No held symbol, parameter, warning text, error message or
-    holdings-derived count is present.
+    holdings-derived count is present. Warnings are reported as a flag only:
+    their number would reveal how many held symbols failed (#1700).
     """
 
     run_id: str
@@ -60,13 +69,14 @@ class CacheJobRunStatus(BaseModel):
     error_type: str | None = Field(
         default=None, description="Exception class name of a failed run."
     )
-    warning_count: int = Field(
-        default=0, description="Number of warnings; their text is withheld."
+    has_warnings: bool = Field(
+        default=False,
+        description="Whether the run recorded warnings; count and text are withheld.",
     )
-    outcome: str | None = Field(
+    outcome: CacheJobOutcome | None = Field(
         default=None, description="Handler outcome token, e.g. SKIPPED_BUSY."
     )
-    data_status: str | None = Field(
+    data_status: CacheJobDataStatus | None = Field(
         default=None, description="Price readiness data status after the run."
     )
     target_date: str | None = Field(
@@ -76,6 +86,11 @@ class CacheJobRunStatus(BaseModel):
 
 def _token(value: Any, pattern: re.Pattern[str]) -> str | None:
     return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def _member(value: Any, allowed: frozenset[str]) -> Any:
+    """Return ``value`` only when it is one of the explicit enum values."""
+    return value if isinstance(value, str) and value in allowed else None
 
 
 def _status_view(run: JobRun) -> CacheJobRunStatus:
@@ -102,9 +117,9 @@ def _status_view(run: JobRun) -> CacheJobRunStatus:
             if run.error_type
             else None
         ),
-        warning_count=len(run.result.warnings) if run.result else 0,
-        outcome=_token(summary.get("outcome"), _STATUS_TOKEN),
-        data_status=_token(readiness.get("data_status"), _STATUS_TOKEN),
+        has_warnings=bool(run.result and run.result.warnings),
+        outcome=_member(summary.get("outcome"), _OUTCOMES),
+        data_status=_member(readiness.get("data_status"), _DATA_STATUSES),
         target_date=_token(readiness.get("target_date"), _ISO_DATE),
     )
 
