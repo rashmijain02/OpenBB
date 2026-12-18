@@ -1,0 +1,6 @@
+{
+  "body": "#### EOD report (PAPER ONLY)\n\nBlocked: blocked: the server has no token configured\n\n---\n\n**Data state:** Unavailable - blocked: the server has no token configured. Source: `intraday-session`; as of unknown.",
+  "endpoint": "tt/intraday/eod",
+  "params": {},
+  "status_code": 200
+}
