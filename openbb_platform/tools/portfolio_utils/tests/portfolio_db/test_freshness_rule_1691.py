@@ -11,6 +11,8 @@ the metrics exporter. Everything is in memory or a temp SQLite store.
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -216,8 +218,71 @@ def test_advisor_account_maps_to_shared_vocabulary(age_days, fresh_class, status
 # -- metrics exporter ----------------------------------------------------------------
 
 
-def test_metrics_freshness_labels_are_the_shared_vocabulary():
-    assert (
-        frozenset({*freshness.STATES, metrics_exporter.OTHER})
-        == metrics_exporter.FRESHNESS_STATES
+def test_advisor_future_dated_row_is_unknown_not_fresh():
+    # #1717: a row dated after as_of is not trusted; status and class agree.
+    day = date(2026, 12, 10)
+    state = advisor_accounts.AccountState(
+        "Synth (****0001)", "Synth", "brokerage", True, False, 7
     )
+    advisor_accounts.apply_freshness(state, day.isoformat(), day - timedelta(1))
+    assert (state.freshness, state.status) == ("unknown", "unknown")
+    snap = advisor_accounts.Snapshot(as_of=day - timedelta(1), register=[state])
+    cards = {c["label"]: c["value"] for c in advisor_accounts.health_cards(snap, 0)}
+    assert (cards["Fresh"], cards["Stale"], cards["Unknown"]) == (0, 0, 1)
+
+
+def test_advisor_escalated_account_still_shows_stale_card():
+    # Owner default (#1691/#1717): escalate at 2 x cadence + 1 day, but the
+    # advisor cards keep one "Stale" count; no separate "Escalated" card.
+    day = date(2026, 12, 1)
+    states = []
+    for n, age in enumerate((8, 15)):  # warn, escalate (cadence 7)
+        state = advisor_accounts.AccountState(
+            f"Synth (****000{n})", "Synth", "brokerage", True, False, 7
+        )
+        advisor_accounts.apply_freshness(state, day.isoformat(), day + timedelta(age))
+        states.append(state)
+    assert [s.freshness for s in states] == ["warn", "escalate"]
+    snap = advisor_accounts.Snapshot(as_of=day + timedelta(15), register=states)
+    cards = advisor_accounts.health_cards(snap, 0)
+    labels = {c["label"]: c["value"] for c in cards}
+    assert labels["Stale"] == 2 and labels["Fresh"] == 0
+    assert not any("scalat" in c["label"] for c in cards)
+
+
+def _exported_freshness(tmp_path, value) -> dict[str, str]:
+    path = tmp_path / "health.json"
+    path.write_text(json.dumps({"state": "idle", "freshness": value}), "utf-8")
+    text = metrics_exporter.collect(path, now=NOW).render()
+    out = {}
+    for line in text.splitlines():
+        match = re.fullmatch(
+            r'snaptrade_worker_freshness\{freshness="([a-z_]+)"\} (\S+)', line
+        )
+        if match:
+            out[match.group(1)] = match.group(2)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("age", "label"),
+    [
+        (None, "unknown"),
+        (H36 - EPS, "fresh"),
+        (H36, "warn"),
+        (H72, "escalate"),
+        (-EPS, "unknown"),  # future-dated
+    ],
+)
+def test_metrics_exporter_labels_each_shared_class(tmp_path, age, label):
+    """The exporter emits the class the shared rule produced, one-hot."""
+    state = freshness.classify(None if age is None else NOW - age, NOW)
+    exported = _exported_freshness(tmp_path, state)
+    assert [k for k, v in exported.items() if v == "1"] == [label]
+    assert set(exported) == {"fresh", "warn", "escalate", "unknown", "other"}
+
+
+@pytest.mark.parametrize("legacy", ["stale", "ok", "FRESH", ""])
+def test_metrics_exporter_maps_non_vocabulary_freshness_to_other(tmp_path, legacy):
+    exported = _exported_freshness(tmp_path, legacy)
+    assert [k for k, v in exported.items() if v == "1"] == ["other"]
