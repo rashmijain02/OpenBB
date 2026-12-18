@@ -19,18 +19,33 @@ for this case.
   later erasure of those rows is never blocked and the record outlives them.
   ``BEFORE UPDATE`` and ``BEFORE DELETE`` refuse every change (append-only).
   A ``BEFORE INSERT`` trigger accepts a row only when the kept revision
-  currently supersedes ``from_revision_id`` (same owner and activity) and the
+  currently supersedes ``from_revision_id`` (same owner and activity), the
   walk from ``from_revision_id`` up the supersedes chain reaches
-  ``to_revision_id`` (or the root, for NULL) through SnapTrade-derived
-  revisions only (the ones erasure may delete).
+  ``to_revision_id`` (or the root, for NULL) within ``MAX_DEPTH`` steps through
+  SnapTrade-derived revisions only (the ones erasure may delete), and no
+  revision on that walk still has an ``activity_source_links`` row (the
+  eraser deletes the SnapTrade links first).
+* **The re-point and the delete are one statement.** An ``AFTER INSERT``
+  trigger on the ledger (definer ``pdp_migrator``) re-points the kept link
+  (compare-and-set on ``from_revision_id``) and then deletes every revision
+  the walk skipped, ``from_revision_id`` first. The INSERT is the only way to
+  re-point, and it fails as a whole when any of that fails, so a link is
+  never moved off a revision that survives (#1673 security follow-up: a
+  ledger row with a made-up tombstone id re-pointed a link while the
+  skipped revision stayed). MySQL has no deferred checks, so "the skipped
+  revision is deleted in the same transaction" cannot be checked at commit;
+  doing both in one statement makes it hold by construction. ``pdp_eraser``
+  has no UPDATE on ``activity_revisions`` at all.
 * **Immutability, narrowed by one exception.** ``trg_activity_revisions_bu``
   (``migrate_facts``) refused every UPDATE. It is replaced by
   ``trg_activity_revisions_bu_v2`` (created first, then the old one dropped, so
   the table is never unguarded), which still refuses every UPDATE except one
   that changes ``supersedes_revision_id`` alone (every other column compared
   NULL-safe) to exactly the target of a matching ``erasure_revision_repoints``
-  row. So a re-point cannot happen without its ledger row, for every account,
-  the administrator included.
+  row. A ledger row exists only after its INSERT (and so its re-point and
+  delete) succeeded, after which no link equals its ``from_revision_id`` any
+  more; so the only UPDATE that passes is the one the ledger trigger makes,
+  for every account, the administrator included.
 
 ``content_sha256`` does not cover ``supersedes_revision_id`` (it is the
 revision's own content, see ``publish.activities``), so a re-pointed revision
@@ -39,14 +54,16 @@ still answers ``match``.
 
 Grants (text only, ``--emit-grants``; privileges.md "Erasure re-point (#1673)"):
 
-* ``pdp_eraser``: column ``SELECT (supersedes_revision_id, revision_no)`` and
-  column ``UPDATE (supersedes_revision_id)`` on ``activity_revisions`` (keys
-  only, never amounts); ``INSERT`` on ``erasure_revision_repoints``. No DELETE
-  on it, no other UPDATE.
+* ``pdp_eraser``: column ``SELECT (supersedes_revision_id, revision_no)`` on
+  ``activity_revisions`` (keys only, never amounts); ``INSERT`` on
+  ``erasure_revision_repoints``. No UPDATE, no DELETE on the ledger.
 * ``pdp_migrator`` (trigger definer): column SELECT on every
   ``activity_revisions`` column (the v2 trigger compares OLD and NEW of each),
-  and on the re-point columns the triggers read. The migrator is a locked
-  account (the same precedent as ``source_payloads`` in #1580).
+  and on the re-point columns the triggers read; column ``UPDATE
+  (supersedes_revision_id)`` and ``DELETE`` on ``activity_revisions`` for the
+  ledger's ``AFTER INSERT`` trigger (the ``activity_revisions`` delete guard
+  still applies to it). The migrator is a locked account (the same precedent
+  as ``source_payloads`` in #1580).
 
 No ``GRANT OPTION``, no ``*.*``, no schema-wide grant.
 
@@ -84,10 +101,15 @@ MIGRATION_NAME = "portfolio_erasure_repoint"
 MIGRATION_VERSION = "1"
 REPOINTS = "erasure_revision_repoints"
 REVISIONS = "activity_revisions"
+LINKS = "activity_source_links"
 LINK = "supersedes_revision_id"
 OLD_TRIGGER = f"trg_{REVISIONS}_bu"  # migrate_facts.immutable_trigger
 NEW_TRIGGER = f"trg_{REVISIONS}_bu_v2"
-MAX_DEPTH = 1000  # supersedes chain walk bound (cte_max_recursion_depth default)
+# Supersedes chain walk bound. The recursive CTE runs at most MAX_DEPTH + 1
+# recursion iterations (the last finds no row), which must stay within
+# cte_max_recursion_depth (default 1000); past the bound the walk stops short
+# of its target and the trigger SIGNALs instead of failing with 3636.
+MAX_DEPTH = 999
 
 # Every activity_revisions column (migrate_facts), in table order. The v2
 # trigger compares each but the link OLD/NEW; a unit test pins it to the DDL.
@@ -128,8 +150,12 @@ REPOINT_COLUMNS = (
 )
 # what pdp_eraser may read and change on activity_revisions (keys only)
 ERASER_REVISION_SELECT = (LINK, "revision_no")
-ERASER_REVISION_UPDATE = (LINK,)
+# what the ledger trigger's definer changes (pdp_eraser has no UPDATE)
+MIGRATOR_REVISION_UPDATE = (LINK,)
 UPDATE_REFUSED = f"{REVISIONS} is committed evidence: rows are never updated"
+REPOINT_FAILED = (
+    f"{REPOINTS}: the re-point or the delete of the skipped revisions failed"
+)
 
 
 def _build_tables() -> tuple[Table, ...]:
@@ -189,10 +215,44 @@ def _insert_body() -> str:
         f"EXISTS ({_skipped_path()} SELECT 1 FROM p JOIN {REVISIONS} q "
         f"ON q.id = p.id WHERE NOT {_snap_generation('q.generation_id')})"
     )
+    linked = (  # the eraser deletes the skipped revisions' source links first
+        f"EXISTS ({_skipped_path()} SELECT 1 FROM p JOIN {LINKS} l "
+        "ON l.revision_id = p.id AND l.owner_id = NEW.owner_id)"
+    )
     return (
-        f"    IF NOT ({kept}) OR NOT ({reached}) OR {unsafe} THEN\n"
+        f"    IF NOT ({kept}) OR NOT ({reached}) OR {unsafe} OR {linked} THEN\n"
         f"        {signal(msg)}\n"
         "    END IF;"
+    )
+
+
+def _apply_body() -> str:
+    """``AFTER INSERT`` on the ledger: re-point, then delete what was skipped.
+
+    One statement with the INSERT, so a link is never moved off a revision
+    that survives. The walk was bounded and checked by the ``BEFORE INSERT``
+    trigger; the counter here only keeps the loop finite regardless.
+    """
+    fail = signal(REPOINT_FAILED)
+    return (
+        f"    DECLARE cur {ID} DEFAULT NULL;\n"
+        f"    DECLARE nxt {ID} DEFAULT NULL;\n"
+        "    DECLARE n INT DEFAULT 0;\n"
+        f"    UPDATE {REVISIONS} SET {LINK} = NEW.to_revision_id "
+        "WHERE owner_id = NEW.owner_id AND id = NEW.revision_id "
+        f"AND {LINK} = NEW.from_revision_id;\n"
+        f"    IF ROW_COUNT() <> 1 THEN\n        {fail}\n    END IF;\n"
+        "    SET cur = NEW.from_revision_id;\n"
+        "    WHILE cur IS NOT NULL AND NOT (cur <=> NEW.to_revision_id) DO\n"
+        f"        IF n > {MAX_DEPTH} THEN\n            {fail}\n        END IF;\n"
+        "        SET nxt = NULL;\n"
+        f"        SELECT {LINK} INTO nxt FROM {REVISIONS} "
+        "WHERE owner_id = NEW.owner_id AND id = cur;\n"
+        f"        DELETE FROM {REVISIONS} WHERE owner_id = NEW.owner_id AND id = cur;\n"
+        f"        IF ROW_COUNT() <> 1 THEN\n            {fail}\n        END IF;\n"
+        "        SET cur = nxt;\n"
+        "        SET n = n + 1;\n"
+        "    END WHILE;"
     )
 
 
@@ -214,6 +274,7 @@ def _build_triggers() -> tuple[Table, ...]:
     append_only = f"{REPOINTS} is append-only: re-points are never changed or removed"
     return (
         trigger(f"trg_{REPOINTS}_bi", REPOINTS, "INSERT", _insert_body()),
+        trigger(f"trg_{REPOINTS}_ai", REPOINTS, "INSERT", _apply_body(), "AFTER"),
         trigger(f"trg_{REPOINTS}_bu", REPOINTS, "UPDATE", f"    {signal(append_only)}"),
         trigger(f"trg_{REPOINTS}_bd", REPOINTS, "DELETE", f"    {signal(append_only)}"),
         # v2 first, then the old one dropped: never an unguarded moment
@@ -229,6 +290,7 @@ TRIGGERS = _build_triggers()
 MIGRATOR_GUARD_COLUMNS: dict[str, tuple[str, ...]] = {
     REVISIONS: REVISION_COLUMNS,
     REPOINTS: REPOINT_COLUMNS,
+    LINKS: ("owner_id", "revision_id"),
     "canonical_generations": ("id", "receipt_id", "snapshot_id"),
     "ingest_receipts": ("id", "source_kind"),
     "account_snapshots": ("id", "source_kind"),
@@ -249,10 +311,12 @@ def table_grants_sql() -> str:
     lines = [
         "-- openbb_portfolio erasure re-point per-table grants (#1673). Run AFTER "
         "--apply.",
-        f"GRANT SELECT ({', '.join(ERASER_REVISION_SELECT)}), "
-        f"UPDATE ({', '.join(ERASER_REVISION_UPDATE)}) ON {DB}.{REVISIONS} "
+        f"GRANT SELECT ({', '.join(ERASER_REVISION_SELECT)}) ON {DB}.{REVISIONS} "
         f"TO '{ROLE}';",
         f"GRANT INSERT ON {DB}.{REPOINTS} TO '{ROLE}';",
+        "-- the ledger's AFTER INSERT trigger re-points and deletes as its definer",
+        f"GRANT UPDATE ({', '.join(MIGRATOR_REVISION_UPDATE)}), DELETE ON "
+        f"{DB}.{REVISIONS} TO 'pdp_migrator';",
         "-- trigger definer reads exactly these columns",
     ]
     for table, cols in MIGRATOR_GUARD_COLUMNS.items():

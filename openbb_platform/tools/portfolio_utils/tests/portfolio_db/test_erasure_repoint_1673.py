@@ -6,7 +6,7 @@ now re-points the link, recorded in ``erasure_revision_repoints``. The live
 behaviour is in ``test_erasure_repoint_live_1673.py``. All data is synthetic.
 """
 
-# ruff: noqa: S101,D103
+# ruff: noqa: S101,S608,D103
 
 from __future__ import annotations
 
@@ -118,15 +118,41 @@ def test_repoint_ledger_is_append_only_ids_only_and_has_no_fk_to_revisions():
 
 def test_eraser_grants_are_column_scoped_keys_only():
     text = mr.table_grants_sql()
-    assert "DELETE" not in text and "LOCK TABLES" not in text
+    assert "LOCK TABLES" not in text
     assert "GRANT OPTION" not in text and "*.*" not in text
     assert re.search(r"ON \w+\.\* ", text) is None
     eraser = [ln for ln in text.splitlines() if f"TO '{mr.ROLE}'" in ln]
+    # no UPDATE and no DELETE: the ledger trigger re-points and deletes
     assert eraser == [
-        f"GRANT SELECT (supersedes_revision_id, revision_no), UPDATE "
-        f"(supersedes_revision_id) ON {mr.DB}.activity_revisions TO '{mr.ROLE}';",
+        f"GRANT SELECT (supersedes_revision_id, revision_no) ON "
+        f"{mr.DB}.activity_revisions TO '{mr.ROLE}';",
         f"GRANT INSERT ON {mr.DB}.{mr.REPOINTS} TO '{mr.ROLE}';",
     ]
+    writes = [ln for ln in text.splitlines() if "UPDATE" in ln or "DELETE" in ln]
+    assert writes == [
+        f"GRANT UPDATE (supersedes_revision_id), DELETE ON "
+        f"{mr.DB}.activity_revisions TO 'pdp_migrator';"
+    ]
+
+
+def test_ledger_insert_repoints_and_deletes_the_skipped_revisions_at_once():
+    """F1: the re-point and the delete of what it skips are one statement."""
+    ai = next(t.ddl for t in mr.TRIGGERS if t.name == f"trg_{mr.REPOINTS}_ai")
+    assert ai.startswith(f"CREATE TRIGGER trg_{mr.REPOINTS}_ai AFTER INSERT ON")
+    update = ai.index(f"UPDATE {mr.REVISIONS} SET {mr.LINK} = NEW.to_revision_id")
+    delete = ai.index(f"DELETE FROM {mr.REVISIONS} WHERE owner_id = NEW.owner_id")
+    assert update < delete
+    assert f"AND {mr.LINK} = NEW.from_revision_id" in ai  # compare-and-set
+    assert ai.count("ROW_COUNT() <> 1") == 2 and mr.REPOINT_FAILED in ai
+    bi = next(t.ddl for t in mr.TRIGGERS if t.name == f"trg_{mr.REPOINTS}_bi")
+    assert f"JOIN {mr.LINKS} l ON l.revision_id = p.id" in bi
+
+
+def test_walk_bound_stays_within_cte_max_recursion_depth():
+    """F2: MAX_DEPTH + 1 iterations at most, within the default 1000."""
+    assert mr.MAX_DEPTH + 1 <= 1000
+    bi = next(t.ddl for t in mr.TRIGGERS if t.name == f"trg_{mr.REPOINTS}_bi")
+    assert f"p.depth < {mr.MAX_DEPTH})" in bi
 
 
 def test_every_trigger_read_is_granted_to_the_definer():
@@ -143,7 +169,7 @@ def test_every_trigger_read_is_granted_to_the_definer():
                     assert col in cols[table], (t.name, table, col)
 
 
-def test_store_records_before_updating_and_deletes_newest_first():
+def test_store_only_inserts_the_ledger_row_and_deletes_newest_first():
     calls: list[tuple[str, tuple]] = []
 
     class Cur:
@@ -153,19 +179,20 @@ def test_store_records_before_updating_and_deletes_newest_first():
             calls.append((sql, args))
 
     tomb = type("T", (), {"id": "t1"})()
-    n = em.MySqlErasureStore._repoint(  # pylint: disable=protected-access
-        Cur(), tomb, "o1", [("a", "r3", "r2", "r1")], None
+    links = {"r2": "r1x", "r1x": "r1", "c1": None}
+    got = em.MySqlErasureStore._repoint(  # pylint: disable=protected-access
+        Cur(),
+        tomb,
+        "o1",
+        [("a", "r3", "r2", "r1"), ("c", "c2", "c1", None)],
+        links,
+        None,
     )
-    assert n == 1
-    assert calls[0][0].startswith("INSERT INTO erasure_revision_repoints")
+    assert got == (2, 3)  # r2 and r1x skipped for r3, c1 for c2
+    assert [c[0].split(" (")[0] for c in calls] == [
+        "INSERT INTO erasure_revision_repoints"
+    ] * 2  # the eraser issues no UPDATE: the ledger trigger re-points
     assert calls[0][1][1:7] == ("o1", "t1", "a", "r3", "r2", "r1")
-    assert calls[1][0].startswith("UPDATE activity_revisions SET supersedes")
-    assert calls[1][1] == ("r1", "o1", "r3", "r2")  # compare-and-set on the old
-    Cur.rowcount = 0
-    with pytest.raises(RuntimeError):
-        em.MySqlErasureStore._repoint(  # pylint: disable=protected-access
-            Cur(), tomb, "o1", [("a", "r3", "r2", "r1")], None
-        )
     calls.clear()
     em.MySqlErasureStore._delete(  # pylint: disable=protected-access
         Cur(), "activity_revisions", "o1", ["r2"]

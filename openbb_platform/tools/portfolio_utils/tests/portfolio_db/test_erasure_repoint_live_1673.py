@@ -23,6 +23,7 @@ import pytest
 from portfolio_utils.portfolio_db import (
     erasure as er,
     erasure_ledger as el,
+    migrate_erasure_repoint as mr,
 )
 
 from . import (
@@ -46,6 +47,12 @@ from .test_snapshot_publisher_live import World, world
 pytestmark = pytest.mark.integration
 
 REFUSED = "activity_revisions is committed evidence"
+LEDGER = "erasure_revision_repoints"
+INSERT_REPOINT = (
+    "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id,"
+    " activity_id, revision_id, from_revision_id, to_revision_id,"
+    " repointed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,NOW(6))"
+)
 
 
 def _activity(w: World, day: str) -> str:
@@ -143,45 +150,55 @@ def test_kept_revision_over_an_erased_middle_revision_is_repointed(world: World)
     before = _rows(w, kept)
     store = _store(w)
 
-    # the eraser alone cannot re-point (no ledger row) nor touch a value
+    # the eraser cannot update a revision at all (the ledger trigger does)
     eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
-    assert REFUSED in _rejected(
-        eraser,
-        "UPDATE activity_revisions SET supersedes_revision_id=%s WHERE id=%s",
-        (a1, a3),
-        code=1644,
-    )
-    _rejected(
-        eraser, "UPDATE activity_revisions SET amount=1 WHERE id=%s", (a3,), code=1143
-    )
+    for sql, args in (
+        (
+            "UPDATE activity_revisions SET supersedes_revision_id=%s WHERE id=%s",
+            (a1, a3),
+        ),
+        ("UPDATE activity_revisions SET amount=1 WHERE id=%s", (a3,)),
+    ):
+        _rejected(eraser, sql, args, code=(1142, 1143))
     _rejected(eraser, "DELETE FROM erasure_revision_repoints", code=1142)
     # a ledger row must skip only erasable revisions and reach its target
     for frm, to in ((a2, a3), (a2, None)):  # a3 is no predecessor; a1 survives
-        assert "erasure_revision_repoints" in _rejected(
+        assert LEDGER in _rejected(
             eraser,
-            "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id,"
-            " activity_id, revision_id, from_revision_id, to_revision_id,"
-            " repointed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,NOW(6))",
+            INSERT_REPOINT,
             (_uid(), w.owner, _uid(), a, a3, frm, to),
             code=1644,
         )
     eraser.close()
-    # even the administrator: a recorded re-point changes the link alone
+    # even the administrator: the ledger INSERT re-points and deletes what it
+    # skips in one statement; nothing else may change the link
     admin = w.admin()
     admin.autocommit(False)
     try:  # rolled back (and closed) even when an assertion fails
+        assert REFUSED in _rejected(
+            admin,
+            "UPDATE activity_revisions SET supersedes_revision_id=%s WHERE id=%s",
+            (a1, a3),
+            code=1644,
+        )
         _exec(
             admin,
-            "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id,"
-            " activity_id, revision_id, from_revision_id, to_revision_id,"
-            " repointed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,NOW(6))",
-            (_uid(), w.owner, _uid(), a, a3, a2, a1),
+            "DELETE FROM activity_source_links WHERE revision_id=%s",
+            (a2,),
         )
+        _exec(admin, INSERT_REPOINT, (_uid(), w.owner, _uid(), a, a3, a2, a1))
+        mid = _exec(
+            admin,
+            "SELECT id, supersedes_revision_id FROM activity_revisions"
+            " WHERE id IN (%s,%s)",
+            (a2, a3),
+        ).fetchall()
+        assert list(mid) == [(a3, a1)]  # a2 went with the re-point
         assert REFUSED in _rejected(
             admin,
             "UPDATE activity_revisions SET supersedes_revision_id=%s, amount=7"
             " WHERE id=%s",
-            (a1, a3),
+            (None, a3),
             code=1644,
         )
     finally:
@@ -249,3 +266,77 @@ def test_exclusive_activity_with_a_correction_chain_is_erased(world: World):
     assert w.count("activity_revisions") == 0 and w.count("activities") == 0
     assert "activity_revisions_repointed" not in res["erased"]
     assert w.count("erasure_revision_repoints") == 0
+
+
+def test_forged_repoint_outside_an_erasure_never_leaves_the_skipped_revision(
+    world: World,
+):
+    """#1673 security follow-up (F1): as pdp_eraser, with no erasure running,
+    a ledger row with a made-up tombstone id for kept a3 re-pointing a2 -> a1
+    was accepted, then the UPDATE; a2 stayed and a3 skipped it. Now the eraser
+    has no UPDATE, and the ledger INSERT is refused while a2 still has its
+    source link (the eraser deletes those first); a2 and the link stay.
+    """
+    w = world
+    g_csv, g_snap = _generations(w)
+    a = _activity(w, "2026-11-02")
+    a1 = _revision(w, a, 1, g_csv, None, "csv_import")
+    a2 = _revision(w, a, 2, g_snap, a1, "snaptrade")
+    a3 = _revision(w, a, 3, g_csv, a2, "csv_import")
+    _effective(w, a, a3)
+    store = _store(w)
+    eraser = _connect(w.s.cfg, w.s.core_db, *store.user)
+    eraser.autocommit(False)
+    try:
+        assert LEDGER in _rejected(
+            eraser,
+            INSERT_REPOINT,
+            (_uid(), w.owner, "not-a-tombstone", a, a3, a2, a1),
+            code=1644,
+        )
+        _rejected(
+            eraser,
+            "UPDATE activity_revisions SET supersedes_revision_id=%s"
+            " WHERE id=%s AND supersedes_revision_id=%s",
+            (a1, a3, a2),
+            code=(1142, 1143),
+        )
+        eraser.commit()
+    finally:
+        eraser.close()
+    after = _rows(w, (a1, a2, a3))
+    assert set(after) == {a1, a2, a3}
+    assert after[a3]["supersedes_revision_id"] == a2
+    assert w.count("erasure_revision_repoints") == 0
+
+
+def test_a_walk_past_the_depth_bound_signals_instead_of_3636(world: World):
+    """F2: a chain longer than MAX_DEPTH + 1 erasable revisions is refused by
+    the trigger's SIGNAL (1644), not by cte_max_recursion_depth (3636).
+    """
+    w = world
+    _, g_snap = _generations(w)
+    a = _activity(w, "2026-11-04")
+    admin = w.admin()
+    n = mr.MAX_DEPTH + 2
+    ids = [_uid() for _ in range(n + 1)]
+    _exec(
+        admin,
+        "INSERT INTO activity_revisions (id, owner_id, activity_id, revision_no,"
+        " valid_as_of, observed_at, original_type, amount, amount_state, currency,"
+        " content_sha256, supersedes_revision_id, generation_id) VALUES "
+        + ",".join(
+            ["(%s,%s,%s,%s,NOW(6),NOW(6),'BUY',1,'value','USD',SHA2(%s,256),%s,%s)"]
+            * (n + 1)
+        ),
+        tuple(
+            v
+            for i, rid in enumerate(ids)
+            for v in (rid, w.owner, a, i + 1, rid, ids[i - 1] if i else None, g_snap)
+        ),
+    )
+    kept, top = ids[-1], ids[-2]  # n erasable revisions under the kept one
+    assert LEDGER in _rejected(
+        admin, INSERT_REPOINT, (_uid(), w.owner, _uid(), a, kept, top, None), code=1644
+    )
+    admin.close()

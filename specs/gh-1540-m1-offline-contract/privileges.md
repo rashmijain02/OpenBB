@@ -428,15 +428,31 @@ after `portfolio_erasure_hardening`; dry run by default, `--apply` opt-in, owner
   `DROP TRIGGER IF EXISTS`, so the table is never unguarded). It still refuses every UPDATE, for every account
   including the administrator, except one that changes `supersedes_revision_id` alone (every other column compared
   NULL-safe) from exactly the `from_revision_id` to exactly the `to_revision_id` of a matching
-  `erasure_revision_repoints` row. `ON DELETE SET NULL` was not used: it cannot pick the nearest survivor, it fires no
-  trigger (no audit row) and changing the FK copies the table.
+  `erasure_revision_repoints` row. Such a row exists only once its own INSERT made that exact change (below), after
+  which no link equals its `from_revision_id`, so in practice the only UPDATE that passes is the one the ledger
+  trigger makes. `ON DELETE SET NULL` was not used: it cannot pick the nearest survivor, it fires no trigger (no audit
+  row) and changing the FK copies the table.
+- **Re-point and delete in one statement (security follow-up).** The first version let `pdp_eraser` insert a ledger
+  row and then UPDATE the link itself. With no erasure running, a row with a made-up tombstone id for a kept revision
+  re-pointing `a2 -> a1` was accepted, then the UPDATE: `a2` survived and the kept revision skipped it. MySQL has no
+  deferred checks, so "`from` is deleted in the same transaction" cannot be checked at commit, and any in-flight
+  marker (a `source_erasures` row, a per-connection table as in #1643) is one `pdp_eraser` itself could write.
+  Instead an `AFTER INSERT` trigger on `erasure_revision_repoints` (definer `pdp_migrator`) does the re-point
+  (compare-and-set on `from_revision_id`) and then deletes every revision the walk skipped, `from_revision_id` first;
+  if any step fails the INSERT fails as a whole. `pdp_eraser` has no UPDATE on `activity_revisions`. So a link can
+  only move off a revision in the statement that deletes it; what a `pdp_eraser` session can still do outside an
+  erasure is delete SnapTrade-derived revisions, which the #1580 delete guards already allowed it. The tombstone id
+  in the row is the eraser's record, not a check.
 - **Ledger record.** `erasure_revision_repoints` (owner, tombstone id, activity id, kept revision, erased
   `from_revision_id`, new `to_revision_id` or NULL, time): ids only, never amounts, content hashes or descriptions; no
   FK to revisions or activities, so it outlives them and never blocks a later erasure. `BEFORE UPDATE` and `BEFORE
   DELETE` refuse (append-only). A `BEFORE INSERT` trigger accepts a row only when the kept revision currently
-  supersedes `from_revision_id` (same owner and activity) and the walk up the chain from `from_revision_id` reaches
-  `to_revision_id` (or the root) through SnapTrade-derived revisions only. The eraser writes the row, then the
-  compare-and-set UPDATE, in the erasure transaction (atomic with the deletes and the tombstone row); the tombstone's
+  supersedes `from_revision_id` (same owner and activity), the walk up the chain from `from_revision_id` reaches
+  `to_revision_id` (or the root) within `MAX_DEPTH` (999) steps through SnapTrade-derived revisions only, and no
+  revision on the walk still has an `activity_source_links` row (refused with 1644, not 1451). The walk runs at most
+  `MAX_DEPTH + 1` recursion iterations, within `cte_max_recursion_depth` (1000), so a longer chain gets the SIGNAL
+  rather than error 3636. The eraser inserts the row after deleting the SnapTrade source links and just before the
+  `activity_revisions` delete, in the erasure transaction (atomic with the deletes and the tombstone row); the tombstone's
   `erased_counts` and the preview (hashed into `preview_sha256`, which the file ledger line carries) include
   `activity_revisions_repointed`. The out-of-band ledger file keeps its tombstone-only line format: it is written
   before the transaction, so it cannot know the re-points, and a new line kind would make deployed readers fail
@@ -445,13 +461,19 @@ after `portfolio_erasure_hardening`; dry run by default, `--apply` opt-in, owner
   re-pointed revision keeps its hash and the #1649 rebuild verifier, which does not read the link, still matches.
 - **Delete order.** Erased revisions are deleted newest `revision_no` first (`DELETE ... ORDER BY revision_no DESC`):
   InnoDB checks the FK row by row, so one multi-row DELETE of a correction chain (both revisions erased) failed with
-  1451 whenever the older revision's id sorted first.
-- **Grants.** `pdp_eraser`: column `SELECT (supersedes_revision_id, revision_no)` and column `UPDATE
-  (supersedes_revision_id)` on `activity_revisions` (keys only, no amounts); `INSERT` on `erasure_revision_repoints`
-  (no SELECT, UPDATE or DELETE). `pdp_migrator` (definer): column SELECT on every `activity_revisions` column (the v2
-  trigger compares OLD and NEW of each; the migrator is a locked account, the `source_payloads` precedent of #1580),
-  on the re-point columns and on the generation/receipt/snapshot source columns the SnapTrade check reads
-  (`MIGRATOR_GUARD_COLUMNS` in `migrate_erasure_repoint`). No DELETE, no `GRANT OPTION`, no `*.*`.
+  1451 whenever the older revision's id sorted first. This relies on a superseding revision always having a higher
+  `revision_no` than the one it supersedes (`publish.activities` appends `n+1`). A future writer that links revisions
+  across sources, or otherwise sets `supersedes_revision_id`, must keep that, or erasure of a chain fails closed (1451,
+  `incomplete`). A branched chain (two revisions superseding one) also fails closed: the first re-point deletes the
+  shared predecessor while the other still references it.
+- **Grants.** `pdp_eraser`: column `SELECT (supersedes_revision_id, revision_no)` on `activity_revisions` (keys only,
+  no amounts; no UPDATE); `INSERT` on `erasure_revision_repoints` (no SELECT, UPDATE or DELETE). `pdp_migrator`
+  (definer): column SELECT on every `activity_revisions` column (the v2 trigger compares OLD and NEW of each; the
+  migrator is a locked account, the `source_payloads` precedent of #1580), on the re-point columns, on
+  `activity_source_links (owner_id, revision_id)` and on the generation/receipt/snapshot source columns the SnapTrade
+  check reads (`MIGRATOR_GUARD_COLUMNS` in `migrate_erasure_repoint`); column `UPDATE (supersedes_revision_id)` and
+  `DELETE` on `activity_revisions`, used only by the ledger's `AFTER INSERT` trigger (the #1580 delete guard still
+  applies to its deletes). No `GRANT OPTION`, no `*.*`.
 - **Order.** Phase 1, `--apply`, phase 2, then deploy the eraser code. That code reads `supersedes_revision_id` for
   every erasure that touches an activity revision, so deployed before phase 2 it fails closed (1143, `incomplete`;
   `erasure_ledger --reapply --apply` finishes it). Old code keeps working after `--apply`.

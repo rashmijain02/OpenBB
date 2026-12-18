@@ -34,11 +34,13 @@ Scope, never widened:
   owner resolves the activity first.
 * A kept revision whose ``supersedes_revision_id`` names an erased revision
   (#1673) is re-pointed to its nearest surviving predecessor (NULL when none
-  survives) before the delete, each re-point recorded in
-  ``erasure_revision_repoints`` with the tombstone id (ids only), so the
-  RESTRICT FK never fails the erasure. Erased revisions are deleted newest
-  ``revision_no`` first, so a link between two erased revisions never blocks
-  the delete either (``migrate_erasure_repoint``).
+  survives), so the RESTRICT FK never fails the erasure. The eraser only
+  inserts the ``erasure_revision_repoints`` row (ids only, with the tombstone
+  id); that row's trigger re-points the link and deletes the skipped
+  revisions in the same statement, so a link never moves off a revision that
+  survives. The other erased revisions are deleted newest ``revision_no``
+  first, so a link between two erased revisions never blocks the delete
+  either (``migrate_erasure_repoint``).
 * Each activity to delete is first marked in ``erasure_activity_marks`` while
   its SnapTrade link still exists (#1637): the ``activities`` delete guard
   requires the mark, so an activity with no source link is never deletable.
@@ -137,6 +139,8 @@ class Plan:
     shared_activities: int = 0
     # (activity, kept revision, erased predecessor, new link or None), #1673
     repoints: list[tuple[Any, Any, Any, Any]] = field(default_factory=list)
+    # erased revision -> its supersedes_revision_id (the re-point walks), #1673
+    erased_links: dict[Any, Any] = field(default_factory=dict)
 
 
 def nearest_survivors(
@@ -350,8 +354,9 @@ class MySqlErasureStore:
             )
         }
         c["activity_revisions"] = sorted(chain, key=lambda r: (-chain[r][1], r))
+        p.erased_links = {r: v[0] for r, v in chain.items()}
         p.repoints = nearest_survivors(
-            {r: v[0] for r, v in chain.items()},
+            p.erased_links,
             _ids_in(
                 cur,
                 "SELECT activity_id, id, supersedes_revision_id FROM "
@@ -669,9 +674,6 @@ class MySqlErasureStore:
         # before the delete (the owner-scoped FK refuses it otherwise)
         for part in _chunks(p.canonical.get("canonical_generations", [])):
             cur.execute(_intervals.erase_sql(len(part)), (owner, *part))
-        n = self._repoint(cur, t, owner, p.repoints, now)
-        if n:
-            counts["activity_revisions_repointed"] = n
         for table in (
             "privacy_classifications",
             "source_lineage",
@@ -684,7 +686,12 @@ class MySqlErasureStore:
             "canonical_generations",
             "account_snapshots",
         ):
-            n = self._delete(cur, table, owner, p.canonical.get(table, []))
+            n = 0
+            if table == "activity_revisions":  # #1673: after their links went
+                r, n = self._repoint(cur, t, owner, p.repoints, p.erased_links, now)
+                if r:
+                    counts["activity_revisions_repointed"] = r
+            n += self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
         self._restore_effective(cur, owner, p.chains, now)
@@ -738,16 +745,17 @@ class MySqlErasureStore:
         t: Tombstone,
         owner: str,
         repoints: Sequence[tuple[Any, Any, Any, Any]],
+        erased_links: dict[Any, Any],
         now: datetime,
-    ) -> int:
-        """Re-point kept links off erased revisions, ledger row first (#1673).
+    ) -> tuple[int, int]:
+        """Re-point kept links off erased revisions (#1673).
 
-        The ``erasure_revision_repoints`` row (ids only) must exist before the
-        UPDATE: ``trg_activity_revisions_bu_v2`` accepts only an update of
-        ``supersedes_revision_id`` alone to exactly a recorded target. The
-        compare-and-set on the old link makes a changed row fail closed.
+        Inserts one ``erasure_revision_repoints`` row (ids only) per re-point.
+        Its ``AFTER INSERT`` trigger re-points the kept link (compare-and-set on
+        the old link) and deletes the revisions it skips in the same statement,
+        or fails the INSERT. Returns (re-points, revisions deleted by them).
         """
-        n = 0
+        deleted = 0
         for activity, rev, old, new in repoints:
             cur.execute(
                 "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id, "
@@ -755,15 +763,11 @@ class MySqlErasureStore:
                 "repointed_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (str(uuid.uuid4()), owner, t.id, activity, rev, old, new, now),
             )
-            cur.execute(
-                "UPDATE activity_revisions SET supersedes_revision_id = %s "
-                "WHERE owner_id = %s AND id = %s AND supersedes_revision_id = %s",
-                (new, owner, rev, old),
-            )
-            if int(cur.rowcount or 0) != 1:
-                raise RuntimeError("activity revision link changed during erasure")
-            n += 1
-        return n
+            skipped = old
+            while skipped is not None and skipped != new:
+                deleted += 1
+                skipped = erased_links.get(skipped)
+        return len(repoints), deleted
 
     @staticmethod
     def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
