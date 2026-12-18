@@ -63,13 +63,14 @@ from typing import Any
 
 from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.account_value import market_day
+from portfolio_utils.portfolio_db import freshness
 
 from .rollup import Position, mask_label
 
 LOG = logging.getLogger("portfolio_utils.pm")
 
 VIEW = "compat_portfolio_positions"
-DEFAULT_STALE_AFTER = timedelta(hours=36)  # PRD 16, as the read service
+DEFAULT_STALE_AFTER = freshness.WARN_AFTER  # PRD 16: the shared rule (#1691)
 PRIVATE_SOURCE = "openbb_portfolio"
 ENABLE_ENV = "IMPORT_WIZARD_PM_CANONICAL"
 OWNER_ENV = "PDP_READ_API_OWNER_ID"  # shared with the read API
@@ -355,7 +356,16 @@ class CanonicalPositions:
                 provenance=Provenance("miss", excluded_after_as_of=state.excluded)
             )
         stale = current and any(
-            seen and reference - seen > self._stale_after for seen in state.observed
+            seen
+            and freshness.is_stale(
+                freshness.classify(
+                    seen,
+                    reference,
+                    warn_after=self._stale_after,
+                    escalate_after=max(self._stale_after, freshness.ESCALATE_AFTER),
+                )
+            )
+            for seen in state.observed
         )
         if len(state.currencies) > 1:
             cache = "mixed_currency"
