@@ -21,13 +21,44 @@ or worker is live.
 | Profile | Intended use | Private network auth | Maintenance |
 | --- | --- | --- | --- |
 | `platform-standard` | Core reviewed provider and compute tools | Optional unless deployment policy requires it | Unavailable |
-| `portfolio-read` | Sanitized Portfolio, Intelligence, cache-observability, and analytical reads | Required for HTTP | Unavailable |
-| `portfolio-ops` | Read surface plus reviewed operator actions | Required for HTTP | Disabled until explicitly enabled |
+| `portfolio-read` | Public market, stock and per-symbol Intelligence reads, cache-observability, story and analytical reads over caller-supplied inputs | Required for HTTP | Unavailable |
+| `portfolio-ops` | Read surface plus reviewed operator actions and ops status reads | Required for HTTP | Disabled until explicitly enabled |
 
 `portfolio-ops` does not imply unrestricted mutation. Cache maintenance is
 limited to five allowlisted durable job tools. Execution/broker mutations, raw
 private portfolio rows, arbitrary jobs, SQL, scripts, invalidation, and MCP job
 cancellation remain unavailable.
+
+### Fidelity data is never an MCP tool (#1689)
+
+Owner rule (2026-12-17): MCP shows status, coverage and freshness only.
+Fidelity facts and every analytic computed from Fidelity positions stay
+private in **every** profile, whatever `PORTFOLIO_WIDGETS_CANONICAL` says.
+The policy rule `deny-fidelity-derived-default` denies, by default, every
+path under `/portfolio/`, `/espp/`, `/advisor/`, `/pi/`, `/tt/position` and
+`/tt/watchlist/signals`. The Portfolio adapter no longer composes any
+`/portfolio/` or `/espp/` route.
+
+Withheld tools include `portfolio_portfolio_summary`, `_performance`,
+`_snapshots`, `portfolio_espp_purchases`, and the Intelligence x-ray,
+look-through, concentration, what-if, attribution, risk, news, events,
+sentiment, smart-money, alerts, paper, backtest-lab, N-PORT, ETF-overlap,
+basket analyst consensus, watchlist signals (held flag) and `/tt/position/*`
+tools.
+
+The only paths admitted under those prefixes are:
+
+| Kind | Paths | Profiles |
+| --- | --- | --- |
+| Status | `/pi/health/providers`, `/pi/context/provenance` | all three |
+| Ops status, coverage, freshness (FMP cache, jobs, MCP reachability) | `/pi/ops/cache/kpis`, `/pi/ops/cache/summary`, `/pi/ops/coverage`, `/pi/ops/freshness`, `/pi/ops/jobs`, `/pi/ops/mcp`, `/pi/ops/plan-limited`, `/pi/ops/readiness`, `/pi/ops/warming` | `portfolio-ops` |
+| Public per-symbol market data (caller's ticker; no basket, account or owner input) | `/pi/context/symbol` and 24 `/pi/equity/*` reads (not `basket-analyst-consensus`) | all three |
+
+`tests/app/test_fidelity_private_withheld_1689.py` enumerates the policy
+catalog and every tool a real server lists per profile, and fails if any tool
+outside that list can reach portfolio, ESPP, PI or `/tt/position` data. A
+status tool for the portfolio data platform (connector state, freshness,
+coverage) is a separate follow-up from the parity audit (#1687).
 
 ## 2. Clean checkout and source provenance
 
