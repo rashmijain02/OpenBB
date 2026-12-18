@@ -313,8 +313,9 @@ python -m portfolio_utils.portfolio_db.rebuild_verifier --owner <owner-uuid> \
   --account <account-uuid> --resource positions --generation <generation-id-or-number>
 ```
 
-Settings: `PDP_VERIFIER_DB_*` (a user holding `pdp_reader`, `pdp_mirror_reader`
-and the emitted `pdp_generation_verifier` column grants; see privileges.md).
+Settings: `PDP_VERIFIER_DB_*` (a user holding all of `pdp_reader` and
+`pdp_mirror_reader`, which include amount columns, plus the emitted
+`pdp_generation_verifier` column grants; see privileges.md).
 `--mirror-schema` names the mirror schema on the same server (default
 `openbb_snaptrade_cache`); `--no-mirror` skips the mirror rebuild.
 
@@ -332,19 +333,55 @@ What it compares:
 - activities: each revision of the checkpoint rebuilt and re-hashed; the batch
   hash itself is `not_rebuildable` (unchanged rows write nothing).
 
+What a `match` does not prove (SC-017 is partial):
+
+- Only SnapTrade positions and balances are rebuilt from independent evidence
+  (the mirror), and only for the fields the mirror carries.
+- Fields the mirror does not carry (for example market value) are checked only
+  against the receipt hash. That hash is a plain SHA-256 over stored values, so
+  a consistent edit that recomputes the hashes passes.
+- CSV and legacy generations get internal-consistency checks only.
+- Activities: revision hashes are self-hashes and the batch hash is not
+  rebuildable, so deleting a revision while adjusting `record_counts` passes.
+- Typed mirror rows are trusted, not checked against their payloads here.
+- `source_ref` is not part of the publisher's hash; repointing it is caught only
+  through the snapshot's lineage row.
+- No production writer yet produces SnapTrade `batch:` source refs or SnapTrade
+  instrument aliases, so on real data a SnapTrade positions generation currently
+  ends as `evidence_missing`.
+
+"Is SnapTrade" is read from the account's `account_source_links` as well as the
+stored `source_kind`. When the mirror rebuild is required (a SnapTrade-linked
+account) but does not run (`--no-mirror`, a SnapTrade activity checkpoint, or a
+non-SnapTrade generation with no mirror batch on a linked account), the answer is
+`match_without_mirror`, never `match`.
+
 Output is one JSON object with ids, counts, check states and 12-character hash
 prefixes, never amounts, symbols, account or instrument ids. Exit codes: `0`
-match, `3` mismatch (`mismatches` and `field_mismatches` name the parts), `4`
-evidence missing (snapshot rows, alias or mirror batch no longer retained), `5`
-erased (the generation was removed by a local erasure), `6` not found, `2`
-refused input, `1` failure. A mismatch is an integrity incident: stop
-publication (section 3, step 1) and keep the evidence; do not "fix" rows by
-hand. Generation numbers are reused after an erasure, so name an erased
-generation by its id.
+match, `7` match without the required mirror rebuild, `3` mismatch
+(`mismatches` and `field_mismatches` name the parts), `4` evidence missing
+(snapshot rows, alias or mirror batch no longer retained), `5` erased, `6` not
+found, `2` refused input, `1` failure (a database error prints the error class
+and errno only). A mismatch is an integrity incident: stop publication
+(section 3, step 1) and keep the evidence; do not "fix" rows by hand.
+
+`erased` needs account- and target-scoped evidence: the generation's own receipt
+is marked `erased`, or the generation row is gone, the account has a SnapTrade
+link to a binding with an erasure tombstone, and a SnapTrade receipt of that
+target is marked `erased`. Even then a generation that never existed on that
+account cannot be told apart, because erasure deletes the generation row and
+receipts carry no account id. With owner-level evidence only, the answer is
+`not_found` with `erasure_possible: true`. Generation numbers are reused after
+an erasure, so name an erased generation by its id.
+
+The run is one `READ ONLY` transaction. It holds shared metadata locks on every
+table it read until the rollback, so it can delay concurrent DDL or migrations;
+do not run it while a migration is being applied.
 
 Live test on a throwaway database: `scripts/pdp_rebuild_verifier_live.sh
-<python-executable>` (`mysql:8.4` on `127.0.0.1:34065`, synthetic data, the
-container and the password file are removed afterwards).
+<python-executable>` (`mysql:8.4` on a free random `127.0.0.1` port, never 3306,
+`PDP_LIVE_PORT` overrides; synthetic data; the container and the password file
+are removed afterwards).
 
 ## 5. Credential rotation and revocation
 

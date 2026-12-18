@@ -2,7 +2,8 @@
 # PDP rebuild verifier live test (#1649, SC-017): published synthetic generations
 # rebuild from retained evidence and match their receipts; a tampered fact, a
 # mirror batch past retention and an erased generation are reported as such.
-# Starts a THROWAWAY mysql:8.4 (--rm) on 127.0.0.1:34065, runs
+# Starts a THROWAWAY mysql:8.4 (--rm) on a free 127.0.0.1 port (random in
+# 20000-59999, never 3306; PDP_LIVE_PORT overrides), runs
 # tests/portfolio_db/test_rebuild_verifier_live.py (synthetic data only, no
 # SnapTrade/brokerage call), then stops the container (only if this script
 # started it) and deletes the password file. Never touches port 3306. Needs
@@ -19,7 +20,23 @@ if [ -z "$PY" ] || [ ! -x "$PY" ]; then
   echo "python interpreter not found or not executable; pass an absolute path" >&2
   exit 2
 fi
-PORT=34065
+# A free loopback port: random, checked free, never 3306 (PDP_LIVE_PORT overrides).
+PORT="${PDP_LIVE_PORT:-$("$PY" -c '
+import random, socket
+for _ in range(50):
+    p = random.randint(20000, 59999)
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+    print(p)
+    break
+' | tr -d '\r')}"
+if [ -z "$PORT" ] || [ "$PORT" = 3306 ]; then
+  echo "no free loopback port found" >&2
+  exit 2
+fi
 NAME="pdp-rebuild-verifier-$$"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"

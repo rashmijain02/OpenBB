@@ -37,6 +37,8 @@ INST_B = "0000000c-0000-4000-8000-000000000004"
 BINDING = "0000000d-0000-4000-8000-000000000005"
 BATCH = "0000000e-0000-4000-8000-000000000006"
 REMOTE_ACCOUNT = "remote-acct-canary-77"
+OTHER_ACCOUNT = "0000000b-0000-4000-8000-000000000009"
+OTHER_BINDING = "0000000d-0000-4000-8000-000000000008"
 T0 = datetime(2026, 12, 1, 20, 0, tzinfo=timezone.utc)
 CANARY = Decimal("987654.32109876")  # must never reach the output
 
@@ -217,6 +219,62 @@ def test_csv_generation_matches_without_mirror_and_auto_policy_skips_review():
     assert out.checks["decision.owner_review_sha256"] == rv.SKIPPED
 
 
+# ---- match without the required mirror rebuild ------------------------------------
+
+
+def test_no_mirror_on_a_snaptrade_generation_is_not_a_plain_match():
+    v, _ = world()
+    out = verify(v, mirror_database=None)
+    assert out.status == rv.STATUS_MATCH_WITHOUT_MIRROR, out.as_dict()
+    assert out.checks["mirror"] == rv.NOT_CHECKED
+    assert out.mirror["reason"] == "mirror_disabled"
+    assert rv.EXIT_CODES[out.status] not in (0, 3, 4, 5, 6)
+
+
+def test_csv_generation_on_a_snaptrade_linked_account_is_not_a_plain_match():
+    v, _ = world(cand(source_kind="csv_import", source_ref="csv:x"), mirror=False)
+    v.links.add((OWNER, ACCOUNT, "snaptrade", BINDING, REMOTE_ACCOUNT))
+    out = verify(v)
+    assert out.status == rv.STATUS_MATCH_WITHOUT_MIRROR, out.as_dict()
+    assert out.mirror["reason"] == "snaptrade_linked_account_without_batch"
+
+
+def _forge(v: VerifyConn, res, forged: sp.SnapshotCandidate) -> None:
+    """Storage-level edit with every stored hash recomputed (reviewer probe C)."""
+    snap = v.state.snapshots[res.snapshot_id]
+    snap["source_kind"] = forged.source_kind
+    snap["source_ref"] = forged.source_ref
+    snap["candidate_sha256"] = forged.candidate_sha256
+    receipt = v.state.receipts[res.receipt_id]
+    receipt["source_kind"] = forged.source_kind
+    receipt["candidate_sha256"] = forged.candidate_sha256
+    for lg in v.state.lineage:
+        if lg["canonical_ref"] == res.snapshot_id:
+            lg["source_kind"], lg["source_ref"] = forged.source_kind, forged.source_ref
+    for p in v.state.positions:
+        if p["instrument_id"] == INST_A:
+            p["units"] = forged.positions[0].units.value
+    (owner, did), (outcome, _ref, epoch) = next(iter(v.state.decisions.items()))
+    v.state.decisions[(owner, did)] = (outcome, forged.candidate_ref, epoch)
+
+
+def test_source_kind_flipped_to_csv_with_recomputed_hashes_never_matches():
+    rows = (pos(units="11"), pos(INST_B, "2.5", str(CANARY)))
+    # keeps the batch source_ref: the mirror still runs and catches the units
+    v, res = world()
+    _forge(v, res, cand(rows, source_kind="csv_import"))
+    out = verify(v)
+    assert out.status == rv.STATUS_MISMATCH, out.as_dict()
+    assert out.mismatches == ["mirror_rebuild.candidate_sha256"]
+    assert out.field_mismatches == {"units": 1}
+    # also repoints source_ref (and lineage): no batch left to check against
+    v, res = world()
+    _forge(v, res, cand(rows, source_kind="csv_import", source_ref="csv:forged"))
+    out = verify(v)
+    assert out.status == rv.STATUS_MATCH_WITHOUT_MIRROR, out.as_dict()
+    assert out.checks["mirror"] == rv.NOT_CHECKED
+
+
 def test_complete_empty_generation_matches():
     v, _ = world(cand([]))
     out = verify(v)
@@ -346,7 +404,7 @@ def _erase(v: VerifyConn, res) -> None:
     v.state.positions.clear()
     v.state.receipts[res.receipt_id]["status"] = "erased"
     v.mirror.batches.clear()
-    v.tombstones.append(str(uuid.uuid4()))
+    v.tombstones.append(BINDING)  # the binding linked to ACCOUNT
 
 
 def test_erased_generation_answers_erased_not_a_crash():
@@ -364,25 +422,40 @@ def test_generation_whose_receipt_is_erased_answers_erased():
     assert verify(v).status == rv.STATUS_ERASED
 
 
-def test_unknown_generation_is_not_found_unless_its_target_was_erased():
+def _absent(v, account=ACCOUNT, resource="positions", generation=None):
+    gen = generation or str(uuid.uuid4())
+    out = rv.verify_generation(v, OWNER, account, resource, gen)
+    return out.status, out.erasure_possible
+
+
+def test_unknown_generation_is_not_found_unless_its_account_and_target_were_erased():
     v, res = world()
-    assert verify(v, generation=7).status == rv.STATUS_NOT_FOUND
-    v.tombstones.append("t1")  # a tombstone alone is not enough
-    assert verify(v, generation=7).status == rv.STATUS_NOT_FOUND
-    other = str(uuid.uuid4())
-    assert verify(v, generation=other).status == rv.STATUS_NOT_FOUND
+    nf = (rv.STATUS_NOT_FOUND, False)
+    assert _absent(v, generation=7) == nf
+    v.tombstones.append(OTHER_BINDING)  # a tombstone alone is not enough
+    assert _absent(v) == nf
     v.state.receipts[res.receipt_id]["status"] = "erased"
-    assert verify(v, generation=other).status == rv.STATUS_ERASED
+    # owner-level evidence only: the tombstoned binding is not linked to ACCOUNT
+    assert _absent(v) == (rv.STATUS_NOT_FOUND, True)
+    v.tombstones.append(BINDING)
+    assert _absent(v) == (rv.STATUS_ERASED, False)
+    # an unrelated account of the same owner (no link to an erased binding)
+    assert _absent(v, OTHER_ACCOUNT) == (rv.STATUS_NOT_FOUND, True)
+    v.links.add((OWNER, OTHER_ACCOUNT, "csv_import", BINDING, "x"))
+    assert _absent(v, OTHER_ACCOUNT) == (rv.STATUS_NOT_FOUND, True)
     # another resource of the same owner had nothing erased
-    assert verify(v, "balances", other).status == rv.STATUS_NOT_FOUND
-    v.tombstones.clear()
-    assert verify(v, generation=other).status == rv.STATUS_NOT_FOUND
+    assert _absent(v, resource="balances") == nf
+    # only CSV receipts erased-marked: not a SnapTrade erasure
+    v.state.receipts[res.receipt_id]["source_kind"] = "csv_import"
+    assert _absent(v) == nf
 
 
 def test_mirror_erased_while_generation_kept_is_evidence_missing():
     v, _ = world()
     v.mirror.batches.clear()
-    v.tombstones.append("t1")
+    v.tombstones.append(OTHER_BINDING)  # not this account's binding
+    assert verify(v).checks["mirror"] == rv.MISSING
+    v.tombstones.append(BINDING)
     out = verify(v)
     assert out.status == rv.STATUS_EVIDENCE_MISSING
     assert out.checks["mirror"] == rv.ERASED
@@ -435,7 +508,9 @@ def _activity_world():
 def test_activity_generation_rebuilds_revision_hashes():
     v, res, row, c = _activity_world()
     out = verify(v, "activities")
-    assert out.status == rv.STATUS_MATCH, out.as_dict()
+    # SnapTrade activities are not projected from the mirror: never a plain match
+    assert out.status == rv.STATUS_MATCH_WITHOUT_MIRROR, out.as_dict()
+    assert out.checks["mirror"] == rv.NOT_CHECKED
     assert out.checks["revisions.content_sha256"] == rv.OK
     assert out.checks["receipt.candidate_sha256"] == rv.NOT_REBUILDABLE
     assert out.rows == 1 and out.generation_id == res.generation_id
@@ -455,7 +530,7 @@ def test_activity_generation_rebuilds_revision_hashes():
     )
     ap.publish_activities(v.pub, c2, approvals={cancel.lineage_key: did})
     v.state = v.pub.committed
-    assert verify(v, "activities", 2).status == rv.STATUS_MATCH
+    assert verify(v, "activities", 2).status == rv.STATUS_MATCH_WITHOUT_MIRROR
 
 
 def test_tampered_activity_revision_is_a_mismatch():
@@ -524,6 +599,41 @@ def test_never_writes_and_rolls_back_even_on_error():
     assert b.rollbacks == 1 and b.commits == 0
 
 
+@pytest.mark.parametrize("where", ["cursor", "session", "begin"])
+def test_driver_error_before_the_run_is_redacted_and_rolled_back(where):
+    """Errors from cursor(), the session check or BEGIN: class and errno only."""
+    v, _ = world()
+    detail = "Access denied for user 'verifier_u'@'10.9.8.7'"
+
+    class Boom(VerifyConn):
+        def cursor(self):
+            if where == "cursor":
+                raise RuntimeError(1045, detail)
+            cur = super().cursor()
+            real = cur.execute
+            bad = rv.SQL_DATABASE if where == "session" else rv.SQL_BEGIN
+
+            def execute(sql, params=None):
+                if sql == bad:
+                    raise RuntimeError(2013, detail)
+                return real(sql, params)
+
+            cur.execute = execute
+            return cur
+
+    b = Boom(v.pub)
+    with pytest.raises(rv.VerifyError) as info:
+        verify(b)
+    code = 1045 if where == "cursor" else 2013
+    assert str(info.value) == f"database error: RuntimeError errno={code}"
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert b.rollbacks == 1 and b.commits == 0
+    lines: list[str] = []
+    base = ["--owner", OWNER, "--account", ACCOUNT, "--resource", "positions"]
+    rc = rv.main([*base, "--generation", "1"], connect=lambda: b, out=lines.append)
+    assert rc == 1 and "verifier_u" not in lines[-1] and "10.9.8.7" not in lines[-1]
+
+
 def test_every_statement_is_a_read():
     names = [n for n in dir(rv) if n.startswith("SQL_")]
     stmts = [getattr(rv, n) for n in names] + list(rv.mirror_sql("x").values())
@@ -590,6 +700,15 @@ def test_cli_exit_codes_json_and_grants():
     body = json.loads(lines[-1])
     assert body["status"] == "match" and body["generation_id"] == res.generation_id
     assert v.closed
+    assert (
+        rv.main(
+            [*base, "--generation", "1", "--no-mirror"],
+            connect=lambda: v,
+            out=lines.append,
+        )
+        == 7
+    )
+    assert json.loads(lines[-1])["status"] == rv.STATUS_MATCH_WITHOUT_MIRROR
     _first_position(v)["units"] = Decimal("12")
     assert (
         rv.main([*base, "--generation", "1"], connect=lambda: v, out=lines.append) == 3
@@ -605,7 +724,7 @@ def test_cli_exit_codes_json_and_grants():
         )
         == 3
     )
-    assert json.loads(lines[-1])["checks"]["mirror"] == rv.SKIPPED
+    assert json.loads(lines[-1])["checks"]["mirror"] == rv.NOT_CHECKED
     v.mirror.batches.clear()
     _first_position(v)["units"] = Decimal("10")
     assert (

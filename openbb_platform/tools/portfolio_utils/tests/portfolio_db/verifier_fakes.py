@@ -63,15 +63,20 @@ class VerifyCursor:
                 == (owner, account, resource, key)
             ]
         elif sql == rv.SQL_ERASED_RECEIPTS:
-            owner, target = params
+            owner, target, source = params
             self._rows = [
                 (r["id"],)
                 for r in s.receipts.values()
-                if (r["owner_id"], r["target"], r["status"])
-                == (owner, target, "erased")
+                if (r["owner_id"], r["target"], r["source_kind"], r["status"])
+                == (owner, target, source, "erased")
             ][:1]
-        elif sql == rv.SQL_TOMBSTONES:
+        elif sql == rv.SQL_TOMBSTONES:  # binding ids of the owner's tombstones
             self._rows = [(t,) for t in c.tombstones]
+        elif sql == rv.SQL_SOURCE_BINDINGS:
+            owner, account, source = params
+            self._rows = [
+                (link[3],) for link in c.links if link[:3] == (owner, account, source)
+            ]
         elif sql == rv.SQL_RECEIPT:
             owner, rid = params
             r = s.receipts.get(rid)
@@ -215,7 +220,8 @@ class VerifyConn:
         self.rollbacks = 0
         self.commits = 0
         self.closed = False
-        self.tombstones: list[str] = []
+        self.tombstones: list[str] = []  # binding ids
+        # (owner, account, source_kind, binding_id, remote_account_id)
         self.links: set[tuple] = set()
         self.aliases: dict[str, str] = {}
         self.mirror = Mirror()

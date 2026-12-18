@@ -36,25 +36,57 @@ What is rebuilt, and from what (PRD 13.7, FR-059, data-model 3.5, 3.6, 3.11):
   hash is ``not_rebuildable``: unchanged rows of the batch write nothing and the
   adapter version is not stored. Mirror projection of transactions is not done.
 
-Results: ``match``, ``mismatch`` (with the names of the differing parts and
-per-field counts), ``evidence_missing`` (snapshot header, rows or mirror batch no
-longer retained, e.g. retention expiry), ``erased`` (no generation row, the owner
-has an erasure tombstone and receipts of that target marked ``erased``; or the
-generation's own receipt is marked ``erased``) or ``not_found``. Generation
-numbers are not stable across an erasure (the publisher reuses ``head + 1``), so
-an erased generation is best named by its id. Output carries ids, counts, states and
-12-character hash prefixes only: never amounts, symbols, instrument or account
-ids, lineage keys or descriptions.
+Results: ``match``, ``match_without_mirror`` (every check that ran matched, but
+the mirror rebuild was required and did not run: ``--no-mirror``, a SnapTrade
+activity checkpoint, or a non-SnapTrade ``source_kind`` without a mirror batch on
+an account that has a SnapTrade link in ``account_source_links``), ``mismatch``
+(with the names of the differing parts and per-field counts),
+``evidence_missing`` (snapshot header, rows or mirror batch no longer retained,
+e.g. retention expiry), ``erased`` or ``not_found``. ``erased`` needs evidence
+scoped to the account and the target: the generation's own receipt is marked
+``erased``; or there is no generation row, the canonical account has a SnapTrade
+link whose binding has an erasure tombstone, and a SnapTrade receipt of that
+target is marked ``erased``. Receipts carry no account id and erasure deletes the
+generation row, so even then a generation that never existed on that account
+cannot be told apart from an erased one. Owner-level evidence alone (a tombstone
+and an erased receipt, but no link from this account to an erased binding) gives
+``not_found`` with ``erasure_possible: true``. Generation numbers are not stable
+across an erasure (the publisher reuses ``head + 1``), so an erased generation is
+best named by its id. Output carries ids, counts, states and 12-character hash
+prefixes only: never amounts, symbols, instrument or account ids, lineage keys or
+descriptions.
 
-Runs as a user holding ``pdp_reader`` and ``pdp_mirror_reader`` plus the column
-``SELECT`` grants of :func:`grants_sql` (role ``pdp_generation_verifier``,
-privileges.md). Settings ``PDP_VERIFIER_DB_*`` only; never ``DB_*``/``MYSQL_*``.
+Limits (what a ``match`` does and does not prove):
+
+* Only SnapTrade positions and balances are rebuilt from independent evidence
+  (the mirror), and only for the fields the mirror carries.
+* Fields the mirror does not carry (market value, cash classification, sign
+  convention, cost basis of unknown semantics, ...) are checked only against the
+  receipt hash. That hash is a plain SHA-256 over stored values, so a consistent
+  edit that recomputes the snapshot, receipt and decision hashes passes.
+* CSV and legacy generations get internal-consistency checks only.
+* Activities: revision hashes are self-hashes and the batch hash is not
+  rebuildable, so deleting a revision while adjusting ``record_counts`` passes.
+* Typed mirror rows are trusted, not re-derived from payloads here (AT-29 does
+  that separately).
+* ``source_ref`` (like ``observed_at`` and ``normalizer_version``) is not part of
+  the publisher's hash; repointing it is caught only through the lineage row.
+* No production writer produces SnapTrade ``batch:`` source refs or SnapTrade
+  instrument aliases yet, so on real data a SnapTrade positions generation
+  currently ends as ``evidence_missing``.
+
+The read-only transaction holds shared metadata locks on every table it read
+until the rollback, so a long run can delay concurrent DDL or migrations.
+
+Runs as a user holding all of ``pdp_reader`` and ``pdp_mirror_reader`` (which
+include amount columns) plus the column ``SELECT`` grants of :func:`grants_sql`
+(role ``pdp_generation_verifier``, privileges.md). Settings ``PDP_VERIFIER_DB_*`` only; never ``DB_*``/``MYSQL_*``.
 """
 
 # T201: prints are the CLI output. S608: table names are module constants or the
 # validated mirror schema. protected-access: reuses the publishers' row layouts.
 # ruff: noqa: T201, S608
-# pylint: disable=protected-access
+# pylint: disable=protected-access,too-many-lines
 
 from __future__ import annotations
 
@@ -92,12 +124,14 @@ MIRROR_RESOURCE = {"positions": "positions_all", "balances": "balances_v2"}
 HASH_PREFIX = 12
 
 STATUS_MATCH = "match"
+STATUS_MATCH_WITHOUT_MIRROR = "match_without_mirror"
 STATUS_MISMATCH = "mismatch"
 STATUS_EVIDENCE_MISSING = "evidence_missing"
 STATUS_ERASED = "erased"
 STATUS_NOT_FOUND = "not_found"
 STATUSES = (
     STATUS_MATCH,
+    STATUS_MATCH_WITHOUT_MIRROR,
     STATUS_MISMATCH,
     STATUS_EVIDENCE_MISSING,
     STATUS_ERASED,
@@ -110,6 +144,7 @@ MISSING = "missing"
 SKIPPED = "skipped"
 NOT_REBUILDABLE = "not_rebuildable"
 ERASED = "erased"
+NOT_CHECKED = "not_checked"  # required (SnapTrade-linked) but did not run
 
 EXIT_CODES = {
     STATUS_MATCH: 0,
@@ -117,6 +152,7 @@ EXIT_CODES = {
     STATUS_EVIDENCE_MISSING: 4,
     STATUS_ERASED: 5,
     STATUS_NOT_FOUND: 6,
+    STATUS_MATCH_WITHOUT_MIRROR: 7,
 }
 
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -136,13 +172,19 @@ _GENERATION = (
 )
 SQL_GENERATION_BY_ID = _GENERATION + " AND id = %s"
 SQL_GENERATION_BY_NO = _GENERATION + " AND generation_no = %s"
-# Erasure deletes the generation but keeps its receipt, marked ``erased``
-# (receipts carry no account id, so this is per owner and receipt target).
+# Erasure deletes the generation but keeps its SnapTrade receipts, marked
+# ``erased`` (receipts carry no account id: per owner, target and source).
 SQL_ERASED_RECEIPTS = (
     "SELECT id FROM ingest_receipts WHERE owner_id = %s AND target = %s "
-    "AND status = 'erased' LIMIT 1"
+    "AND source_kind = %s AND status = 'erased' LIMIT 1"
 )
-SQL_TOMBSTONES = "SELECT id FROM erasure_tombstones WHERE owner_id = %s"
+SQL_TOMBSTONES = "SELECT binding_id FROM erasure_tombstones WHERE owner_id = %s"
+# SnapTrade bindings linked to the canonical account (any link state: erasure
+# and disconnect keep the link rows).
+SQL_SOURCE_BINDINGS = (
+    "SELECT binding_id FROM account_source_links WHERE owner_id = %s "
+    "AND account_id = %s AND source_kind = %s"
+)
 SQL_RECEIPT = (
     "SELECT id, candidate_sha256, source_kind, target, approval_ref, "
     "record_counts, status FROM ingest_receipts WHERE owner_id = %s AND id = %s"
@@ -272,6 +314,7 @@ class VerifyResult:  # pylint: disable=too-many-instance-attributes
     field_mismatches: dict[str, int] = field(default_factory=dict)
     hashes: dict[str, str | None] = field(default_factory=dict)
     mirror: dict[str, Any] = field(default_factory=dict)
+    erasure_possible: bool = False
 
     @property
     def mismatches(self) -> list[str]:
@@ -295,6 +338,7 @@ class VerifyResult:  # pylint: disable=too-many-instance-attributes
             "field_mismatches": dict(sorted(self.field_mismatches.items())),
             "hashes": dict(sorted(self.hashes.items())),
             "mirror": dict(sorted(self.mirror.items())),
+            "erasure_possible": self.erasure_possible,
         }
 
 
@@ -411,6 +455,7 @@ class _Run:
         self.resource = resource
         self.mirror_schema = mirror_schema
         self.result = VerifyResult(status=STATUS_MATCH, resource=resource)
+        self._bindings: set[Any] | None = None
 
     # -- helpers ---------------------------------------------------------------
     def one(self, sql: str, params: tuple) -> tuple | None:
@@ -432,6 +477,34 @@ class _Run:
         fm = self.result.field_mismatches
         fm[name] = fm.get(name, 0) + 1
 
+    def snaptrade_bindings(self) -> set[Any]:
+        """SnapTrade bindings linked to the canonical account (cached)."""
+        if self._bindings is None:
+            rows = self.all(
+                SQL_SOURCE_BINDINGS, (self.owner, self.account, MIRROR_SOURCE)
+            )
+            self._bindings = {r[0] for r in rows if r[0] is not None}
+        return self._bindings
+
+    def erased_bindings(self) -> set[Any]:
+        """Tombstoned bindings that are linked to this account."""
+        tombstoned = {r[0] for r in self.all(SQL_TOMBSTONES, (self.owner,))}
+        return tombstoned & self.snaptrade_bindings() if tombstoned else set()
+
+    def absent(self) -> VerifyResult:
+        """No generation row: ``erased`` only on account and target evidence."""
+        res = self.result
+        target = _snap.RECEIPT_TARGET.get(self.resource, _act.RECEIPT_TARGET)
+        tombstoned = bool(self.all(SQL_TOMBSTONES, (self.owner,)))
+        target_erased = tombstoned and bool(
+            self.all(SQL_ERASED_RECEIPTS, (self.owner, target, MIRROR_SOURCE))
+        )
+        erased = target_erased and bool(self.erased_bindings())
+        res.status = STATUS_ERASED if erased else STATUS_NOT_FOUND
+        res.erasure_possible = target_erased and not erased
+        self.mark("generation", ERASED if erased else MISSING)
+        return res
+
     # -- flow -------------------------------------------------------------------
     def run(self, key: tuple[str, Any]) -> VerifyResult:
         res = self.result
@@ -439,13 +512,7 @@ class _Run:
         sql = SQL_GENERATION_BY_ID if kind == "id" else SQL_GENERATION_BY_NO
         gen = self.one(sql, (self.owner, self.account, self.resource, value))
         if gen is None:
-            target = _snap.RECEIPT_TARGET.get(self.resource, _act.RECEIPT_TARGET)
-            erased = bool(self.all(SQL_TOMBSTONES, (self.owner,))) and bool(
-                self.all(SQL_ERASED_RECEIPTS, (self.owner, target))
-            )
-            res.status = STATUS_ERASED if erased else STATUS_NOT_FOUND
-            self.mark("generation", ERASED if erased else MISSING)
-            return res
+            return self.absent()
         gen_id, gen_no, snapshot_id, receipt_id, gen_as_of, _marker = gen
         res.generation_id, res.generation_no = gen_id, int(gen_no)
         res.receipt_id, res.snapshot_id = receipt_id, snapshot_id
@@ -475,6 +542,8 @@ class _Run:
             return STATUS_MISMATCH
         if MISSING in outcomes or ERASED in outcomes:
             return STATUS_EVIDENCE_MISSING
+        if NOT_CHECKED in outcomes:
+            return STATUS_MATCH_WITHOUT_MIRROR
         return STATUS_MATCH
 
     # -- snapshots ----------------------------------------------------------------
@@ -595,8 +664,19 @@ class _Run:
     ) -> None:
         info = self.result.mirror
         match = _BATCH_REF.fullmatch(source_ref or "")
-        if candidate.source_kind != MIRROR_SOURCE or self.mirror_schema is None:
-            self.mark("mirror", SKIPPED)
+        # "Is SnapTrade" comes from the account's links too, not only from the
+        # stored source_kind, which a consistent edit could flip.
+        snaptrade = candidate.source_kind == MIRROR_SOURCE
+        if not snaptrade and not self.snaptrade_bindings():
+            self.mark("mirror", SKIPPED)  # no SnapTrade source for this account
+            return
+        if self.mirror_schema is None:
+            self.mark("mirror", NOT_CHECKED)
+            info["reason"] = "mirror_disabled"
+            return
+        if not snaptrade and match is None:
+            self.mark("mirror", NOT_CHECKED)
+            info["reason"] = "snaptrade_linked_account_without_batch"
             return
         if match is None:
             self.mark("mirror", MISSING)
@@ -607,7 +687,7 @@ class _Run:
         sql = mirror_sql(self.mirror_schema)
         batch = self.one(sql["batch"], (batch_id,))
         if batch is None:
-            erased = bool(self.all(SQL_TOMBSTONES, (self.owner,)))
+            erased = bool(self.erased_bindings())
             self.mark("mirror", ERASED if erased else MISSING)
             return
         _bid, binding, remote_account, resource, state, b_rows, adapter, committed = (
@@ -736,10 +816,15 @@ class _Run:
     # -- activities ---------------------------------------------------------------
     def activities(self, gen_id: Any, receipt: tuple) -> None:
         res = self.result
-        _rid, _sha, _src, target, _approval, raw, _status = receipt
+        _rid, _sha, source, target, _approval, raw, _status = receipt
         self.check("receipt.target", target == _act.RECEIPT_TARGET)
         self.mark("receipt.candidate_sha256", NOT_REBUILDABLE)
-        self.mark("mirror", SKIPPED)
+        if source == MIRROR_SOURCE or self.snaptrade_bindings():
+            # transactions are not projected from the mirror
+            self.mark("mirror", NOT_CHECKED)
+            res.mirror["reason"] = "activities_not_projected"
+        else:
+            self.mark("mirror", SKIPPED)
         revisions = self.all(SQL_REVISIONS, (self.owner, gen_id))
         res.rows = len(revisions)
         counts = _counts(raw)
@@ -852,10 +937,12 @@ def verify_generation(  # pylint: disable=too-many-arguments
     key = _generation_key(generation)
     if mirror_database is not None:
         mirror_sql(mirror_database)  # validate before any SQL
-    cur = conn.cursor()
-    _check_session(cur, database)
-    cur.execute(SQL_BEGIN)
     try:
+        # inside the handler: a driver error here (connect-time access denied,
+        # lost connection) must also become class name and errno only
+        cur = conn.cursor()
+        _check_session(cur, database)
+        cur.execute(SQL_BEGIN)
         result = _Run(
             cur, owner_id, account_id, resource, mirror_schema=mirror_database
         ).run(key)
@@ -885,9 +972,10 @@ def grants_sql(
 
     Text only (privileges.md); the owner applies it after the publication,
     owner-decision (``owner_review_sha256``) and erasure migrations. The
-    verifier user also holds ``pdp_reader`` (canonical facts, generations,
-    links, aliases) and ``pdp_mirror_reader`` (typed mirror rows and batches).
-    No amount column is granted here, and nothing but ``SELECT``.
+    verifier user also holds all of ``pdp_reader`` (canonical facts with their
+    amount columns, generations, links, aliases) and ``pdp_mirror_reader``
+    (typed mirror rows with amounts, and batches). This role adds no amount
+    column, and nothing but ``SELECT``.
     """
     d = database
     return "\n".join(
@@ -901,7 +989,8 @@ def grants_sql(
             "GRANT SELECT (owner_id, canonical_table, canonical_ref, source_kind, "
             f"source_ref, normalizer_version, receipt_id) ON {d}.source_lineage "
             f"TO '{role}';",
-            f"GRANT SELECT (id, owner_id) ON {d}.erasure_tombstones TO '{role}';",
+            f"GRANT SELECT (id, owner_id, binding_id) ON {d}.erasure_tombstones "
+            f"TO '{role}';",
         ]
     )
 
@@ -929,8 +1018,9 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Read-only: rebuild one accepted canonical generation from retained "
             "evidence and compare it with its receipt and hashes (SC-017, #1649). "
-            "Needs PDP_VERIFIER_DB_* settings. Exit 0 match, 3 mismatch, "
-            "4 evidence missing, 5 erased, 6 not found, 2 refused, 1 failure."
+            "Needs PDP_VERIFIER_DB_* settings. Exit 0 match, 7 match without "
+            "the required mirror rebuild, 3 mismatch, 4 evidence missing, "
+            "5 erased, 6 not found, 2 refused, 1 failure."
         ),
     )
     p.add_argument("--emit-grants", action="store_true", help="print grant text")

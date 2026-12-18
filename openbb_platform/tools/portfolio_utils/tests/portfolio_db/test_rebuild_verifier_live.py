@@ -63,14 +63,14 @@ class Verifier:
         return conn
 
     def verify(
-        self, resource: str, generation, mirror_db: str | None = ""
+        self, resource: str, generation, mirror_db: str | None = "", account=None
     ) -> rv.VerifyResult:
         conn = self.conn()
         try:
             return rv.verify_generation(
                 conn,
                 self.w.owner,
-                self.w.account,
+                account or self.w.account,
                 resource,
                 generation,
                 database=self.w.s.core_db,
@@ -221,6 +221,8 @@ def test_live_published_generations_rebuild_and_match(verifier: Verifier):
     assert out.checks["decision.owner_review_sha256"] == rv.OK
     assert out.rows == 3 and out.generation_id == r1.generation_id
     assert v.verify("positions", r1.generation_id).status == rv.STATUS_MATCH
+    skipped = v.verify("positions", 1, mirror_db=None)
+    assert skipped.status == rv.STATUS_MATCH_WITHOUT_MIRROR, skipped.as_dict()
 
     # a newer complete-empty generation and a balances generation
     empty_batch = _uid()
@@ -248,7 +250,8 @@ def test_live_published_generations_rebuild_and_match(verifier: Verifier):
     w.publish(bal)
     out = v.verify("balances", 1)
     assert out.status == rv.STATUS_MATCH, out.as_dict()
-    # a CSV generation has no mirror batch; an activity checkpoint rebuilds
+    # a CSV generation has no mirror batch, but the account is SnapTrade-linked,
+    # so it is never a plain match; an activity checkpoint rebuilds per revision
     w.publish(
         sl.cand(
             w,
@@ -259,11 +262,12 @@ def test_live_published_generations_rebuild_and_match(verifier: Verifier):
         )
     )
     csv = v.verify("positions", 3)
-    assert csv.status == rv.STATUS_MATCH and csv.checks["mirror"] == rv.SKIPPED
+    assert csv.status == rv.STATUS_MATCH_WITHOUT_MIRROR, csv.as_dict()
+    assert csv.checks["mirror"] == rv.NOT_CHECKED
     act = al.publish(w, al.cand(w, [al.row(w)], ref=f"batch:{_uid()}"))
     assert act.outcome == "published"
     acts = v.verify("activities", 1)
-    assert acts.status == rv.STATUS_MATCH, acts.as_dict()
+    assert acts.status == rv.STATUS_MATCH_WITHOUT_MIRROR, acts.as_dict()
     assert acts.checks["revisions.content_sha256"] == rv.OK
     # output carries no amounts or account ids
     text = json.dumps(out.as_dict()) + json.dumps(acts.as_dict())
@@ -333,6 +337,10 @@ def test_live_erased_generation_answers_erased(verifier: Verifier):
     assert v.verify("positions", snap.generation_id).status == rv.STATUS_ERASED
     # nothing of this resource was ever published, so nothing was erased
     assert v.verify("balances", 1).status == rv.STATUS_NOT_FOUND
-    # the CSV generation is untouched by the erasure and still rebuilds
+    # an unrelated account of the same owner is not claimed erased
+    other = v.verify("positions", 2, account=_uid())
+    assert other.status == rv.STATUS_NOT_FOUND and other.erasure_possible
+    # the CSV generation is untouched by the erasure and still rebuilds (its
+    # account keeps the SnapTrade link, so never a plain match)
     kept = v.verify("positions", csv.generation_id)
-    assert kept.status == rv.STATUS_MATCH, kept.as_dict()
+    assert kept.status == rv.STATUS_MATCH_WITHOUT_MIRROR, kept.as_dict()
