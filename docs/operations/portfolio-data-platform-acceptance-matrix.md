@@ -38,10 +38,10 @@ Status summary:
 | Kind | Total | covered | partial | gap | owner-only |
 |---|---|---|---|---|---|
 | Acceptance tests | 33 | 19 | 13 | 0 | 1 |
-| Success criteria | 18 | 8 | 5 | 3 | 2 |
+| Success criteria | 18 | 8 | 6 | 2 | 2 |
 | Functional requirements | 60 | 44 | 15 | 0 | 1 |
-| Non-functional requirements | 8 | 5 | 2 | 1 | 0 |
-| All | 119 | 76 | 35 | 4 | 4 |
+| Non-functional requirements | 8 | 5 | 3 | 0 | 0 |
+| All | 119 | 76 | 37 | 2 | 4 |
 
 ## 2. Test file index
 
@@ -170,7 +170,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | SC-005 | No cash/holding counted twice, incl. core sweep | networth::core_sweep_counted_once, networth::sweep_with_unknown_cash_equivalent_flag_blocks_not_double_counts, pm::brokerage_cash_is_folded_in_exactly_once | partial | Owner comparison (G3); sweep classification #1634. |
 | SC-006 | Reviewable within 5 min at 20 accounts / 5,000 positions / 100,000 activities | none | gap | Representative-volume test (listed in #1575). |
 | SC-007 | Connection/review pages p95 under 2 s | none | gap | Latency test on the supported host (listed in #1575). |
-| SC-008 | Useful pending/error state within 20 s | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (pending_state_under_20_seconds, no_answer_times_out_cleanly) | covered | Owner console only: node-executed console.js, fake clock; 20 s abort timeout added (#1651). Other Workspace widgets are not covered. |
+| SC-008 | Useful pending/error state within 20 s | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (pending_state_under_20_seconds, no_answer_times_out_cleanly) | partial | Owner console only (node fake DOM, fake clock; 20 s abort timeout added in #1651); the three behavioural tests need `node` (they fail, not skip, when `CI` or `PDP_REQUIRE_NODE` is set). Other Workspace review/connection widgets have no delayed-response test. |
 | SC-009 | Zero trading/transfer requests possible | allow::no_billable_or_trade_operation_is_allowlisted, allow::default_transport_refuses_before_opening_a_socket, exposure::execution_actions_are_denied_in_every_profile, sendcanon::forged_portal_trade_body_is_refused | covered | |
 | SC-010 | Zero canaries in logs, telemetry, AI requests | redact::full_run_logs_nothing_sensitive, aiex::private_widget_data_never_reaches_the_model, fixtures::canaries_are_present_and_documented, stc::errors_and_logs_carry_no_financial_values | partial | Canary sweep over every derived consumer is still open in #1575. |
 | SC-011 | Pause/disconnect fences every uncommitted batch | fence::stale_epoch_is_fenced, fence_live::pause_fences_stale_and_fresh_batches_then_resume, snap_live::epoch_lock_blocks_a_concurrent_pause_until_commit | covered | |
@@ -257,7 +257,7 @@ Paths under `openbb_platform/tools/portfolio_utils/tests/` unless a full path is
 | NFR-004 | Bounded retries, queues, storage, retention | retry::policy_rejects_unbounded_settings, envelope::max_pages_must_be_bounded, mirror::storage_threshold_refuses_to_start_a_run | partial | Retention job (D7); G-4 (#1647) metrics exporter for operational status. |
 | NFR-005 | Reversible without deleting CSV evidence | drill::connector_disable_leaves_csv_only_state_intact, rollback::rollback_never_deletes_or_rewrites_facts | partial | Rollback evidence: #1640 (merged via PR #1644). G-5 (#1648) still open: the drill does not exercise balances, BofA flows or the legacy compat tables. |
 | NFR-006 | Synthetic, isolated tests | isol::apply_isolated_env_strips_snaptrade_credentials, isol::mysql_dead_endpoint_cannot_be_reached, fixtures::no_real_looking_identifiers_in_fixtures | covered | |
-| NFR-007 | Keyboard-operable, clear status, no color-only meaning | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (static contract + rendered controls) | covered | Owner console: native buttons/inputs, names, labels, focus-visible, status live region. No real-browser Tab/Enter run (#1651). |
+| NFR-007 | Keyboard-operable, clear status, no color-only meaning | `openbb_platform/tools/portfolio_utils/tests/import_wizard/test_owner_console_pending_keyboard_1651.py` (static contract + rendered controls) | partial | Owner console: native named buttons, labelled inputs, focus-visible, status live region, focus retention after re-render (static + fake-DOM). Not covered: real-browser keyboard run, other Workspace widgets. |
 | NFR-008 | No private data in telemetry or model calls | aiex::last_line_still_refuses_classified_context_before_the_question, redact::full_run_logs_nothing_sensitive | covered | No telemetry exporter exists yet (G-4, #1647). |
 
 ## 7. Gates and owner evidence (PRD sections 5 and 20)
