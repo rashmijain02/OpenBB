@@ -68,6 +68,13 @@ SQL_AUTO = (
     " compared_source_kind, discrepancy_class, outcome, decided_by, decided_at,"
     " policy_epoch) VALUES (%s,%s,%s,'snaptrade','none',%s,%s,NOW(6),1)"
 )
+# the reconciler's automatic row: it alone may name ``tolerance`` (#1645)
+SQL_AUTO_TOL = (
+    "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
+    " compared_source_kind, tolerance, discrepancy_class, outcome, decided_by,"
+    " decided_at, policy_epoch) VALUES"
+    " (%s,%s,%s,'snaptrade','{\"quantity\": \"exact\"}','none',%s,%s,NOW(6),1)"
+)
 SQL_WITH_REVIEW = (
     "INSERT INTO reconciliation_decisions (id, owner_id, candidate_ref,"
     " compared_source_kind, discrepancy_class, outcome, decided_by, decided_at,"
@@ -184,7 +191,7 @@ def test_reconciler_cannot_write_an_owner_decision(owned: Owned):
             conn, "DELETE FROM reconciliation_decisions", None, ER_TABLEACCESS_DENIED
         )
         # its own automatic (held) rows still work through the column grant
-        _exec(conn, SQL_AUTO, (_uid(), owner, ref, "deferred", "auto_policy"))
+        _exec(conn, SQL_AUTO_TOL, (_uid(), owner, ref, "deferred", "auto_policy"))
     finally:
         conn.close()
     assert o.owner_rows() == []
@@ -216,6 +223,58 @@ def test_owner_control_cannot_write_a_reviewed_owner_decision(owned: Owned):
     finally:
         conn.close()
     assert o.w.count("reconciliation_decisions") == 0
+
+
+@pytest.mark.parametrize("role", ["control", "reviewer"])
+def test_owner_roles_cannot_write_a_deferred_auto_policy_row(owned: Owned, role):
+    """#1645: a held automatic row would block auto-publish and never go away."""
+    o = owned
+    refs = ("snapshot:" + "6" * 64, "activity:" + "7" * 64)
+    conn = o.conn(getattr(o, role))
+    conn.autocommit(True)
+    try:
+        for ref in refs:
+            # without the reconciler's tolerance column: trigger refuses
+            msg = _rejected(
+                conn,
+                SQL_AUTO,
+                (_uid(), o.w.owner, ref, "deferred", "auto_policy"),
+                ER_SIGNAL,
+            )
+            assert "reconciler tolerance" in msg
+            # naming it: no column privilege
+            _rejected(
+                conn,
+                SQL_AUTO_TOL,
+                (_uid(), o.w.owner, ref, "deferred", "auto_policy"),
+                ER_COLUMNACCESS_DENIED,
+            )
+    finally:
+        conn.close()
+    assert o.w.count("reconciliation_decisions") == 0
+
+
+def test_reconciler_deferred_rows_need_its_tolerance(owned: Owned):
+    o, owner = owned, owned.w.owner
+    ref = "activity:" + "8" * 64
+    conn = o.conn(o.reconciler)
+    conn.autocommit(True)
+    try:
+        msg = _rejected(
+            conn, SQL_AUTO, (_uid(), owner, ref, "deferred", "auto_policy"), ER_SIGNAL
+        )
+        assert "reconciler tolerance" in msg
+        _exec(conn, SQL_AUTO_TOL, (_uid(), owner, ref, "deferred", "auto_policy"))
+    finally:
+        conn.close()
+    assert o.w.count("reconciliation_decisions") == 1
+    # even the administrator cannot write an automatic row without it
+    _rejected(
+        o.w.admin(),
+        SQL_AUTO,
+        (_uid(), owner, ref, "deferred", "auto_policy"),
+        ER_SIGNAL,
+    )
 
 
 def test_owner_approval_publishes_and_any_change_invalidates_it(owned: Owned):
