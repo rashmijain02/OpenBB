@@ -1,12 +1,39 @@
 {
   "body": [
     {
-      "data_as_of": "unknown",
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
-      "rule": null,
-      "scope": null,
-      "state": "unavailable: the fmp_trading session journal reader is not installed",
+      "data_state": "stale",
+      "rule": "Cooldown after stop",
+      "scope": "SYN2",
+      "state": "expired",
+      "until": "2025-01-02T15:05:00+00:00"
+    },
+    {
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "rule": "Max open positions",
+      "scope": "session",
+      "state": "1 / 5",
+      "until": null
+    },
+    {
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "rule": "Daily loss cap",
+      "scope": "session",
+      "state": "unknown: equity marks are not journaled (cap -2.0%)",
+      "until": null
+    },
+    {
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "rule": "Sector cap",
+      "scope": "per sector",
+      "state": "unknown: sectors are not journaled by the session (cap 2 per sector)",
       "until": null
     }
   ],

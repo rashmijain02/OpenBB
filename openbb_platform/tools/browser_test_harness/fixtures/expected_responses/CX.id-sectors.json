@@ -1,14 +1,24 @@
 {
   "body": [
     {
-      "cap": null,
-      "data_as_of": "unknown",
+      "cap": 2,
+      "data_as_of": "2025-01-02",
       "data_source": "intraday-session",
-      "data_state": "unavailable",
-      "open_positions": null,
+      "data_state": "stale",
+      "open_positions": 1,
       "sector": null,
-      "state": "unavailable: the fmp_trading session journal reader is not installed",
-      "symbol": null
+      "state": "unknown: sectors are not journaled by the session",
+      "symbol": "SYN1"
+    },
+    {
+      "cap": 2,
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "open_positions": 2,
+      "sector": "Synthetic",
+      "state": "\u274c G5 vetoed SYN3 at the cap",
+      "symbol": "SYN3"
     }
   ],
   "endpoint": "tt/intraday/sectors",
