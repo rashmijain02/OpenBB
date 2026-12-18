@@ -24,11 +24,13 @@ from __future__ import annotations
 import hmac
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from ... import ai_privacy
+from ...portfolio_db import freshness
 from ...portfolio_db.read_api import codec
 from ...portfolio_db.read_api.errors import InvalidCursor, InvalidRequest, NotFound
 
@@ -203,6 +205,7 @@ def envelope(
     cache_state: str | None,
     meta: dict[str, Any],
     pagination: dict[str, Any] | None = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """PRD 13.6 envelope, labelled unaccepted source evidence, private/no-model."""
     body = {
@@ -216,7 +219,7 @@ def envelope(
             ai_privacy.CLASSIFICATION_KEY: ai_privacy.PRIVATE_NO_MODEL,
         },
         "errors": [],
-        "warnings": [],
+        "warnings": list(warnings or []),
         ai_privacy.LINEAGE_KEY: [PRIVATE_SOURCE],
     }
     return ai_privacy.label(body, [PRIVATE_SOURCE])
@@ -232,9 +235,19 @@ def error_envelope(error: dict[str, Any], cache_state: str | None) -> dict[str, 
 class MirrorReadService:
     """Envelope-producing metadata reads over a mirror repository."""
 
-    def __init__(self, repository: Any) -> None:
-        """``repository.session()`` yields a binding-scoped session."""
+    def __init__(
+        self,
+        repository: Any,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        """``repository.session()`` yields a binding-scoped session.
+
+        ``clock`` returns naive UTC now (stored instants are naive UTC); it
+        dates the sync-status freshness class (#1691).
+        """
         self._repo = repository
+        self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
     @staticmethod
     def _limit(limit: Any) -> int:
@@ -365,6 +378,10 @@ class MirrorReadService:
             for k, v in summary["state_counts"].items()
             if _CLASS.fullmatch(str(k))
         }
+        last = summary["last_success_at"]
+        if last is not None and last.tzinfo is not None:
+            last = codec.to_utc_naive(last)
+        state = freshness.classify(last, self._clock())
         meta = {
             "resource": "sync-status",
             "provider": PROVIDER,
@@ -373,9 +390,16 @@ class MirrorReadService:
                 "read_only": True,
                 "state_counts": counts,
                 "last_success_at": codec.instant(summary["last_success_at"]),
+                "freshness": state,
             },
         }
-        return envelope(data, self._state(data, after is None), meta, page)
+        return envelope(
+            data,
+            self._state(data, after is None),
+            meta,
+            page,
+            warnings=freshness.stale_warnings(state, subject="successful sync"),
+        )
 
     def receipt(self, scope: MirrorScope, receipt_id: str) -> dict[str, Any]:
         """One snapshot-batch receipt (unknown, foreign, malformed: not found)."""

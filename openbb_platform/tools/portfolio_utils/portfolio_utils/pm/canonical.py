@@ -63,13 +63,14 @@ from typing import Any
 
 from portfolio_utils import ai_privacy
 from portfolio_utils.import_wizard.account_value import market_day
+from portfolio_utils.portfolio_db import freshness
 
 from .rollup import Position, mask_label
 
 LOG = logging.getLogger("portfolio_utils.pm")
 
 VIEW = "compat_portfolio_positions"
-DEFAULT_STALE_AFTER = timedelta(hours=36)  # PRD 16, as the read service
+DEFAULT_STALE_AFTER = freshness.WARN_AFTER  # PRD 16: the shared rule (#1691)
 PRIVATE_SOURCE = "openbb_portfolio"
 ENABLE_ENV = "IMPORT_WIZARD_PM_CANONICAL"
 OWNER_ENV = "PDP_READ_API_OWNER_ID"  # shared with the read API
@@ -128,6 +129,9 @@ class Provenance:
     as_of: str | None = None  # oldest generation date
     coverage: tuple[dict[str, Any], ...] = ()
     excluded_after_as_of: int = 0
+    # #1692: the shared class (fresh/warn/escalate/unknown) of the oldest
+    # retrieval read; None for a historical (as-of before today) read
+    freshness: str | None = None
 
     @property
     def blocking(self) -> bool:
@@ -157,6 +161,21 @@ class CanonicalRead:
     def positions_as_of(self) -> str | None:
         """Oldest generation date (the rollup's ``positions_as_of``)."""
         return self.provenance.as_of
+
+
+_SEVERITY = {
+    freshness.FRESH: 0,
+    freshness.UNKNOWN: 1,
+    freshness.WARN: 2,
+    freshness.ESCALATE: 3,
+}
+
+
+def _worst(classes: list[str] | None) -> str | None:
+    """Return the most severe shared class; ``unknown`` when nothing was dated."""
+    if classes is None:
+        return None
+    return max(classes, key=_SEVERITY.__getitem__, default=freshness.UNKNOWN)
 
 
 @dataclass
@@ -354,9 +373,21 @@ class CanonicalPositions:
             return CanonicalRead(
                 provenance=Provenance("miss", excluded_after_as_of=state.excluded)
             )
-        stale = current and any(
-            seen and reference - seen > self._stale_after for seen in state.observed
+        fresh = _worst(
+            [
+                freshness.classify(
+                    seen,
+                    reference,
+                    warn_after=self._stale_after,
+                    escalate_after=max(self._stale_after, freshness.ESCALATE_AFTER),
+                )
+                for seen in state.observed
+                if seen
+            ]
+            if current
+            else None
         )
+        stale = freshness.is_stale(fresh)
         if len(state.currencies) > 1:
             cache = "mixed_currency"
             positions = [
@@ -379,6 +410,7 @@ class CanonicalPositions:
                 min(state.days) if state.days else None,
                 tuple(state.coverage),
                 state.excluded,
+                fresh,
             ),
         )
 
