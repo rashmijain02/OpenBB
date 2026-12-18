@@ -845,7 +845,7 @@ def test_every_audited_operation_has_accountable_traceability():
     assert "implemented_product" in {item.implementation_state for item in report.items}
     by_rule = {item.rule_id: item for item in report.items}
     assert (
-        by_rule["portfolio-custom-private"].implementation_state
+        by_rule["deny-fidelity-derived-default"].implementation_state
         == "implemented_product"
     )
     assert (

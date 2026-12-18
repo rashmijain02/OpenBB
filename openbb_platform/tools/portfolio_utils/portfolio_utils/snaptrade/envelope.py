@@ -168,7 +168,8 @@ def assess_freshness(
     age = now - as_of
     if age < -_FUTURE_TOLERANCE_SECONDS:
         return Freshness.UNKNOWN
-    return Freshness.STALE_AGED if age > max_age_seconds else Freshness.FRESH
+    # Inclusive, as the shared rule (portfolio_db.freshness, #1691).
+    return Freshness.STALE_AGED if age >= max_age_seconds else Freshness.FRESH
 
 
 def connection_disabled(connections: Any, authorization_id: str) -> bool | None:

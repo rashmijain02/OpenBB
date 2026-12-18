@@ -26,14 +26,23 @@ from openbb_portfolio_intel.widget_backend.main import (  # noqa: E402
 
 REPRESENTATIVE_PATHS = {
     "/pi/context/symbol",
-    "/pi/context/book",
     "/pi/equity/financials",
     "/pi/equity/price-history",
     "/pi/equity/competitors",
     "/pi/equity/institutional-ownership",
     "/pi/context/provenance",
     "/pi/health/providers",
+}
+# #1689: reads computed from Fidelity positions are never cloned.
+WITHHELD_FIDELITY_PATHS = {
+    "/pi/context/book",
     "/pi/paper/blotter",
+    "/pi/xray/sector",
+    "/pi/concentration",
+    "/pi/risk/dashboard",
+    "/pi/equity/basket-analyst-consensus",
+    "/tt/position/plan-card",
+    "/tt/watchlist/signals",
 }
 DENIED_EXECUTION_PATHS = {
     "/tt/execute/approve-plan",
@@ -68,7 +77,7 @@ def _compose(
     )
 
 
-def test_read_adapter_clones_78_reviewed_routes_and_preserves_contracts():
+def test_read_adapter_clones_46_reviewed_routes_and_preserves_contracts():
     """Approved routes retain original handlers, dependencies, and schemas."""
     source = FastAPI()
     original_source_routes = tuple(source.router.routes)
@@ -81,8 +90,9 @@ def test_read_adapter_clones_78_reviewed_routes_and_preserves_contracts():
     }
 
     assert tuple(source.router.routes) == original_source_routes
-    assert len(copies) == 78
+    assert len(copies) == 46
     assert set(copies) >= REPRESENTATIVE_PATHS
+    assert WITHHELD_FIDELITY_PATHS.isdisjoint(copies)
     assert DENIED_EXECUTION_PATHS.isdisjoint(copies)
     assert DENIED_SUCCESS_STUB_PATHS.isdisjoint(copies)
     for path in REPRESENTATIVE_PATHS:
@@ -113,7 +123,8 @@ def test_adapter_names_cannot_overwrite_core_portfolio_intel_tools():
         if isinstance(route, APIRoute)
     }
     assert "portfolio_intel_risk_metrics" in operation_ids
-    assert "intelligence_pi_risk_dashboard" in operation_ids
+    assert "intelligence_pi_equity_header" in operation_ids
+    assert "intelligence_pi_risk_dashboard" not in operation_ids
     assert len(operation_ids) == len(set(operation_ids))
 
 

@@ -69,13 +69,15 @@ def test_all_98_operations_have_effect_and_access_dispositions():
         for row in _catalog_rows()
     ]
     assert Counter(decision.disposition for decision in decisions) == {
-        "direct": 87,
+        "direct": 55,
         "metadata_only": 4,
-        "restricted": 7,
+        "restricted": 39,
     }
+    # #1689: 32 position-derived reads moved from direct to restricted, and
+    # /pi/equity/basket-analyst-consensus is a private (Fidelity basket) read.
     assert Counter(decision.access_class for decision in decisions) == {
-        "provider_read": 35,
-        "private_portfolio_read": 46,
+        "provider_read": 34,
+        "private_portfolio_read": 47,
         "public_metadata": 4,
         "financial_mutation": 3,
         "job_control": 10,
@@ -132,7 +134,7 @@ def test_adapter_relationships_have_unique_direct_tool_identities():
         f"intelligence_{row['path'].strip('/').replace('/', '_').replace('-', '_')}"
         for row in direct_reads
     }
-    assert len(direct_reads) == len(names) == 86
+    assert len(direct_reads) == len(names) == 54
     assert {row["mcp_tool"] for row in direct_reads} == names
 
 

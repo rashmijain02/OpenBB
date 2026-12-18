@@ -240,6 +240,7 @@ def _portfolio_migrations() -> list[Any]:
     """Return the canonical migrations in the runbook's apply order."""
     # pylint: disable=import-outside-toplevel
     from . import (
+        migrate_activity_lifecycle,
         migrate_auto_decision_guard,
         migrate_auto_publish,
         migrate_compat,
@@ -250,10 +251,12 @@ def _portfolio_migrations() -> list[Any]:
         migrate_decision_immutability,
         migrate_erasure,
         migrate_erasure_hardening,
+        migrate_erasure_repoint,
         migrate_facts,
         migrate_generation_intervals,
         migrate_lifecycle_channel,
         migrate_mapping,
+        migrate_owner_control_binding_insert_revoke,
         migrate_owner_control_update_revoke,
         migrate_owner_decisions,
         migrate_pointer_rollback,
@@ -283,6 +286,9 @@ def _portfolio_migrations() -> list[Any]:
             migrate_publisher_decision_revoke,
             migrate_owner_control_update_revoke,
             migrate_consent_revocation_final,
+            migrate_owner_control_binding_insert_revoke,
+            migrate_erasure_repoint,
+            migrate_activity_lifecycle,
             migrate_mapping,
             migrate_compat,
         )
@@ -391,6 +397,7 @@ class Seeder:  # pylint: disable=too-many-instance-attributes
         )
         from . import (
             _migrate,
+            migrate_activity_lifecycle as mal,
             migrate_generation_intervals as mgi,
         )
 
@@ -413,10 +420,12 @@ class Seeder:  # pylint: disable=too-many-instance-attributes
             )
             if code != 0:
                 raise RuntimeError(f"migration {migration.name} failed (exit {code})")
-        # Production step 9(g): a fresh schema needs no backfill; close it for good.
+        # Production steps 9(g) and 16(g): a fresh schema needs no backfill;
+        # close both for good.
         conn = self.core()
         try:
-            _exec(conn, f"INSERT IGNORE INTO {mgi.CLOSED_TABLE} (id) VALUES (1)")
+            for closed in (mgi.CLOSED_TABLE, mal.CLOSED_TABLE):
+                _exec(conn, f"INSERT IGNORE INTO {closed} (id) VALUES (1)")
             conn.commit()
         finally:
             conn.close()

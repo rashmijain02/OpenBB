@@ -304,6 +304,18 @@ def test_stale_generation_is_served_and_labelled(tmp_path):
     assert got.positions and not got.provenance.blocking
 
 
+@pytest.mark.parametrize(
+    ("observed", "state"),
+    [("2026-06-30 00:00:01", "hit"), ("2026-06-30 00:00:00", "stale")],
+)
+def test_stale_boundary_is_the_shared_inclusive_36_hours(tmp_path, observed, state):
+    # NOW is 2026-07-01 12:00: exactly 36 h old warns, as on every surface (#1691).
+    got = _source(tmp_path, [gen(observed=observed), bal(observed=observed)]).read(
+        "2026-07-01"
+    )
+    assert got.provenance.cache_state == state
+
+
 def test_store_failure_is_unavailable(tmp_path):
     def boom():
         raise sqlite3.OperationalError("no")
