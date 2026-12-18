@@ -18,6 +18,8 @@ from typing import Any
 
 from portfolio_utils.portfolio_db.publish import activities as ap
 
+from . import interval_fakes
+
 DEFAULT_POLICY = "auto-policy-open"
 
 
@@ -36,6 +38,7 @@ class State:
     )
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     generations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    intervals: list[dict[str, Any]] = field(default_factory=list)  # #1643
     activities: dict[str, dict[str, Any]] = field(default_factory=dict)
     revisions: dict[str, dict[str, Any]] = field(default_factory=dict)
     links: list[dict[str, Any]] = field(default_factory=list)
@@ -89,6 +92,8 @@ class Cursor:
             hook()
         self._rows, self.rowcount = [], 0
         s = self.s
+        if interval_fakes.handle(s, self, sql, params):  # #1643
+            return
         if sql == ap.SQL_DATABASE:
             self._rows = [(conn.database,)]
         elif sql == ap.SQL_SQL_MODE:

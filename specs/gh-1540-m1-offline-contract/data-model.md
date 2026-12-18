@@ -459,6 +459,7 @@ Because `mode` is part of the key, a `manual` policy and an auto policy (or the 
 | `privacy_classifications` | id ROWID, owner_id, subject_table, subject_ref, class ENUM('private_no_model','status_only','public_reference'), propagated_from JSON, assigned_at | UNIQUE(subject_table, subject_ref) |
 | `legacy_import_runs` | id ID, owner_id, legacy_schema VARCHAR(64), legacy_table VARCHAR(64), max_legacy_id BIGINT, row_count BIGINT, checksum HASH, receipt_id, imported_at | UNIQUE(legacy_table, max_legacy_id, checksum) |
 | `pointer_rollback_decisions` (#1640, `migrate_pointer_rollback`) | id ID, owner_id, account_id, resource ENUM('positions','balances'), from_generation_id ID, from_generation_no, to_generation_id ID, to_generation_no, to_source_kind, to_prior_superseded_at TS NULL, decided_by ENUM('owner'), channel ENUM('owner_session','operator_cli'), reason VARCHAR(500), decision_sha256 HASH, decided_at TS | UNIQUE(owner_id, decision_sha256); CHECK to_generation_no < from_generation_no; FK account (owner-scoped); no FK on the generation ids (erasure may delete a SnapTrade generation, the decision stays as audit); triggers refuse UPDATE and DELETE |
+| `canonical_generation_intervals` (#1643, `migrate_generation_intervals`) | id ROWID, owner_id, account_id, resource VARCHAR(32), generation_id ID NULL (NULL once erased), generation_no BIGINT UNSIGNED NULL, in_force_from TS, in_force_to TS NULL (open), opened_by ENUM('publish','rollback','erasure_restore','backfill'), open_marker (stored, 1 while open) | UNIQUE(owner_id, account_id, resource, open_marker) (at most one open interval per chain); CHECK in_force_to >= in_force_from; FK account and generation (owner-scoped); INSERT trigger: a non-NULL `generation_id` must be a generation of the row's own chain (owner, account, resource, `generation_no`), a writer opens an open interval at or after the chain's latest bound, a `backfill` row needs an open migrator backfill session of the calling connection, is refused once the backfill is closed, and ends at or before the chain's earliest `in_force_from`; triggers refuse DELETE and every UPDATE except closing an open interval once and clearing `generation_id` of a SnapTrade-derived generation |
 
 Default classification for every SnapTrade-sourced and legacy brokerage fact is `private_no_model`; derived rows
 inherit the strictest input class (D5, PRD 15.3).
@@ -473,14 +474,32 @@ When the generation rolled away from, or a newer one of the chain, is SnapTrade-
 done first: the owner's SnapTrade binding is `paused` or `disconnected`, or the account has no open `included`
 SnapTrade link (refusal `connector_fence_open`).
 
-**History caveat (#1643).** Making the target effective again sets its `superseded_at` to NULL, so its as-known-at
-window reopens from its original `published_at`. The read API's as-of query picks the highest `generation_no` whose
-window matches, so this is only correct while no lower generation of the chain was in force after the target was
-first superseded. The rollback refuses such a move (`history_conflict`: a lower generation's `superseded_at` is later
-than the target's prior `superseded_at`, kept in the decision row). Example: g1 CSV, g2 CSV, g3 SnapTrade; roll back
-to g1 at T; g4 publishes; rolling back g4 -> g2 would make an as-of read at T return g2 instead of g1, so it is
-refused. Erasure's `_restore_effective` reopens a window the same way. A general fix (window history kept as
-intervals rather than one `superseded_at`) is tracked in #1643.
+**In-force history (#1643).** Which generation was in force when is recorded explicitly in
+`canonical_generation_intervals`, in the same transaction as every pointer move: a publish closes the chain's open
+interval at its `published_at` and opens the new generation's; an owner rollback does the same at `decided_at`
+(`rollback`); an erasure first clears `generation_id` on the erased generations' intervals (bounds kept), then, if
+the erased generation was in force, closes the open interval at the erasure instant and opens the restored
+generation's (`erasure_restore`), or leaves none open when nothing remains. `superseded_at` is now metadata only
+(the last time the generation stopped being in force); the read API's as-of query reads the intervals, so making
+an older generation effective again never reopens a window over later periods. Example: g1 CSV, g2 CSV,
+g3 SnapTrade; roll back to g1 at T; g4 publishes; roll back g4 -> g2 at U: an as-of read at T..g4 returns g1 and one
+after U returns g2 (the #1640 `history_conflict` refusal of this move was removed). **Erased periods:** an as-of
+instant inside an interval whose generation was erased answers `miss` (data and coverage null) with the warning
+`generation_erased`; neither the restored nor any other generation stands in for it. An instant before a chain's
+first interval is a plain `miss`. The backfill for rows written before the table existed is deterministic and
+documented in `migrate_generation_intervals` (publish and rollback-decision events in time order; a recorded
+`superseded_at` inside a period marks an erased successor; a mismatch with the effective generation is closed at
+the owner's next erasure); periods of generations erased before the migration whose bounds were deleted with them
+are attributed to the generation in force before them. **Known approximations** of that backfill: erasure tombstones
+are owner-wide (no account or chain), so a restore is dated at the owner's first erasure at or after the period's
+start (possibly another binding's, and the tombstone's `erased_at`, not the commit instant); a restore followed by a
+later publish or rollback leaves no trace in the rows, so the restored period reads as erased up to that event. The
+backfill runs after the code that writes intervals is deployed and only fills history before each chain's first
+existing interval (a `BEFORE INSERT` trigger refuses anything else; writers may only open an interval at or after
+the chain's latest bound, and only for a generation of the same chain). Only the migrator's backfill may write
+`backfill` rows (an open session in `generation_interval_backfill_sessions` keyed by `CONNECTION_ID()`, never
+committed open), and none at all once the owner has set the one-row `generation_interval_backfill_closed` flag in the
+required post-backfill step (privileges.md, "Generation in-force intervals").
 A generation in force below a newer one of its chain is labelled `rolled_back` by the read API and the PM/advisor
 coverage. A later publish passes the usual fences and, if newer than the generation in force, supersedes it.
 
