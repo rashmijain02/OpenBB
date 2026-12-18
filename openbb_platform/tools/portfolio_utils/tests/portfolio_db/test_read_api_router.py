@@ -205,3 +205,22 @@ def test_unexpected_error_is_enveloped_500_without_details(client, caplog):
     assert "no-store" in res.headers["cache-control"]
     assert "CANARY" not in res.text and "CANARY" not in caplog.text
     assert "KeyError" in caplog.text
+
+
+def test_as_known_at_is_threaded_and_validated(client, store):
+    """#1684: the router passes as_known_at; naive or snapshot use is a 400."""
+    url = f"{BASE}/accounts/{ACCOUNT}/activities"
+    res = client.get(url, headers=AUTH, params={"as_known_at": "2026-12-01T00:00:00"})
+    assert res.status_code == 400
+    assert "as_known_at" in res.json()["errors"][0]["message"]
+    res = client.get(
+        f"{BASE}/accounts/{ACCOUNT}/positions",
+        headers=AUTH,
+        params={"as_known_at": "2026-12-01T00:00:00Z"},
+    )
+    assert res.status_code == 400
+    assert "activities only" in res.json()["errors"][0]["message"]
+    res = client.get(url, headers=AUTH, params={"as_known_at": "2026-12-01T00:00:00Z"})
+    assert res.status_code == 200
+    assert res.json()["meta"]["as_known_at"] == "2026-12-01T00:00:00Z"
+    assert res.json()["cache_state"] == "miss"

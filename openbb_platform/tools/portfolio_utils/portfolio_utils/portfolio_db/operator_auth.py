@@ -4,7 +4,8 @@
 ``rebuild_verifier`` refuse unless ``--owner`` equals
 ``IMPORT_WIZARD_OWNER_ID``, the single owner the import wizard binds its
 sessions to (D1). A free-text reason is read from a file and only its SHA-256
-is kept, so no reason text reaches audit rows, CLI output or logs.
+is kept, so no reason text reaches audit rows, CLI output or logs. The owner
+rollback route hashes its reason the same way (``reason_text_digest``, #1714).
 
 Web-free on purpose: routes may import the modules that import this one, and
 nothing here pulls in a web framework or a CLI's ``main``.
@@ -71,6 +72,17 @@ def reason_digest(path: str | None) -> str | None:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise Refused("reason_invalid") from exc
+    return reason_text_digest(text)
+
+
+def reason_text_digest(text: str) -> str:
+    """Return the SHA-256 of a reason given as text (normalised as for a file).
+
+    The import wizard's owner rollback route uses this so its stored reason is
+    ``sha256:<hex>`` like the operator CLI's, and the same reason gives the
+    same hash on both channels (#1714). Refuses ``reason_invalid`` when the
+    normalised text is empty or longer than ``REASON_MAX``.
+    """
     text = unicodedata.normalize("NFC", text.replace("\r\n", "\n")).strip()
     if not text or len(text) > REASON_MAX:
         raise Refused("reason_invalid")
