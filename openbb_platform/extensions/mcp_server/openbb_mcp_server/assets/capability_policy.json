@@ -166,7 +166,17 @@
       "priority": 95,
       "scopes": ["live-intelligence-custom"],
       "methods": ["GET"],
-      "path_prefixes": ["/pi/ops/"],
+      "paths": [
+        "/pi/ops/cache/kpis",
+        "/pi/ops/cache/summary",
+        "/pi/ops/coverage",
+        "/pi/ops/freshness",
+        "/pi/ops/jobs",
+        "/pi/ops/mcp",
+        "/pi/ops/plan-limited",
+        "/pi/ops/readiness",
+        "/pi/ops/warming"
+      ],
       "disposition": "direct",
       "access_class": "job_control",
       "admitted_profiles": ["portfolio-ops"],
@@ -411,22 +421,7 @@
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
       "path_prefixes": [
-        "/pi/context/book",
-        "/pi/xray",
-        "/pi/lookthrough",
-        "/pi/concentration",
-        "/pi/whatif",
-        "/pi/attribution",
-        "/pi/paper",
-        "/pi/events",
-        "/pi/smart-money",
-        "/pi/risk",
-        "/pi/news",
-        "/pi/sentiment",
-        "/pi/alerts",
-        "/pi/backtest",
         "/tt/audit",
-        "/tt/position",
         "/tt/execute/paper-status"
       ],
       "disposition": "direct",
@@ -434,7 +429,81 @@
       "admitted_profiles": [
         "portfolio-read",
         "portfolio-ops"
-      ]
+      ],
+      "reason": "Techtrade decision journal and paper-engine status (paper ledger only, no Fidelity positions). Every /pi/ read that computes from Fidelity positions moved to deny-fidelity-derived-default (#1689)."
+    },
+    {
+      "id": "deny-fidelity-derived-default",
+      "priority": 89,
+      "scopes": ["live-portfolio-custom", "live-intelligence-custom"],
+      "path_prefixes": [
+        "/portfolio/",
+        "/espp/",
+        "/advisor/",
+        "/pi/",
+        "/tt/position",
+        "/tt/watchlist/signals"
+      ],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Owner rule 2026-12-17 (#1689): MCP shows status, coverage and freshness only. Fidelity facts (positions, weights, values, returns, cost basis, snapshots, ESPP) and analytics derived from them (x-ray, look-through, concentration, what-if, attribution, risk, news/events/sentiment scoped to holdings, the held flag, /tt/position) stay private in every profile, whatever PORTFOLIO_WIDGETS_CANONICAL says. Deny by default: only the exact paths in intelligence-status-reads, public-symbol-market-reads, public-health-and-about and operator-ops-health-reads are admitted under these prefixes."
+    },
+    {
+      "id": "intelligence-status-reads",
+      "priority": 90,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "paths": ["/pi/context/provenance"],
+      "disposition": "direct",
+      "access_class": "provider_read",
+      "admitted_profiles": [
+        "platform-standard",
+        "portfolio-read",
+        "portfolio-ops"
+      ],
+      "reason": "Data-provenance strip: serving tier, data mode and provider health counts; no holdings, amounts or symbols held (#1689 status allowlist)."
+    },
+    {
+      "id": "public-symbol-market-reads",
+      "priority": 90,
+      "scopes": ["live-intelligence-custom"],
+      "methods": ["GET"],
+      "paths": [
+        "/pi/context/symbol",
+        "/pi/equity/analyst-forecasts",
+        "/pi/equity/charting",
+        "/pi/equity/company-filings",
+        "/pi/equity/competitors",
+        "/pi/equity/complementary",
+        "/pi/equity/dividend-payment",
+        "/pi/equity/earnings-history",
+        "/pi/equity/earnings-transcripts",
+        "/pi/equity/financials",
+        "/pi/equity/header",
+        "/pi/equity/insider-trading",
+        "/pi/equity/institutional-ownership",
+        "/pi/equity/key-stats",
+        "/pi/equity/management-team",
+        "/pi/equity/peer-multiples",
+        "/pi/equity/price-history",
+        "/pi/equity/price-performance",
+        "/pi/equity/price-target-history",
+        "/pi/equity/revenue-business-line",
+        "/pi/equity/revenue-geography",
+        "/pi/equity/statements",
+        "/pi/equity/stock-ownership",
+        "/pi/equity/stock-splits",
+        "/pi/equity/technicals"
+      ],
+      "disposition": "direct",
+      "access_class": "provider_read",
+      "admitted_profiles": [
+        "platform-standard",
+        "portfolio-read",
+        "portfolio-ops"
+      ],
+      "reason": "Public per-symbol market data for a caller-chosen ticker; no basket, account or owner parameter and no position read, so nothing about Fidelity holdings (#1689). /pi/equity/basket-analyst-consensus resolves a Fidelity basket and stays denied."
     },
     {
       "id": "deny-snaptrade-cached-private-reads",
@@ -518,7 +587,7 @@
     },
     {
       "id": "deny-portfolio-non-tools",
-      "priority": 85,
+      "priority": 90,
       "scopes": ["live-portfolio-custom"],
       "methods": ["GET"],
       "paths": [
@@ -533,18 +602,6 @@
       "access_class": "public_metadata",
       "admitted_profiles": [],
       "reason": "Workspace manifests, health, and selector helpers remain outside the Portfolio MCP tool surface."
-    },
-    {
-      "id": "portfolio-custom-private",
-      "priority": 80,
-      "scopes": ["live-portfolio-custom"],
-      "path_prefixes": [
-        "/portfolio/",
-        "/espp/"
-      ],
-      "disposition": "direct",
-      "access_class": "private_portfolio_read",
-      "admitted_profiles": ["portfolio-read", "portfolio-ops"]
     },
     {
       "id": "portfolio-custom-provider",
@@ -659,17 +716,6 @@
       "reason": "Read-only persisted EOD watchlist indicator votes for one symbol (public market-derived data, no account data); never computes; same admission as the /tt/scan reads."
     },
     {
-      "id": "techtrade-watchlist-snapshot-reads",
-      "priority": 15,
-      "scopes": ["live-intelligence-custom"],
-      "methods": ["GET"],
-      "paths": ["/tt/watchlist/signals"],
-      "disposition": "direct",
-      "access_class": "private_portfolio_read",
-      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
-      "reason": "Read-only persisted EOD watchlist signals plus the owner's watchlist tags and a yes/no/unknown held flag from the selected owner/account positions (AC-18 #1509); no quantities, values or names; never computes."
-    },
-    {
       "id": "advisor-intraday-session-reads",
       "priority": 80,
       "scopes": ["live-intelligence-custom"],
@@ -679,28 +725,6 @@
       "access_class": "private_portfolio_read",
       "admitted_profiles": ["portfolio-read", "portfolio-ops"],
       "reason": "Intraday paper session views (#1511 AC-20): read-only GETs over the fmp_trading session journal and alert store; they place, cancel or approve nothing; same admission as the other private paper reads."
-    },
-    {
-      "id": "advisor-backtest-lab-reads",
-      "priority": 85,
-      "scopes": ["live-intelligence-custom"],
-      "methods": ["GET"],
-      "path_prefixes": ["/pi/backtest/lab"],
-      "disposition": "direct",
-      "access_class": "private_portfolio_read",
-      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
-      "reason": "Backtest lab (#1512 AC-21): read-only GETs over the stored backtest run store (runs, equity curves, walk-forward and CPCV folds, PBO/DSR verdicts); they never start, queue or re-run a backtest; same admission as the other private intelligence reads."
-    },
-    {
-      "id": "advisor-fund-holdings-reads",
-      "priority": 80,
-      "scopes": ["live-intelligence-custom"],
-      "methods": ["GET"],
-      "paths": ["/pi/nport", "/pi/etf_overlap", "/pi/alert_rules"],
-      "disposition": "direct",
-      "access_class": "private_portfolio_read",
-      "admitted_profiles": ["portfolio-read", "portfolio-ops"],
-      "reason": "Fund holdings, ETF overlap and alert rules (#1513 AC-22): read-only GETs over the local SEC N-PORT tables, the ETF holdings cache and the PI alert engine config; /pi/etf_overlap is derived from the selected owner/account positions, so all three are admitted like the other private portfolio reads."
     },
     {
       "id": "advisor-paper-sizer-reads",
@@ -718,12 +742,7 @@
       "priority": 10,
       "scopes": ["live-intelligence-custom"],
       "path_prefixes": [
-        "/pi/context/symbol",
-        "/pi/context/provenance",
-        "/pi/equity",
-        "/pi/health",
         "/tt/scan",
-        "/tt/position",
         "/tt/validation",
         "/tt/tuning",
         "/tt/engine/status",
@@ -938,9 +957,21 @@
       },
       "portfolio-custom-api": {
         "owner_issues": ["#2172 Implement Portfolio adapter", "#2173 Verify Portfolio boundaries"],
-        "rationale": "The reviewed adapter admits 15 sanitized analytics operations, permanently denies five raw private-data operations (including the snapshot-dates helper from #1486), and excludes six Workspace manifest, health, and selector helpers.",
+        "rationale": "The reviewed adapter admits the public market and stock reads (/equity/, /market/, /stock/) only. Every /portfolio/ and /espp/ operation is withheld from every profile (#1689); raw lot, cost-basis and tax operations and the Workspace manifest, health and selector helpers keep their own deny rules.",
         "source_evidence": ["openbb_platform/extensions/portfolio/openbb_portfolio/portfolio_router.py"],
         "review_triggers": ["custom route added", "privacy disposition changed", "adapter profile changed"],
+        "implementation_state": "implemented_product"
+      },
+      "fidelity-private-withheld": {
+        "owner_issues": ["#1689 Withhold Fidelity facts and Fidelity-derived analytics from MCP profiles", "#1687 Portfolio data platform UX/API/MCP parity audit"],
+        "rationale": "Owner rule 2026-12-17: MCP is status, coverage and freshness only. Fidelity facts and analytics computed from Fidelity positions are private in every profile. /portfolio/, /espp/, /advisor/, /pi/, /tt/position and /tt/watchlist/signals are denied by default; the only admitted paths under them are status, coverage and freshness reads and public per-symbol market reads that take no basket, account or owner parameter.",
+        "source_evidence": [
+          "openbb_platform/extensions/mcp_server/tests/app/test_fidelity_private_withheld_1689.py",
+          "openbb_platform/extensions/mcp_server/openbb_mcp_server/adapters/portfolio.py",
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/widget_backend/account_scope.py",
+          "openbb_platform/extensions/portfolio_intel/openbb_portfolio_intel/basket_resolver.py"
+        ],
+        "review_triggers": ["path admitted under a withheld prefix", "allowlisted route gains a basket, account or owner parameter", "allowlisted route starts reading positions"],
         "implementation_state": "implemented_product"
       },
       "intelligence-widgets": {
@@ -1143,18 +1174,14 @@
       "fmp-trading-reads": "fmp-trading-alerts-snapshot",
       "fmp-trading-validate-read": "fmp-trading-validate-bridge",
       "techtrade-watchlist-votes-reads": "techtrade-watchlist-snapshots",
-      "techtrade-watchlist-snapshot-reads": "techtrade-watchlist-snapshots",
       "advisor-paper-sizer-reads": "advisor-paper-sizer",
       "advisor-intraday-session-reads": "advisor-intraday-session",
-      "advisor-backtest-lab-reads": "advisor-backtest-lab",
-      "advisor-fund-holdings-reads": "advisor-fund-holdings",
       "fmp-trading-alert-writes": "fmp-trading-alerts-snapshot",
       "public-manifests": "intelligence-widgets",
       "coverage-metadata": "fmp-routing-waves",
       "public-health-and-about": "intelligence-widgets",
       "private-core-paper-state": "execution-controls",
       "private-intelligence-reads": "intelligence-widgets",
-      "portfolio-custom-private": "portfolio-custom-api",
       "portfolio-custom-provider": "portfolio-custom-api",
       "deny-raw-portfolio-private": "portfolio-custom-api",
       "deny-portfolio-non-tools": "portfolio-custom-api",
@@ -1167,6 +1194,9 @@
       "fmp-cached-market-breadth": "advisor-market-overview",
       "fmp-cached-xlsx-restricted": "fmp-cached-gap-fetchers",
       "workspace-intelligence": "intelligence-widgets",
+      "deny-fidelity-derived-default": "fidelity-private-withheld",
+      "intelligence-status-reads": "fidelity-private-withheld",
+      "public-symbol-market-reads": "fidelity-private-withheld",
       "deny-unreviewed-core": "fmp-routing-waves",
       "deny-unreviewed-intelligence": "intelligence-widgets",
       "provider-routed": "fmp-routing-waves",
@@ -1347,7 +1377,7 @@
     "agents": {
       "disposition": "direct",
       "access_class": "private_portfolio_read",
-      "reason": "Separate stdio surface; admission is controlled by its own explicit registry and sanitized handlers.",
+      "reason": "Separate stdio surface (openbb-agents-mcp), not a Platform MCP profile; admission is controlled by its own explicit registry and sanitized handlers. PENDING #1699: its Portfolio Q&A tools answer from Fidelity positions, which the #1689 owner rule withholds from MCP; do not register this server with MCP clients until #1699 withholds or redacts them. Disposition stays direct because it describes the unchanged server.",
       "verification_level": "real_stdio_tested",
       "verification_evidence": [
         "openbb_platform/extensions/agents/tests/test_mcp_server.py",

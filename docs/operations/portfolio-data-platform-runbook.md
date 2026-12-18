@@ -70,6 +70,8 @@ Order and the special cases:
 | 12 | `migrate_owner_control_update_revoke` (#1674) | Requires only `migrate_core` (1); independent of the other rows. `--emit-grants=roles` (only ensures the role), `--apply` as `pdp_migrator` (no DDL; records the version), then `--emit-grants=tables`, applied in full: per table (`consent_policies`, `connector_bindings`, `account_source_links`) a `REVOKE IF EXISTS UPDATE ... FROM 'pdp_owner_control' IGNORE UNKNOWN USER` followed by the column `GRANT UPDATE (...)` current code grants. On MySQL 8.4 the revoke also silently drops the column UPDATE grants (no warning), on a newer database too; only the following GRANT restores them. Apply the tables text as one script that stops on the first error; if anything fails, re-run the whole text. Between REVOKE and GRANT the control plane gets 1142/1143, and if the GRANT is never applied, consent revocation, disconnect, link close and the mapping `lock_owner` read break. Removes the table-level UPDATE a pre-#1611 `migrate_core` granted. On a newer database the end state equals the start state. Check below. Re-run is a no-op. |
 | 13 | `migrate_consent_revocation_final` (#1677) | Requires only `migrate_core` (1); independent of the other rows (row and step numbers may need renumbering at merge). `--emit-grants=roles` **before** `--apply` (it grants the trigger definer `SELECT (revoked_at)` on `consent_policies`; the column exists, so no 1143 window; without it every consent UPDATE, revocation included, fails with 1143), then `--apply` as `pdp_migrator`; no phase-2 grants. Adds a `BEFORE UPDATE` trigger that lets `revoked_at` go from NULL to a timestamp once and refuses any later change (back to NULL or to another time), for every account, so a consent revocation can never be undone. Control-plane revocation is unaffected. Re-run is a no-op. |
 | 14 | `migrate_owner_control_binding_insert_revoke` (#1678) | Requires only `migrate_core` (1); independent of the other rows (either order with row 12). Owner applies `--emit-grants` (one `REVOKE IF EXISTS INSERT ON openbb_portfolio.connector_bindings FROM 'pdp_owner_control' IGNORE UNKNOWN USER`; warns and changes nothing on a database provisioned after #1678), then `--apply` as `pdp_migrator` records the version (no DDL). It removes the unused table-level INSERT every earlier `migrate_core` granted, which let the control plane add a binding for any owner or provider; no code creates bindings as that role. The column `UPDATE (state, secret_ref, disconnected_at)` survives the revoke on MySQL 8.4, so nothing is re-granted. Check below. Re-run is a no-op. |
+| 15 | `migrate_erasure_repoint` (#1673) | Requires `migrate_erasure_hardening` (5d); independent of rows 6-14 (row and step numbers may need renumbering at merge). Owner, after a backup: `--emit-grants=roles`, `--apply` as `pdp_migrator`, `--emit-grants=tables`, then deploy the eraser code. Adds `erasure_revision_repoints` (append-only, ids only) and replaces `trg_activity_revisions_bu` with `trg_activity_revisions_bu_v2` (new first, then the old one dropped), which still refuses every revision UPDATE except the re-point of `supersedes_revision_id` that a ledger row's own INSERT trigger makes, together with the delete of the revisions it skips (one statement; `pdp_eraser` has no UPDATE on revisions). Erasure then re-points a kept revision's link off an erased SnapTrade-only revision to the nearest surviving predecessor (NULL when none survives) instead of failing with 1451. Eraser code deployed before the phase-2 grants fails closed (1143, `incomplete`) for any erasure that touches an activity revision; finish it with `erasure_ledger --reapply --apply` after the grants. Do not re-run `migrate_facts --apply` with its version row removed after this step without re-running this one: it would recreate the old trigger and block re-points. Details: privileges.md, "Erasure re-point (#1673)". Re-run is a no-op. |
+| 16 | `migrate_activity_lifecycle` (#1683) | Requires `migrate_generation_intervals` (9) and `migrate_erasure_repoint` (15); apply after row 15. Owner, after a backup, in this order only: (a) `--emit-grants=roles`; (b) `--apply`; (c) `--emit-grants=tables`; (d) deploy the activity publisher and the eraser **together**, with every old publisher and erasure process stopped (until (c) the new code fails closed: no activity publish or erasure commits); (e) `--backfill` (dry run: counts only); (f) `--backfill --apply`; (g) **required, only after (f):** `--emit-revokes` and apply its text (sets `activity_lifecycle_backfill_closed`, then `REVOKE IF EXISTS` the migrator's backfill grants; the revokes keep every column the triggers of rows 5d, 9, 14 (#1673 `trg_activity_revisions_bu_v2`) and this row read as definer; re-running it is a no-op). The backfill records the lifecycle of every published activity revision without one, only when the stored `content_sha256` proves it under a pinned publisher version; a non-zero `lifecycle_unprovable` count exits 1 and leaves those revisions unrecorded (an as-known-at read that picks one answers `history_unavailable`); report the count to the owner, never the rows. Live data: nothing published yet (owner, #1653 Q6), so (f) is expected to record nothing. Details: privileges.md, "Activity revision lifecycle (#1653)". |
 
 Check the publisher's decision grants (after step 11, and after any restore):
 
@@ -112,6 +114,84 @@ an absolute path. The wizard has it read-write, the worker read-only. Keep a
 copy of the ledger outside the database backups. Set `PDP_ERASER_DB_*` (a user
 holding only `pdp_eraser`) **only during an erasure window** and unset it
 afterwards; without `PDP_ERASER_DB_USER` erasure answers 503.
+
+### Create the connector binding (#1682)
+
+Once per owner and provider, before the owner's first consent approval. No
+module creates a `connector_bindings` row and no service role may (#1678); the
+owner does it here as the admin account that applies the `--emit-grants` text.
+Why an operator step and not a role, and the threats each check closes:
+privileges.md, "Binding creation (#1682)". Live SnapTrade onboarding is owner
+gate G3 (#1575/#1576).
+
+Preconditions:
+
+- Steps 1, 4 (`migrate_connector_guards` with its phase-2 grants: the insert
+  trigger reads the locked refs as definer, or the insert fails 1143), 5b and 5d
+  are applied, and the erasure ledger exists.
+- `IMPORT_WIZARD_OWNER_ID` is set; the owner UUID below must equal it and exist
+  in `owners`.
+- `SNAPTRADE_WORKER_CREDENTIAL_REF` is set; the `secret_ref` below must equal it,
+  match `^[A-Za-z0-9._-]{1,64}\z` and never have been used by this owner (a
+  disconnect locks a name for good). It is a secret-store **name**, never the
+  key.
+- The erasure fence is open: `python -m portfolio_utils.portfolio_db.erasure_ledger
+  --owner <owner-uuid>` answers `fence: open`. If the ledger or the database holds any
+  SnapTrade tombstone for the owner, stop: reconnecting after an erasure is an
+  open owner decision (privileges.md, "Erasure (#1580)").
+
+Three guards are operator preconditions that the SQL cannot check: the owner
+UUID equals `IMPORT_WIZARD_OWNER_ID`, `@ref` equals
+`SNAPTRADE_WORKER_CREDENTIAL_REF`, and the ledger fence is open (above). The
+other guards (owner exists, ref naming, no binding, no tombstone) are in the
+`INSERT ... WHERE` of one `REPEATABLE READ` transaction, so a failed check
+inserts nothing. Keep the isolation line: under `READ COMMITTED` the locking
+read takes no gap lock, and two concurrent runs can both insert.
+
+```sql
+SET @owner = '<owner-uuid>', @ref = '<secret-store-name>', @id = UUID();
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+SELECT COUNT(*) FROM openbb_portfolio.owners WHERE id = @owner;                 -- expect 1
+SELECT COUNT(*) FROM openbb_portfolio.connector_bindings
+ WHERE owner_id = @owner AND provider = 'snaptrade' FOR UPDATE;                 -- expect 0 (locks the key range)
+SELECT COUNT(*) FROM openbb_portfolio.erasure_tombstones
+ WHERE owner_id = @owner AND provider = 'snaptrade';                            -- expect 0
+INSERT INTO openbb_portfolio.connector_bindings (id, owner_id, provider, secret_ref, state)
+SELECT @id, @owner, 'snaptrade', @ref, 'consent_required' FROM DUAL
+ WHERE @ref REGEXP '^[A-Za-z0-9._-]{1,64}\\z'                                -- \z, not $: $ also matches before a trailing newline
+   AND EXISTS (SELECT 1 FROM openbb_portfolio.owners WHERE id = @owner)
+   AND NOT EXISTS (SELECT 1 FROM openbb_portfolio.connector_bindings
+                    WHERE owner_id = @owner AND provider = 'snaptrade')
+   AND NOT EXISTS (SELECT 1 FROM openbb_portfolio.erasure_tombstones
+                    WHERE owner_id = @owner AND provider = 'snaptrade');
+SELECT ROW_COUNT();                                                             -- expect 1
+COMMIT;   -- or ROLLBACK if any "expect" line differs
+```
+
+Rules:
+
+- One binding per owner and provider, ever. A new credential is a reconnect
+  with a new `secret_ref` on the existing row (section 5), never a second row:
+  the control plane and the worker act on the first row by id, so a second row
+  can hide a paused or disconnected one.
+- State is always `consent_required`, never `ready`; the owner's consent
+  approval in the wizard moves it to `ready`.
+- Known audit gap: the step writes no `connector_lifecycle_events` row (the
+  event ENUM has no creation event); only the binding's `created_at` records
+  it. Note the date in the owner's change log.
+- Never `UPDATE` or `DELETE` a binding by hand; every later change goes through
+  the wizard or `connector_cli` (section 3, step 1; section 4, step 3).
+
+Check (no secret in the output):
+
+```bash
+python -m portfolio_utils.portfolio_db.connector_cli status --owner <owner-uuid> --provider snaptrade
+```
+
+It must show `connection_state` `consent_required`. Then the owner approves
+consent in the wizard (`ready`), and the worker can be enabled (section 4,
+step 4).
 
 ## 3. Immediate rollback (PRD section 21, steps 1-6)
 
@@ -609,3 +689,4 @@ class name only. Exit codes: 0 ok, 2 refused, 1 failure.
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
 | G-4 | A metrics exporter with an enforced label allowlist | Resolved by #1647: `python -m portfolio_utils.portfolio_db.metrics_exporter` (section 7, "Metrics exporter"). Label keys and values are limited in code to the allowlist; it binds to loopback only. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
+| G-7 | How a `connector_bindings` row is created | Documented by #1682: owner-run operator step (section 2, "Create the connector binding"). Not yet enforced by the database: a second binding per owner and provider, or a non-`consent_required` initial state, is refused only by the runbook's checks (follow-up trigger). Creation writes no `connector_lifecycle_events` row (known audit gap; only `created_at`). |
