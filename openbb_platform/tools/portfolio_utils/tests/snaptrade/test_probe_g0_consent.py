@@ -1,0 +1,239 @@
+"""The live probe verifies the G0 consent record, not just its format (#1711).
+
+Offline only: the autouse FS-006 harness blocks sockets, gives a temp HOME,
+dead ``DB_*`` / ``MYSQL_*`` settings and clears every ``SNAPTRADE_*`` variable.
+The HTTP layer is the fake transport below the cost guard, so every refusal
+asserts that it was never reached. No test reads ``.env`` or a real store.
+"""
+
+# ruff: noqa: D103
+# pylint: disable=missing-function-docstring
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from portfolio_utils.portfolio_db.connector_control import (
+    CONSENT_MAX_AGE,
+    InMemoryControlRepository,
+)
+from portfolio_utils.portfolio_db.connector_control_mysql import (
+    MySqlControlRepository,
+)
+from portfolio_utils.snaptrade import g0_consent, probe
+
+from .test_probe_cli import (
+    CONFIRM,
+    CONSENT,
+    CONSENT_ID,
+    NOW_DT,
+    FakeConsentStore,
+    RoutingTransport,
+    approved_store,
+    g0_record,
+    run,
+)
+
+
+def _refused(store: Any, argv: list[str] | None = None, **kw: Any) -> str:
+    """Run a live probe that must be refused before any call; return output."""
+    transport = RoutingTransport()
+    code, out, err, _ = run(
+        argv or ["--live", *CONSENT],
+        stdin=CONFIRM,
+        transport=transport,
+        consent_store=store,
+        **kw,
+    )
+    assert code == probe.EXIT_REFUSED
+    assert transport.calls == []  # never reached the HTTP layer
+    assert "no network call" in err.lower()
+    assert CONSENT_ID not in out + err  # the record id is never printed
+    assert probe.CONFIRM_PHRASE not in err  # refused before the prompt
+    return out + err
+
+
+def test_isolation_holds_no_snaptrade_env_and_dead_db():
+    assert not [n for n in os.environ if n.upper().startswith("SNAPTRADE")]
+    assert os.environ["DB_PORT"] == "1"
+    assert os.environ["MYSQL_PORT"] == "1"
+    assert not [n for n in os.environ if n.startswith("PDP_PORTFOLIO_DB_")]
+
+
+def test_probe_and_verifier_never_load_dotenv():
+    for module in (probe, g0_consent):
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        names = {
+            getattr(n, "module", None) or a.name
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.Import, ast.ImportFrom))
+            for a in n.names
+        }
+        assert not any("dotenv" in (name or "") for name in names)
+
+
+# -- the four required refusals --------------------------------------------
+
+
+def test_well_formed_but_unknown_id_is_refused():
+    store = FakeConsentStore()  # durable, but holds no such row
+    out = _refused(store)
+    assert store.lookups == [CONSENT_ID]
+    assert "unknown_record" in out
+
+
+def test_declined_record_is_refused():
+    # the store records a decline or withdrawal as a revocation
+    revoked = g0_record(revoked_at=NOW_DT - dt.timedelta(days=1))
+    out = _refused(FakeConsentStore({CONSENT_ID: revoked}))
+    assert "declined_or_revoked" in out
+
+
+def test_expired_record_is_refused():
+    old = g0_record(approved_at=NOW_DT - CONSENT_MAX_AGE - dt.timedelta(minutes=1))
+    out = _refused(FakeConsentStore({CONSENT_ID: old}))
+    assert "consent_expired" in out
+
+
+def test_stale_policy_version_is_refused():
+    stale = g0_record(policy_version="g0-2025-01")
+    out = _refused(FakeConsentStore({CONSENT_ID: stale}))
+    assert "stale_policy_version" in out
+
+
+# -- other refusals ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("gate_ref", [None, "G1", "G0-decline", "g0"])
+def test_record_for_another_gate_is_refused(gate_ref):
+    other = g0_record(gate_ref=gate_ref)
+    out = _refused(FakeConsentStore({CONSENT_ID: other}))
+    assert "not_a_g0_approval" in out
+
+
+def test_record_for_another_provider_is_refused():
+    other = g0_record(provider="fidelity")
+    assert "not_a_g0_approval" in _refused(FakeConsentStore({CONSENT_ID: other}))
+
+
+def test_future_dated_record_is_refused():
+    future = g0_record(approved_at=NOW_DT + dt.timedelta(hours=1))
+    assert "consent_invalid" in _refused(FakeConsentStore({CONSENT_ID: future}))
+
+
+def test_store_returning_a_different_row_is_refused():
+    store = FakeConsentStore({CONSENT_ID: g0_record(record_id="G0-other-record")})
+    assert "unknown_record" in _refused(store)
+
+
+# -- the store fails closed ------------------------------------------------
+
+
+def test_in_memory_store_is_refused_even_with_a_valid_row():
+    memory = InMemoryControlRepository()
+    memory.record_consent(g0_record())
+    assert "store_in_memory" in _refused(memory)
+
+
+def test_default_store_is_in_memory_and_refused():
+    # no IMPORT_WIZARD_CONTROL_STORE: the wizard default is the memory store
+    assert "store_in_memory" in _refused(None)
+
+
+def test_mysql_store_without_settings_is_refused_as_unreachable():
+    env = {g0_consent.CONTROL_STORE_ENV: "mysql"}
+    out = _refused(None, environ={**_cred_env(), **env})
+    assert "store_unreachable" in out
+
+
+def test_unreachable_store_fails_closed_without_leaking():
+    class Down:
+        def consent_record(self, record_id: str) -> Any:
+            raise ConnectionError(f"cannot reach db for {record_id} pw=hunter2")
+
+    out = _refused(Down())
+    assert "store_unreachable" in out
+    assert "hunter2" not in out
+
+
+def test_store_without_a_lookup_is_refused():
+    assert "store_unavailable" in _refused(object())
+
+
+def test_mysql_store_from_env_is_the_durable_repository():
+    store = g0_consent.consent_store_from_env({g0_consent.CONTROL_STORE_ENV: "mysql"})
+    assert isinstance(store, MySqlControlRepository)
+    assert g0_consent.consent_store_from_env({}) is None
+    assert (
+        g0_consent.consent_store_from_env({g0_consent.CONTROL_STORE_ENV: "memory"})
+        is None
+    )
+
+
+def test_consent_is_checked_before_credentials():
+    # no credentials either: the consent refusal comes first (exit 2, not 3)
+    _refused(FakeConsentStore(), environ={})
+
+
+# -- the happy path still needs the typed phrase -----------------------------
+
+
+def test_verified_record_reaches_the_typed_confirmation():
+    store = approved_store()
+    transport = RoutingTransport()
+    code, out, err, _ = run(
+        ["--live", *CONSENT], stdin="no\n", transport=transport, consent_store=store
+    )
+    assert store.lookups == [CONSENT_ID]
+    assert probe.CONFIRM_PHRASE in err
+    assert code == probe.EXIT_REFUSED
+    assert transport.calls == []
+    assert CONSENT_ID not in out + err
+
+
+def test_record_just_inside_the_365_day_window_is_accepted():
+    recent = g0_record(approved_at=NOW_DT - CONSENT_MAX_AGE + dt.timedelta(minutes=1))
+    store = FakeConsentStore({CONSENT_ID: recent})
+    code, out, err, transport = run(
+        ["--live", *CONSENT], stdin=CONFIRM, consent_store=store
+    )
+    assert code == probe.EXIT_OK
+    assert transport.calls  # the fake transport, below the cost guard
+    assert "consent record: verified" in out
+    assert CONSENT_ID not in out + err
+
+
+def test_verifier_accepts_naive_utc_timestamps():
+    naive = g0_record(approved_at=(NOW_DT - dt.timedelta(days=2)).replace(tzinfo=None))
+    result = g0_consent.verify_g0_consent(
+        FakeConsentStore({CONSENT_ID: naive}), CONSENT_ID, now=NOW_DT
+    )
+    assert result.policy_version == g0_consent.G0_POLICY_VERSION
+    assert not hasattr(result, "id")
+
+
+def test_malformed_id_is_refused_before_the_store_is_asked():
+    store = FakeConsentStore()
+    code, _, _, transport = run(
+        ["--live", "--g0-consent=has space"], stdin=CONFIRM, consent_store=store
+    )
+    assert code == probe.EXIT_REFUSED
+    assert store.lookups == []
+    assert transport.calls == []
+
+
+def _cred_env() -> dict[str, str]:
+    from .adapter_support import (  # pylint: disable=import-outside-toplevel
+        CANARY_CLIENT_ID,
+        CANARY_CONSUMER_KEY,
+    )
+
+    return {
+        probe.ENV_CLIENT_ID: CANARY_CLIENT_ID,
+        probe.ENV_CONSUMER_KEY: CANARY_CONSUMER_KEY,
+    }

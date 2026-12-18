@@ -272,3 +272,31 @@ def test_expected_epoch_is_checked_under_the_epoch_lock() -> None:
         repo_with(conn).commit_change(change)
     assert conn.rolled_back and not conn.committed
     assert not any(s.startswith("INSERT") for s, _ in conn.log)
+
+
+def test_consent_record_reads_one_row_by_id_revoked_included() -> None:
+    row = (
+        "rec-1",
+        OWNER,
+        "snaptrade",
+        "g0-v",
+        '["positions"]',
+        datetime(2026, 12, 1, 12, 0),
+        datetime(2026, 12, 2, 12, 0),
+        "G0",
+        "personal_key_read_only",
+    )
+    conn = FakeConn(rows=[row])
+    record = repo_with(conn).consent_record(CANARY)
+    sql, params = conn.log[-1]
+    assert params == (CANARY,)  # parameterised, never interpolated
+    assert CANARY not in sql
+    assert "WHERE id = %s" in sql and "revoked_at IS NULL" not in sql
+    assert record is not None and record.id == "rec-1"
+    assert record.gate_ref == "G0" and record.policy_version == "g0-v"
+    assert record.revoked_at == datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    assert conn.closed
+
+
+def test_consent_record_missing_row_is_none() -> None:
+    assert repo_with(FakeConn(rows=[])).consent_record("nope") is None

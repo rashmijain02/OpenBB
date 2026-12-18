@@ -10,7 +10,11 @@ holds the Personal API key::
 Without ``--live`` it is a dry run: it prints the planned operations and the
 credential *presence* (it does not read the secret) and makes no call. A live
 run needs a G0 consent record id and the typed confirmation phrase, both
-checked before the reader is built.
+checked before the reader is built. The record is looked up in the durable
+consent store (``IMPORT_WIZARD_CONTROL_STORE=mysql``, the same
+``consent_policies`` rows the import-wizard consent routes write) and must be
+an unrevoked G0 approval, unexpired, for the current policy version
+(:mod:`.g0_consent`, #1711). An in-memory or unreachable store refuses.
 
 Safety properties:
 
@@ -28,8 +32,9 @@ Safety properties:
   match after normalising; anything else is ``other``) and the institution
   name is not shown. No id, number, name, symbol, amount or date is printed. Digits appear
   only as counts, ages in hours and history depth in whole months.
-* Nothing is written: no database, no file. Errors print a category or an
-  exception class name, never a message.
+* Nothing is written: no database, no file (the consent store is only read).
+  Errors print a category or an exception class name, never a message. The
+  consent record id is never printed.
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ from typing import Any, NoReturn, TextIO
 from .credentials import PersonalApiKey
 from .envelope import Freshness, IncompleteReason, ReadEnvelope, connection_disabled
 from .errors import SnapTradeAdapterError
+from .g0_consent import G0ConsentRefused, consent_store_from_env, verify_g0_consent
 from .operations import ALLOWLIST
 from .pagination import MAX_PAGES_CAP, fetch_snapshot, fetch_transactions
 from .retry import ResilientReader, build_reader
@@ -458,7 +464,7 @@ def render(result: ProbeResult, *, include_orders: bool) -> str:
         "## SnapTrade capability probe (read-only)",
         "",
         "- mode: live, read-only, personal key",
-        "- consent record: provided",
+        "- consent record: verified (approved, unexpired, current policy)",
         "- operations: " + ", ".join(ops),
         f"- accounts: {_num(accounts.count)}",
     ]
@@ -658,6 +664,32 @@ def build_probe_reader(  # pylint: disable=too-many-arguments
     )
 
 
+_FROM_ENV: Any = object()  # sentinel: build the consent store from the env
+
+
+def _g0_refusal(
+    store: Any,
+    record_id: str,
+    environ: Mapping[str, str],
+    clock: Callable[[], float] | None,
+) -> str | None:
+    """Return a fixed refusal token, or ``None`` when the G0 record verifies."""
+    try:
+        if store is _FROM_ENV:
+            store = consent_store_from_env(environ)
+        now = (
+            dt.datetime.fromtimestamp(clock(), dt.timezone.utc)
+            if clock is not None
+            else dt.datetime.now(dt.timezone.utc)
+        )
+        verify_g0_consent(store, record_id, now=now)
+    except G0ConsentRefused as exc:
+        return exc.reason
+    except Exception:  # pylint: disable=broad-exception-caught
+        return "store_unavailable"
+    return None
+
+
 def _plan(args: argparse.Namespace) -> list[str]:
     ops = [*PROBE_OPERATIONS, *([ORDERS_OPERATION] if args.include_orders else [])]
     return [f"  {op}: {ALLOWLIST[op].method} {ALLOWLIST[op].path}" for op in ops]
@@ -673,8 +705,13 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
     transport: Transport | None = None,
     clock: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
+    consent_store: Any = _FROM_ENV,
 ) -> int:
-    """Run the probe CLI. Returns the process exit code."""
+    """Run the probe CLI. Returns the process exit code.
+
+    ``consent_store`` (tests) replaces the store built from the environment;
+    it needs a ``consent_record(record_id)`` method.
+    """
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
@@ -696,6 +733,14 @@ def main(  # pylint: disable=too-many-arguments,too-many-return-statements
         stderr.write(
             "Refused: --live needs a valid G0 consent record id (--g0-consent). "
             "No network call made.\n"
+        )
+        return EXIT_REFUSED
+    refusal = _g0_refusal(consent_store, args.g0_consent, environ, clock)
+    if refusal is not None:
+        stderr.write(
+            f"Refused: the G0 consent record did not verify ({refusal}). "
+            "It must be an unrevoked G0 approval in the durable consent store, "
+            "unexpired, for the current policy version. No network call made.\n"
         )
         return EXIT_REFUSED
     try:

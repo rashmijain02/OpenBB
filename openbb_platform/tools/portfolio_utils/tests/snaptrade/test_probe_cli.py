@@ -11,6 +11,7 @@ are the canary values. No test makes or could make a live SnapTrade call.
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import io
 import json
 import logging
@@ -22,7 +23,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from portfolio_utils.snaptrade import ALLOWLIST, TransportResponse, probe
+from portfolio_utils.portfolio_db.connector_control import ConsentRecord
+from portfolio_utils.snaptrade import ALLOWLIST, TransportResponse, g0_consent, probe
 from portfolio_utils.snaptrade.cost_guard import CostGuard
 
 from .adapter_support import CANARY_CLIENT_ID, CANARY_CONSUMER_KEY, ok_json
@@ -112,14 +114,59 @@ def _env(**extra: str) -> dict[str, str]:
     }
 
 
-def run(
+CONSENT_ID = CONSENT[1]
+NOW_DT = dt.datetime.fromtimestamp(NOW, dt.timezone.utc)
+
+
+def g0_record(record_id: str = CONSENT_ID, **changes: Any) -> ConsentRecord:
+    """Return a synthetic G0 approval, 30 days old, for the current version."""
+    fields: dict[str, Any] = {
+        "id": record_id,
+        "owner_id": "00000000-0000-4000-8000-0000000000aa",
+        "provider": "snaptrade",
+        "policy_version": g0_consent.G0_POLICY_VERSION,
+        "approved_resources": ("accounts", "balances", "positions", "transactions"),
+        "approved_at": NOW_DT - dt.timedelta(days=30),
+        "gate_ref": "G0",
+        **changes,
+    }
+    return ConsentRecord(**fields)
+
+
+@dataclass
+class FakeConsentStore:
+    """Durable-store stand-in: rows by id, records every lookup."""
+
+    records: dict[str, ConsentRecord] = field(default_factory=dict)
+    lookups: list[str] = field(default_factory=list)
+
+    def consent_record(self, record_id: str) -> ConsentRecord | None:
+        """Record the lookup and return the row, if any."""
+        self.lookups.append(record_id)
+        return self.records.get(record_id)
+
+
+def approved_store() -> FakeConsentStore:
+    return FakeConsentStore({CONSENT_ID: g0_record()})
+
+
+_DEFAULT_STORE: Any = object()
+
+
+def run(  # pylint: disable=too-many-arguments
     argv: list[str],
     *,
     stdin: str = "",
     environ: Mapping[str, str] | None = None,
     transport: RoutingTransport | None = None,
+    consent_store: Any = _DEFAULT_STORE,
 ) -> tuple[int, str, str, RoutingTransport]:
     transport = transport or RoutingTransport()
+    extra: dict[str, Any] = {}
+    if consent_store is _DEFAULT_STORE:
+        extra["consent_store"] = approved_store()
+    elif consent_store is not None:
+        extra["consent_store"] = consent_store
     out, err = io.StringIO(), io.StringIO()
     clock = _Clock()
     code = probe.main(
@@ -131,6 +178,7 @@ def run(
         transport=transport,
         clock=clock,
         sleep=clock.sleep,
+        **extra,
     )
     return code, out.getvalue(), err.getvalue(), transport
 
