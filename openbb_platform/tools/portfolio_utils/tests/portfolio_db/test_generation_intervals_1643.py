@@ -456,7 +456,7 @@ def test_backfill_rows_need_an_open_flag_free_migrator_session():
     by_name = {t.name: t for t in mg.TABLES}
     flag = by_name[mg.CLOSED_TABLE].ddl
     assert "CHECK (id = 1)" in flag and "PRIMARY KEY" in flag
-    for ev in ("bu", "bd"):
+    for ev in ("bu", "bd"):  # codespell:ignore bu
         trg = by_name[f"trg_{mg.CLOSED_TABLE}_{ev}"].ddl
         assert "the backfill stays closed" in trg and "IF" not in trg  # always
     sess = by_name[f"trg_{mg.SESSIONS_TABLE}_bu"].ddl
