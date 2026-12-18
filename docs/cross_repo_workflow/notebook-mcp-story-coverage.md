@@ -128,7 +128,10 @@ N04 reviewed the two bindings the generator could not decide. The morning-scan
 cell 7 narrative needs no capability. The Portfolio chapter 1 preview of the
 operator's local positions database is an optional stage bound only to the
 Portfolio adapter's sanitized `portfolio_portfolio_snapshots` read, under a
-new `private_read` access class that public profiles never grant.
+new `private_read` access class that public profiles never grant. Since #1689
+(owner rule: MCP is status, coverage and freshness only) no MCP profile
+registers `portfolio_portfolio_snapshots`, so that optional stage has no
+server tool.
 
 N05a (#2313) moved 12 x-ray stages in the Portfolio chapters 3 and 8, in
 both provider variants, onto four `story_*` tools: N-PORT look-through,
