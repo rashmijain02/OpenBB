@@ -11,13 +11,13 @@ and no-change receipts, and a kill-switch stop that commits no partial batch.
 
 # pylint: disable=redefined-outer-name,protected-access
 # Test names describe the behaviour; docstrings would repeat them.
-# ruff: noqa: D102, D103, S608
+# ruff: noqa: D102, D103
 from __future__ import annotations
 
 import os
 import secrets
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -28,7 +28,13 @@ from portfolio_utils.portfolio_db import (
     migrate_mapping,
     migrate_publication,
 )
-from portfolio_utils.portfolio_db.mapping import CanonicalAccount, MappingEngine
+from portfolio_utils.portfolio_db.mapping import (
+    CanonicalAccount,
+    MappingDecision,
+    MappingEngine,
+    ReviewItem,
+    SourceLink,
+)
 from portfolio_utils.portfolio_db.mapping_mysql import MySqlMappingRepository
 from portfolio_utils.snaptrade import sync as sync_mod
 from portfolio_utils.snaptrade.sync import MappingEngineScope, ShadowSync, SyncConfig
@@ -314,6 +320,9 @@ LOCAL_TABLES = (
     "portfolios",
     "portfolio_account_assignments",
     "portfolio_groupings",
+    "account_source_links",
+    "account_mapping_decisions",
+    "account_review_items",
 )
 PDB = migrate_core.DB
 
@@ -367,13 +376,25 @@ def test_writer_cannot_write_local_label_note_or_grouping_tables(portfolio_db, c
     conn = connect.writer()
     try:
         cur = conn.cursor()
-        for sql in (
-            f"UPDATE {PDB}.accounts SET masked_label = 'x' WHERE 1 = 0",
-            f"INSERT INTO {PDB}.account_annotations (id) VALUES ('x')",
-            f"UPDATE {PDB}.portfolios SET label = 'x' WHERE 1 = 0",
-            f"UPDATE {PDB}.portfolio_groupings SET item_key = 'x' WHERE 1 = 0",
-            f"UPDATE {PDB}.portfolio_account_assignments SET role = 'x' WHERE 1 = 0",
-        ):
+        statements = [
+            f"UPDATE {PDB}.accounts SET masked_label = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_annotations (id) VALUES ('x')",  # noqa: S608
+            f"UPDATE {PDB}.portfolios SET label = 'x' WHERE 1 = 0",  # noqa: S608
+            f"UPDATE {PDB}.portfolio_groupings SET item_key = 'x' WHERE 1 = 0",  # noqa: S608
+            f"UPDATE {PDB}.portfolio_account_assignments SET role = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_classifications (id) VALUES ('x')",  # noqa: S608
+            f"UPDATE {PDB}.account_classifications SET tax_type = 'x' WHERE 1 = 0",  # noqa: S608
+            f"UPDATE {PDB}.account_source_links SET link_state = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_source_links (id) VALUES ('x')",  # noqa: S608
+            f"UPDATE {PDB}.account_mapping_decisions SET action = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_mapping_decisions (id) VALUES ('x')",  # noqa: S608
+            f"UPDATE {PDB}.account_review_items SET status = 'x' WHERE 1 = 0",  # noqa: S608
+            f"INSERT INTO {PDB}.account_review_items (id) VALUES ('x')",  # noqa: S608
+        ]
+        statements += [
+            f"DELETE FROM {PDB}.{t} WHERE 1 = 0" for t in LOCAL_TABLES  # noqa: S608
+        ]
+        for sql in statements:
             with pytest.raises(pymysql.err.OperationalError) as err:
                 cur.execute(sql)
             assert err.value.args[0] in (1142, 1143), sql
@@ -382,64 +403,92 @@ def test_writer_cannot_write_local_label_note_or_grouping_tables(portfolio_db, c
 
 
 def _seed_local_state(portfolio_db) -> tuple[str, str]:
-    owner, household = "o" * 8 + "-0000-4000-8000-000000000001", "h" * 8 + (
-        "-0000-4000-8000-000000000001"
-    )
+    """Seed one owner's local state under fresh ids (safe to call per test)."""
+    tag = secrets.token_hex(4)
+    owner = f"{tag}-0000-4000-8000-000000000001"
+    household = f"{tag}-0000-4000-8000-000000000002"
+    binding = f"{tag}-0000-4000-8000-000000000003"
+    acct1, acct2 = f"{tag}-acct-1", f"{tag}-acct-2"
     root = portfolio_db.root()
     cur = root.cursor()
     cur.execute(
-        f"INSERT INTO {PDB}.owners (id, owner_id, label) VALUES (%s, %s, 'resync')",
-        (owner, owner),
+        f"INSERT INTO {PDB}.owners (id, owner_id, label) VALUES (%s, %s, %s)",  # noqa: S608
+        (owner, owner, f"resync-{tag}"),
     )
     cur.execute(
-        f"INSERT INTO {PDB}.households (id, owner_id, slug) VALUES (%s, %s, 'h1')",
+        f"INSERT INTO {PDB}.households (id, owner_id, slug) VALUES (%s, %s, 'h1')",  # noqa: S608
         (household, owner),
     )
+    cur.execute(
+        f"INSERT INTO {PDB}.connector_bindings (id, owner_id, provider, secret_ref) "  # noqa: S608
+        "VALUES (%s, %s, 'snaptrade', %s)",
+        (binding, owner, f"ref-{tag}"),
+    )
     repo = MySqlMappingRepository(connect=portfolio_db)
-    for i, label in ((1, "Retirement ****0101"), (2, "Brokerage ****0102")):
+    for acct, label in ((acct1, "Retirement ****0101"), (acct2, "Brokerage ****0102")):
         repo.add_account(
             CanonicalAccount(
-                f"acct-{i:04d}", owner, household, "investment", "Fidelity",
+                acct, owner, household, "investment", "Fidelity",
                 label, "USD", account_type="IRA",
             )
         )  # fmt: skip
+    # Mapping state: an owner decision, the link it produced, and a review item.
+    source_key = f"snaptrade:{binding}:remote-{tag}"
+    at = datetime(2026, 1, 1)
+    repo.add_review_item(
+        ReviewItem(f"{tag}-review-1", owner, source_key, "mapping_required", (), at)
+    )
+    repo.append_decision(
+        MappingDecision(
+            f"{tag}-decision-1", owner, source_key, "map_existing", "owner", at,
+            acct1, f"{tag}-review-1", (),
+        )
+    )  # fmt: skip
+    repo.add_link(
+        SourceLink(
+            f"{tag}-link-1", owner, acct1, source_key, binding, f"remote-{tag}",
+            "included", f"{tag}-decision-1", at,
+        )
+    )  # fmt: skip
     cur.execute(
-        f"INSERT INTO {PDB}.account_annotations (id, owner_id, account_id, "
-        "note_kind, body) VALUES ('n-1', %s, 'acct-0001', 'note', 'rollover')",
-        (owner,),
+        f"INSERT INTO {PDB}.account_annotations (id, owner_id, account_id, "  # noqa: S608
+        f"note_kind, body) VALUES ('{tag}-n-1', %s, %s, 'note', 'rollover')",
+        (owner, acct1),
     )
     cur.execute(
-        f"INSERT INTO {PDB}.account_classifications (id, owner_id, account_id, "
-        "tax_type, is_liability, in_net_worth, source, effective_from) VALUES "
-        "('c-1', %s, 'acct-0001', 'ira', 0, 1, 'owner', '2026-01-01 00:00:00')",
-        (owner,),
+        f"INSERT INTO {PDB}.account_classifications (id, owner_id, account_id, "  # noqa: S608
+        f"tax_type, is_liability, in_net_worth, source, effective_from) VALUES "
+        f"('{tag}-c-1', %s, %s, 'ira', 0, 1, 'owner', '2026-01-01 00:00:00')",
+        (owner, acct1),
     )
     cur.execute(
-        f"INSERT INTO {PDB}.portfolios (id, owner_id, household_id, label, purpose, "
-        "reporting_currency, grouping_policy) VALUES ('p-1', %s, %s, 'Core', "
+        f"INSERT INTO {PDB}.portfolios (id, owner_id, household_id, label, purpose, "  # noqa: S608
+        f"reporting_currency, grouping_policy) VALUES ('{tag}-p-1', %s, %s, 'Core', "
         "'growth', 'USD', '{\"by\": \"sleeve\"}')",
         (owner, household),
     )
     cur.execute(
-        f"INSERT INTO {PDB}.portfolio_account_assignments (id, owner_id, "
-        "portfolio_id, account_id, role, effective_from) VALUES "
-        "('a-1', %s, 'p-1', 'acct-0001', 'member', '2026-01-01')",
-        (owner,),
+        f"INSERT INTO {PDB}.portfolio_account_assignments (id, owner_id, "  # noqa: S608
+        f"portfolio_id, account_id, role, effective_from) VALUES "
+        f"('{tag}-a-1', %s, '{tag}-p-1', %s, 'member', '2026-01-01')",
+        (owner, acct1),
     )
     cur.execute(
-        f"INSERT INTO {PDB}.portfolio_groupings (id, owner_id, portfolio_id, kind, "
-        "item_key, payload, effective_from) VALUES ('g-1', %s, 'p-1', 'sleeve', "
-        "'growth', '{\"weight\": 0.6}', '2026-01-01')",
+        f"INSERT INTO {PDB}.portfolio_groupings (id, owner_id, portfolio_id, kind, "  # noqa: S608
+        f"item_key, payload, effective_from) VALUES ('{tag}-g-1', %s, '{tag}-p-1', "
+        "'sleeve', 'growth', '{\"weight\": 0.6}', '2026-01-01')",
         (owner,),
     )
     # The owner's own edits: a relabel and a regrouping.
     cur.execute(
-        f"UPDATE {PDB}.accounts SET masked_label = 'Roth (mine) ****0101' "
-        "WHERE id = 'acct-0001'"
+        f"UPDATE {PDB}.accounts SET masked_label = 'Roth (mine) ****0101' "  # noqa: S608
+        "WHERE id = %s",
+        (acct1,),
     )
     cur.execute(
-        f'UPDATE {PDB}.portfolios SET grouping_policy = \'{{"by": "region"}}\' '
-        "WHERE id = 'p-1'"
+        f'UPDATE {PDB}.portfolios SET grouping_policy = \'{{"by": "region"}}\' '  # noqa: S608
+        "WHERE id = %s",
+        (f"{tag}-p-1",),
     )
     root.close()
     return owner, household
@@ -462,6 +511,7 @@ def test_shadow_resync_leaves_local_labels_groupings_and_mappings_unchanged(
     world, portfolio_db
 ):
     _seed_local_state(portfolio_db)
+    _seed_local_state(portfolio_db)  # fresh ids per call: re-seeding must not 1062
     before = _dump_local(portfolio_db)
     assert all(before[t] for t in LOCAL_TABLES), "a seeded table is empty"
     assert any("Roth (mine)" in str(r) for r in before["accounts"])
