@@ -24,6 +24,8 @@ SETTING_NAMES = ("HOST", "PORT", "USER", "PASSWORD", "NAME")
 TLS_SETTING = "TLS"
 TLS_CA_SETTING = "TLS_CA"
 CANONICAL_DATABASE = "openbb_portfolio"
+#: The synthetic-only demo schema (#1686); never holds real data.
+DEMO_DATABASE = CANONICAL_DATABASE + "_demo"
 _TEST_SCHEMA = re.compile(r"pdp_test_[a-z0-9_]{1,48}")
 CONNECT_TIMEOUT_S = 5
 READ_TIMEOUT_S = 15
@@ -35,7 +37,9 @@ class ReaderConfigError(ValueError):
 
 def allowed_database(name: str) -> bool:
     """Return True for the canonical schema or a throwaway test schema."""
-    return name == CANONICAL_DATABASE or bool(_TEST_SCHEMA.fullmatch(name))
+    return name in (CANONICAL_DATABASE, DEMO_DATABASE) or bool(
+        _TEST_SCHEMA.fullmatch(name)
+    )
 
 
 @dataclass(frozen=True)

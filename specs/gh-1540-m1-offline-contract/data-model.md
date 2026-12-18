@@ -400,10 +400,14 @@ child row whose header is `complete_empty`.
 | `activities` | id ID, owner_id, account_id, activity_class VARCHAR(32) (versioned rule; `unclassified` allowed staged), trade_date DT, trade_at TS NULL, time_precision, settle_date DT NULL, instrument_id NULL, status ENUM('staged','effective','superseded','rejected'), effective_revision_id ID NULL | INDEX(account_id, trade_date) | legacy-sourced (`account_activity`) |
 | `activity_revisions` | id ID, owner_id, activity_id, revision_no INT, valid_as_of DT, observed_at TS, original_type VARCHAR(64), units, price, amount, fee, commission, accrued_interest (MONEY/UNITS/PRICE NULL + states), fx_rate RATE NULL, currency CCY, description VARCHAR(255) NULL (private), content_sha256, supersedes_revision_id NULL, generation_id ID NULL | UNIQUE(activity_id, revision_no) | legacy-sourced |
 | `activity_source_links` | id ROWID, owner_id, activity_id, revision_id, source_kind, source_key VARCHAR(200) (`snaptrade:<binding>:<acct>:<identity_key>` or `csv_legacy:<fingerprint>`), legacy_row_id BIGINT NULL, link_state ENUM('primary','duplicate_evidence','candidate'), decision_id NULL | UNIQUE(source_key, revision_id) | legacy-sourced |
+| `activity_revision_lifecycles` (#1683, `migrate_activity_lifecycle`) | revision_id ID (PK), owner_id, lifecycle ENUM('active','cancelled'), recorded_by ENUM('publisher','backfill'), recorded_at TS | PK(revision_id); FK revision (owner-scoped); insert-only (UPDATE refused); INSERT trigger: the revision is published (an `activities` generation); a `publisher` row needs `supersedes_revision_id` for `cancelled` and must be the chain head's revision, its activity's `effective_revision_id`, and `cancelled` iff `activities.status = 'rejected'`; a `backfill` row needs an open migrator backfill session of the calling connection and no closed flag; DELETE only of a SnapTrade-derived revision's row (erasure) | new |
 | `transfer_links` | id, owner_id, out_activity_id, in_activity_id NULL, in_key (generated `COALESCE(in_activity_id, '')`), state ENUM('matched','unmatched','rejected'), evidence JSON (ids only), decision_id NULL | UNIQUE(out_activity_id, in_key) (one unmatched link per outflow); CHECK(out_activity_id <> in_activity_id) | new |
 
 A correction never edits a revision: it adds revision n+1 and moves `effective_revision_id` in the same transaction
-as its receipt. As-known-at reads select the revision whose generation was effective at the requested time.
+as its receipt. The lifecycle of every published revision (`active` or `cancelled`; it is otherwise only inside
+`content_sha256`) is recorded in `activity_revision_lifecycles` in the same transaction, after the pointer move; older
+revisions get theirs from the hash-verified backfill (#1683; a revision it cannot prove stays unrecorded, and a read
+that picks it answers `history_unavailable`). As-known-at reads select the revision whose generation was effective at the requested time.
 Exact semantics (knowledge horizon over `canonical_generation_intervals`, business cut, erasure, pagination): draft
 design [specs/gh-1653-activity-asof/design.md](../gh-1653-activity-asof/design.md) (#1653).
 

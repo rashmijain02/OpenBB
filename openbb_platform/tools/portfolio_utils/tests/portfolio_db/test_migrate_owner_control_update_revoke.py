@@ -63,11 +63,12 @@ def test_regrant_matches_current_core_grants():
     for line in _statements(mr.table_grants_sql()):
         if line.startswith("GRANT"):
             assert line in core, line
-    # SELECT, INSERT stay table-level in core: the revoke must not touch them
+    # SELECT (and INSERT, except on bindings since #1678) stay table-level in
+    # core: the revoke must not touch them
     for table in TABLES:
+        privs = "SELECT" if table == "connector_bindings" else "SELECT, INSERT"
         assert (
-            f"GRANT SELECT, INSERT ON openbb_portfolio.{table} "
-            "TO 'pdp_owner_control';"
+            f"GRANT {privs} ON openbb_portfolio.{table} TO 'pdp_owner_control';"
         ) in core
     for line in _statements(mr.table_grants_sql()):
         assert "SELECT" not in line and "INSERT" not in line, line

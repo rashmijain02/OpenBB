@@ -190,7 +190,8 @@ def _assert_narrowed(s: Schemas, r: Rows, n: int) -> None:
     for grant in grants:
         privs = _privileges(grant)
         assert not TABLE_UPDATE.search(privs), grant  # no table-level UPDATE
-        assert privs.startswith("SELECT, INSERT, UPDATE ("), grant
+        # bindings: no INSERT on a post-#1678 core text (a legacy one keeps it)
+        assert re.match(r"SELECT, (INSERT, )?UPDATE \(", privs), grant
     conn = _as_owner_control(s, r)
     try:
         for sql, args in _forbidden(s, r, n):
