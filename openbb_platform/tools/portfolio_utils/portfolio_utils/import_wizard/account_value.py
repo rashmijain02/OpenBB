@@ -24,6 +24,14 @@ PRD sec 10 "Cash and account value" (FR-021, FR-036, AT-11, SC-005):
   already inside cash and is skipped; ``'no'`` is counted as a holding;
   ``'unresolved'`` blocks unless the position is explicitly not a cash
   equivalent (``cash_equivalent=False``). An unknown flag (``None``) blocks.
+* **Owner sweep classification (#1634).** ``resolve(..., sweep=...)`` takes the
+  account's owner-approved :class:`SweepRule` rows. A holding still
+  ``'unresolved'`` whose instrument has a rule in force on the holdings'
+  market day takes that rule's ``'yes'``/``'no'`` (so ``sweep_unresolved``
+  clears for exactly the classified holdings and a ``'yes'`` is skipped as
+  already inside cash: counted once). A broker-reported ``'yes'``/``'no'`` is
+  never overridden; a withdrawn (``'unresolved'``) or ambiguous rule leaves
+  the holding unresolved.
 * **Blockers** (unknown currency, unclassified or duplicate component, missing
   value, unresolved sweep, ambiguous margin, mixed as-of, missing or invalid FX,
   ...) give no total and block unattended publication for that account.
@@ -151,6 +159,82 @@ class HoldingFact:
         if self.cash_equivalent not in (None, True, False):
             raise ValueError("invalid cash_equivalent")
         _check_amount(self.market_value)
+
+
+#: Owner sweep classification values (#1634); ``unresolved`` withdraws a rule.
+SWEEP_VALUES = COUNTED_IN_CASH
+
+
+@dataclass(frozen=True)
+class SweepRule:
+    """One owner sweep classification of one instrument in one account (#1634).
+
+    In force from ``effective_from`` (a market day) until a newer rule for the
+    same instrument; on the same day the later ``decided_at`` wins.
+    """
+
+    instrument_id: str
+    counted_in_cash: str
+    effective_from: date
+    decided_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse shapes the resolver cannot interpret."""
+        if self.counted_in_cash not in SWEEP_VALUES:
+            raise ValueError("invalid sweep classification")
+        if not isinstance(self.effective_from, date) or isinstance(
+            self.effective_from, datetime
+        ):
+            raise ValueError("effective_from must be a date")
+
+
+def sweep_rule_at(
+    rules: Iterable[SweepRule], instrument_id: str, day: date
+) -> str | None:
+    """Return ``'yes'``/``'no'`` in force for ``instrument_id`` on ``day``.
+
+    None when no rule is in force, the newest one withdraws the classification
+    (``'unresolved'``), or two newest rules disagree (never a guess).
+    """
+    hits = [
+        r for r in rules if r.instrument_id == instrument_id and r.effective_from <= day
+    ]
+    if not hits:
+        return None
+
+    def key(rule: SweepRule) -> tuple[date, datetime]:
+        stamp = _stamp(rule.decided_at) if rule.decided_at else datetime.min
+        return rule.effective_from, stamp
+
+    top = max(hits, key=key)
+    if any(
+        key(r) == key(top) and r.counted_in_cash != top.counted_in_cash for r in hits
+    ):
+        return None
+    return None if top.counted_in_cash == "unresolved" else top.counted_in_cash
+
+
+def apply_sweep(facts: SourceFacts, rules: Sequence[SweepRule]) -> SourceFacts:
+    """Resolve the ``'unresolved'`` holdings the owner classified (#1634).
+
+    Rules are taken at the holdings' market day. Only ``'unresolved'`` holdings
+    change; nothing else in ``facts`` does.
+    """
+    if not rules or not facts.holdings or facts.holdings_as_of is None:
+        return facts
+    day = _day(facts.holdings_as_of)
+    out: list[HoldingFact] = []
+    changed = False
+    for held in facts.holdings:
+        value = None
+        if held.counted_in_cash == "unresolved":
+            value = sweep_rule_at(rules, held.instrument_id, day)
+        if value is not None:
+            out.append(replace(held, counted_in_cash=value))
+            changed = True
+        else:
+            out.append(held)
+    return replace(facts, holdings=tuple(out)) if changed else facts
 
 
 @dataclass(frozen=True)
@@ -492,8 +576,12 @@ def resolve(
     at: date,
     preferred: str | None = None,
     fx: FxInput | None = None,
+    sweep: Sequence[SweepRule] = (),
 ) -> AccountValue:
-    """Resolve one account's value at ``at`` from exactly one source."""
+    """Resolve one account's value at ``at`` from exactly one source.
+
+    ``sweep``: the account's owner sweep classifications (#1634).
+    """
     if preferred is not None and preferred not in FAMILIES:
         raise ValueError("unknown preferred source family")
     present, tied = _latest_per_kind(facts, at)
@@ -507,6 +595,7 @@ def resolve(
             excluded_sources=tuple(f.source_kind for f in present),
         )
     excluded = tuple(f.source_kind for f in present if f is not chosen)
+    chosen = apply_sweep(chosen, sweep)
     blockers: list[str] = []
     acc: dict[str, Decimal] = {}
     mixed = False
