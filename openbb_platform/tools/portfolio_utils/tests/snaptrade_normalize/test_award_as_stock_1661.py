@@ -65,3 +65,25 @@ def test_settled_holding_unchanged(snap):
     (owned,) = [p for p in snap.positions if p.instrument.identity_key.endswith("301")]
     assert owned.instrument.supported is True
     assert owned.notes == ()
+
+
+def _one(fixture_loader, description, raw_symbol="CNRY"):
+    """Normalize the settled-stock row with a changed description/raw symbol."""
+    body = fixture_loader(POS)
+    row = body["results"][0]
+    row["instrument"]["description"] = description
+    row["instrument"]["raw_symbol"] = raw_symbol
+    body["results"] = [row]
+    return normalize_positions(ACCT, body).positions[0]
+
+
+@pytest.mark.parametrize("text", ["rsu grant", "Unvested Shares", "restricted stock"])
+def test_award_text_match_is_case_insensitive(fixture_loader, text):
+    """Lowercase or mixed-case award wording is still held."""
+    assert _one(fixture_loader, text).instrument.supported is False
+
+
+@pytest.mark.parametrize("text", ["BRSU HOLDINGS", "ESPPX CORP", "XUNVESTED CO"])
+def test_award_text_needs_a_word_boundary_on_both_sides(fixture_loader, text):
+    """Prefix and suffix lookalikes are not awards."""
+    assert _one(fixture_loader, text).instrument.supported is True
