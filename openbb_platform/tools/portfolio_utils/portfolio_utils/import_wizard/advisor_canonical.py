@@ -26,6 +26,9 @@ FR-049, US-04, SC-004):
   is **not** valued (counted once, never beside a register line) and is counted
   as ``unmapped`` in coverage. A ``partial`` or ``legacy_unverified``
   generation is never valued as if complete;
+* hand the owner's sweep classifications (#1634), read in the same snapshot
+  by the PM reader, to the resolver per account, so ``sweep_unresolved``
+  clears only for classified holdings;
 * give both resources of one snapshot the snapshot's ``source_ref`` as the
   retrieval batch, for every source kind: a CSV import that carries balances
   values through the components path instead of being blocked as
@@ -391,7 +394,7 @@ class AdvisorCanonical:
                     str(counted),
                 )
             )
-        out.broker = self._facts(gens, balances, holdings, precedence)
+        out.broker = self._facts(gens, balances, holdings, precedence, got.sweep_rules)
         out.generation_ids = tuple(
             sorted(
                 gid
@@ -423,6 +426,7 @@ class AdvisorCanonical:
         balances: dict[str, list[account_value.BalanceFact]],
         holdings: dict[str, list[account_value.HoldingFact]],
         precedence: PrecedenceLookup,
+        sweep: Mapping[str, tuple[account_value.SweepRule, ...]] | None = None,
     ) -> dict[str, AccountSources]:
         """One :class:`SourceFacts` per account and source kind."""
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -442,7 +446,9 @@ class AdvisorCanonical:
         for (acct, _kind), kw in sorted(grouped.items()):
             facts.setdefault(acct, []).append(account_value.SourceFacts(**kw))
         return {
-            labels[acct]: AccountSources(acct, tuple(found), precedence)
+            labels[acct]: AccountSources(
+                acct, tuple(found), precedence, (sweep or {}).get(acct, ())
+            )
             for acct, found in facts.items()
         }
 

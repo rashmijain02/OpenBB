@@ -161,6 +161,8 @@ class AccountSources:
     account_id: str
     facts: tuple[account_value.SourceFacts, ...]
     precedence: PrecedenceLookup | None = None
+    #: owner sweep classifications of this account (#1634)
+    sweep: tuple[account_value.SweepRule, ...] = ()
 
 
 @dataclass
@@ -448,7 +450,7 @@ def _resolved(  # pylint: disable=too-many-arguments,too-many-positional-argumen
         line.source, line.method, line.status = "unresolved", "unresolved", BLOCKED
         line.blockers = (blocker,)
         return
-    value = account_value.resolve(facts, at, preferred, src.fx)
+    value = account_value.resolve(facts, at, preferred, src.fx, sweep=acct.sweep)
     line.source = value.source_kind or "unresolved"
     line.method = value.method or "unresolved"
     line.blockers, line.excluded_sources = value.blockers, value.excluded_sources
