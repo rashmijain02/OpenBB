@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "e355a9ca53e79eeeceb1890dc3ebe23c04d0c4c2189f1768c9f6fd5f81168caf"
+    "sha256": "d287d5efc8fa140e537a486b5a4cbb2338c3512468e03f081a04bc471c98533d"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -527,6 +527,17 @@
       "reason": "Fidelity/SnapTrade financial facts from openbb_portfolio are private_no_model (PRD 15.3, #1562): never inventoried for MCP or returned to agents."
     },
     {
+      "id": "deny-pdp-read-api-positions-history",
+      "priority": 100,
+      "scopes": ["portfolio-venv-core-in-process"],
+      "methods": ["GET"],
+      "paths": ["/api/v1/portfolio/positions/history"],
+      "disposition": "restricted",
+      "access_class": "private_portfolio_read",
+      "admitted_profiles": [],
+      "reason": "Canonical positions-history series of one owner from openbb_portfolio (#1770): per-day holdings totals and generation lineage are private_no_model financial facts. The standalone, token-gated read API is never mounted into the platform app or inventoried for MCP; no profile may read it."
+    },
+    {
       "id": "deny-raw-portfolio-private",
       "priority": 90,
       "scopes": ["live-portfolio-custom"],
@@ -829,6 +840,23 @@
           "snaptrade_cached router registered",
           "endpoint policy changed",
           "D5 status allowlist changed"
+        ],
+        "implementation_state": "approved_exclusion"
+      },
+      "pdp-read-api-positions-history": {
+        "owner_issues": [
+          "#1770 canonical positions-history route on the PDP read API (follow-up of #1729)"
+        ],
+        "rationale": "GET /api/v1/portfolio/positions/history serves the owner's canonical positions-history series from openbb_portfolio over the standalone, bearer-token-gated read API, leaving out rolled-away (#1659) and erased (#1658) generations. The series is private_no_model: the route is restricted for every profile and is not mounted into the platform app or MCP.",
+        "source_evidence": [
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/portfolio_db/read_api/history.py",
+          "openbb_platform/tools/portfolio_utils/portfolio_utils/portfolio_db/read_api/router.py",
+          "openbb_platform/tools/portfolio_utils/tests/portfolio_db/test_read_api_positions_history_1770.py"
+        ],
+        "review_triggers": [
+          "read API mounted into the platform app or MCP",
+          "positions-history route shape or owner binding changed",
+          "endpoint policy changed"
         ],
         "implementation_state": "approved_exclusion"
       },
@@ -1186,6 +1214,7 @@
     },
     "rule_owners": {
       "deny-snaptrade-cached-private-reads": "snaptrade-cached-private-provider",
+      "deny-pdp-read-api-positions-history": "pdp-read-api-positions-history",
       "provider-private-snaptrade_cached": "snaptrade-cached-private-provider",
       "story-techtrade-analytics": "notebook-story-techtrade",
       "story-attribution-whatif": "notebook-story-attribution",
