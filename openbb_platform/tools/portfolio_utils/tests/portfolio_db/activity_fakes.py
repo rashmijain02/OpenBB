@@ -44,6 +44,8 @@ class State:
     links: list[dict[str, Any]] = field(default_factory=list)
     # #1683 activity_revision_lifecycles by revision_id
     lifecycles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # #1607 activity_supersessions rows
+    supersessions: list[dict[str, Any]] = field(default_factory=list)
     lineage: list[dict[str, Any]] = field(default_factory=list)
     privacy: list[dict[str, Any]] = field(default_factory=list)
     # FS-038 connector fence: the owner's SnapTrade binding states and consent.
@@ -199,6 +201,10 @@ class Cursor:
                     link["link_state"],
                 )
                 == (owner, source_kind, key, "primary")
+                # #1607: a superseded activity is not the lineage head
+                and not any(
+                    x["old_activity_id"] == link["activity_id"] for x in s.supersessions
+                )
             ]
         elif sql == ap.SQL_LOCK_ACTIVITY:
             owner, aid = params
@@ -216,6 +222,31 @@ class Cursor:
             self._rows = [
                 (r["id"], r["revision_no"], r["content_sha256"]) for r in revs
             ]
+        elif sql == ap.SQL_REVISION_CONTENT:
+            owner, rid = params
+            r = s.revisions.get(rid)
+            if r and r["owner_id"] == owner:
+                names = ("valid_as_of", "original_type")
+                amounts = [c for n in ap.REVISION_AMOUNTS for c in (n, f"{n}_state")]
+                self._rows = [
+                    tuple(r[c] for c in (*names, *amounts, "currency", "description"))
+                ]
+        elif sql == ap.SQL_INSERT_SUPERSESSION:
+            rec = dict(zip(("owner_id", *ap.SUPERSESSION_COLUMNS), params))
+            old = s.activities[rec["old_activity_id"]]  # FK
+            new = s.activities[rec["new_activity_id"]]  # FK
+            # the #1607 BEFORE INSERT trigger
+            assert old["status"] == "superseded", "old activity not retired"
+            assert old["effective_revision_id"] == rec["retiring_revision_id"]
+            assert new["status"] == "effective" and new["id"] != old["id"]
+            assert new["account_id"] == old["account_id"]
+            assert s.revisions[new["effective_revision_id"]]["revision_no"] == 1
+            for other in s.supersessions:
+                if other["old_activity_id"] == rec["old_activity_id"] or (
+                    other["new_activity_id"] == rec["new_activity_id"]
+                ):
+                    raise DuplicateKey()
+            s.supersessions.append(rec)
         elif sql == ap.SQL_INSERT_RECEIPT:
             rec = dict(zip(ap.RECEIPT_COLUMNS, params))
             for other in s.receipts.values():
@@ -312,6 +343,10 @@ class Cursor:
         )
         act = s.activities[rev["activity_id"]]
         status = "rejected" if rec["lifecycle"] == "cancelled" else "effective"
+        if rec["lifecycle"] == "cancelled" and any(  # #1607 v2 trigger
+            x["retiring_revision_id"] == rec["revision_id"] for x in s.supersessions
+        ):
+            status = "superseded"
         assert rec["recorded_by"] == "publisher"
         assert gen["generation_no"] == head, "not of the chain head"
         assert act["effective_revision_id"] == rec["revision_id"], "not effective"
@@ -402,6 +437,7 @@ class FakeConn:
             "revisions": len(s.revisions),
             "links": len(s.links),
             "lifecycles": len(s.lifecycles),
+            "supersessions": len(s.supersessions),
             "lineage": len(s.lineage),
             "privacy": len(s.privacy),
         }

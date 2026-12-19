@@ -48,6 +48,7 @@ import pytest
 from portfolio_utils.portfolio_db import (
     _migrate,
     migrate_activity_lifecycle,
+    migrate_activity_supersession,
     migrate_core,
     migrate_erasure,
     migrate_erasure_era,
@@ -301,6 +302,8 @@ PORTFOLIO = (
     migrate_erasure_lifecycle_guard.MIGRATION,
     # #1751: the erasure-era marker on the tombstone (reader column grant)
     migrate_erasure_era.MIGRATION,
+    # #1607: header corrections supersede (publisher lineage lookup reads it)
+    migrate_activity_supersession.MIGRATION,
 )
 
 
@@ -439,6 +442,7 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         + 1
         + len(migrate_erasure_repoint.TABLES)
         + len(migrate_erasure_lifecycle_guard.TABLES)
+        + len(migrate_activity_supersession.TABLES)  # #1607
     )
     core_triggers = _count(
         conn,
@@ -462,6 +466,8 @@ def test_objects_created_and_reapply_is_noop(applied: Schemas) -> None:
         - len(migrate_activity_lifecycle.TABLE_NAMES)  # #1683: triggers only
         + len(migrate_erasure_lifecycle_guard.TRIGGERS)
         - len(migrate_erasure_lifecycle_guard.DROPS)  # #1703/#1704: v2 replace v1
+        + len(migrate_activity_supersession.TRIGGERS)
+        - len(migrate_activity_supersession.DROPS)  # #1607: lifecycle bi v2
     )
     # Every FK is owner-scoped: (owner_id, x) -> parent (owner_id, id), or owners.
     rows = _exec(
