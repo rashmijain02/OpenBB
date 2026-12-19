@@ -264,11 +264,12 @@ before it can be granted on, so phase 1 has the owner create it):
    undeclared trigger on the table (#1727, #1754) and verifies their stored definition, definer and `sql_mode`
    before the ALTER. No UPDATE, no `GRANT OPTION`, no `*.*`. Re-run is a no-op.
 20. `migrate_activity_supersession` (#1607, after step 17; runbook row 21): `--emit-grants=roles` (owner; it only
-   ensures `pdp_publisher`, `pdp_reader` and `pdp_migrator` exist), `--apply` as `pdp_migrator`, `--emit-grants=tables`
-   (owner), THEN deploy the activity publisher. It creates `activity_supersessions` and replaces
+   ensures `pdp_publisher`, `pdp_eraser`, `pdp_reader` and `pdp_migrator` exist), `--apply` as `pdp_migrator`,
+   `--emit-grants=tables` (owner), THEN deploy the activity publisher and the eraser. It creates `activity_supersessions` and replaces
    `trg_activity_revision_lifecycles_bi` with `trg_activity_revision_lifecycles_bi_v2` (new first, then the old one
-   dropped). The publisher's lineage lookup reads the new table on every correction, so a publisher deployed before
-   this step fails closed (1146/1142, nothing written). See "Activity supersession (#1607)". Re-run is a no-op.
+   dropped). The publisher's lineage lookup reads the new table on every activity publish (plain creations included),
+   so a publisher deployed before this step fails every activity publish closed (1146/1142, nothing written); the
+   eraser counts the links in every erasure and rolls back the same way. See "Activity supersession (#1607)". Re-run is a no-op.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 
@@ -808,7 +809,8 @@ date or time, settle date, instrument) **supersedes** the activity. Headers, the
 - **`activity_supersessions`**: ids only. PK `(owner_id, old_activity_id)`, unique new activity and retiring revision
   (a linear chain). Owner-scoped FKs to `activities` (both sides), `activity_revisions` and `canonical_generations`,
   all `ON DELETE CASCADE`: the #1580 erasure removes the link with either side in the same row operation and needs
-  no privilege on this table. `BEFORE UPDATE` / `BEFORE DELETE` refuse every direct change (cascades fire no
+  no DELETE on this table; it locks (`FOR SHARE`) and counts the links just before the revision deletes and records
+  the count (never the ids) as `activity_supersessions` in the tombstone's `erased_counts`. `BEFORE UPDATE` / `BEFORE DELETE` refuse every direct change (cascades fire no
   trigger). `BEFORE INSERT` admits a row only when the old activity is `superseded` with the retiring revision of
   this generation as its effective revision, and the new activity is `effective` on the same account with its
   revision 1 of the same generation as its effective revision.
@@ -820,7 +822,8 @@ date or time, settle date, instrument) **supersedes** the activity. Headers, the
   rebuild verifier counts two revisions per superseded row and checks the generation's supersession rows. The
   #1673 re-point is unaffected: the cross-activity link is not a `supersedes_revision_id` link.
 - **Grants.** `pdp_publisher`: `SELECT, INSERT` on `activity_supersessions`. `pdp_reader` (and so the verifier user):
-  `SELECT`. `pdp_migrator` (definer): `SELECT` on what the triggers read (`MIGRATOR_GUARD_COLUMNS`, also kept by the
+  `SELECT`. `pdp_eraser`: column `SELECT (owner_id, old_activity_id, new_activity_id, retiring_revision_id,
+  generation_id)` for that count. `pdp_migrator` (definer): `SELECT` on what the triggers read (`MIGRATOR_GUARD_COLUMNS`, also kept by the
   #1683 post-backfill revokes). No UPDATE or DELETE, no `GRANT OPTION`, no `*.*`.
 - Tests: `tests/portfolio_db/test_activity_supersession_1607.py` (offline),
   `test_activity_supersession_live_1607.py` (live, restricted users, throwaway MySQL 8.4).

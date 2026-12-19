@@ -37,9 +37,11 @@ from datetime import date, datetime, timedelta, timezone
 
 import pymysql
 import pytest
+from portfolio_utils.portfolio_db import migrate_activity_supersession as mas
 from portfolio_utils.portfolio_db.publish import activities as ap
 
 from . import test_activity_publisher_live as al
+from .test_activity_lifecycle_live import INS, _forget
 from .test_ddl_live_smoke import (
     _exec,
     _offline,
@@ -202,7 +204,13 @@ def test_live_headers_stay_immutable_and_the_link_is_append_only(world: World):
 
 
 def test_live_v2_lifecycle_guard_refuses_superseded_without_its_link(world: World):
-    """A cancelled row on a 'superseded' activity needs its supersession row."""
+    """A cancelled row on a 'superseded' activity needs its supersession row.
+
+    The activity is 'superseded' but has NO ``activity_supersessions`` row; its
+    revision is a published cancellation (predecessor, chain head, effective),
+    so only the v2 status rule decides: it must refuse, and admit the same row
+    once the status is the v1 one ('rejected').
+    """
     w = world
     r1 = al.row(w)
     al.publish(w, al.cand(w, [r1]))
@@ -210,18 +218,22 @@ def test_live_v2_lifecycle_guard_refuses_superseded_without_its_link(world: Worl
     al.publish(w, al.cand(w, [cancel], "batch:2"))
     ((aid, status, _d, eff),) = chain(w)
     assert status == "rejected"
+    _forget(w, [eff])  # as if no lifecycle row was written for it yet
     admin = w.admin()
     _exec(admin, "UPDATE activities SET status='superseded' WHERE id=%s", (aid,))
-    with pytest.raises(pymysql.MySQLError) as info:
-        _exec(
-            admin,
-            "INSERT INTO activity_supersessions (owner_id, old_activity_id,"
-            " new_activity_id, retiring_revision_id, generation_id)"
-            " VALUES (%s,%s,%s,%s,%s)",
-            (w.owner, aid, aid, eff, _uid()),
+    assert links(w) == []
+    pconn = w.publisher()
+    try:
+        msg = _rejected(
+            pconn, INS, (eff, w.owner, "cancelled", "publisher"), code=ER_SIGNAL
         )
-    admin.rollback()
-    assert info.value.args[0] == ER_SIGNAL
+        pconn.rollback()
+        assert msg == f"{mas.LIFECYCLES}: publisher row contradicts the status"
+        _exec(admin, "UPDATE activities SET status='rejected' WHERE id=%s", (aid,))
+        _exec(pconn, INS, (eff, w.owner, "cancelled", "publisher"))
+        pconn.commit()
+    finally:
+        pconn.close()
 
 
 def test_live_past_as_known_at_still_shows_the_old_header(world: World):

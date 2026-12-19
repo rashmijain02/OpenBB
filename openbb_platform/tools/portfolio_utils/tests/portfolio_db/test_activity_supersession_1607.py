@@ -386,14 +386,25 @@ def test_grants_are_narrow():
 
 def test_lifecycle_v1_text_is_unchanged_and_v2_only_adds_superseded():
     v1 = next(t for t in mal.TABLES if t.name == mas.LIFECYCLE_BI_V1)
-    assert "a.status = CASE NEW.lifecycle WHEN 'cancelled' THEN 'rejected'" in v1.ddl
-    assert "superseded" not in v1.ddl
     v2 = next(t for t in mas.TRIGGERS if t.name == mas.LIFECYCLE_BI_V2)
-    assert v2.ddl.replace(mas.LIFECYCLE_BI_V2, mas.LIFECYCLE_BI_V1) != v1.ddl
-    assert "s.retiring_revision_id = r.id" in v2.ddl
-    # every v1 check is kept
-    for msg in ("chain head", "not the effective revision", "needs a predecessor"):
-        assert msg in v2.ddl
+    rev = "NEW.revision_id"
+    v1_rule, v2_rule = mal._status_clause(rev), mas._status_clause_v2(rev)
+    assert "superseded" not in v1.ddl and v1.ddl.count(v1_rule) == 1
+    # v2 is v1 with exactly its status rule swapped: every other check is kept
+    assert v2.ddl == v1.ddl.replace(v1_rule, v2_rule).replace(
+        mas.LIFECYCLE_BI_V1, mas.LIFECYCLE_BI_V2
+    )
+    # ... and the swap adds only "cancelled + superseded by THIS revision's link"
+    assert v2_rule == (
+        "EXISTS (SELECT 1 FROM activity_revisions r JOIN activities a "
+        "ON a.id = r.activity_id AND a.owner_id = r.owner_id "
+        "WHERE r.id = NEW.revision_id AND (a.status = CASE NEW.lifecycle "
+        "WHEN 'cancelled' THEN 'rejected' ELSE 'effective' END "
+        "OR (NEW.lifecycle = 'cancelled' AND a.status = 'superseded' "
+        "AND EXISTS (SELECT 1 FROM activity_supersessions s "
+        "WHERE s.owner_id = a.owner_id "
+        "AND s.old_activity_id = a.id AND s.retiring_revision_id = r.id))))"
+    )
 
 
 def test_retired_v1_trigger_and_kept_columns_are_declared():

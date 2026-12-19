@@ -26,7 +26,8 @@ Objects:
   revision. Owner-scoped FKs; the activity and revision FKs are ``ON DELETE
   CASCADE`` so the #1580 erasure (which deletes SnapTrade-derived activities and
   revisions) removes the link with either side, inside the same row operation,
-  without a privilege on this table. ``BEFORE UPDATE`` and ``BEFORE DELETE``
+  with no DELETE privilege on this table (the eraser only counts the links it
+  takes, for its tombstone). ``BEFORE UPDATE`` and ``BEFORE DELETE``
   refuse every direct change (cascades fire no trigger). ``BEFORE INSERT``
   accepts a row only when the old activity is ``superseded`` with the retiring
   revision as its effective revision, written by ``generation_id``; the new
@@ -48,6 +49,8 @@ Grants (text only, ``--emit-grants``; privileges.md "Activity supersession
   existing column UPDATE ``activities (status, effective_revision_id)`` sets
   ``superseded``; nothing new on ``activities``.
 * ``pdp_reader`` (and so the #1649 verifier user, which holds it): ``SELECT``.
+* ``pdp_eraser``: column ``SELECT`` on the key columns (:data:`ERASER_COLUMNS`),
+  to lock and count the links the cascade removes; no DELETE.
 * ``pdp_migrator`` (trigger definer): ``SELECT`` on the table and column SELECT
   on what the triggers read (:data:`MIGRATOR_GUARD_COLUMNS`; kept by the #1683
   post-backfill revokes).
@@ -55,10 +58,12 @@ Grants (text only, ``--emit-grants``; privileges.md "Activity supersession
 No UPDATE or DELETE grant on the table, no ``GRANT OPTION``, no ``*.*``.
 
 **Order:** phase 1 (``--emit-grants=roles``), ``--apply``, phase 2
-(``--emit-grants=tables``), THEN deploy the publisher. The publisher's lineage
-lookup reads ``activity_supersessions`` on every correction, so deployed
-before the migration every publish fails closed (1146/1142) and nothing is
-written.
+(``--emit-grants=tables``), THEN deploy the publisher and the eraser. The
+publisher's lineage lookup reads ``activity_supersessions`` on every activity
+publish, plain creations included, so deployed before the migration every
+activity publish fails closed (1146/1142) and nothing is written; the eraser
+counts the links in every erasure, so it fails closed (rolls back) the same
+way.
 
     python -m portfolio_utils.portfolio_db.migrate_activity_supersession       # dry run
     python -m portfolio_utils.portfolio_db.migrate_activity_supersession --emit-grants=roles
@@ -90,11 +95,14 @@ DB = "openbb_portfolio"
 TABLE = ap.SUPERSESSION_TABLE
 LIFECYCLES = _lifecycle.TABLE
 PUBLISHER_ROLE = "pdp_publisher"
+ERASER_ROLE = "pdp_eraser"
 READER_ROLE = "pdp_reader"
 MIGRATOR_ROLE = "pdp_migrator"
 LIFECYCLE_BI_V1 = f"trg_{LIFECYCLES}_bi"  # migrate_activity_lifecycle
 LIFECYCLE_BI_V2 = f"trg_{LIFECYCLES}_bi_v2"
 SUPERSESSION_COLUMNS = ap.SUPERSESSION_COLUMNS
+# the eraser locks and counts the links it takes (erasure_mysql, ids never kept)
+ERASER_COLUMNS = ("owner_id", *SUPERSESSION_COLUMNS)
 NOT_RETIRED = f"{TABLE}: the old activity is not retired by this revision"
 NOT_SUCCESSOR = f"{TABLE}: the new activity is not its successor"
 SAME_ACTIVITY = f"{TABLE}: an activity cannot supersede itself"
@@ -210,7 +218,9 @@ DROPS: tuple[Table, ...] = (
 
 def roles_sql() -> str:
     """Phase 1 text (before ``--apply``): the roles the phase 2 grants name."""
-    roles = ", ".join(f"'{r}'" for r in (PUBLISHER_ROLE, READER_ROLE, MIGRATOR_ROLE))
+    roles = ", ".join(
+        f"'{r}'" for r in (PUBLISHER_ROLE, ERASER_ROLE, READER_ROLE, MIGRATOR_ROLE)
+    )
     return (
         "-- openbb_portfolio activity supersession (#1607). Text only; owner "
         "applies after review.\n"
@@ -228,6 +238,9 @@ def table_grants_sql() -> str:
         f"GRANT SELECT, INSERT ON {DB}.{TABLE} TO '{PUBLISHER_ROLE}';",
         "-- reader (and the rebuild verifier user, which holds pdp_reader)",
         f"GRANT SELECT ON {DB}.{TABLE} TO '{READER_ROLE}';",
+        "-- eraser: locks and counts the links the FK cascade removes (no DELETE)",
+        f"GRANT SELECT ({', '.join(ERASER_COLUMNS)}) ON {DB}.{TABLE} "
+        f"TO '{ERASER_ROLE}';",
         "-- trigger definer reads exactly these columns",
     ]
     for table, cols in MIGRATOR_GUARD_COLUMNS.items():

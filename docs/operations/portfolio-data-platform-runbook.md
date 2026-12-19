@@ -155,6 +155,7 @@ an absolute path. The wizard has it read-write, the worker read-only. Keep a
 copy of the ledger outside the database backups. Set `PDP_ERASER_DB_*` (a user
 holding only `pdp_eraser`) **only during an erasure window** and unset it
 afterwards; without `PDP_ERASER_DB_USER` erasure answers 503.
+If a superseded activity (#1607) also has a link from another source (e.g. a CSV import), its effective revision is the SnapTrade retiring revision, so erasure is refused with `shared_activity_effective` and nothing is erased (fail-closed); the owner/admin resolves that activity first, then retries.
 
 ### Create the connector binding (#1682)
 

@@ -22,6 +22,7 @@ data is synthetic.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -30,6 +31,7 @@ from types import SimpleNamespace
 from portfolio_utils.portfolio_db import (
     erasure_mysql as em,
     migrate_activity_lifecycle as mal,
+    migrate_activity_supersession as mas,
     migrate_erasure_lifecycle_guard as mlg,
     migrate_erasure_repoint as mr,
 )
@@ -153,15 +155,17 @@ def test_post_backfill_revokes_keep_this_migrations_trigger_columns():
         assert set(cols) <= keep.get(table, set()), table
 
 
-def _apply_log(monkeypatch) -> list[tuple[str, tuple]]:
+def _apply_log(monkeypatch, links=None, generations=()):
     store = em.MySqlErasureStore(connect=lambda _db: None)
     plan = em.Plan(
         canonical={
             "activity_revisions": ["r1", "r2"],
             em.LIFECYCLES: ["r1"],
             "activities": ["a1"],
+            "canonical_generations": list(generations),
         },
     )
+    links = links or {}
     monkeypatch.setattr(store, "_plan", lambda *_a: plan)
 
     class Cur:
@@ -179,6 +183,10 @@ def _apply_log(monkeypatch) -> list[tuple[str, tuple]]:
             sql = self.log[-1][0]
             if sql.startswith(f"SELECT revision_id FROM {em.LIFECYCLES}"):
                 return [("r1",), ("r2",)]  # what the database holds now
+            if sql.startswith(f"SELECT old_activity_id FROM {em.SUPERSESSIONS}"):
+                column = sql.split(" IN (")[0].rsplit(" ", 1)[-1]
+                ids = set(self.log[-1][1][1:])
+                return [(old,) for old, row in links.items() if row[column] in ids]
             return []
 
     cur = Cur()
@@ -191,6 +199,67 @@ def _apply_log(monkeypatch) -> list[tuple[str, tuple]]:
     )
     counts = store._apply_txn(cur, tomb, "o", "b1")
     return cur.log, counts
+
+
+def _link(old, new, retiring, generation):
+    return {
+        "old_activity_id": old,
+        "new_activity_id": new,
+        "retiring_revision_id": retiring,
+        "generation_id": generation,
+    }
+
+
+def test_eraser_counts_cascaded_supersession_links_in_the_tombstone(monkeypatch):
+    """#1607 review: the FK cascade takes the links; the tombstone counts them."""
+    assert em.SUPERSESSIONS == ap.SUPERSESSION_TABLE
+    links = {
+        # matched by old, new and retiring revision: counted once
+        "a1": _link("a1", "a9", "r2", "g7"),
+        # matched only by its new activity / only by its generation
+        "a8": _link("a8", "a1", "r8", "g8"),
+        "a6": _link("a6", "a5", "r6", "g1"),
+        # names nothing erased: kept, not counted
+        "a7": _link("a7", "a4", "r7", "g7"),
+    }
+    log, counts = _apply_log(monkeypatch, links, generations=["g1"])
+    assert counts[em.SUPERSESSIONS] == 3
+    locks = [
+        i
+        for i, (s, _) in enumerate(log)
+        if s.startswith(f"SELECT old_activity_id FROM {em.SUPERSESSIONS}")
+    ]
+    assert len(locks) == 4 and all(log[i][0].endswith("FOR SHARE") for i in locks)
+    assert all(log[i][1][0] == "o" for i in locks)  # owner-scoped
+    revs = [
+        i
+        for i, (s, _) in enumerate(log)
+        if s.startswith("DELETE FROM activity_revisions")
+    ]
+    # locked after the chain heads and before any cascade source goes
+    assert revs and max(locks) < revs[0]
+    assert not [s for s, _ in log if s.startswith(f"DELETE FROM {em.SUPERSESSIONS}")]
+    # the tombstone records the count, never the ids
+    (args,) = [p for s, p in log if s == em.SQL_INSERT_TOMBSTONE]
+    erased = json.loads(args[6])
+    assert erased[em.SUPERSESSIONS] == 3
+    assert not {"a1", "a6", "a8", "a9"} & set(str(v) for v in erased.values())
+
+
+def test_eraser_records_no_supersession_count_when_none_go(monkeypatch):
+    _log, counts = _apply_log(monkeypatch, {"a7": _link("a7", "a4", "r7", "g7")})
+    assert em.SUPERSESSIONS not in counts
+
+
+def test_eraser_gets_only_the_supersession_key_select():
+    text = mas.table_grants_sql()
+    eraser = [g for g in text.splitlines() if "'pdp_eraser'" in g]
+    assert eraser == [
+        f"GRANT SELECT (owner_id, old_activity_id, new_activity_id, "
+        f"retiring_revision_id, generation_id) ON {mas.DB}.{mas.TABLE} "
+        "TO 'pdp_eraser';"
+    ]
+    assert "'pdp_eraser'" in mas.roles_sql()
 
 
 def test_eraser_never_deletes_lifecycle_rows_itself(monkeypatch):

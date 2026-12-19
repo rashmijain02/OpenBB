@@ -42,6 +42,11 @@ Scope, never widened:
   lifecycle row never goes while its revision stays. The count is of the rows
   locked (``FOR SHARE``, after the chain heads) just before the revision
   deletes, i.e. the rows the cascade removes, not the plan's.
+* **Supersession links** (#1607, ``activity_supersessions``): ids only; their
+  activity, revision and generation FKs are ``ON DELETE CASCADE``, so they go
+  with either side and the eraser never deletes them itself. As for the
+  lifecycles, the tombstone counts the rows locked (``FOR SHARE``, after the
+  chain heads) just before the revision deletes: a count, never the ids.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
@@ -130,6 +135,14 @@ PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
 # #1683: keyed by revision_id (no id column)
 LIFECYCLES = "activity_revision_lifecycles"
 DELETE_KEYS = {LIFECYCLES: "revision_id"}
+# #1607: header-correction links; every FK cascades (the eraser only counts)
+SUPERSESSIONS = "activity_supersessions"
+SUPERSESSION_KEYS = (
+    ("old_activity_id", "activities"),
+    ("new_activity_id", "activities"),
+    ("retiring_revision_id", "activity_revisions"),
+    ("generation_id", "canonical_generations"),
+)
 SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
 # #1751: the tombstone row; ``erasure_era`` (``migrate_erasure_era``) is fixed
 # at INSERT (the table's BEFORE UPDATE trigger refuses every change).
@@ -762,13 +775,15 @@ class MySqlErasureStore:
             "canonical_generations",
             "account_snapshots",
         ):
-            n = lifecycles = 0
+            n = lifecycles = supersessions = 0
             if table == "activity_revisions":  # #1673: after their links went
                 # #1704: their lifecycle rows go by the FK cascade (the eraser
                 # has no DELETE there); count what is there now, locked
                 lifecycles = self._lifecycle_rows(
                     cur, owner, p.canonical.get(table, [])
                 )
+                # #1607: so do the supersession links of either side
+                supersessions = self._supersession_rows(cur, owner, p.canonical)
                 r, n = self._repoint(cur, t, owner, p.repoints, p.erased_links, now)
                 if r:
                     counts["activity_revisions_repointed"] = r
@@ -777,6 +792,8 @@ class MySqlErasureStore:
                 counts[table] = n
             if lifecycles:
                 counts[LIFECYCLES] = lifecycles
+            if supersessions:
+                counts[SUPERSESSIONS] = supersessions
         # #1734: the restore is dated at the tombstone instant (as the backfill
         # does), not this later clock read: the read API's pre-#1643 flag p
         # needs an interval at or before ``erased_at``, and a later start made
@@ -844,6 +861,30 @@ class MySqlErasureStore:
             )
             n += len(cur.fetchall())
         return n
+
+    @staticmethod
+    def _supersession_rows(
+        cur: Any, owner: str, canonical: dict[str, list[Any]]
+    ) -> int:
+        """Lock (``FOR SHARE``) and count the supersession links to be erased.
+
+        #1607: a link goes by the FK cascade of its old or new activity, its
+        retiring revision or its generation, whichever is deleted first, so
+        every link naming an erased row is counted once (by its primary key,
+        held only here). Taken after the chain heads, like the lifecycles;
+        needs column SELECT on the key columns only.
+        """
+        seen: set[Any] = set()
+        for column, table in SUPERSESSION_KEYS:
+            for part in _chunks(list(canonical.get(table, []))):
+                cur.execute(
+                    f"SELECT old_activity_id FROM {SUPERSESSIONS} "  # noqa: S608
+                    f"WHERE owner_id = %s AND {column} IN ({_marks(len(part))}) "
+                    "FOR SHARE",
+                    (owner, *part),
+                )
+                seen.update(r[0] for r in cur.fetchall())
+        return len(seen)
 
     @staticmethod
     def _repoint(
