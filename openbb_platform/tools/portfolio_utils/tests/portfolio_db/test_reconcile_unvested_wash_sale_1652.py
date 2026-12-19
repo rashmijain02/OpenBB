@@ -117,3 +117,15 @@ def test_award_reported_as_stock_snapshot_held_never_settled_1661():
     assert d.outcome == "needs_review" and "source_flagged" in d.reasons
     assert res.facts == ()
 
+
+def test_sell_with_wash_sale_field_held_never_a_fact_1662():
+    batch = normalize_activity_pages(
+        [load_fixture("transactions/transactions_sell_with_wash_sale_field.json")],
+        account_ref=CANARY_ACCOUNT_NUMBER,
+    )
+    evidence, _ = snaptrade_activity_evidence(batch.activities, ACCT)
+    held = [e for e in evidence if e.flags == ("source_not_publishable",)]
+    assert len(held) == 2 and len(evidence) == 3
+    res = reconcile_activities(held, table())
+    assert {d.discrepancy_class for d in res.decisions} == {"source_flagged"}
+    assert res.facts == ()

@@ -209,6 +209,18 @@ class _Parsed:
         self.target_id = target_id
 
 
+def _state_of(raw: Any) -> str:
+    """Presence state of a field we do not parse; never exposes the value."""
+    if raw is None:
+        return "null"
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        try:
+            return "zero" if Decimal(raw) == 0 else "present"
+        except ArithmeticError:
+            return "unsupported"
+    return "unsupported"
+
+
 def _parse(rec: Raw, source: str, account_ref: str) -> _Parsed:
     pid = _clean_id(rec.get("transaction_id", rec.get("id")))
     raw_type = rec.get("type")
@@ -277,6 +289,14 @@ def _parse(rec: Raw, source: str, account_ref: str) -> _Parsed:
             flags.append("sign_conflict_cash")
     if kind in ("transfer_in", "transfer_out"):
         flags.append("transfer_counterpart_unmatched")
+    # #1662: a wash-sale field is never modelled or kept; its presence holds the
+    # record (key names and states only, never the amount).
+    wash_fields = sorted(k for k in rec if isinstance(k, str) and "wash" in k.lower())
+    for name in wash_fields:
+        states[name] = _state_of(rec[name])
+    if wash_fields:
+        notes.append(at.NOTE_WASH_SALE_FIELD)
+        flags.append(at.NOTE_WASH_SALE_FIELD)
 
     target_id = None
     if kind == "reversal":

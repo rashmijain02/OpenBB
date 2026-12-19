@@ -539,6 +539,20 @@
       "at": [
         "AT-13"
       ]
+    },
+    {
+      "file": "transactions/transactions_sell_with_wash_sale_field.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "sell_with_wash_sale_field"
+      ],
+      "at": [
+        "AT-13"
+      ]
     }
   ]
 }
