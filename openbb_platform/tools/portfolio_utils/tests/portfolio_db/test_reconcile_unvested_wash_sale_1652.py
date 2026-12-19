@@ -103,3 +103,17 @@ def test_unvested_award_held_when_a_csv_snapshot_holds_the_same_symbol():
     (d,) = [d for d in res.decisions if d.candidate_ref == s.snapshot_id]
     assert d.outcome == "needs_review" and "source_flagged" in d.reasons
     assert all(s.snapshot_id not in f.attached_evidence_ids for f in res.facts)
+
+
+def test_award_reported_as_stock_snapshot_held_never_settled_1661():
+    raw = normalize_positions(
+        "00000000-0000-4000-8000-000000000101",
+        load_fixture("positions/positions_unvested_award_reported_as_stock.json"),
+    )
+    s = snaptrade_position_snapshot(raw, ACCT)
+    assert len([p for p in s.positions if p.flags]) == 2
+    res = reconcile_positions([s], table())
+    (d,) = [d for d in res.decisions if d.candidate_ref == s.snapshot_id]
+    assert d.outcome == "needs_review" and "source_flagged" in d.reasons
+    assert res.facts == ()
+

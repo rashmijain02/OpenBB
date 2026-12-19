@@ -525,6 +525,20 @@
       "at": [
         "AT-13"
       ]
+    },
+    {
+      "file": "positions/positions_unvested_award_reported_as_stock.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "unvested_award_reported_as_stock"
+      ],
+      "at": [
+        "AT-13"
+      ]
     }
   ]
 }
