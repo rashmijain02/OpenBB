@@ -142,6 +142,16 @@ def test_a_release_does_not_free_another_hash(conn):
     assert info.value.code == "owner_hold_or_rejection"
 
 
+def test_releasing_b_while_a_is_held_never_frees_the_ref(conn):
+    record(conn, "hold")  # A = SHA, never released
+    record(conn, "hold", sha=OTHER)
+    record(conn, "release", sha=OTHER)
+    for sha in (OTHER, SHA, "d" * 64):
+        with pytest.raises(od.OwnerDecisionRefused) as info:
+            record(conn, "approve", sha=sha)
+        assert info.value.code == "owner_hold_or_rejection"
+
+
 def test_hold_again_after_a_release_holds_again(conn):
     record(conn, "hold")
     record(conn, "release")
@@ -278,6 +288,90 @@ def test_snapshot_release_of_another_hash_does_not_free_it():
     assert info.value.code == "approval_overridden"
 
 
+THIRD = "d" * 64
+
+
+@pytest.mark.parametrize("released", [None, "candidate", THIRD])
+def test_snapshot_unreleased_hold_of_a_blocks_whatever_else_is_released(released):
+    """While A's hold is unreleased, releasing B or any other hash never frees."""
+    conn = tsp.FakeConn()
+    conn.seed_epoch(tsp.OWNER, 1)
+    c = tsp.cand()  # B = c.candidate_sha256; A = OTHER
+    did = _snap_seed(conn, c, "accepted", c.candidate_sha256)
+    _snap_seed(conn, c, "deferred", OTHER)
+    if released == "candidate":
+        _snap_seed(conn, c, "deferred", c.candidate_sha256)
+        _snap_seed(conn, c, "released", c.candidate_sha256)
+    elif released is not None:
+        _snap_seed(conn, c, "deferred", released)
+        _snap_seed(conn, c, "released", released)
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=did)
+    assert info.value.code == "approval_overridden"
+
+
+def test_snapshot_never_held_b_still_needs_an_approval_bound_to_b():
+    """Owner 2026-12-18: A's released hold does not block B, but B publishes
+    only on an owner approval bound to B's own hash.
+    """
+    conn = tsp.FakeConn()
+    conn.seed_epoch(tsp.OWNER, 1)
+    c = tsp.cand()
+    a_ok = _snap_seed(conn, c, "accepted", OTHER)  # approval given to A
+    _snap_seed(conn, c, "deferred", OTHER)
+    _snap_seed(conn, c, "released", OTHER)
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=a_ok)
+    assert info.value.code == "approval_hash_mismatch"
+    rel = [d for d, r in conn.review.items() if r == OTHER][-1]
+    with pytest.raises(sp.PublishRefused) as info:
+        sp.publish_snapshot(conn, c, approval_ref=rel)
+    assert info.value.code == "approval_not_accepted"
+    b_ok = _snap_seed(conn, c, "accepted", c.candidate_sha256)
+    assert sp.publish_snapshot(conn, c, approval_ref=b_ok).generation_no == 1
+
+
+def test_activity_never_held_b_still_needs_an_approval_bound_to_b():
+    conn = tap.FakeConn()
+    conn.seed_epoch(tap.OWNER, 1)
+    c = tap.cand([tap.row(tap.KEY_A)])
+    _act_seed(conn, c, "deferred", OTHER)
+    _act_seed(conn, c, "released", OTHER)
+    a_ok = {}
+    for r in c.rows:
+        did = str(uuid.uuid4())
+        conn.seed_decision(
+            tap.OWNER,
+            did,
+            c.revision_ref(r),
+            1,
+            outcome="accepted",
+            decided_by="owner",
+            review=OTHER,
+        )
+        a_ok[r.lineage_key] = did
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=a_ok)
+    assert info.value.code == "approval_hash_mismatch"
+    approvals = tap.approve(conn, c, outcome="accepted")
+    assert ap.publish_activities(conn, c, approvals=approvals).outcome
+
+
+@pytest.mark.parametrize("released", ["candidate", THIRD])
+def test_activity_unreleased_hold_of_a_blocks_whatever_else_is_released(released):
+    conn = tap.FakeConn()
+    conn.seed_epoch(tap.OWNER, 1)
+    c = tap.cand([tap.row(tap.KEY_A)])
+    approvals = tap.approve(conn, c, outcome="accepted")
+    _act_seed(conn, c, "deferred", OTHER)
+    sha = c.candidate_sha256 if released == "candidate" else released
+    _act_seed(conn, c, "deferred", sha)
+    _act_seed(conn, c, "released", sha)
+    with pytest.raises(ap.PublishRefused) as info:
+        ap.publish_activities(conn, c, approvals=approvals)
+    assert info.value.code == "approval_overridden"
+
+
 def test_a_release_row_is_never_an_approval():
     conn = tsp.FakeConn()
     conn.seed_epoch(tsp.OWNER, 1)
@@ -345,5 +439,15 @@ def test_persister_ignores_a_release_of_another_hash(state):
     owner_row(state, OWNER_P, str(uuid.UUID(int=94)), ref, "deferred", review=OTHER)
     owner_row(state, OWNER_P, str(uuid.UUID(int=95)), ref, "released", review=OTHER)
     owner_row(state, OWNER_P, str(uuid.UUID(int=96)), ref, "accepted", review=PSHA)
+    rep = persist(PersistConn(state), apply=True)
+    assert rep.statuses[key("C")] == "owner_pending"
+
+
+def test_persister_unreleased_hold_of_a_ignores_a_release_of_b(state):
+    ref = REF[key("C")]
+    owner_row(state, OWNER_P, str(uuid.UUID(int=71)), ref, "deferred", review=OTHER)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=72)), ref, "deferred", review=PSHA)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=73)), ref, "released", review=PSHA)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=74)), ref, "accepted", review=PSHA)
     rep = persist(PersistConn(state), apply=True)
     assert rep.statuses[key("C")] == "owner_pending"

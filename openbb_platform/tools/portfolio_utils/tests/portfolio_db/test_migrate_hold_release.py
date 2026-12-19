@@ -56,6 +56,18 @@ def test_release_trigger_binds_owner_ref_and_hash():
     assert body.count("SIGNAL SQLSTATE '45000'") == 2
     # both counts are locking reads, so racing releases serialize (#1626 review)
     assert body.count("= NEW.owner_review_sha256 FOR SHARE)") == 2
+
+    # exact comparison: refused unless holds > releases for that hash
+    def count(outcome: str) -> str:
+        return (
+            "(SELECT COUNT(*) FROM reconciliation_decisions d WHERE d.owner_id = "  # noqa: S608
+            "NEW.owner_id AND d.candidate_ref = NEW.candidate_ref AND d.decided_by"
+            f" = 'owner' AND d.outcome = '{outcome}' AND d.owner_review_sha256 = "
+            "NEW.owner_review_sha256 FOR SHARE)"
+        )
+
+    flat = " ".join(body.split())
+    assert f"IF {count('deferred')} <= {count('released')} THEN" in flat
     # no DELETE/UPDATE trigger is touched: decisions stay append-only
     assert all("DELETE" not in t.ddl for t in mh.MIGRATION.tables)
 

@@ -880,10 +880,14 @@ def owner_hold_blocks(decisions: Any, candidate_sha256: str | None) -> bool:
     The ref is blocked while **any** hash still has an unreleased owner hold,
     whichever hash the candidate carries: an unreleased hold of another hash
     blocks this one too, and a release of hash A never frees hash B (to free B
-    the owner holds and releases B). Once every held hash is released the ref
-    is free again, so a ref that recurs across batch hashes is not blocked for
-    good. A release by anyone but the owner never counts; without a candidate
-    hash (``None``) no release is honoured.
+    the owner holds and releases B). Owner decision 2026-12-18: **a release
+    clears the hold.** Once every owner hold on the ref is released the ref is
+    unblocked, so a newer candidate B that was never held is not blocked by
+    A's released hold, and a ref that recurs across batch hashes is not
+    blocked for good. Unblocked is not approved: B still publishes only on an
+    owner approval bound to B's own hash (:func:`check_owner_review`). A
+    release by anyone but the owner never counts; without a candidate hash
+    (``None``) no release is honoured.
     """
     holds: dict[Any, int] = {}
     releases: dict[Any, int] = {}
