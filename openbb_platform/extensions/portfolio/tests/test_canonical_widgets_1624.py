@@ -60,6 +60,11 @@ DDL = (
     "counted_in_cash TEXT, acquired_date TEXT, term TEXT, share_source TEXT)",
     "CREATE TABLE balances (owner_id TEXT, snapshot_id TEXT, component TEXT, "
     "currency TEXT, amount TEXT, amount_state TEXT, sign_convention TEXT)",
+    # #1643 in-force intervals (#1659 reads them for history)
+    "CREATE TABLE canonical_generation_intervals (id INTEGER PRIMARY KEY "
+    "AUTOINCREMENT, owner_id TEXT, account_id TEXT, resource TEXT, "
+    "generation_id TEXT, generation_no INTEGER, in_force_from TEXT, "
+    "in_force_to TEXT, opened_by TEXT)",
     # the published view's column names (migrate_compat._POSITIONS_SELECT)
     "CREATE VIEW compat_portfolio_positions AS SELECT g.owner_id AS owner_id, "
     "g.account_id AS account_id, g.id AS generation_id, "
@@ -108,11 +113,22 @@ class Gen:
     positions: bool = True  # False: a balances-only account (no positions gen)
 
 
-def build(tmp_path: Path, gens: list[Gen]):
+# (account, generation id or None when erased, number, from, to, opened_by)
+Interval = tuple[str, "str | None", int, str, "str | None", str]
+
+
+def build(tmp_path: Path, gens: list[Gen], intervals: tuple[Interval, ...] = ()):
     path = str(tmp_path / "canonical.sqlite")
     conn = sqlite3.connect(path)
     for ddl in DDL:
         conn.execute(ddl)
+    for acct, gid, no, start, end, by in intervals:  # inserted in order (ids)
+        conn.execute(
+            "INSERT INTO canonical_generation_intervals (owner_id, account_id, "
+            "resource, generation_id, generation_no, in_force_from, in_force_to, "
+            "opened_by) VALUES (?,?,?,?,?,?,?,?)",
+            (OWNER, acct, "positions", gid, no, start, end, by),
+        )
     for n, g in enumerate(gens):
         gid, snap = f"g{n}", f"s{n}"
         conn.execute(
@@ -246,11 +262,15 @@ def _legacy_read(*_a, **_k):
 def on(tmp_path, monkeypatch):
     """Flag on over a store built by the test (``on(gens)``)."""
 
-    def make(gens: list[Gen], today: str = "2026-11-30"):
+    def make(
+        gens: list[Gen],
+        today: str = "2026-11-30",
+        intervals: tuple[Interval, ...] = (),
+    ):
         sub = tmp_path / f"db{len(list(tmp_path.iterdir()))}"
         sub.mkdir()
         source = pm_canonical.CanonicalPositions(
-            build(sub, gens), OWNER, clock=lambda: NOW
+            build(sub, gens, intervals), OWNER, clock=lambda: NOW
         )
         monkeypatch.setenv(canonical.ENABLE_ENV, "1")
         monkeypatch.setattr(pm_canonical, "from_env", lambda env=None: source)
@@ -524,6 +544,109 @@ def test_history_point_with_an_unknown_value_has_no_total(on) -> None:
     gens = [Gen("a1", BROKER, [Lot("AAA", None)])]
     rows = on(gens).get("/portfolio/snapshots", headers=AUTH).json()
     assert rows[0]["total_current_value"] is None and rows[0]["lots"] == 1
+
+
+# -- #1659: history excludes generations the owner rolled away from -------------------
+T1, T2, T3, T4, T5 = (f"2026-11-2{d} 22:00:00" for d in (0, 5, 6, 8, 9))
+D20, D25, D28 = "2026-11-20 21:00:00", "2026-11-25 21:00:00", TS
+
+
+def _chain(*effective: bool) -> list[Gen]:
+    """a1 positions g0 (11-20), g1 (11-25)[, g2 (11-28)]; numbers 1, 2, 3."""
+    days = (D20, D25, D28)
+    return [
+        Gen(
+            "a1",
+            BROKER,
+            [Lot("AAA", f"{n + 1}00.00")],
+            valid=days[n],
+            no=n + 1,
+            effective=eff,
+        )
+        for n, eff in enumerate(effective)
+    ]
+
+
+def test_history_excludes_a_generation_the_owner_rolled_away_from(on) -> None:
+    # g0, g1, then the owner rolled g1 back to g0 (g0 in force again)
+    ivs = (
+        ("a1", "g0", 1, T1, T2, "publish"),
+        ("a1", "g1", 2, T2, T3, "publish"),
+        ("a1", "g0", 1, T3, None, "rollback"),
+    )
+    rows = (
+        on(_chain(True, False), intervals=ivs)
+        .get("/portfolio/snapshots", headers=AUTH)
+        .json()
+    )
+    points = by(rows, "snapshot_date")
+    assert list(points) == ["2026-11-20"]  # g1's day is gone with it
+    assert points["2026-11-20"]["generation_ids"] == "g0"
+    assert points["2026-11-20"]["total_current_value"] == 100.0
+    prov = rows[0]["provenance"]
+    assert prov["generation_ids"] == ["g0"]
+    assert prov["rolled_back_excluded"] == 1  # a count, never an id
+    assert "g1" not in json.dumps(rows)
+
+
+def test_history_keeps_a_generation_rolled_back_to_again(on) -> None:
+    # g0, g1, rollback to g0, g2, rollback g2 -> g1: g1 is in force again;
+    # g0 was left by a publish (kept), g2 was rolled away from (excluded)
+    ivs = (
+        ("a1", "g0", 1, T1, T2, "publish"),
+        ("a1", "g1", 2, T2, T3, "publish"),
+        ("a1", "g0", 1, T3, T4, "rollback"),
+        ("a1", "g2", 3, T4, T5, "publish"),
+        ("a1", "g1", 2, T5, None, "rollback"),
+    )
+    gens = _chain(False, True, False)
+    rows = on(gens, intervals=ivs).get("/portfolio/snapshots", headers=AUTH).json()
+    points = by(rows, "snapshot_date")
+    assert list(points) == ["2026-11-20", "2026-11-25"]
+    assert points["2026-11-25"]["generation_ids"] == "g1"
+    assert rows[0]["provenance"]["generation_ids"] == ["g0", "g1"]
+
+
+def test_history_excludes_a_backfilled_move_back(on) -> None:
+    # the backfill labels every row ``backfill``: a move to a lower number is
+    # still an owner rollback (publishers never move back)
+    ivs = (
+        ("a1", "g0", 1, T1, T2, "backfill"),
+        ("a1", "g1", 2, T2, T3, "backfill"),
+        ("a1", "g0", 1, T3, None, "backfill"),
+    )
+    rows = (
+        on(_chain(True, False), intervals=ivs)
+        .get("/portfolio/snapshots", headers=AUTH)
+        .json()
+    )
+    assert [r["snapshot_date"] for r in rows] == ["2026-11-20"]
+
+
+def test_history_without_intervals_keeps_the_business_date_rule(on) -> None:
+    # a chain with no interval yet (backfill not applied): nothing is excluded
+    rows = on(_chain(True, False)).get("/portfolio/snapshots", headers=AUTH).json()
+    assert [r["snapshot_date"] for r in rows] == ["2026-11-20", "2026-11-25"]
+    assert rows[0]["provenance"]["rolled_back_excluded"] == 0
+
+
+def test_canary_erased_generation_never_resurfaces_in_history(on) -> None:
+    # g0 CSV; a SnapTrade g1 was erased (its row is gone, its interval keeps
+    # its bounds and number with the id cleared); the erasure restored g0
+    canary = "ERASED-1659-CANARY"
+    ivs = (
+        ("a1", "g0", 1, T1, T2, "publish"),
+        ("a1", None, 2, T2, T3, "publish"),
+        ("a1", "g0", 1, T3, None, "erasure_restore"),
+    )
+    gens = _chain(True)
+    rows = on(gens, intervals=ivs).get("/portfolio/snapshots", headers=AUTH).json()
+    text = json.dumps(rows)
+    assert [r["snapshot_date"] for r in rows] == ["2026-11-20"]
+    assert rows[0]["generation_ids"] == "g0"  # kept: left only by the erasure
+    assert rows[0]["provenance"]["generation_ids"] == ["g0"]
+    assert "None" not in rows[0]["generation_ids"] and canary not in text
+    assert rows[0]["provenance"]["rolled_back_excluded"] == 0
 
 
 # -- privacy ---------------------------------------------------------------------------

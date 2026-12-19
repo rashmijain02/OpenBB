@@ -32,19 +32,26 @@ every ref from it and checks each one against the engine before writing:
   (1062) retries and resolves to ``existing``.
 * **Owner decisions win.** If any ``decided_by='owner'`` row names the ref, the
   persister writes nothing: an owner rejection or hold is kept and never
-  approved, whatever batch it was given to (#1606, most restrictive wins). An
+  approved, whatever batch it was given to (#1606, most restrictive wins),
+  unless the owner released the hold for this candidate's hash (#1626). An
   owner acceptance is returned as the approval only when it is at the current
   epoch **and** its ``owner_review_sha256`` equals this candidate's
   ``candidate_sha256`` (#1626): an approval the owner gave to another batch
   sharing the ref is never handed to the publisher (which would refuse it with
   ``approval_hash_mismatch``). With no matching acceptance the ref is
   ``owner_pending``. Several matching acceptances resolve to the lowest id.
+  A row that declares a header change (``header_change``, a supersession,
+  #1607) is always ``owner_pending`` until the owner accepts it: no automatic
+  row is ever written for it, whatever the engine decided. Its trade date is
+  the corrected one, so it is compared with the engine's current revision
+  like any correction.
   Only ``auto_policy`` rows are written, never an owner row.
 
   **Any other stager** that builds the publisher's ``approvals`` map (or a
   snapshot ``approval_ref``) from owner rows must select them the same way:
-  accepted, current epoch, ``owner_review_sha256 == candidate_sha256``, and no
-  owner hold or rejection on the ref.
+  accepted, current epoch, ``owner_review_sha256 == candidate_sha256``, no
+  owner rejection on the ref, and no owner hold the owner has not released
+  for that hash (``snapshots.owner_hold_blocks``).
 * **Holds stick.** An engine acceptance is not written for a ref that already has
   a non-accepted ``auto_policy`` row; only an owner decision releases it. Held
   rows are written without a policy (the trigger allows ``deferred`` alone).
@@ -209,6 +216,7 @@ class _Bound:
     key: str  # publisher key (lineage_key or candidate_ref)
     ref: str  # reconciliation_decisions.candidate_ref
     decision: Decision
+    owner_only: bool = False  # #1607: a header change needs the owner
 
 
 @dataclass(frozen=True)
@@ -330,7 +338,7 @@ def _bind_activities(
         d = _one_decision(
             result, ev.evidence_id, RESOURCE_ACTIVITIES, source_account_id
         )
-        out.append(_Bound(r.lineage_key, c.revision_ref(r), d))
+        out.append(_Bound(r.lineage_key, c.revision_ref(r), d, r.header_change))
     return sorted(out, key=lambda b: b.ref)
 
 
@@ -436,8 +444,9 @@ def _status(d: Decision, fact_decisions: set[str]) -> str:
 def _plan_owner(
     key: str, owner_rows: list[tuple], epoch: int, candidate_sha256: str
 ) -> _Plan:
-    # holds and rejections block whatever hash they carry (#1606); only an
-    # acceptance of *this* reviewed candidate is an approval (#1626)
+    # rejections block whatever hash they carry (#1606); a hold blocks unless
+    # the owner released it for *this* candidate hash, and only an acceptance
+    # of this reviewed candidate is an approval (#1626)
     outcomes = {r[1] for r in owner_rows}
     if "rejected" in outcomes:
         return _Plan(key, ST_OWNER_REJECTED, "skipped", None)
@@ -449,7 +458,10 @@ def _plan_owner(
         and r[5] is not None
         and r[5] == candidate_sha256
     )
-    if accepted and "deferred" not in outcomes:
+    held = _snap.owner_hold_blocks(
+        [(r[1], r[2], r[5]) for r in owner_rows], candidate_sha256
+    )
+    if accepted and not held:
         return _Plan(key, ST_OWNER_ACCEPTED, "skipped", accepted[0])
     return _Plan(key, ST_OWNER_PENDING, "skipped", None)
 
@@ -475,8 +487,10 @@ def _plan_one(  # pylint: disable=too-many-return-statements
     owner_rows = [r for r in existing if r[2] == DECIDED_OWNER]
     if owner_rows:
         return _plan_owner(b.key, owner_rows, ctx["epoch"], ctx["candidate_sha256"])
-    if d.decided_by != DECIDED_AUTO:
-        return _Plan(b.key, ST_OWNER_PENDING, "skipped", None)  # never forge
+    if d.decided_by != DECIDED_AUTO or b.owner_only:
+        # never forge an owner row; a header change (supersession, #1607) is
+        # never approved by policy (owner decision G2)
+        return _Plan(b.key, ST_OWNER_PENDING, "skipped", None)
     status = _status(d, fact_decisions)
     if status == ST_NOT_PUBLISHABLE:
         return _Plan(b.key, status, "skipped", None)

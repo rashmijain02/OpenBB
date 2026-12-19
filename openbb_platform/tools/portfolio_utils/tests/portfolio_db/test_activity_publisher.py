@@ -396,12 +396,14 @@ def test_new_row_for_an_existing_lineage_with_changed_content_is_refused(conn):
 
 
 def test_header_change_is_refused_not_rewritten(conn):
+    # #1607: an undeclared header change is refused; a declared one supersedes
+    # (test_activity_supersession_1607.py), the header is never rewritten
     r1 = row()
     publish(conn, cand([r1]))
     moved = correction(r1, trade_date=date(2026, 11, 29))
     with pytest.raises(ap.PublishRefused) as info:
         publish(conn, cand([moved], source_ref="b2"))
-    assert info.value.code == "header_change_unsupported"
+    assert info.value.code == "header_change_undeclared"
     assert len(conn.committed.revisions) == 1
 
 

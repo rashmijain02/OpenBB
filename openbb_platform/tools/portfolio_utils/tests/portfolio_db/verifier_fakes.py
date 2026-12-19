@@ -152,6 +152,13 @@ class VerifyCursor:
                 self._rows = [("link-1",)]
         elif sql == rv.SQL_ALIASES:
             self._rows = sorted(c.aliases.items())
+        elif sql == rv.SQL_SUPERSESSIONS:  # #1607
+            owner, gid = params
+            self._rows = [
+                (x["retiring_revision_id"], x["new_activity_id"])
+                for x in s.supersessions
+                if (x["owner_id"], x["generation_id"]) == (owner, gid)
+            ]
         elif sql == rv.SQL_REVISIONS:
             owner, gid = params
             out = []

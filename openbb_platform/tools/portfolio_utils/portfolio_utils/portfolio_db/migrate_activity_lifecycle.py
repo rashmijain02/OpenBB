@@ -202,7 +202,18 @@ def _published(rev: str) -> str:
     )
 
 
-def _insert_body() -> str:
+def _status_clause(rev: str) -> str:
+    """v1: a publisher row's lifecycle matches ``activities.status``."""
+    return (
+        "EXISTS (SELECT 1 FROM activity_revisions r JOIN activities a "
+        "ON a.id = r.activity_id AND a.owner_id = r.owner_id "
+        f"WHERE r.id = {rev} AND a.status = CASE NEW.lifecycle "
+        "WHEN 'cancelled' THEN 'rejected' ELSE 'effective' END)"
+    )
+
+
+def _insert_body(status_clause: Callable[[str], str] = _status_clause) -> str:
+    """Return the ``BEFORE INSERT`` body (#1607 v2 passes its status clause)."""
     rev = "NEW.revision_id"
     not_head = (
         "EXISTS (SELECT 1 FROM activity_revisions r JOIN canonical_generations g "
@@ -216,12 +227,7 @@ def _insert_body() -> str:
         "ON a.id = r.activity_id AND a.owner_id = r.owner_id "
         f"WHERE r.id = {rev} AND a.effective_revision_id = {rev})"
     )
-    status = (
-        "EXISTS (SELECT 1 FROM activity_revisions r JOIN activities a "
-        "ON a.id = r.activity_id AND a.owner_id = r.owner_id "
-        f"WHERE r.id = {rev} AND a.status = CASE NEW.lifecycle "
-        "WHEN 'cancelled' THEN 'rejected' ELSE 'effective' END)"
-    )
+    status = status_clause(rev)
     no_predecessor = (
         f"EXISTS (SELECT 1 FROM activity_revisions r WHERE r.id = {rev} "
         "AND r.supersedes_revision_id IS NULL)"
@@ -389,6 +395,7 @@ def kept_migrator_columns() -> dict[str, set[str]]:
     """Columns a trigger (this or another migration's) reads as definer."""
     # #1703/#1704 runs after this migration and imports it (lazy: no cycle)
     from . import (  # pylint: disable=import-outside-toplevel
+        migrate_activity_supersession as _supersession,
         migrate_erasure_lifecycle_guard as _guard,
     )
 
@@ -400,6 +407,7 @@ def kept_migrator_columns() -> dict[str, set[str]]:
         _interval_trigger_columns,
         TRIGGER_COLUMNS,
         _guard.MIGRATOR_GUARD_COLUMNS,
+        _supersession.MIGRATOR_GUARD_COLUMNS,  # #1607 supersession + v2 guard
     ):
         for table, cols in guards.items():
             keep.setdefault(table, set()).update(cols)

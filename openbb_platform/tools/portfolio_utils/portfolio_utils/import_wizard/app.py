@@ -143,6 +143,11 @@ from .publish import SqlTarget, mysql_target, sandbox_target
 from .report_routes import register as register_reports
 from .service import UploadRequest, Wizard, WizardError
 from .store import EvidenceStore, StoreError, check_upload_id
+from .sweep_classification_routes import (
+    SweepStore,
+    default_store as default_sweep_store,
+    register as register_sweep_classification,
+)
 from .sync_batches import (
     ReviewSources,
     default_sources as default_review_sources,
@@ -276,9 +281,10 @@ def create_app(
     review: ReviewSources | None = None,
     policies: PolicyStore | None = None,
     rollbacks: RollbackStore | None = None,
+    sweeps: SweepStore | None = None,
 ) -> FastAPI:
     """Build the app (tests pass their own wizard, control, panel, clock, eraser,
-    review, policies, rollbacks).
+    review, policies, rollbacks, sweeps).
     """
     app = FastAPI(
         title="Import wizard", docs_url=None, redoc_url=None, openapi_url=None
@@ -839,6 +845,17 @@ def create_app(
         return app.state.rollbacks
 
     register_pointer_rollback(app, get_rollbacks, sessions)
+
+    # Sweep classification (#1634): the owner records whether a holding is
+    # already inside the account's cash; owner session + CSRF, append-only.
+    app.state.sweeps = sweeps
+
+    def get_sweeps() -> SweepStore | None:
+        if app.state.sweeps is None:
+            app.state.sweeps = default_sweep_store()
+        return app.state.sweeps
+
+    register_sweep_classification(app, get_sweeps, sessions)
 
     async def json_body(request: Request, limit: int) -> dict[str, Any]:
         declared = request.headers.get("content-length", "")

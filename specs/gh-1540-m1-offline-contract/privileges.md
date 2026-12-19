@@ -27,7 +27,7 @@ written into the repo, logs or this document.
 | `pdp_legacy_publisher` | legacy CSV generations step (#1625, owner decision G2 option a, `publish/legacy_generations.py`), operator CLI and the importer's `--publish-generations`; `PDP_LEGACY_PUBLISHER_DB_*`; no per-publish approval | none | exactly the text of `python -m portfolio_utils.portfolio_db.publish.legacy_generations --emit-grants`: `GRANT SELECT (id, label) ON openbb_portfolio.owners`; `GRANT SELECT (id, owner_id, account_id, resource, source_kind, valid_as_of, observed_at, completeness, row_count, source_ref, adapter_version) ON openbb_portfolio.account_snapshots` (header only: never `candidate_sha256`, no position rows, no amount column); `GRANT SELECT, INSERT ON openbb_portfolio.canonical_generations`; `GRANT UPDATE (effective_marker, superseded_at) ON openbb_portfolio.canonical_generations`; `GRANT SELECT (id, owner_id, source_kind, target, candidate_sha256), INSERT ON openbb_portfolio.ingest_receipts`; `GRANT INSERT ON openbb_portfolio.source_lineage`; `GRANT INSERT ON openbb_portfolio.privacy_classifications`; `GRANT SELECT, INSERT ON openbb_portfolio.canonical_generation_intervals`; `GRANT UPDATE (in_force_to) ON openbb_portfolio.canonical_generation_intervals`. No DELETE, no decisions, no facts, no legacy schema, no `GRANT OPTION`, no `*.*`. **Equivalent power:** table-level INSERT on `canonical_generations` and `ingest_receipts` plus UPDATE `(effective_marker)` lets a holder who bypasses the code insert any receipt and generation (any `snapshot_id`, `source_kind`, `approval_ref`) and move the effective pointer of any chain, so at the SQL level this role has the same publication power as `pdp_publisher`: the code checks (only `legacy_unverified` snapshots carrying the importer's `legacy_import/<n>` adapter marker, only chains no other source wrote, never backwards, approval NULL) are not enforced by the database. Treat its account like `pdp_publisher`'s. Residual risk: a trigger cannot tell which account inserts, so any role with INSERT on `account_snapshots` (`pdp_legacy_importer`, `pdp_publisher`) can plant a `legacy_unverified` snapshot with the marker that this step then publishes, still labelled `legacy_unverified` (blocking; drift and rebalance stay blocked) | none |
 | `pdp_reconciler` | FS-027 decision persister (#1606): writes engine decisions under the publishers' `revision_ref` | none | SELECT and a column-restricted INSERT on `reconciliation_decisions` (exactly the persister's columns, never `owner_review_sha256`, #1571; writes `decided_by='auto_policy'` rows only, never owner rows; no UPDATE or DELETE, so persisted owner, held and rejected rows are never rewritten); SELECT on `approval_policies` and `policy_epochs`. Emitted by `migrate_publication` and `migrate_compat` `--emit-grants`. Auto-publish gate (#1578, `policy/auto_publish.py`, `migrate_auto_publish`): column UPDATE `approval_policies (effective_to, ended_reason)` only, to pause a scope (the trigger lets an UPDATE only end an open row, never reopen or change it; a second trigger fixes `ended_reason` to `revoked_by_owner`, `superseded` or `paused:<pausing class>` and allows `paused:*` only on an auto-mode row, so the gate can never end a manual row with a pause and a pause stays distinguishable from a revoke; the owner and gate roles share the column grant and a trigger cannot tell them apart), and column SELECT `consent_policies (id, owner_id, provider, approved_resources, revoked_at)` to detect a permission or capability change; no INSERT on policies or epochs. Refs are derived from the publisher candidate and checked against the engine (lineage, revision, account, content). A trigger refuses a non-deferred `auto_policy` row unless it names a policy of the same owner in the right mode: `auto_source_cancellation` for a source cancellation, `auto_within_tolerance` otherwise; held (`deferred`) rows need none. A trigger cannot tell which account inserts (`CURRENT_USER()` in a trigger is its definer), so "only this account writes `auto_policy` rows" rests on a column this role alone may write: since #1645 (`migrate_auto_decision_guard`) every `auto_policy` row must carry a JSON-object `tolerance`, which the persister always writes (it refuses `tolerance_missing` before the database would) and neither owner role can name. A pre-#1606 table-level INSERT of `pdp_publisher` on `reconciliation_decisions` is not revoked by any migration yet: see the follow-up for the legacy pdp_publisher INSERT revoke | none |
 | `pdp_owner_control` | import-wizard control plane (FS-016/017) behind owner session + CSRF, and the operator connector CLI (#1646, `connector_cli`; see "Operator connector CLI (#1646)") | INSERT on `source_sync_runs` (enqueue only); SELECT on status columns of `source_sync_runs` | SELECT, INSERT on consent, epochs, lifecycle events, account links; SELECT only (no INSERT: no code creates a binding as this role; `migrate_owner_control_binding_insert_revoke`, #1678, revokes the legacy table-level INSERT) on bindings; column UPDATE only (a pre-#1611 table-level UPDATE on consent, bindings and links is revoked by `migrate_owner_control_update_revoke`, #1674) on `consent_policies (revoked_at)` (#1677: trigger `trg_consent_policies_revoked_bu` makes a revocation final: set once from NULL, never changed), `connector_bindings (state, secret_ref, disconnected_at)` (#1579: local disconnect locks `secret_ref` and stamps `disconnected_at`; reconnect sets a new `secret_ref`; #1630: trigger `trg_connector_bindings_bu` refuses resetting a `locked:<ref>` back to the ref it locked, case-insensitively, and `trg_connector_bindings_bi` refuses inserting a binding whose `secret_ref` is a locked ref of the same owner and provider), `account_source_links (effective_to, link_state, active_marker)` and the trigger-frozen `policy_epochs (changed_at)` (locking read); SELECT, INSERT, UPDATE on classifications/annotations, portfolios, assignments, groupings, precedence; SELECT, INSERT and only column UPDATE on approval policies (`migrate_publication` grants `(effective_to)`, never table UPDATE, so a re-run cannot widen it; `migrate_auto_publish`, #1578, adds `ended_reason` and grants `(effective_to, ended_reason)`): the owner creates auto-publish policy versions bound to explicit accounts (a trigger refuses an auto row without `account_id`) and can only end a row, never reopen it; SELECT and a column-restricted INSERT on reconciliation decisions, no UPDATE (the #1611 mapping repository's columns only: never `owner_review_sha256`, `approval_policy_id` or `tolerance`; with `migrate_owner_decisions` applied the trigger admits its owner rows only as `account_mapping` rows on a `snaptrade:` source-account ref, so it cannot approve a sync batch, #1571; with `migrate_auto_decision_guard` applied it cannot write a held `auto_policy` row either, since that needs `tolerance`, #1645); SELECT on facts needed for review; account mapping (#1611): INSERT on `accounts`, SELECT, INSERT on discoveries, rejections, mapping profiles, review items and append-only mapping decisions, column UPDATE on discovery refresh columns and review-item resolution; erasure reads (#1580, #1637): column SELECT on `erasure_tombstones (id, owner_id, provider, binding_id, secret_ref_sha256, preview_sha256, erased_at)` (never `erased_counts`; `migrate_erasure` READ_ROLES) and `erasure_ledger_anchors (owner_id, entry_count, tail_sha256)` (`migrate_erasure_hardening`) | none |
-| `pdp_owner_reviewer` | owner review of API sync batches (#1571, `publish/owner_decisions.py`) behind the import wizard's owner session + CSRF; `PDP_OWNER_REVIEW_DB_*` | none | SELECT and a column-restricted INSERT on `reconciliation_decisions` (exactly the writer's columns; no `approval_policy_id` or `tolerance`, so it cannot forge a non-deferred `auto_policy` acceptance, nor, with `migrate_auto_decision_guard` applied, a held `auto_policy` row, #1645); SELECT on `policy_epochs`; no UPDATE or DELETE. The only writer of `decided_by='owner'` rows, each carrying `owner_review_sha256` (the reviewed candidate hash) and the current policy epoch. Emitted by `migrate_owner_decisions --emit-grants`, which also adds the trigger that requires the review hash on owner rows (except #1611 `account_mapping` rows, which must name a `snaptrade:` source account and carry no hash) and forbids it on others and a trigger that refuses every UPDATE of a decision. **Rollout:** apply its `--emit-grants=tables` text immediately after `--apply`; in between, the trigger definer cannot read the new column and every decision INSERT (the #1606 persister's too) fails with 1143. A hold is final for the reviewed candidate (labelled "hold (final for this candidate)", confirmed with `confirm_final: true`) | none |
+| `pdp_owner_reviewer` | owner review of API sync batches (#1571, `publish/owner_decisions.py`) behind the import wizard's owner session + CSRF; `PDP_OWNER_REVIEW_DB_*` | none | SELECT and a column-restricted INSERT on `reconciliation_decisions` (exactly the writer's columns; no `approval_policy_id` or `tolerance`, so it cannot forge a non-deferred `auto_policy` acceptance, nor, with `migrate_auto_decision_guard` applied, a held `auto_policy` row, #1645); SELECT on `policy_epochs`; no UPDATE or DELETE. The only writer of `decided_by='owner'` rows, each carrying `owner_review_sha256` (the reviewed candidate hash) and the current policy epoch. Emitted by `migrate_owner_decisions --emit-grants`, which also adds the trigger that requires the review hash on owner rows (except #1611 `account_mapping` rows, which must name a `snaptrade:` source account and carry no hash) and forbids it on others and a trigger that refuses every UPDATE of a decision. **Rollout:** apply its `--emit-grants=tables` text immediately after `--apply`; in between, the trigger definer cannot read the new column and every decision INSERT (the #1606 persister's too) fails with 1143. A hold is final for the reviewed candidate unless the owner releases it for the same ref and the same reviewed hash (#1626; labelled "hold (final for this candidate unless the owner releases it)", confirmed with `confirm_final: true`); a release is an owner `released` row through the same column INSERT, refused by `migrate_hold_release` without an unreleased owner hold of that hash. Owner decision 2026-12-18: a release clears the hold; once every owner hold on a ref is released the ref is unblocked (a newer, never-held candidate is not blocked by an older released hold), while any unreleased hold of any hash still blocks every candidate of that ref, and a candidate still needs an owner approval bound to its own hash | none |
 | `pdp_reader` | canonical read API `/api/v1/portfolio` (FS-019) and `snaptrade_cached` provider (FS-021) | none | SELECT on canonical tables and compat views (including `canonical_generation_intervals`, #1643, for as-of reads, and `activity_revision_lifecycles`, #1683), plus column SELECT `erasure_tombstones (owner_id, erased_at)` (#1683: the as-known-at pre-#1643 erasure flag) and `(erasure_era)` (#1751, step 19); never `erased_counts`; **no** access to `connector_bindings.secret_ref` (column grant excludes it) | none (compat views run as definer) |
 | `pdp_mirror_reader` | restricted mirror read API (FS-020) | SELECT on typed mirror tables, coverage, capabilities, sync runs; **no** `source_payloads` | none | none |
 | `pdp_payload_reader` | owner-authorized raw evidence retrieval (separate restricted role, PRD 13.6) | SELECT on `source_payloads`, `source_payload_observations` | none | none |
@@ -264,8 +264,32 @@ before it can be granted on, so phase 1 has the owner create it):
    every UPDATE for every account. `--apply` redeclares both append-only tombstone triggers, so it refuses an
    undeclared trigger on the table (#1727, #1754) and verifies their stored definition, definer and `sql_mode`
    before the ALTER. No UPDATE, no `GRANT OPTION`, no `*.*`. Re-run is a no-op.
-20. `pdp_legacy_publisher` (#1625, after `migrate_publication` and step 8 `migrate_generation_intervals` with its
-   backfill and `--emit-revokes`; the lead renumbers this step at merge): no DDL and no migration version. The owner
+20. `migrate_sweep_classification` (#1634, after `migrate_facts`; runbook row 21): `--emit-grants=roles` (owner; it
+   only ensures `pdp_owner_control` and `pdp_reader` exist), `--apply` as `pdp_migrator`, `--emit-grants=tables`
+   (owner). See "Sweep classification (#1634)".
+21. `migrate_hold_release` (#1626 option b, owner decision 2026-12-18; after steps 4 and 5; runbook row 22):
+   `--emit-grants=roles` (owner) **before** `--apply`: `GRANT SELECT (owner_id, candidate_ref, decided_by, outcome,
+   owner_review_sha256) ON openbb_portfolio.reconciliation_decisions TO 'pdp_migrator'` (the trigger definer reads
+   them; the columns exist, so there is no 1143 window). Then `--apply` as `pdp_migrator`: it appends `released` to
+   the `outcome` ENUM (`ALGORITHM=INSTANT`, metadata only, no table copy) and adds
+   `trg_reconciliation_decisions_release_bi`, which refuses a `released` row unless it is an owner row with an
+   `owner_review_sha256` and the owner has more holds than releases on the same ref with the same hash. No runtime
+   role gets a new privilege (`pdp_owner_reviewer`'s column INSERT already names `outcome`); `auto_policy` can never
+   write a release. Decisions stay append-only (steps 4 and 5 unchanged). Deploy the release-aware code after
+   `--apply`; a release written before it fails closed (the ENUM refuses the value, nothing is written). Re-run is a
+   no-op. Both trigger counts are `FOR SHARE` locking reads, so racing releases serialize. Owner decision
+   2026-12-18: a release clears the hold; once every owner hold on a ref is released the ref is unblocked, an
+   unreleased hold of any hash blocks every candidate of the ref, and each candidate still needs an owner approval
+   bound to its own hash.
+22. `migrate_activity_supersession` (#1607, after step 17; runbook row 23): `--emit-grants=roles` (owner; it only
+   ensures `pdp_publisher`, `pdp_eraser`, `pdp_reader` and `pdp_migrator` exist), `--apply` as `pdp_migrator`,
+   `--emit-grants=tables` (owner), THEN deploy the activity publisher and the eraser. It creates `activity_supersessions` and replaces
+   `trg_activity_revision_lifecycles_bi` with `trg_activity_revision_lifecycles_bi_v2` (new first, then the old one
+   dropped). The publisher's lineage lookup reads the new table on every activity publish (plain creations included),
+   so a publisher deployed before this step fails every activity publish closed (1146/1142, nothing written); the
+   eraser counts the links in every erasure and rolls back the same way. See "Activity supersession (#1607)". Re-run is a no-op.
+23. `pdp_legacy_publisher` (#1625, after `migrate_publication` and step 8 `migrate_generation_intervals` with its
+   backfill and `--emit-revokes`): no DDL and no migration version. The owner
    applies the text of `python -m portfolio_utils.portfolio_db.publish.legacy_generations --emit-grants` (role row
    above), creates a dedicated user with `pdp_legacy_publisher` as its only, default role, and sets
    `PDP_LEGACY_PUBLISHER_DB_*` for it. Then, after each committed legacy import, run the step (dry run, counts only),
@@ -789,6 +813,74 @@ opt-in, owner, after a backup; two-phase grant text). Low-severity follow-ups of
   Phase 2 only revokes; the new eraser does not need it.
 - Tests: `tests/portfolio_db/test_erasure_lifecycle_guard_1703.py` (offline),
   `test_erasure_lifecycle_guard_live_1703.py` (live, restricted users, throwaway MySQL 8.4).
+
+### Sweep classification (#1634)
+
+`migrate_sweep_classification` (openbb_portfolio, after `portfolio_facts`; dry run by default, `--apply` opt-in, owner;
+two-phase grant text; refuses `openbb_fmp_cache_test` and `openbb_fmp_cache` by name) adds the append-only table
+`sweep_classifications`: the owner's statement that one instrument of one account is (`counted_in_cash='yes'`) or is
+not (`'no'`) already inside that account's cash balance from `effective_from` (a market day) on; `'unresolved'`
+withdraws an earlier classification. Granularity is per account **and** instrument, effective-dated (the G2 default
+for #1624 item 4; the owner may amend). The newest `effective_from` on or before the holdings' market day wins, on the
+same day the later `decided_at`; two newest rows that disagree resolve to nothing. Rows carry ids, the value, the date,
+`decided_by='owner'`, `channel='owner_session'`, a SHA-256 over all of them and the decision time: no amount, label or
+symbol. `BEFORE UPDATE` / `BEFORE DELETE` triggers refuse every change, for every account including the administrator.
+
+- **Writer.** The import wizard's `POST /owner/sweep-classification` (bearer token + owner session + CSRF; deny-for-AI
+  in `capability_policy.json`) runs `portfolio_db/sweep_classification.py` as `pdp_owner_control`
+  (`PDP_PORTFOLIO_DB_*`). Phase 2: `SELECT` and a column-restricted `INSERT (id, owner_id, account_id, instrument_id,
+  counted_in_cash, effective_from, decided_by, channel, decision_sha256, decided_at)` on the table; column `SELECT
+  accounts (id, owner_id, lifecycle)` and `instruments (id, owner_id)` for its checks (unknown or excluded account,
+  unknown instrument are refused). No table-level INSERT, no UPDATE or DELETE.
+- **Readers.** `pdp_reader`: `SELECT` on the table. The PM canonical reader reads it, and the effective generations'
+  `unresolved` rows (`position_snapshots` joined to `instruments`), in its one read-only snapshot; the advisor reader
+  hands the same rows to the #1572 resolver. A classified `'yes'` is left out beside a cash balance (counted once), a
+  `'no'` is a holding, and `sweep_unresolved` (resolver) / cash coverage `unresolved` (PM) clears only when no
+  unclassified cash-equivalent row remains. A broker-reported `yes`/`no` is never overridden.
+- **Before phase 2** the readers fail closed: an unreadable table or grant is no classification, so the blocker stays;
+  the route answers 503 without settings and fails (1142) without the grant, writing nothing.
+- No `GRANT OPTION`, no `LOCK TABLES`, no `*.*`.
+- Tests: `tests/portfolio_db/test_migrate_sweep_classification.py`, `tests/import_wizard/test_sweep_classification_1634.py`
+  (offline), `tests/portfolio_db/test_sweep_classification_live.py` (live, restricted users, throwaway MySQL 8.4).
+
+### Activity supersession (#1607)
+
+`migrate_activity_supersession` (openbb_portfolio, after `portfolio_erasure_lifecycle_guard`; dry run by default,
+`--apply` opt-in, owner, after a backup; two-phase grant text; refuses `openbb_fmp_cache_test` and every other schema
+but its own). Owner decision G2 (2026-12-18): a source correction that changes an activity's header (class, trade
+date or time, settle date, instrument) **supersedes** the activity. Headers, the `(trade_date, id)` keyset and
+`activity_revisions` stay immutable; no role gets UPDATE on a header column.
+
+- **One publish transaction** (`publish/activities.py`): a NEW activity with the corrected header and its revision 1
+  (same lineage key, `supersedes_revision_id` NULL), a publisher-written retiring revision on the OLD activity (its
+  effective content, `lifecycle='cancelled'`), the old pointer moved there with status `superseded` (existing
+  column UPDATE `activities (status, effective_revision_id)`), one `activity_supersessions` row (old, new, retiring
+  revision, generation) and both lifecycle rows. The row must declare `header_change` (part of its `revision_ref`);
+  an undeclared change is refused (`header_change_undeclared`), a declared one without a change too
+  (`header_change_mismatch`). The approval must be an **owner** decision (`supersession_needs_owner`); the decision
+  persister reports such a row `owner_pending` and never writes an automatic approval for it. The lineage lookup
+  skips superseded activities, so a later correction lands on the live head.
+- **`activity_supersessions`**: ids only. PK `(owner_id, old_activity_id)`, unique new activity and retiring revision
+  (a linear chain). Owner-scoped FKs to `activities` (both sides), `activity_revisions` and `canonical_generations`,
+  all `ON DELETE CASCADE`: the #1580 erasure removes the link with either side in the same row operation and needs
+  no DELETE on this table; it locks (`FOR SHARE`) and counts the links just before the revision deletes and records
+  the count (never the ids) as `activity_supersessions` in the tombstone's `erased_counts`. `BEFORE UPDATE` / `BEFORE DELETE` refuse every direct change (cascades fire no
+  trigger). `BEFORE INSERT` admits a row only when the old activity is `superseded` with the retiring revision of
+  this generation as its effective revision, and the new activity is `effective` on the same account with its
+  revision 1 of the same generation as its effective revision.
+- **Lifecycle guard v2.** `trg_activity_revision_lifecycles_bi_v2` keeps every #1683 check and also admits a
+  `cancelled` publisher row on a `superseded` activity, only for the `retiring_revision_id` of its supersession row.
+- **Reads.** The current read filters `status = 'effective'` (the old activity drops out); the as-known-at read
+  (#1653) picks the newest revision known at K, so a cut before the supersession still shows the old header and a
+  later cut shows only the new activity (the old one's pick is the cancelled retiring revision). The #1649
+  rebuild verifier counts two revisions per superseded row and checks the generation's supersession rows. The
+  #1673 re-point is unaffected: the cross-activity link is not a `supersedes_revision_id` link.
+- **Grants.** `pdp_publisher`: `SELECT, INSERT` on `activity_supersessions`. `pdp_reader` (and so the verifier user):
+  `SELECT`. `pdp_eraser`: column `SELECT (owner_id, old_activity_id, new_activity_id, retiring_revision_id,
+  generation_id)` for that count. `pdp_migrator` (definer): `SELECT` on what the triggers read (`MIGRATOR_GUARD_COLUMNS`, also kept by the
+  #1683 post-backfill revokes). No UPDATE or DELETE, no `GRANT OPTION`, no `*.*`.
+- Tests: `tests/portfolio_db/test_activity_supersession_1607.py` (offline),
+  `test_activity_supersession_live_1607.py` (live, restricted users, throwaway MySQL 8.4).
 
 ## 4. Pre-apply audit (owner runs at G2/G3)
 

@@ -24,8 +24,24 @@ account and one source and publishes it into ``openbb_portfolio`` (``activities`
   (``stale_correction``), so the pointer never moves backwards. A row whose
   content equals the effective revision is a replay of that row and writes
   nothing (``unchanged``). Header fields (class, dates, instrument) are not
-  updatable by the publisher; a correction that changes them is refused
-  (``header_change_unsupported``) and goes back to review.
+  updatable by the publisher: a correction that changes them **supersedes** the
+  activity (#1607, below).
+* **Header corrections supersede (#1607, owner decision G2).** A row that
+  changes the header must say so (``header_change=True``, part of its
+  :meth:`ActivityCandidate.revision_ref`); an undeclared change is refused
+  (``header_change_undeclared``) and a declared one without a change too
+  (``header_change_mismatch``). Its approval must be the **owner's**
+  (``supersession_needs_owner``; the decision persister never writes an
+  automatic approval for it, it reports ``owner_pending``). In the same
+  transaction the publisher inserts a NEW activity with the corrected header
+  and its revision 1 (same lineage key, ``supersedes_revision_id`` NULL: the
+  cross-activity link is not a revision link), appends a publisher-written
+  retiring revision to the OLD activity (its effective content with
+  ``lifecycle='cancelled'``), moves the old pointer there with status
+  ``superseded``, and records ``activity_supersessions`` (old, new, retiring
+  revision, generation). Headers, the ``(trade_date, id)`` keyset and revisions
+  stay immutable. The lineage lookup skips superseded activities, so it always
+  resolves the live head of the chain.
 * **Never publishes** held, unapproved, staged-only, flagged or unclassified
   rows. Every row needs an ``accepted`` ``reconciliation_decisions`` row naming
   exactly :meth:`ActivityCandidate.revision_ref` (content + lineage + predecessor),
@@ -100,7 +116,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from portfolio_utils.snaptrade_normalize.types import (
@@ -141,6 +157,11 @@ ROW_CORRECTED = "corrected"
 ROW_CANCELLED = "cancelled"
 ROW_UNCHANGED = "unchanged"
 ROW_ACTIONS = (ROW_CREATED, ROW_CORRECTED, ROW_CANCELLED, ROW_UNCHANGED)
+# #1607: counted only when present, so older receipts keep their shape; one
+# superseded row writes two revisions (the new activity's 1, the retiring one)
+ROW_SUPERSEDED = "superseded"
+_ROW_RETIRING = "retiring"  # the old activity's part of a supersession
+STATUS_SUPERSEDED = "superseded"
 
 FAULT_STAGES = (
     "locked",
@@ -156,6 +177,9 @@ FAULT_STAGES = (
     "lineage",
     "before_commit",
 )
+# #1607: reached only by a supersession batch (after the retiring revision's
+# pointer move, before its lifecycle row)
+SUPERSESSION_FAULT_STAGES = ("supersession",)
 MAX_ATTEMPTS = _snap.MAX_ATTEMPTS
 ER_DUP_ENTRY = _snap.ER_DUP_ENTRY
 ER_LOCK_DEADLOCK = _snap.ER_LOCK_DEADLOCK
@@ -197,9 +221,20 @@ SQL_RECEIPT = (
     "SELECT id, status, record_counts FROM ingest_receipts WHERE owner_id = %s "
     "AND target = %s AND candidate_sha256 = %s FOR SHARE"
 )
+SUPERSESSION_TABLE = "activity_supersessions"  # #1607
+SUPERSESSION_COLUMNS = (
+    "old_activity_id",
+    "new_activity_id",
+    "retiring_revision_id",
+    "generation_id",
+)
+# #1607: the live head of the lineage; a superseded activity keeps its links
 SQL_LINEAGE_LINKS = (
-    "SELECT activity_id FROM activity_source_links WHERE owner_id = %s "
-    "AND source_kind = %s AND source_key = %s AND link_state = 'primary' FOR SHARE"
+    "SELECT l.activity_id FROM activity_source_links l WHERE l.owner_id = %s "  # noqa: S608
+    "AND l.source_kind = %s AND l.source_key = %s AND l.link_state = 'primary' "
+    f"AND NOT EXISTS (SELECT 1 FROM {SUPERSESSION_TABLE} s "
+    "WHERE s.owner_id = l.owner_id AND s.old_activity_id = l.activity_id) "
+    "FOR SHARE"
 )
 ACTIVITY_LOCK_COLUMNS = (
     "id",
@@ -282,6 +317,13 @@ PRIVACY_COLUMNS = _snap.PRIVACY_COLUMNS
 SQL_INSERT_ACTIVITY = _insert("activities", ACTIVITY_COLUMNS)
 SQL_INSERT_REVISION = _insert("activity_revisions", REVISION_COLUMNS)
 SQL_INSERT_LINK = _insert("activity_source_links", LINK_COLUMNS)
+# #1607: the retiring revision copies the effective revision's content
+SQL_REVISION_CONTENT = (
+    "SELECT valid_as_of, original_type, "  # noqa: S608
+    + ", ".join(c for n in REVISION_AMOUNTS for c in (n, f"{n}_state"))
+    + ", currency, description FROM activity_revisions "
+    "WHERE owner_id = %s AND id = %s FOR SHARE"
+)
 # #1683: one lifecycle row per new revision, after the pointer compare-and-set
 LIFECYCLE_TABLE = "activity_revision_lifecycles"
 LIFECYCLE_COLUMNS = (
@@ -293,6 +335,9 @@ LIFECYCLE_COLUMNS = (
 )
 RECORDED_BY_PUBLISHER = "publisher"
 SQL_INSERT_LIFECYCLE = _insert(LIFECYCLE_TABLE, LIFECYCLE_COLUMNS)
+SQL_INSERT_SUPERSESSION = _insert(
+    SUPERSESSION_TABLE, ("owner_id", *SUPERSESSION_COLUMNS)
+)
 SQL_INSERT_RECEIPT = _snap.SQL_INSERT_RECEIPT
 SQL_INSERT_GENERATION = _snap.SQL_INSERT_GENERATION
 SQL_INSERT_LINEAGE = _snap.SQL_INSERT_LINEAGE
@@ -366,7 +411,9 @@ class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
     ``supersedes_content_sha256`` is ``None`` for the first revision of a lineage
     and the :attr:`content_sha256` of the corrected revision otherwise.
     ``staged`` and ``review_flags`` carry the normalizer/reconciliation hold
-    state: any of them refuses the batch.
+    state: any of them refuses the batch. ``header_change`` declares a
+    correction that changes the header (#1607): it supersedes the activity and
+    needs the owner's approval.
     """
 
     lineage_key: str = field(repr=False)
@@ -391,6 +438,7 @@ class ActivityRevisionRow:  # pylint: disable=too-many-instance-attributes
     supersedes_content_sha256: str | None = field(default=None, repr=False)
     staged: bool = False
     review_flags: tuple[str, ...] = ()
+    header_change: bool = False  # #1607: a declared header correction
 
     def header(self) -> tuple:
         """Activity header as stored (``trade_at`` as UTC naive)."""
@@ -434,19 +482,24 @@ class ActivityCandidate:
     rows: tuple[ActivityRevisionRow, ...] = ()
 
     def revision_ref(self, row: ActivityRevisionRow) -> str:
-        """``reconciliation_decisions.candidate_ref`` the row's approval must name."""
-        sha = sha256_json(
-            {
-                "v": PUBLISHER_VERSION,
-                "owner": self.owner_id,
-                "account": self.account_id,
-                "source": self.source_kind,
-                "lineage": row.lineage_key,
-                "content": row.content_sha256,
-                "supersedes": row.supersedes_content_sha256,
-            }
-        )
-        return f"activity:{sha}"
+        """``reconciliation_decisions.candidate_ref`` the row's approval must name.
+
+        A declared header change (#1607) adds ``"header_change": true``, so an
+        approval of a plain correction can never approve a supersession; refs
+        of other rows are unchanged.
+        """
+        body: dict[str, Any] = {
+            "v": PUBLISHER_VERSION,
+            "owner": self.owner_id,
+            "account": self.account_id,
+            "source": self.source_kind,
+            "lineage": row.lineage_key,
+            "content": row.content_sha256,
+            "supersedes": row.supersedes_content_sha256,
+        }
+        if row.header_change:
+            body["header_change"] = True
+        return f"activity:{sha256_json(body)}"
 
     @property
     def candidate_sha256(self) -> str:
@@ -523,6 +576,12 @@ def _check_row(  # noqa: PLR0912  # pylint: disable=too-many-branches
         raise PublishRefused("invalid_hash")
     if r.lifecycle == LIFECYCLE_CANCELLED and r.supersedes_content_sha256 is None:
         raise PublishRefused("cancellation_without_predecessor")
+    if r.header_change is not False and r.header_change is not True:
+        raise PublishRefused("invalid_row")
+    if r.header_change and (
+        r.supersedes_content_sha256 is None or r.lifecycle != LIFECYCLE_ACTIVE
+    ):
+        raise PublishRefused("invalid_header_change")
     _check_date(r.trade_date)
     _check_date(r.settle_date, optional=True)
     if r.time_precision not in TIME_PRECISIONS:
@@ -575,7 +634,7 @@ def _check_approvals(c: ActivityCandidate, approvals: Mapping[str, str]) -> None
 
 
 @dataclass
-class _Plan:
+class _Plan:  # pylint: disable=too-many-instance-attributes
     row: ActivityRevisionRow
     action: str
     approval_ref: str
@@ -583,12 +642,13 @@ class _Plan:
     revision_id: str | None = None
     revision_no: int = 1
     previous_revision_id: str | None = None
+    retiring: _Plan | None = None  # #1607: the old activity's part
 
 
 def _counts(plans: list[_Plan]) -> dict[str, int]:
     out = {"rows": len(plans), **{a: 0 for a in ROW_ACTIONS}}
     for p in plans:
-        out[p.action] += 1
+        out[p.action] = out.get(p.action, 0) + 1
     return out
 
 
@@ -651,13 +711,14 @@ def _check_approval(
     # Any hold or rejection naming the same ref wins over the approval (#1606),
     # including one recorded after it. Automatic rows give way to the owner's own
     # acceptance and, for a cancelled revision, the engine's source-cancellation
-    # record is tolerated; an owner hold or rejection always wins.
+    # record is tolerated; an owner rejection always wins, and an owner hold
+    # wins unless the owner released it for this batch hash (#1626).
     cur.execute(SQL_REF_DECISIONS, (c.owner_id, candidate_ref))
 
     def cancel_record(row: tuple) -> bool:
         return cancels and row[1] == "rejected" and row[3] == CLASS_CANCELLED
 
-    if _snap.blocking_decisions(cur.fetchall(), ref, cancel_record):
+    if _snap.blocking_decisions(cur.fetchall(), ref, cancel_record, c.candidate_sha256):
         raise PublishRefused("approval_overridden")
 
 
@@ -707,17 +768,73 @@ def _plan_row(
         return _Plan(r, ROW_UNCHANGED, ref, activity_id)
     if r.supersedes_content_sha256 != eff_sha:
         raise PublishRefused("stale_correction")
-    if r.header() != _stored_header(a):
-        raise PublishRefused("header_change_unsupported")
+    old_header = _stored_header(a)
+    next_no = max(int(x[1]) for x in revs) + 1
+    if (r.header() != old_header) != r.header_change:
+        raise PublishRefused(
+            "header_change_mismatch" if r.header_change else "header_change_undeclared"
+        )
+    if r.header_change:
+        return _plan_supersession(cur, c, r, ref, (activity_id, eff_id, next_no), a)
     action = ROW_CANCELLED if r.lifecycle == LIFECYCLE_CANCELLED else ROW_CORRECTED
+    return _Plan(r, action, ref, activity_id, str(uuid.uuid4()), next_no, eff_id)
+
+
+def _plan_supersession(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    cur: Any,
+    c: ActivityCandidate,
+    r: ActivityRevisionRow,
+    ref: str,
+    old: tuple[str, str, int],
+    a: tuple,
+) -> _Plan:
+    """Plan the new activity (revision 1) and the old one's retiring revision."""
+    owner = c.owner_id
+    old_id, eff_id, next_no = old
+    # G2 item 2: a header change is never published on an automatic approval
+    cur.execute(SQL_DECISION_POLICY, (owner, ref))
+    decided = cur.fetchone()
+    if decided is None or decided[0] != "owner":
+        raise PublishRefused("supersession_needs_owner")
+    cur.execute(SQL_REVISION_CONTENT, (owner, eff_id))
+    stored = cur.fetchone()
+    if stored is None:
+        raise PublishFailed("lineage_corrupt")
+    n = len(REVISION_AMOUNTS)
+    amounts = {
+        name: Amount(FieldState(stored[2 + 2 * i + 1]), stored[2 + 2 * i])
+        for i, name in enumerate(REVISION_AMOUNTS)
+    }
+    header = dict(zip(ACTIVITY_LOCK_COLUMNS, a))
+    retiring_row = ActivityRevisionRow(
+        lineage_key=r.lineage_key,
+        activity_class=header["activity_class"],
+        trade_date=header["trade_date"],
+        original_type=stored[1],
+        currency=stored[2 + 2 * n],
+        valid_as_of=r.valid_as_of,
+        trade_at=(
+            None
+            if header["trade_at"] is None
+            else header["trade_at"].replace(tzinfo=timezone.utc)
+        ),
+        time_precision=header["time_precision"],
+        settle_date=header["settle_date"],
+        instrument_id=header["instrument_id"],
+        description=stored[3 + 2 * n],
+        lifecycle=LIFECYCLE_CANCELLED,
+        **amounts,
+    )
+    retiring = _Plan(
+        retiring_row, _ROW_RETIRING, ref, old_id, str(uuid.uuid4()), next_no, eff_id
+    )
     return _Plan(
         r,
-        action,
+        ROW_SUPERSEDED,
         ref,
-        activity_id,
         str(uuid.uuid4()),
-        max(int(x[1]) for x in revs) + 1,
-        eff_id,
+        str(uuid.uuid4()),
+        retiring=retiring,
     )
 
 
@@ -758,9 +875,10 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
     generation_id: str,
     fault: Callable[[str], None],
     stamp: datetime,
+    before_lifecycle: Callable[[], None] | None = None,
 ) -> None:
     owner, r = c.owner_id, p.row
-    if p.action == ROW_CREATED:
+    if p.action in (ROW_CREATED, ROW_SUPERSEDED):
         trade_at = None if r.trade_at is None else _db_ts(r.trade_at)
         cur.execute(
             SQL_INSERT_ACTIVITY,
@@ -794,8 +912,11 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
         ),
     )
     fault("link")
-    if p.action != ROW_CREATED:
-        status = STATUS_REJECTED if p.action == ROW_CANCELLED else STATUS_EFFECTIVE
+    if p.action not in (ROW_CREATED, ROW_SUPERSEDED):
+        status = {
+            ROW_CANCELLED: STATUS_REJECTED,
+            _ROW_RETIRING: STATUS_SUPERSEDED,
+        }.get(p.action, STATUS_EFFECTIVE)
         cur.execute(
             SQL_SET_EFFECTIVE,
             (status, p.revision_id, owner, p.activity_id, p.previous_revision_id),
@@ -803,6 +924,8 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
         if cur.rowcount != 1:
             raise PublishFailed("effective_revision_moved")
         fault("status")
+    if before_lifecycle is not None:
+        before_lifecycle()
     # #1683: after the pointer compare-and-set (a created activity points at
     # its revision 1 from its insert); the table's trigger checks both
     cur.execute(
@@ -810,6 +933,41 @@ def _write_row(  # pylint: disable=too-many-arguments,too-many-positional-argume
         (p.revision_id, owner, r.lifecycle, RECORDED_BY_PUBLISHER, stamp),
     )
     fault("lifecycle")
+
+
+def _write_supersession(
+    cur: Any,
+    c: ActivityCandidate,
+    p: _Plan,
+    when: tuple[datetime, str, datetime],
+    fault: Callable[[str], None],
+) -> None:
+    """Retire the old activity and link it to its successor (#1607).
+
+    Order: retiring revision, its link, pointer compare-and-set with status
+    ``superseded``, the ``activity_supersessions`` row, then its lifecycle row
+    (the #1607 v2 lifecycle trigger admits ``superseded`` only for the
+    retiring revision of a recorded supersession).
+    """
+    observed, generation_id, stamp = when
+    old = p.retiring
+    assert old is not None  # noqa: S101  # nosec B101
+
+    def link() -> None:
+        assert old is not None  # noqa: S101  # nosec B101
+        cur.execute(
+            SQL_INSERT_SUPERSESSION,
+            (
+                c.owner_id,
+                old.activity_id,
+                p.activity_id,
+                old.revision_id,
+                generation_id,
+            ),
+        )
+        fault("supersession")
+
+    _write_row(cur, c, old, observed, generation_id, fault, stamp, link)
 
 
 def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
@@ -915,9 +1073,11 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
     written = [p for p in plans if p.action != ROW_UNCHANGED]
     for p in written:
         _write_row(cur, c, p, observed, generation_id, fault, stamp)
+        if p.retiring is not None:
+            _write_supersession(cur, c, p, (observed, generation_id, stamp), fault)
     # 7. lineage and the default AI-exclusion class (D5, PRD 15.3)
     tag = json.dumps({"source_kind": c.source_kind})
-    for p in written:
+    for p in [*written, *(p.retiring for p in written if p.retiring is not None)]:
         cur.execute(
             SQL_INSERT_LINEAGE,
             (
@@ -931,7 +1091,7 @@ def _publish_txn(  # pylint: disable=too-many-locals,too-many-arguments,too-many
             ),
         )
         subjects: list[tuple[str, str | None]] = [("activity_revisions", p.revision_id)]
-        if p.action == ROW_CREATED:
+        if p.action in (ROW_CREATED, ROW_SUPERSEDED):
             subjects.insert(0, ("activities", p.activity_id))
         for table, subject in subjects:
             cur.execute(
