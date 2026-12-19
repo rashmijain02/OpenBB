@@ -32,7 +32,8 @@ every ref from it and checks each one against the engine before writing:
   (1062) retries and resolves to ``existing``.
 * **Owner decisions win.** If any ``decided_by='owner'`` row names the ref, the
   persister writes nothing: an owner rejection or hold is kept and never
-  approved, whatever batch it was given to (#1606, most restrictive wins). An
+  approved, whatever batch it was given to (#1606, most restrictive wins),
+  unless the owner released the hold for this candidate's hash (#1626). An
   owner acceptance is returned as the approval only when it is at the current
   epoch **and** its ``owner_review_sha256`` equals this candidate's
   ``candidate_sha256`` (#1626): an approval the owner gave to another batch
@@ -48,8 +49,9 @@ every ref from it and checks each one against the engine before writing:
 
   **Any other stager** that builds the publisher's ``approvals`` map (or a
   snapshot ``approval_ref``) from owner rows must select them the same way:
-  accepted, current epoch, ``owner_review_sha256 == candidate_sha256``, and no
-  owner hold or rejection on the ref.
+  accepted, current epoch, ``owner_review_sha256 == candidate_sha256``, no
+  owner rejection on the ref, and no owner hold the owner has not released
+  for that hash (``snapshots.owner_hold_blocks``).
 * **Holds stick.** An engine acceptance is not written for a ref that already has
   a non-accepted ``auto_policy`` row; only an owner decision releases it. Held
   rows are written without a policy (the trigger allows ``deferred`` alone).
@@ -442,8 +444,9 @@ def _status(d: Decision, fact_decisions: set[str]) -> str:
 def _plan_owner(
     key: str, owner_rows: list[tuple], epoch: int, candidate_sha256: str
 ) -> _Plan:
-    # holds and rejections block whatever hash they carry (#1606); only an
-    # acceptance of *this* reviewed candidate is an approval (#1626)
+    # rejections block whatever hash they carry (#1606); a hold blocks unless
+    # the owner released it for *this* candidate hash, and only an acceptance
+    # of this reviewed candidate is an approval (#1626)
     outcomes = {r[1] for r in owner_rows}
     if "rejected" in outcomes:
         return _Plan(key, ST_OWNER_REJECTED, "skipped", None)
@@ -455,7 +458,10 @@ def _plan_owner(
         and r[5] is not None
         and r[5] == candidate_sha256
     )
-    if accepted and "deferred" not in outcomes:
+    held = _snap.owner_hold_blocks(
+        [(r[1], r[2], r[5]) for r in owner_rows], candidate_sha256
+    )
+    if accepted and not held:
         return _Plan(key, ST_OWNER_ACCEPTED, "skipped", accepted[0])
     return _Plan(key, ST_OWNER_PENDING, "skipped", None)
 

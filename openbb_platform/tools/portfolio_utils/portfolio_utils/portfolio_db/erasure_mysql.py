@@ -18,9 +18,11 @@ Scope, never widened:
   snapshots, lineage, AI-privacy rows of erased subjects, SnapTrade activity
   links, the revisions only they carried, activities with no other source, and
   transfer links between erased activities. Receipts stay, marked ``erased``.
-  When an erased generation was effective, the newest remaining (CSV, manual)
-  generation of that account and resource becomes effective again, so CSV and
-  Bank of America views keep working (FR-046).
+  When an erased generation was effective, the generation in force before it
+  becomes effective again (#1658: the nearest surviving predecessor along the
+  chain's in-force intervals, so an owner rollback stays in force); with no
+  such interval, the newest remaining (CSV, manual) generation of that account
+  and resource. CSV and Bank of America views keep working (FR-046).
 * **In-force history** (#1643, ``canonical_generation_intervals``): intervals
   of erased generations keep their bounds with ``generation_id`` cleared, so an
   as-of read inside one answers "erased" (no data), never another generation;
@@ -131,6 +133,16 @@ SQL_LOCK_CHAIN_HEAD = (
     "SELECT id FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
     "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
 )
+# #1658: one chain's in-force intervals (ids and instants only), for the
+# predecessor walk of the restore; the restore candidate, locked in its chain.
+SQL_CHAIN_INTERVALS = (
+    f"SELECT id, generation_id, in_force_from, in_force_to FROM {_intervals.TABLE} "
+    "WHERE owner_id = %s AND account_id = %s AND resource = %s ORDER BY id"
+)
+SQL_RESTORE_CANDIDATE = (
+    "SELECT id, generation_no FROM canonical_generations WHERE owner_id = %s "
+    "AND account_id = %s AND resource = %s AND id = %s FOR UPDATE"
+)
 PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
 # #1683: keyed by revision_id (no id column)
 LIFECYCLES = "activity_revision_lifecycles"
@@ -234,6 +246,41 @@ def nearest_survivors(
             to = erased[to]
         out.append((activity, rev, sup, to))
     return sorted(out, key=lambda r: (str(r[0]), str(r[1])))
+
+
+def predecessor_in_force(rows: Sequence[tuple[Any, Any, Any, Any]]) -> Any:
+    """Return the generation in force before the erased open interval (#1658).
+
+    ``rows`` are one chain's ``(id, generation_id, in_force_from, in_force_to)``
+    interval rows. Starting at the open interval (only when it is erased:
+    ``generation_id`` cleared), each step goes to the interval that ends where
+    the current one starts, inserted before it (the newest such row: writers
+    close and open at the same instant, so zero-length intervals chain by
+    insert order). Erased intervals are walked through; the first one with a
+    generation id is the answer, the nearest surviving predecessor (as #1673
+    re-points revisions). ``None`` when there is no open erased interval or
+    no surviving predecessor: the caller falls back to the newest remaining
+    generation.
+    """
+    open_rows = [r for r in rows if r[3] is None]
+    if len(open_rows) != 1 or open_rows[0][1] is not None:
+        return None
+    current, seen = open_rows[0], set()
+    while True:
+        seen.add(current[0])
+        before = [
+            r
+            for r in rows
+            if r[3] is not None
+            and r[3] == current[2]
+            and r[0] < current[0]
+            and r[0] not in seen
+        ]
+        if not before:
+            return None
+        current = max(before, key=lambda r: r[0])
+        if current[1] is not None:
+            return current[1]
 
 
 def _ids(cur: Any, sql: str, params: Sequence[Any]) -> list[Any]:
@@ -943,8 +990,11 @@ class MySqlErasureStore:
     def _restore_effective(
         cur: Any, owner: str, chains: set[tuple[str, str]], now: datetime
     ) -> None:
-        """Make the newest remaining generation effective where none is left.
+        """Restore a generation where the erasure left none effective.
 
+        #1658: the generation in force before the erased one
+        (:func:`predecessor_in_force`), so an owner rollback the erased
+        generation followed stays in force; else the newest remaining one.
         #1643: the chain's open interval (the erased generation's) is closed
         at the erasure instant and the restored generation's interval opened
         there (``erasure_restore``); with nothing left, the chain has no
@@ -958,13 +1008,20 @@ class MySqlErasureStore:
             )
             if cur.fetchone() is not None:
                 continue
-            cur.execute(
-                "SELECT id, generation_no FROM canonical_generations WHERE "
-                "owner_id = %s AND account_id = %s AND resource = %s "
-                "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE",
-                (owner, account, resource),
-            )
-            row = cur.fetchone()
+            cur.execute(SQL_CHAIN_INTERVALS, (owner, account, resource))
+            before = predecessor_in_force(list(cur.fetchall()))
+            row = None
+            if before is not None:
+                cur.execute(SQL_RESTORE_CANDIDATE, (owner, account, resource, before))
+                row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "SELECT id, generation_no FROM canonical_generations WHERE "
+                    "owner_id = %s AND account_id = %s AND resource = %s "
+                    "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE",
+                    (owner, account, resource),
+                )
+                row = cur.fetchone()
             if row is not None:
                 cur.execute(
                     "UPDATE canonical_generations SET effective_marker = 1, "
