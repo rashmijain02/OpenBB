@@ -294,6 +294,10 @@ def test_unknown_candidate_knob_is_rejected(client):
             "round_trip_pnl",
             '{"fills": [{"side": "buy", "price": Infinity, "quantity": 1}]}',
         ),
+        (
+            "limit_entry",
+            '{"as_of": "2024-01-12", "entry_price": 121.4, "atr": NaN}',
+        ),
     ],
 )
 def test_non_finite_numbers_are_a_clean_422(client, path, body):
@@ -327,13 +331,14 @@ TOOLS = {
     "story_replay_recommendations",
     "story_institutional_summary",
     "story_indicator_config",
+    "story_limit_entry_paper_fills",
 }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["portfolio-read", "portfolio-ops"])
 async def test_portfolio_profiles_expose_the_tools(profile, providers):
-    """Both Portfolio profiles admit the six tools."""
+    """Both Portfolio profiles admit the seven tools."""
     names = {tool.name for tool in await (await _server(profile)).list_tools()}
     assert names >= TOOLS
 
@@ -357,3 +362,184 @@ async def test_round_trip_over_mcp(providers):
     ]
     result = await mcp.call_tool("story_round_trip_pnl", {"fills": fills})
     assert result.structured_content["gross"] == pytest.approx(100.0)
+
+
+# --- #1753: limit-entry planning and paper fills (techtrade/01 section 4.6) ---
+
+# The notebook's synthetic levels: entry 121.40, ATR 1.90, EMA-20 120.00.
+# Hand-worked: stop = 121.40 - 2 x 1.90 = 117.60; target = 121.40 + 2 x 3.80 =
+# 129.00; limit = max(120.00, 121.40 - 1.90 = 119.50) = 120.00. The 1% risk
+# budget on the abstract 100000 notional is 1000: market shares
+# floor(1000 / 3.80) = 263, limit shares floor(1000 / 2.40) = 416 and the
+# limit R:R is (129.00 - 120.00) / 2.40 = 3.75.
+LIMIT_BODY = {
+    "as_of": "2024-01-12",
+    "score": 0.72,
+    "entry_price": "121.40",
+    "atr": "1.90",
+    "ema_fast": "120.00",
+    "slippage_bps": "0",
+}
+
+
+def _bar(session, o, h, low, c):
+    return {"session": session, "open": o, "high": h, "low": low, "close": c}
+
+
+TOUCH = [
+    _bar("2024-01-16", "121.4", "122.5", "120.5", "122"),
+    _bar("2024-01-17", "122.0", "122.4", "119.9", "121"),
+    _bar("2024-01-18", "121.0", "129.5", "120.8", "129"),
+]
+GAP = [
+    _bar("2024-01-16", "121.4", "122.5", "120.5", "122"),
+    _bar("2024-01-17", "118.5", "119.5", "118.0", "119"),
+    _bar("2024-01-18", "119.0", "129.5", "118.8", "129"),
+]
+EXPIRED = [
+    _bar("2024-01-16", "122", "123", "121", "122.5"),
+    _bar("2024-01-17", "122", "123", "121", "122.5"),
+    _bar("2024-01-18", "122", "123", "121", "122.5"),
+    _bar("2024-01-19", "121", "122", "119", "120"),
+]
+
+
+def _limit(client, **overrides):
+    return client.post(f"{PREFIX}/limit_entry", json={**LIMIT_BODY, **overrides})
+
+
+def test_limit_entry_plan_matches_the_hand_worked_levels(client):
+    """The plan carries the patient limit entry beside the market entry."""
+    response = _limit(client)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["synthetic"] is True
+    plan = body["plan"]
+    assert plan["action"] == "BUY"
+    assert plan["limit_available"] is True
+    assert float(plan["entry_price"]) == pytest.approx(121.40)
+    assert float(plan["stop_price"]) == pytest.approx(117.60)
+    assert float(plan["target_price"]) == pytest.approx(129.00)
+    assert float(plan["position_size"]) == 263
+    assert float(plan["entry_limit_price"]) == pytest.approx(120.00)
+    assert float(plan["limit_position_size"]) == 416
+    assert plan["limit_risk_reward"] == pytest.approx(3.75)
+    assert plan["entry_limit_expiry_bars"] == 3
+    assert body["workbook_limit_columns"] == {
+        "Limit Entry": plan["entry_limit_price"],
+        "Limit Shares": plan["limit_position_size"],
+        "Limit R:R": plan["limit_risk_reward"],
+    }
+
+
+def test_limit_mode_swaps_the_entry_for_a_gtc_limit_leg(client):
+    """entry_mode=limit: a GTC entry_limit at 120.00 and every leg re-sized."""
+    orders = _limit(client).json()["orders"]
+    entry = orders[0]
+    assert entry["intent"] == "entry_limit"
+    assert entry["order_type"] == "limit"
+    assert entry["tif"] == "gtc"
+    assert entry["expiry_bars"] == 3
+    assert float(entry["limit_price"]) == pytest.approx(120.00)
+    assert {float(order["quantity"]) for order in orders} == {416}
+    assert "entry" not in {order["intent"] for order in orders}
+
+
+def test_market_mode_keeps_the_market_entry(client):
+    """entry_mode=market leaves the plan's orders unchanged."""
+    orders = _limit(client, entry_mode="market").json()["orders"]
+    assert orders[0]["intent"] == "entry"
+    assert orders[0]["order_type"] == "market"
+    assert float(orders[0]["quantity"]) == 263
+
+
+def test_breakout_preset_has_no_limit_entry(client):
+    """Breakout plans stay market-only: the limit fields are null."""
+    body = _limit(client, preset="breakout").json()
+    assert body["plan"]["limit_available"] is False
+    assert body["plan"]["entry_limit_price"] is None
+    assert body["plan"]["limit_position_size"] is None
+    assert body["orders"][0]["intent"] == "entry"
+
+
+def test_limit_paper_fill_outcomes(client):
+    """Touch fills at the limit, a gap-through at the open, else it expires."""
+    scenarios = [
+        {"name": "touch", "bars": TOUCH},
+        {"name": "gap", "bars": GAP},
+        {"name": "expired", "bars": EXPIRED},
+    ]
+    response = _limit(client, scenarios=scenarios)
+    assert response.status_code == 200, response.text
+    touch, gap, expired = response.json()["scenarios"]
+
+    assert touch["outcome"] == "filled"
+    assert touch["fills"][0]["order_ref"] == "DEMO:entry_limit"
+    assert float(touch["fills"][0]["price"]) == pytest.approx(120.00)
+    assert touch["fills"][0]["timestamp"].startswith("2024-01-17")
+    # Bar 3's high 129.5 reaches the 129.00 target.
+    assert touch["fills"][1]["order_ref"] == "DEMO:exit_target"
+    assert float(touch["fills"][1]["price"]) == pytest.approx(129.00)
+    assert touch["cancellations"] == []
+
+    assert gap["outcome"] == "filled"
+    assert float(gap["fills"][0]["price"]) == pytest.approx(118.50)
+
+    assert expired["outcome"] == "expired"
+    assert expired["fills"] == []
+    assert expired["cancellations"] == [
+        {"order_ref": "DEMO:entry_limit", "reason": "expired", "bars": 3}
+    ]
+
+
+def test_slippage_is_adverse_on_the_limit_fill(client):
+    """10 bps of slippage on a 120.00 buy costs 0.12 a share."""
+    body = _limit(
+        client, slippage_bps="10", scenarios=[{"name": "touch", "bars": TOUCH}]
+    ).json()
+    fill = body["scenarios"][0]["fills"][0]
+    assert float(fill["price"]) == pytest.approx(120.12)
+
+
+def test_limit_entry_never_calls_a_provider(client, monkeypatch):
+    """Synthetic only: no Platform provider is touched."""
+
+    def _refuse():
+        raise AssertionError("the limit-entry tool must not call a provider")
+
+    monkeypatch.setattr(techtrade_story, "_obb", _refuse)
+    response = _limit(client, scenarios=[{"name": "touch", "bars": TOUCH}])
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # A bar on the plan date would be look-ahead.
+        {"scenarios": [{"name": "x", "bars": [_bar("2024-01-12", 1, 2, 1, 1)]}]},
+        # Sessions must strictly increase.
+        {"scenarios": [{"name": "x", "bars": [TOUCH[1], TOUCH[0]]}]},
+        # A low above the high is not a bar.
+        {"scenarios": [{"name": "x", "bars": [_bar("2024-01-16", 2, 1, 3, 2)]}]},
+        {"scenarios": [{"name": str(i), "bars": TOUCH} for i in range(11)]},
+        {"scenarios": [{"name": "x", "bars": TOUCH * 100}]},
+        {"account_id": "anything"},
+        {"risk": 0.5},
+        {"entry_price": "0"},
+    ],
+)
+def test_limit_entry_rejects_bad_input(client, overrides):
+    """Look-ahead, malformed or unbounded input is a 422."""
+    assert _limit(client, **overrides).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_limit_entry_over_mcp(providers):
+    """A real MCP tool call returns the expired-limit cancellation."""
+    mcp = await _server("portfolio-read")
+    result = await mcp.call_tool(
+        "story_limit_entry_paper_fills",
+        {**LIMIT_BODY, "scenarios": [{"name": "expired", "bars": EXPIRED}]},
+    )
+    scenario = result.structured_content["scenarios"][0]
+    assert scenario["outcome"] == "expired"
