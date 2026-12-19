@@ -114,7 +114,7 @@ REFUSED_DATABASES = frozenset(
 ENV_PREFIX = "PDP_PUBLISHER_DB_"
 
 RESOURCES = ("positions", "balances")
-PUBLISHABLE_SOURCES = ("snaptrade", "csv_import", "manual")  # csv_legacy: importer
+PUBLISHABLE_SOURCES = ("snaptrade", "csv_import", "manual")  # csv_legacy: #1625
 COMPLETE = "complete"
 COMPLETE_EMPTY = "complete_empty"
 RECEIPT_TARGET = {r: f"snapshot:{r}" for r in RESOURCES}
