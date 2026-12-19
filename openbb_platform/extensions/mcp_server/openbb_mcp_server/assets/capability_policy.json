@@ -2,7 +2,7 @@
   "schema_version": 1,
   "operation_catalog": {
     "file": "capability_policy_operations.csv",
-    "sha256": "63ca4cd96b4f83398aa8e6a0fec7d4d901dd177d5c729035a7bde544d140073e"
+    "sha256": "e355a9ca53e79eeeceb1890dc3ebe23c04d0c4c2189f1768c9f6fd5f81168caf"
   },
   "reviewed_metadata_ids": [
     "platform:profile:platform-standard",
@@ -354,7 +354,8 @@
         "/api/v1/story/techtrade/actionable_plans",
         "/api/v1/story/techtrade/round_trip_pnl",
         "/api/v1/story/techtrade/replay",
-        "/api/v1/story/techtrade/indicator_config"
+        "/api/v1/story/techtrade/indicator_config",
+        "/api/v1/story/techtrade/limit_entry"
       ],
       "disposition": "direct",
       "access_class": "provider_read",
@@ -1272,9 +1273,10 @@
           "story_actionable_plans",
           "story_round_trip_pnl",
           "story_replay_recommendations",
-          "story_indicator_config"
+          "story_indicator_config",
+          "story_limit_entry_paper_fills"
         ],
-        "rationale": "TechTrade notebook calculations for Portfolio read and ops profiles.",
+        "rationale": "TechTrade notebook calculations for Portfolio read and ops profiles. story_limit_entry_paper_fills (#1753) is synthetic only: caller-supplied levels and bars, no provider, account or held-position read.",
         "verification_level": "policy_reviewed_runtime_inventory",
         "verification_evidence": [
           "openbb_platform/extensions/mcp_server/openbb_mcp_server/story_adapters/techtrade_story.py",

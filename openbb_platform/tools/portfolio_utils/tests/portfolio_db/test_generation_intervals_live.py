@@ -414,8 +414,9 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
     _gap()
     assert _erase(w, control, store)["status"] == "erased"
     _gap()
-    # the erasure restored the newest remaining generation, g2
-    assert e.effective_id() == g2
+    # #1658: the erasure restored the generation in force before g3 (g1, the
+    # owner's rollback), never the newest remaining one (g2)
+    assert e.effective_id() == g1
     _backfill_reproduces_erasure(w, (g1, g2))
     epoch = int(
         _exec(
@@ -434,7 +435,7 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
         (g2, "publish"),
         (g1, "rollback"),
         (None, "publish"),  # g3, erased: bounds kept, id cleared
-        (g2, "erasure_restore"),
+        (g1, "erasure_restore"),  # #1658: the rollback stays in force
         (g4, "publish"),
     ]
     t3, erased_at = hist[3][2], hist[3][3]
@@ -442,9 +443,11 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
     assert as_of(w, mid(t1, t2)) == (g1, False)
     assert as_of(w, mid(t2, r1)) == (g2, False)
     assert as_of(w, mid(r1, t3)) == (g1, False)
-    assert window_as_of(w, mid(r1, t3)) == g2  # the reported bug
+    # the reported #1643 bug (g2 restored reopened its window) needed the old
+    # newest-remaining restore; since #1658 g1 is restored and g2 stays closed
+    assert window_as_of(w, mid(r1, t3)) == g1
     assert as_of(w, mid(t3, erased_at)) == (None, True)  # erased
-    assert as_of(w, mid(erased_at, t4)) == (g2, False)  # restored
+    assert as_of(w, mid(erased_at, t4)) == (g1, False)  # restored (#1658)
     assert as_of(w, t4.replace(year=t4.year + 1)) == (g4, False)
 
     svc = ReadService(PortfolioReadRepository(w.reader_conn, w.s.core_db))
@@ -477,29 +480,66 @@ def test_erasure_restore_keeps_history_and_answers_erased(world: World):
     econn.close()
 
 
-def _backfill_reproduces_erasure(w: World, gens: tuple[str, str]) -> None:
-    """#1643 review: the backfill rebuilds an erased successor and its restore.
+def test_erasure_walks_erased_predecessors_to_the_rollback_target(world: World):
+    """#1658: two SnapTrade generations after an owner rollback, both erased.
 
-    Same as the writers' history except two documented approximations: the
-    erased period has no number, and the restore is dated at the owner's
-    tombstone ``erased_at`` (tombstones are owner-wide), not the commit instant.
+    The restore walks back through both erased periods to g1 (the rollback
+    target), never g2 (the newest remaining, which the owner rolled away
+    from). Canary: neither erased generation's id survives anywhere in the
+    interval history, and no read of any instant returns it.
+    """
+    e = Env(world)
+    w = e.w
+    control = control_for(w)
+    g1 = publish(e, 0, "csv_import")
+    g2 = publish(e, 1, "csv_import")
+    d1 = rollback(e, g1, g2)
+    g3 = publish(e, 2, "snaptrade")
+    g4 = publish(e, 3, "snaptrade")
+    assert e.effective_id() == g4
+    _gap()
+    assert _erase(w, control, _store(w))["status"] == "erased"
+    assert e.effective_id() == g1
+    hist = intervals(w)
+    assert [(h[0], h[4]) for h in hist] == [
+        (g1, "publish"),
+        (g2, "publish"),
+        (g1, "rollback"),
+        (None, "publish"),
+        (None, "publish"),
+        (g1, "erasure_restore"),
+    ]
+    assert not {g3, g4} & {h[0] for h in hist}
+    r1 = decided_at(w, d1.decision_id)
+    instants = [h[2] for h in hist] + [r1, hist[-1][2].replace(year=2100)]
+    for when in instants:
+        gid, _erased = as_of(w, when)
+        assert gid not in (g3, g4), when
+    # the label stays "rolled back": the owner's rollback is what is in force
+    svc = ReadService(PortfolioReadRepository(w.reader_conn, w.s.core_db))
+    env = svc.read_resource(w.owner, w.account, "positions")
+    assert "rolled_back" in [x["code"] for x in env["warnings"]]
+    assert g3 not in repr(env) and g4 not in repr(env)
+
+
+def _backfill_reproduces_erasure(w: World, gens: tuple[str, str]) -> None:
+    """#1643 review: the backfill over the rows of an erased successor.
+
+    #1658: the restore put back g1, the generation in force before the erased
+    one, and cleared its ``superseded_at``, so the rows no longer show the
+    erased period. The backfill (for chains with no interval yet, i.e. data
+    from before #1643, whose erasures restored the newest remaining
+    generation) attributes it to the generation in force before, its
+    documented approximation. Erased content never comes back: the erased
+    generation is in neither history.
     """
     g1, g2 = gens
     written = [(g, n, a, b) for g, n, a, b, _o in intervals(w)]
-    filled = _backfill_copy(w, 5)
-    (tomb,) = _exec(
-        w.admin(),
-        "SELECT erased_at FROM erasure_tombstones WHERE owner_id=%s",
-        (w.owner,),
-    ).fetchall()
-    assert [g for g, *_r in filled] == [g1, g2, g1, None, g2]
-    assert [g for g, *_r in written] == [g1, g2, g1, None, g2]
-    assert filled[:3] == written[:3]
-    erased_w, erased_f = written[3], filled[3]
-    assert erased_f[1] is None and erased_w[1] == 3
-    assert erased_f[2] == erased_w[2]  # the erased successor's start is exact
-    assert erased_f[3] == tomb[0] <= erased_w[3]  # restore: the tombstone instant
-    assert filled[4] == (g2, 2, tomb[0], None)
+    filled = _backfill_copy(w, 3)
+    assert [g for g, *_r in written] == [g1, g2, g1, None, g1]
+    assert [g for g, *_r in filled] == [g1, g2, g1]
+    assert filled[:2] == written[:2]
+    assert filled[2][:3] == written[2][:3] and filled[2][3] is None
 
 
 # ---- review fixes (#1643): INSERT guard, rollout order, revoke, fail closed --------
@@ -670,9 +710,10 @@ def test_backfill_after_new_code_publishes_then_revoke(world: World, monkeypatch
     g6 = publish(e, 5, "snaptrade")
     _gap()
     assert _erase(w, control, _store(w))["status"] == "erased"
-    assert e.effective_id() == g5  # the newest remaining generation
+    # #1658: g4, in force before g6 (the owner rolled g5 back), not g5
+    assert e.effective_id() == g4
     tail = [(h[0], h[4]) for h in intervals_by_start(w, w.account)][-2:]
-    assert tail == [(None, "publish"), (g5, "erasure_restore")]  # g6 erased
+    assert tail == [(None, "publish"), (g4, "erasure_restore")]  # g6 erased
     assert g6 not in {h[0] for h in intervals(w)}
 
 
@@ -995,3 +1036,30 @@ def test_genuine_pre_1643_erasure_still_sets_p(world: World, monkeypatch):
     w = world
     _old_code_then_backfill(w, monkeypatch, erase_before=True)
     assert _p_flag(w) == 1
+
+
+def test_history_query_as_reader_excludes_the_rolled_away_generation(world: World):
+    """#1659: the widgets' interval query runs as ``pdp_reader`` (no new grant)
+    and, on the writers' real rows, names exactly the generation the owner
+    rolled back from; a generation put back in force later is kept.
+    """
+    canonical = pytest.importorskip("openbb_portfolio.canonical")
+    e = Env(world)
+    w = e.w
+    g1 = publish(e, 0, "csv_import")
+    g2 = publish(e, 1, "csv_import")
+    rollback(e, g1, g2)
+
+    def away() -> set[str]:
+        conn = w.reader_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(canonical._INTERVALS_SQL, (w.owner,))
+            return canonical.rolled_away(list(cur.fetchall()))
+        finally:
+            conn.close()
+
+    assert away() == {g2}
+    g3 = publish(e, 2, "csv_import")
+    rollback(e, g2, g3)  # g2 back in force; g3 rolled away from
+    assert away() == {g3}

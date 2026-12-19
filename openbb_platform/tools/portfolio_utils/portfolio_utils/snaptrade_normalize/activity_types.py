@@ -39,6 +39,9 @@ OUTCOME_CONFLICT = "conflict"
 
 KIND_UNKNOWN = "unknown"
 
+# Coverage note and review flag: a wash-sale field rode on the record (#1662).
+NOTE_WASH_SALE_FIELD = "wash_sale_field_unmodelled"
+
 # Review flags that do NOT block publication (informational only).
 NONBLOCKING_FLAGS = frozenset({"transfer_counterpart_unmatched"})
 

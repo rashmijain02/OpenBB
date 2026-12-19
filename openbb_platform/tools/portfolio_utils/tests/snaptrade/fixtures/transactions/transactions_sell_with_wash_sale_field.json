@@ -1,0 +1,86 @@
+{
+  "data": [
+    {
+      "transaction_id": "CANARY-TX-0031",
+      "type": "SELL",
+      "date": "2026-11-10T00:00:00Z",
+      "description": "CANARY SELL CNRYX at a loss",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "800.00",
+      "price": "80.00",
+      "units": "-10",
+      "fee": "0",
+      "fx_rate": null,
+      "wash_sale_disallowed_loss": "100.00"
+    },
+    {
+      "transaction_id": "CANARY-TX-0032",
+      "type": "SELL",
+      "date": "2026-11-10T00:00:00Z",
+      "description": "CANARY SELL CNRYX at a loss",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "800.00",
+      "price": "80.00",
+      "units": "-10",
+      "fee": "0",
+      "fx_rate": null,
+      "wash_sale_disallowed_loss": null
+    },
+    {
+      "transaction_id": "CANARY-TX-0033",
+      "type": "SELL",
+      "date": "2026-11-10T00:00:00Z",
+      "description": "CANARY SELL CNRYX at a loss",
+      "instrument": {
+        "kind": "stock",
+        "id": "00000000-0000-4000-8000-000000000301",
+        "symbol": "CNRYX",
+        "raw_symbol": "CNRYX",
+        "description": "CANARY SYNTHETIC CORP",
+        "currency": "USD",
+        "exchange": "CANARY-XNYS",
+        "figi_instrument": null
+      },
+      "priced_in": {
+        "kind": "cash",
+        "code": "USD"
+      },
+      "amount": "800.00",
+      "price": "80.00",
+      "units": "-10",
+      "fee": "0",
+      "fx_rate": null
+    }
+  ],
+  "pagination": {
+    "offset": 0,
+    "limit": 4,
+    "total": 3
+  }
+}
