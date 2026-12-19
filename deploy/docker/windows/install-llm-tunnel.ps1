@@ -10,6 +10,8 @@
   hidden at logon and every 5 minutes (never starting a second instance while
   one runs). No admin rights are needed. It never starts, stops or restarts
   LiteLLM. Log: %LOCALAPPDATA%\OpenBB\llm-tunnel.log
+  The task runs a copy of the runner in %LOCALAPPDATA%\OpenBB\llm-tunnel\, so
+  it keeps working after the checkout it was installed from is deleted.
 
 .EXAMPLE
   pwsh -File install-llm-tunnel.ps1
@@ -34,11 +36,43 @@ function Get-TunnelTask {
     Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 }
 
+# The task runs a per-user copy of the runner, never the checkout's file, so
+# deleting the checkout or worktree it was installed from cannot break it (#1484).
+function Get-StableRunnerDir {
+    Join-Path $env:LOCALAPPDATA 'OpenBB\llm-tunnel'
+}
+
+function Install-TunnelRunner {
+    param(
+        [string]$Source = (Join-Path $PSScriptRoot 'run-llm-tunnel.ps1'),
+        [string]$Destination = (Get-StableRunnerDir)
+    )
+    if (-not (Test-Path -LiteralPath $Source)) { throw "Missing $Source" }
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $target = Join-Path $Destination 'run-llm-tunnel.ps1'
+    Copy-Item -LiteralPath $Source -Destination $target -Force
+    $target
+}
+
+function Get-TunnelArguments {
+    param(
+        [Parameter(Mandatory)][string]$Runner,
+        [Parameter(Mandatory)][string]$SshHost,
+        [Parameter(Mandatory)][int]$RemotePort,
+        [Parameter(Mandatory)][int]$LocalPort
+    )
+    '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
+        "-File `"$Runner`" -SshHost `"$SshHost`" -RemotePort $RemotePort -LocalPort $LocalPort"
+}
+
 # The tunnel's own ssh client, matched by its -R loopback forward (never LiteLLM).
 function Get-TunnelSsh {
     Get-CimInstance Win32_Process -Filter "Name = 'ssh.exe'" |
         Where-Object { $_.CommandLine -match $forwardPattern }
 }
+
+# Dot-sourced (tests): load the functions only; never install or report.
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($Status) {
     $task = Get-TunnelTask
@@ -72,14 +106,21 @@ if ($Uninstall) {
     Get-TunnelSsh | ForEach-Object {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
+    $stable = Get-StableRunnerDir
+    if (Test-Path -LiteralPath $stable) {
+        try {
+            Remove-Item -LiteralPath $stable -Recurse -Force
+            Write-Host "Removed the runner copy in $stable."
+        } catch {
+            Write-Warning "Could not remove $stable; delete it by hand."
+        }
+    }
     exit 0
 }
 
-$runner = Join-Path $PSScriptRoot 'run-llm-tunnel.ps1'
-if (-not (Test-Path $runner)) { throw "Missing $runner" }
+$runner = Install-TunnelRunner
 $pwsh = (Get-Command pwsh.exe).Source
-$arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
-    "-File `"$runner`" -SshHost `"$SshHost`" -RemotePort $RemotePort -LocalPort $LocalPort"
+$arguments = Get-TunnelArguments -Runner $runner -SshHost $SshHost -RemotePort $RemotePort -LocalPort $LocalPort
 
 $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name

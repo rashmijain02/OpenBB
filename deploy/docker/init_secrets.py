@@ -25,8 +25,9 @@ Creates, all mode 600 under OPENBB_ENV_DIR:
   Docker host to log in. Never added to any Workspace connection.
 * ``secrets/pi_widget_backend_token``: ``PI_WIDGET_BACKEND_TOKEN`` from
   ``generated.env`` (#1535), re-synced on every run (empty when it has
-  none, so compose can start); mounted only into advisor-demo for its
-  trust bar, instead of the whole ``generated.env``.
+  none, so compose can start); mounted only into advisor-demo,
+  portfolio-intel-ux and mcp-server (#1484). No container loads
+  ``generated.env`` itself.
 * ``secrets/advisor_demo_token``: the advisor demo's bearer token (PR #1491
   F1), generated the same way; mounted only into advisor-demo and added by
   seed_workspace.py to the Advisor Demo connection and custom agent headers.
