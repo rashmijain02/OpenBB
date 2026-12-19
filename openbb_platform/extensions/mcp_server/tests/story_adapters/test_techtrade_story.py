@@ -7,6 +7,9 @@ by hand.
 
 # pylint: disable=redefined-outer-name,unused-argument
 
+from datetime import date, timedelta
+from decimal import InvalidOperation
+
 import pandas as pd
 import pytest
 from fastapi import FastAPI
@@ -404,6 +407,12 @@ EXPIRED = [
 ]
 
 
+LONG_PATH = [
+    _bar(str(date(2024, 1, 13) + timedelta(days=i)), "121", "122", "120", "121")
+    for i in range(251)
+]
+
+
 def _limit(client, **overrides):
     return client.post(f"{PREFIX}/limit_entry", json={**LIMIT_BODY, **overrides})
 
@@ -522,7 +531,8 @@ def test_limit_entry_never_calls_a_provider(client, monkeypatch):
         # A low above the high is not a bar.
         {"scenarios": [{"name": "x", "bars": [_bar("2024-01-16", 2, 1, 3, 2)]}]},
         {"scenarios": [{"name": str(i), "bars": TOUCH} for i in range(11)]},
-        {"scenarios": [{"name": "x", "bars": TOUCH * 100}]},
+        # 251 valid, strictly increasing bars: one over the per-scenario cap.
+        {"scenarios": [{"name": "x", "bars": LONG_PATH}]},
         {"account_id": "anything"},
         {"risk": 0.5},
         {"entry_price": "0"},
@@ -543,3 +553,97 @@ async def test_limit_entry_over_mcp(providers):
     )
     scenario = result.structured_content["scenarios"][0]
     assert scenario["outcome"] == "expired"
+
+
+def test_the_bar_cap_admits_exactly_250_bars(client):
+    """The 251-bar rejection is the cap, not another check."""
+    path = LONG_PATH[:250]
+    response = _limit(client, scenarios=[{"name": "x", "bars": path}])
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # 2 x 99.9 ATR below 100 is a negative stop.
+        {"entry_price": "100", "atr": "99.9", "ema_fast": None},
+        {"entry_price": "100", "atr": "1000", "ema_fast": None},
+        # Exactly at zero is not a price either.
+        {"entry_price": "100", "atr": "50", "ema_fast": None},
+        # 1000 risk / 0.0002 a share would be 5M shares of a 10M stock.
+        {"entry_price": "10000000", "atr": "0.0001", "ema_fast": None},
+        # 1% of 100 over 2 x 0.49 is just over the 100k notional.
+        {"entry_price": "100", "atr": "0.49", "ema_fast": None},
+    ],
+)
+def test_degenerate_levels_are_a_422(client, overrides):
+    """A non-positive stop or a position above the sizing notional is refused.
+
+    The request validator refuses it (a validation error list) before the
+    engine runs, not the post-build notional check.
+    """
+    response = _limit(client, **overrides)
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_a_short_plan_may_have_a_wide_stop(client):
+    """A short's stop sits above the entry, so a wide ATR is still a price."""
+    response = _limit(client, direction="short", score=-0.72, atr="60", ema_fast=None)
+    assert response.status_code == 200, response.text
+
+
+def test_the_market_notional_boundary_is_admitted(client):
+    """At 0.50 ATR the market leg is exactly the 100k notional: admitted."""
+    response = _limit(
+        client, entry_price="100", atr="0.5", ema_fast=None, entry_mode="market"
+    )
+    assert response.status_code == 200, response.text
+    assert float(response.json()["orders"][0]["quantity"]) == 1000
+
+
+def test_an_oversized_limit_leg_is_a_422(client):
+    """The tighter limit stop can size past the notional: 1666 x 99.60."""
+    response = _limit(client, entry_price="100", atr="0.5", ema_fast="99.6")
+    assert response.status_code == 422
+    assert "position_notional_exceeds_sizing_notional" in response.text
+
+
+def test_a_well_formed_ema_is_admitted(client):
+    """Control for the cases below: a 2-place EMA-20 is a 200."""
+    assert _limit(client, ema_fast="120.11").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1e-30",  # the 500 the review found, via rules.position_size
+        "0.00005",  # below the 0.0001 floor
+        "120.1111111",  # 7 decimal places
+        "1" + "0" * 200_000,  # a 200k-digit value
+    ],
+)
+def test_tiny_or_long_decimals_are_a_422(client, value):
+    """Prices below the floor or past the digit limits never reach the engine.
+
+    The EMA-20 is the probe: no other level check would catch it.
+    """
+    for field in ("ema_fast", "atr", "entry_price"):
+        response = _limit(client, **{field: value})
+        assert response.status_code == 422, field
+        assert isinstance(response.json()["detail"], list), field
+
+
+@pytest.mark.parametrize("error", [InvalidOperation, ZeroDivisionError, ValueError])
+def test_engine_errors_are_a_generic_422(client, monkeypatch, error):
+    """An engine failure is a 422 with a code, never its message."""
+
+    def _boom(*_args, **_kwargs):
+        raise error("secret-detail 123.45")
+
+    monkeypatch.setattr(techtrade_story, "build_plans", _boom)
+    response = _limit(client)
+    assert response.status_code == 422
+    assert response.json()["detail"] == {"error": "limit_entry_unprocessable"}
+    assert "secret-detail" not in response.text
+    assert "123.45" not in response.text

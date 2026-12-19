@@ -49,7 +49,7 @@ from openbb_techtrade.engine.story_analytics import (
     round_trip_pnl,
 )
 from openbb_techtrade.execution.broker import PaperBroker, simulate
-from openbb_techtrade.models import MoverSignal
+from openbb_techtrade.models import EntryExitRule, MoverSignal
 from openbb_techtrade.tuning.tuned_defaults import read_tuned
 from pydantic import (
     AfterValidator,
@@ -67,6 +67,10 @@ MAX_FILLS = 100
 MAX_REPLAYS = 25
 MAX_SCENARIOS = 10
 MAX_SCENARIO_BARS = 250
+# The engine's stop rule (build_plans sizes every preset with the default
+# EntryExitRule) and its abstract sizing notional (engine.plan).
+_STOP_MULT = Decimal(str(EntryExitRule().atr_stop_mult))
+_SIZING_NOTIONAL = Decimal("100000")
 _SYMBOL = Annotated[
     str, Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9.\-^=]+$")
 ]
@@ -94,7 +98,13 @@ _POSITIVE = Annotated[
 _PRICE = Annotated[
     Decimal,
     BeforeValidator(_json_safe),
-    Field(gt=0, le=10_000_000, allow_inf_nan=False),
+    Field(
+        ge=Decimal("0.0001"),
+        le=10_000_000,
+        max_digits=16,
+        decimal_places=6,
+        allow_inf_nan=False,
+    ),
 ]
 
 
@@ -372,14 +382,30 @@ class LimitEntryRequest(_Strict):
     slippage_bps: Annotated[
         Decimal,
         BeforeValidator(_json_safe),
-        Field(ge=0, le=1000, allow_inf_nan=False),
+        Field(ge=0, le=1000, max_digits=10, decimal_places=4, allow_inf_nan=False),
     ] = Decimal("5")
     commission_per_share: Annotated[
         Decimal,
         BeforeValidator(_json_safe),
-        Field(ge=0, le=100, allow_inf_nan=False),
+        Field(ge=0, le=100, max_digits=10, decimal_places=6, allow_inf_nan=False),
     ] = Decimal("0")
     scenarios: list[Scenario] = Field(default_factory=list, max_length=MAX_SCENARIOS)
+
+    @model_validator(mode="after")
+    def _sane_levels(self) -> LimitEntryRequest:
+        """Reject levels whose stop is not a price or whose size breaks the notional.
+
+        The stop sits ``atr_stop_mult`` ATRs from the entry (the engine's rule)
+        and sizing risks ``risk`` of the abstract sizing notional per stop
+        distance, so the market position's notional is
+        ``entry * risk / (atr_stop_mult * atr)`` of that notional.
+        """
+        distance = _STOP_MULT * self.atr
+        if self.direction == "long" and self.entry_price - distance <= 0:
+            raise ValueError("the stop (entry - ATR multiple) must be a positive price")
+        if self.entry_price * Decimal(str(self.risk)) > distance:
+            raise ValueError("the position notional exceeds the sizing notional")
+        return self
 
     @model_validator(mode="after")
     def _forward_only(self) -> LimitEntryRequest:
@@ -397,12 +423,36 @@ class LimitEntryRequest(_Strict):
         return self
 
 
+def _unprocessable(code: str) -> HTTPException:
+    return HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"error": code})
+
+
 def _text(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
 def run_limit_entry(request: LimitEntryRequest) -> dict[str, Any]:
-    """Build the plan, its orders and each scenario's paper fills offline."""
+    """Build the plan, its orders and each scenario's paper fills offline.
+
+    An engine error is a generic 422: no message or value is echoed.
+    """
+    try:
+        result = _limit_entry(request)
+    except (ValueError, ArithmeticError) as exc:
+        logger.warning("story limit entry rejected: %s", type(exc).__name__)
+        raise _unprocessable("limit_entry_unprocessable") from exc
+    if any(
+        order["intent"] in ("entry", "entry_limit")
+        and Decimal(order["quantity"])
+        * Decimal(order["limit_price"] or request.entry_price)
+        > _SIZING_NOTIONAL
+        for order in result["orders"]
+    ):
+        raise _unprocessable("position_notional_exceeds_sizing_notional")
+    return result
+
+
+def _limit_entry(request: LimitEntryRequest) -> dict[str, Any]:
     symbol = request.symbol.upper()
     signal = MoverSignal(
         symbol=symbol,

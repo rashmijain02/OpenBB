@@ -411,7 +411,7 @@
       "ref": {
         "server": "platform",
         "tool": "story_limit_entry_paper_fills",
-        "schema_sha256": "600c582a74b8e9e1d02c09cc666fbeaf5293a55ea8e370ba549ddfb7162d38c7",
+        "schema_sha256": "8559ea1f077b46b190333bf0e0e02fa0a3ed1048b7036404250f201b75fe3b48",
         "access": "analysis"
       }
     },
