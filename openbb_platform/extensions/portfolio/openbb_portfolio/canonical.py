@@ -37,6 +37,14 @@ read-only consistent-snapshot transaction as the restricted ``pdp_reader``
   generation, or that uses a ``partial`` / ``legacy_unverified`` generation, is
   ``partial``; so is every point while an account the read covers (balances
   only) has no positions generation at all.
+* **Rolled-away generations are left out (#1659).** A generation the owner
+  rolled back *from* feeds no point: per account, its latest in-force
+  interval (``canonical_generation_intervals``, #1643) was followed by one of
+  a lower generation number (an owner rollback; publishers never move back,
+  and an erasure restore only follows an erased interval). A generation put
+  back in force later is shown again. A chain with no interval yet (backfill
+  not applied) keeps the business-date rule. The lineage counts the excluded
+  generations (``rolled_back_excluded``), never names them.
 * **Lineage and privacy.** Every row carries ``source``, ``as_of``,
   ``cache_state`` and ``privacy_classification: private_no_model``; the first
   row carries ``provenance`` (coverage per masked account, generation ids, no
@@ -118,6 +126,12 @@ _HISTORY_SQL = (  # noqa: S608
     "WHERE g.owner_id = %s AND g.resource = 'positions' "
     "AND (g.effective_marker = 1 OR g.superseded_at IS NOT NULL) "
     "AND a.lifecycle <> 'excluded'"
+)
+# #1659: the positions chains' in-force intervals (ids, numbers, instants).
+_INTERVALS_SQL = (  # noqa: S608
+    "SELECT account_id, id, generation_id, generation_no, in_force_from "
+    "FROM canonical_generation_intervals WHERE owner_id = %s "
+    "AND resource = 'positions'"
 )
 _LOT_COLUMNS = (
     "generation_id",
@@ -450,15 +464,42 @@ class _Gen:
     rows: list[tuple] = field(default_factory=list)
 
 
+def rolled_away(rows: list[tuple]) -> set[str]:
+    """Return the generation ids the owner rolled back from, not put back (#1659).
+
+    ``rows`` are ``(account_id, id, generation_id, generation_no,
+    in_force_from)`` interval rows of the positions chains. Per chain, in
+    ``(in_force_from, id)`` order, a generation whose latest interval is
+    followed by one of a lower number was rolled away from. Erased intervals
+    (no generation id) only ever follow; they are never a candidate.
+    """
+    chains: dict[str, list[tuple]] = {}
+    for acct, rid, gid, no, start in rows:
+        chains.setdefault(str(acct), []).append((start, int(rid), gid, no))
+    out: set[str] = set()
+    for chain in chains.values():
+        chain.sort(key=lambda r: (r[0], r[1]))
+        last = {str(r[2]): i for i, r in enumerate(chain) if r[2] is not None}
+        for gid, i in last.items():
+            if i + 1 < len(chain):
+                no, nxt = chain[i][3], chain[i + 1][3]
+                if no is not None and nxt is not None and int(nxt) < int(no):
+                    out.add(gid)
+    return out
+
+
 def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
     """Points per generation day over every accepted positions generation."""
-    got, extra = _source(env).read_with(_today(), (_HISTORY_SQL,))
+    got, extra = _source(env).read_with(_today(), (_HISTORY_SQL, _INTERVALS_SQL))
     prov = got.provenance
     if prov.cache_state in ("unavailable", "conflict"):
         raise CanonicalUnavailable(f"canonical history {prov.cache_state}")
     gens: dict[str, _Gen] = {}
     mask = _pm().mask_label
+    away = rolled_away(extra[1]) if len(extra) > 1 else set()
     for gid, acct, no, valid, comp, name, iid, *values in extra[0] if extra else []:
+        if str(gid) in away:
+            continue  # #1659: the owner rolled back from it
         gen = gens.setdefault(
             str(gid),
             _Gen(
@@ -490,6 +531,7 @@ def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
         "cache_state": "hit" if points else "miss",
         "coverage": [dict(c) for c in prov.coverage],
         "generation_ids": sorted(gens),
+        "rolled_back_excluded": len(away),
         CLASSIFICATION_KEY: PRIVATE_NO_MODEL,
     }
     if any(p["cache_state"] != "hit" for p in points):
