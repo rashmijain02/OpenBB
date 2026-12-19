@@ -53,6 +53,17 @@ settings: ``PDP_PORTFOLIO_DB_*`` for the canonical side and
         --owner-label <label>                 # dry run, counts only
     python -m portfolio_utils.portfolio_db.legacy_import --legacy-schema <schema> \
         --owner-label <label> --apply         # FS-026 gate
+    python -m portfolio_utils.portfolio_db.legacy_import --legacy-schema <schema> \
+        --owner-label <label> --apply --publish-generations   # + #1625 step
+
+The importer itself never writes ``canonical_generations``. ``--publish-generations``
+runs the separate :mod:`.publish.legacy_generations` step after the import
+commits, on its own ``pdp_legacy_publisher`` connection, so the newest legacy
+positions snapshot of each legacy account becomes the effective (still
+``legacy_unverified``) generation and a re-import supersedes it atomically.
+Legacy rows carry currency ``XXX``, so a household that mixes a legacy account
+with a USD account reads as ``mixed_currency`` (fail closed; see
+:mod:`.publish.legacy_generations`).
 """
 
 # CLI: prints are its output (counts and fixed names only, never values).
@@ -1330,7 +1341,7 @@ def _load_account_key(apply: bool) -> bytes | None:
     return key if len(key) >= MIN_KEY_BYTES else None
 
 
-def main(
+def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     argv: list[str] | None = None,
     *,
     legacy_connect: Callable[[str], Any] | None = None,
@@ -1338,6 +1349,7 @@ def main(
     out: Callable[[str], Any] = print,
     confirm: Callable[[str], str] = input,
     account_key: bytes | None = None,
+    publisher_connect: Callable[..., Any] = default_connect,
 ) -> int:
     """CLI. Exit codes: 0 ok, 2 refused/aborted, 3 source changed, 1 failure."""
     parser = argparse.ArgumentParser(description="legacy import (dry run by default)")
@@ -1350,7 +1362,15 @@ def main(
     parser.add_argument("--household-slug", default=HOUSEHOLD_SLUG_DEFAULT)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--yes", action="store_true")
+    parser.add_argument(
+        "--publish-generations",
+        action="store_true",
+        help="after --apply, publish csv_legacy positions generations (#1625) "
+        "as pdp_legacy_publisher (PDP_LEGACY_PUBLISHER_DB_*)",
+    )
     args = parser.parse_args(argv)
+    if args.publish_generations and not args.apply:
+        parser.error("--publish-generations needs --apply")  # exit code 2
     try:
         target = resolve_target(args.database)
     except TargetRefused as exc:
@@ -1413,7 +1433,45 @@ def main(
                 conn.close()
     for line in report.lines():
         out(line)
-    return 3 if report.source_changed else 0
+    if report.source_changed:
+        return 3
+    return (
+        _publish_generations(args.owner_label, target, publisher_connect, out)
+        if args.publish_generations
+        else 0
+    )
+
+
+def _publish_generations(
+    owner_label: str,
+    target: str,
+    connect: Callable[..., Any],
+    out: Callable[[str], Any],
+) -> int:
+    """#1625: the separate, narrow publisher step after a committed import."""
+    # pylint: disable-next=import-outside-toplevel
+    from .publish import legacy_generations as lg  # noqa: PLC0415
+
+    try:
+        report = lg.run_for_owner(
+            owner_label, apply=True, database=target, connect=connect
+        )
+    except (MissingSettings, TargetMismatch, lg.MissingOwner) as exc:
+        out(f"aborted: {exc}")
+        return 2
+    except lg.PublishRefused as exc:
+        # the import above is committed; the publish step wrote nothing
+        out(f"legacy generations: refused: {exc.code} (published: 0)")
+        return 2
+    except lg.LegacyPublishError as exc:
+        out(f"failed: {exc}")
+        return 1
+    except _db_error_types() as exc:
+        out(_describe(exc))
+        return 1
+    for line in report.lines():
+        out(line)
+    return 0
 
 
 if __name__ == "__main__":

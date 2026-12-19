@@ -23,6 +23,7 @@ import pytest
 from portfolio_utils.portfolio_db import rebuild_verifier as rv
 from portfolio_utils.portfolio_db.publish import (
     activities as ap,
+    legacy_generations as lgen,
     snapshots as sp,
 )
 from portfolio_utils.snaptrade_normalize.types import Amount, FieldState
@@ -392,6 +393,99 @@ def test_missing_snapshot_header_alias_and_lineage():
     out = verify(v)
     assert out.status == rv.STATUS_EVIDENCE_MISSING
     assert out.checks["snapshot"] == rv.MISSING
+
+
+# ---- csv_legacy generations (#1625, review finding 1) --------------------------------
+
+LEGACY_REF = "legacy:Portfolio_Positions:2026-12-01:0123456789abcdef"
+
+
+def _legacy_world():
+    """Lay out a generation exactly as the legacy generations step writes it."""
+    c = cand(
+        source_kind="csv_import",
+        source_ref=LEGACY_REF,
+    )
+    v, res = world(c, mirror=False)
+    snap = v.state.snapshots[res.snapshot_id]
+    snap["source_kind"] = "csv_legacy"
+    snap["completeness"] = "legacy_unverified"
+    snap["adapter_version"] = "legacy_import/1"
+    snap["normalizer_version"] = None  # the importer leaves it unset
+    snap["candidate_sha256"] = "f" * 64  # the importer's keyed hash
+    receipt = v.state.receipts[res.receipt_id]
+    receipt["source_kind"] = "csv_legacy"
+    receipt["candidate_sha256"] = lgen.receipt_sha256(res.snapshot_id)
+    receipt["approval_ref"] = None
+    receipt["policy_epoch"] = 0
+    for row in v.state.lineage:
+        if row["canonical_ref"] == res.snapshot_id:
+            row["source_kind"] = "csv_legacy"
+            row["normalizer_version"] = lgen.PUBLISHER_VERSION
+    return v, res
+
+
+def test_legacy_generation_is_legacy_unverified_not_a_tamper_mismatch():
+    v, _res = _legacy_world()
+    out = verify(v)
+    assert out.status == rv.STATUS_LEGACY_UNVERIFIED, out.as_dict()
+    assert out.mismatches == []
+    assert out.checks["snapshot.candidate_sha256"] == rv.NOT_REBUILDABLE
+    assert out.checks["decision"] == rv.SKIPPED
+    assert out.checks["lineage"] == rv.OK
+    assert out.as_dict()["legacy"] == {"reason": "importer_hash_not_rebuildable"}
+    assert rv.EXIT_CODES[out.status] not in (0, 3, 4, 5, 6, 7)
+    _never_wrote(v)
+
+
+def _tamper_receipt(v, res):
+    v.state.receipts[res.receipt_id]["candidate_sha256"] = "0" * 64
+
+
+def _tamper_approval(v, res):
+    v.state.receipts[res.receipt_id]["approval_ref"] = str(uuid.uuid4())
+
+
+def _tamper_label(v, res):
+    v.state.snapshots[res.snapshot_id]["completeness"] = "complete"
+
+
+def _tamper_adapter(v, res):
+    v.state.snapshots[res.snapshot_id]["adapter_version"] = "snaptrade-adapter/1"
+
+
+def _tamper_lineage(v, res):
+    for row in v.state.lineage:
+        if row["canonical_ref"] == res.snapshot_id:
+            row["source_ref"] = "legacy:elsewhere"
+
+
+def _tamper_extra_row(v, _res):
+    v.state.positions.append(dict(v.state.positions[0], instrument_id=OTHER_ACCOUNT))
+
+
+def _tamper_source_flip(v, res):
+    v.state.receipts[res.receipt_id]["source_kind"] = "csv_import"
+
+
+@pytest.mark.parametrize(
+    ("tamper", "check"),
+    [
+        (_tamper_receipt, "receipt.candidate_sha256"),
+        (_tamper_approval, "receipt.approval_ref"),
+        (_tamper_label, "legacy.completeness"),
+        (_tamper_adapter, "legacy.adapter_version"),
+        (_tamper_lineage, "lineage"),
+        (_tamper_extra_row, "rows.count"),
+        (_tamper_source_flip, "receipt.source_kind"),
+    ],
+)
+def test_tampered_legacy_generation_is_still_a_mismatch(tamper, check):
+    v, res = _legacy_world()
+    tamper(v, res)
+    out = verify(v)
+    assert out.status == rv.STATUS_MISMATCH, out.as_dict()
+    assert check in out.mismatches
 
 
 # ---- erased and not found -----------------------------------------------------------

@@ -41,9 +41,12 @@ the mirror rebuild was required and did not run: ``--no-mirror``, a SnapTrade
 activity checkpoint, or a non-SnapTrade ``source_kind`` without a mirror batch on
 an account that has a SnapTrade link in ``account_source_links``), ``mismatch``
 (with the names of the differing parts and per-field counts),
-``evidence_missing`` (snapshot header, rows or mirror batch no longer retained,
-e.g. retention expiry), ``erased`` or ``not_found``. ``erased`` needs evidence
-scoped to the account and the target: the generation's own receipt is marked
+``legacy_unverified`` (a ``csv_legacy`` generation, #1625: every check that can
+run matched, but its snapshot hash is the importer's keyed hash and is
+``not_rebuildable``; exit code 8, never a ``match``), ``evidence_missing``
+(snapshot header, rows or mirror batch no longer retained, e.g. retention expiry),
+``erased`` or ``not_found``. ``erased`` needs evidence scoped to the account and
+the target: the generation's own receipt is marked
 ``erased``; or there is no generation row, the canonical account has a SnapTrade
 link whose binding has an erasure tombstone, and a SnapTrade receipt of that
 target is marked ``erased``. Receipts carry no account id and erasure deletes the
@@ -64,7 +67,13 @@ Limits (what a ``match`` does and does not prove):
   convention, cost basis of unknown semantics, ...) are checked only against the
   receipt hash. That hash is a plain SHA-256 over stored values, so a consistent
   edit that recomputes the snapshot, receipt and decision hashes passes.
-* CSV and legacy generations get internal-consistency checks only.
+* CSV and legacy generations get internal-consistency checks only. For
+  ``csv_legacy`` that is: row counts, the receipt hash (the legacy publisher's
+  hash of the snapshot id), no approval, the ``legacy_unverified`` label, the
+  importer's adapter marker and the lineage row. A changed fact value in a
+  legacy child row is not detected (no rebuildable hash covers it; the
+  importer's hash is keyed and over the legacy source), which is why such a
+  generation can only answer ``legacy_unverified``.
 * Activities: revision hashes are self-hashes and the batch hash is not
   rebuildable, so deleting a revision while adjusting ``record_counts`` passes.
 * Typed mirror rows are trusted, not re-derived from payloads here (AT-29 does
@@ -116,6 +125,7 @@ from ._migrate import MIRROR_DATABASE, PORTFOLIO_DATABASE, default_connect
 from .operator_auth import OWNER_ID_ENV, Refused, check_owner
 from .publish import (
     activities as _act,
+    legacy_generations as _legacy,
     snapshots as _snap,
 )
 
@@ -138,6 +148,9 @@ STATUS_MISMATCH = "mismatch"
 STATUS_EVIDENCE_MISSING = "evidence_missing"
 STATUS_ERASED = "erased"
 STATUS_NOT_FOUND = "not_found"
+# #1625: a csv_legacy generation whose every check that can run matched. Never
+# a ``match``: its content hash is not rebuildable (see the module docstring).
+STATUS_LEGACY_UNVERIFIED = "legacy_unverified"
 STATUSES = (
     STATUS_MATCH,
     STATUS_MATCH_WITHOUT_MIRROR,
@@ -145,6 +158,7 @@ STATUSES = (
     STATUS_EVIDENCE_MISSING,
     STATUS_ERASED,
     STATUS_NOT_FOUND,
+    STATUS_LEGACY_UNVERIFIED,
 )
 # check outcomes
 OK = "match"
@@ -162,6 +176,7 @@ EXIT_CODES = {
     STATUS_ERASED: 5,
     STATUS_NOT_FOUND: 6,
     STATUS_MATCH_WITHOUT_MIRROR: 7,
+    STATUS_LEGACY_UNVERIFIED: 8,
 }
 
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -330,6 +345,7 @@ class VerifyResult:  # pylint: disable=too-many-instance-attributes
     hashes: dict[str, str | None] = field(default_factory=dict)
     mirror: dict[str, Any] = field(default_factory=dict)
     erasure_possible: bool = False
+    legacy: dict[str, Any] = field(default_factory=dict)
 
     @property
     def mismatches(self) -> list[str]:
@@ -354,6 +370,7 @@ class VerifyResult:  # pylint: disable=too-many-instance-attributes
             "hashes": dict(sorted(self.hashes.items())),
             "mirror": dict(sorted(self.mirror.items())),
             "erasure_possible": self.erasure_possible,
+            "legacy": dict(sorted(self.legacy.items())),
         }
 
 
@@ -557,6 +574,8 @@ class _Run:
             return STATUS_MISMATCH
         if MISSING in outcomes or ERASED in outcomes:
             return STATUS_EVIDENCE_MISSING
+        if self.result.legacy:
+            return STATUS_LEGACY_UNVERIFIED
         if NOT_CHECKED in outcomes:
             return STATUS_MATCH_WITHOUT_MIRROR
         return STATUS_MATCH
@@ -628,14 +647,57 @@ class _Run:
             positions=rows if resource == "positions" else (),
             balances=rows if resource == "balances" else (),
         )
+        res.hashes["snapshot"] = _prefix(snap_sha)
+        if _legacy.SOURCE_KIND in (source_kind, receipt_source):
+            self.legacy(snapshot_id, receipt, completeness, adapter, source_ref)
+            self.mirror(candidate, source_ref, receipt_sha)
+            return
         rebuilt = candidate.candidate_sha256
         res.hashes["rebuilt"] = _prefix(rebuilt)
-        res.hashes["snapshot"] = _prefix(snap_sha)
         self.check("snapshot.candidate_sha256", rebuilt == snap_sha)
         self.check("receipt.candidate_sha256", rebuilt == receipt_sha)
         self.lineage(snapshot_id, receipt_id, source_kind, source_ref, normalizer)
         self.decision(approval_ref, candidate)
         self.mirror(candidate, source_ref, receipt_sha)
+
+    def legacy(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        snapshot_id: Any,
+        receipt: tuple,
+        completeness: Any,
+        adapter: Any,
+        source_ref: Any,
+    ) -> None:
+        """#1625: what can be checked on a ``csv_legacy`` generation.
+
+        The snapshot hash is the importer's: keyed (an HMAC account digest) and
+        over legacy-source keys, so it is ``not_rebuildable`` here. What is
+        checked instead: the receipt hash is the legacy publisher's hash of the
+        snapshot id, the receipt has no approval (legacy data is never
+        accepted), the header carries ``legacy_unverified`` and the importer's
+        adapter marker, and the lineage row names the legacy publisher. Row
+        counts were checked by the caller. A tampered fact value in a child row
+        is not detectable (nothing rebuildable hashes it): such a generation can
+        only ever answer ``legacy_unverified``, never ``match``.
+        """
+        receipt_id, receipt_sha, _source, _target, approval_ref, _raw, _st = receipt
+        self.result.legacy["reason"] = "importer_hash_not_rebuildable"
+        self.mark("snapshot.candidate_sha256", NOT_REBUILDABLE)
+        self.check(
+            "receipt.candidate_sha256",
+            receipt_sha == _legacy.receipt_sha256(snapshot_id),
+        )
+        self.check("legacy.completeness", completeness in _legacy.UNVERIFIED)
+        self.check("legacy.adapter_version", _legacy.is_importer_marker(adapter))
+        self.check("receipt.approval_ref", approval_ref is None)
+        self.mark("decision", SKIPPED)
+        self.lineage(
+            snapshot_id,
+            receipt_id,
+            _legacy.SOURCE_KIND,
+            source_ref,
+            _legacy.PUBLISHER_VERSION,
+        )
 
     def lineage(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
