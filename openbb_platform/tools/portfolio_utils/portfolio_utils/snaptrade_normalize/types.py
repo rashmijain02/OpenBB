@@ -84,6 +84,7 @@ class CoverageNote:
 
 
 NOTE_UNSUPPORTED_INSTRUMENT = "unsupported_instrument"
+NOTE_UNVESTED_AWARD_SUSPECTED = "unvested_award_suspected"
 NOTE_IDENTITY_UNRESOLVED = "identity_unresolved"
 NOTE_CASH_EQUIVALENT_RECONCILE = "cash_equivalent_reconcile"
 NOTE_TAX_LOTS_NOT_EMITTED = "tax_lots_not_emitted"

@@ -7,6 +7,7 @@ separately gated resource).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -27,6 +28,16 @@ from ._common import (
 
 # Initial analytics scope (PRD 10): equities, ETFs, mutual funds, plus cash.
 SUPPORTED_KINDS = frozenset({"stock", "etf", "mutualfund", "cash"})
+
+# A stock-plan award can arrive as kind ``stock`` (#1661). The wire shape is
+# unconfirmed (AT-27), so this is a conservative text heuristic over the
+# description and raw symbol; whole words only, so "PURSUIT" never matches.
+# A match is labelled and held, never silently settled as owned shares.
+_AWARD_TEXT = re.compile(
+    r"\b(?:RSUs?|PSUs?|ESPP|UNVESTED|RESTRICTED[ -]STOCK(?:[ -]UNITS?)?"
+    r"|STOCK[ -]AWARDS?|PERFORMANCE[ -]SHARES?)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -181,6 +192,18 @@ def _instrument(
         )
     key = _identity_key(kind, pid, ids)
     supported = kind in SUPPORTED_KINDS
+    if supported and kind != "cash":
+        award_text = " ".join(
+            s
+            for s in (
+                optional_str(get(ins, "description"), f"{path}.description"),
+                optional_str(get(ins, "raw_symbol"), f"{path}.raw_symbol"),
+            )
+            if s
+        )
+        if _AWARD_TEXT.search(award_text):
+            supported = False
+            notes.append(t.CoverageNote(t.NOTE_UNVESTED_AWARD_SUSPECTED, key or kind))
     subject = key or kind
     if key is None:
         notes.append(t.CoverageNote(t.NOTE_IDENTITY_UNRESOLVED, kind))
@@ -288,6 +311,10 @@ def normalize_positions(account_id: str, raw: Any) -> PositionsSnapshot:
         notes.append(t.CoverageNote(t.NOTE_DUPLICATE_INSTRUMENT_ROWS, key))
     if any(not p.instrument.supported for p in positions):
         notes.append(t.CoverageNote(t.NOTE_UNSUPPORTED_INSTRUMENT, None))
+    if any(
+        n.code == t.NOTE_UNVESTED_AWARD_SUSPECTED for p in positions for n in p.notes
+    ):
+        notes.append(t.CoverageNote(t.NOTE_UNVESTED_AWARD_SUSPECTED, None))
     snap_notes = tuple(sorted(notes, key=lambda n: (n.code, n.subject or "")))
     result = PositionsSnapshot(
         account_id=account_id,

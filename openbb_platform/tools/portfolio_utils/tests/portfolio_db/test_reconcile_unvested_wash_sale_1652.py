@@ -103,3 +103,29 @@ def test_unvested_award_held_when_a_csv_snapshot_holds_the_same_symbol():
     (d,) = [d for d in res.decisions if d.candidate_ref == s.snapshot_id]
     assert d.outcome == "needs_review" and "source_flagged" in d.reasons
     assert all(s.snapshot_id not in f.attached_evidence_ids for f in res.facts)
+
+
+def test_award_reported_as_stock_snapshot_held_never_settled_1661():
+    raw = normalize_positions(
+        "00000000-0000-4000-8000-000000000101",
+        load_fixture("positions/positions_unvested_award_reported_as_stock.json"),
+    )
+    s = snaptrade_position_snapshot(raw, ACCT)
+    assert len([p for p in s.positions if p.flags]) == 2
+    res = reconcile_positions([s], table())
+    (d,) = [d for d in res.decisions if d.candidate_ref == s.snapshot_id]
+    assert d.outcome == "needs_review" and "source_flagged" in d.reasons
+    assert res.facts == ()
+
+
+def test_sell_with_wash_sale_field_held_never_a_fact_1662():
+    batch = normalize_activity_pages(
+        [load_fixture("transactions/transactions_sell_with_wash_sale_field.json")],
+        account_ref=CANARY_ACCOUNT_NUMBER,
+    )
+    evidence, _ = snaptrade_activity_evidence(batch.activities, ACCT)
+    held = [e for e in evidence if e.flags == ("source_not_publishable",)]
+    assert len(held) == 2 and len(evidence) == 3
+    res = reconcile_activities(held, table())
+    assert {d.discrepancy_class for d in res.decisions} == {"source_flagged"}
+    assert res.facts == ()
