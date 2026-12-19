@@ -348,6 +348,7 @@ def test_entrypoint_maps_db_to_mysql_only_when_opted_in(tmp_path):
 
 # --- #1484: PI_WIDGET_BACKEND_TOKEN as a file, never via generated.env --------
 PI_TOKEN_CONSUMERS = {"advisor-demo", "portfolio-intel-ux", "mcp-server"}
+PI_MOUNT = "/run/secrets/pi_widget_backend_token"
 
 
 def _compose_yaml() -> dict:
@@ -375,9 +376,7 @@ def test_pi_widget_token_mounted_only_into_its_consumers():
     assert holders == PI_TOKEN_CONSUMERS
     for name in PI_TOKEN_CONSUMERS:
         env = compose["services"][name]["environment"]
-        assert (
-            env["PI_WIDGET_BACKEND_TOKEN_FILE"] == "/run/secrets/pi_widget_backend_token"
-        ), name
+        assert env["PI_WIDGET_BACKEND_TOKEN_FILE"] == PI_MOUNT, name
     text = (DOCKER_DIR / "compose.yaml").read_text()
     assert "PI_WIDGET_BACKEND_TOKEN:" not in text  # never a plain env value
 
