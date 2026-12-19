@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -677,3 +678,254 @@ def test_flag_off_never_imports_portfolio_utils_at_module_load() -> None:
 def test_payloads_hold_no_owner_column(on) -> None:
     rows = on(base()).get("/portfolio/positions", headers=AUTH).json()
     assert "owner" not in json.dumps(rows)
+
+
+# -- #1771: option endpoints follow the canonical flag ---------------------------------
+OPTIONS = (
+    "/portfolio/get_accounts",
+    "/portfolio/get_owners",
+    "/portfolio/get_snapshot_dates",
+)
+LEGACY_OPTIONS = (
+    "get_account_options",
+    "get_owner_options",
+    "get_snapshot_date_options",
+)
+LEGACY_ACCOUNT = "Legacy Only Account"
+LEGACY_DAY = "2026-10-31"
+
+
+def _no_legacy_options(monkeypatch) -> None:
+    for name in LEGACY_OPTIONS:
+        monkeypatch.setattr(portfolio_router, name, _legacy_read)
+
+
+def _values(res) -> list[str]:
+    assert res.status_code == 200, res.text
+    return [o["value"] for o in res.json()]
+
+
+def _history() -> list[Gen]:
+    return [
+        Gen("a1", BROKER, [Lot("AAA", "200.00")], valid=D20, effective=False),
+        Gen("a1", BROKER, [Lot("AAA", "300.00")], valid=TS, no=2),
+        Gen("a2", IRA, [Lot("BBB", "100.00")], valid=D25),
+    ]
+
+
+def test_canonical_account_options_are_the_accounts_the_data_serves(
+    on, monkeypatch
+) -> None:
+    client = on(base())
+    _no_legacy_options(monkeypatch)
+    accounts = _values(client.get("/portfolio/get_accounts", headers=AUTH))
+    rows = client.get("/portfolio/positions", headers=AUTH).json()
+    assert accounts == sorted({r["account_name"] for r in rows}) == [BROKER, IRA]
+    for account in accounts:  # every option filters the data to some rows
+        for path in ("/portfolio/positions", "/portfolio/cost_basis"):
+            got = client.get(path, params={"account": account}, headers=AUTH).json()
+            assert got and {r["account_name"] for r in got} == {account}, path
+
+
+def test_canonical_snapshot_dates_are_the_effective_days_newest_first(
+    on, monkeypatch
+) -> None:
+    client = on(_history())
+    _no_legacy_options(monkeypatch)
+    dates = _values(client.get("/portfolio/get_snapshot_dates", headers=AUTH))
+    lots = client.get("/portfolio/positions", headers=AUTH).json()
+    assert dates == sorted({r["snapshot_date"] for r in lots}, reverse=True)
+    assert dates == ["2026-11-28", "2026-11-25"]
+    # a superseded generation's day is a history point, never a holdings as-of
+    history = client.get("/portfolio/snapshots", headers=AUTH).json()
+    assert "2026-11-20" in {p["snapshot_date"] for p in history}
+    for day in dates:  # every offered date has a snapshot in the data
+        rows = client.get(
+            "/portfolio/summary", params={"snapshot_date": day}, headers=AUTH
+        ).json()
+        assert {r["cache_state"] for r in rows} != {canonical.NO_HISTORICAL_SNAPSHOT}
+        assert "symbol" in rows[0]
+
+
+def test_canonical_owner_options_are_empty_as_the_owner_filter_is_refused(
+    on, monkeypatch
+) -> None:
+    client = on(base())
+    _no_legacy_options(monkeypatch)
+    assert _values(client.get("/portfolio/get_owners", headers=AUTH)) == []
+    res = client.get("/portfolio/positions", params={"owner": "X"}, headers=AUTH)
+    assert res.status_code == 422
+
+
+@pytest.mark.parametrize("path", OPTIONS)
+def test_canonical_options_without_the_token_read_nothing(
+    on, monkeypatch, path
+) -> None:
+    client = on(base())
+    _no_legacy_options(monkeypatch)
+
+    def never(*_a, **_k):
+        raise AssertionError("canonical read without the owner token")
+
+    monkeypatch.setattr(canonical, "read", never)
+    monkeypatch.setattr(canonical, "history", never)
+    assert client.get(path).status_code == 403  # token configured, not sent
+    monkeypatch.delenv(access.TOKEN_ENV)
+    assert _values(client.get(path)) == []  # no token configured: as before
+
+
+@pytest.mark.parametrize("path", OPTIONS)
+def test_canonical_options_unconfigured_are_503_never_legacy(monkeypatch, path) -> None:
+    monkeypatch.setenv(canonical.ENABLE_ENV, "1")
+    _no_legacy_options(monkeypatch)
+    app = FastAPI()
+    app.include_router(portfolio_router.router)
+    res = TestClient(app).get(path, headers=AUTH)
+    assert res.status_code == 503
+    assert "PDP_READ_API_OWNER_ID" in res.json()["detail"]
+
+
+def test_canonical_options_unavailable_store_is_503(monkeypatch) -> None:
+    def boom():
+        raise OSError("down")
+
+    source = pm_canonical.CanonicalPositions(
+        publish.SqlTarget("x", boom, "sqlite"), OWNER
+    )
+    monkeypatch.setenv(canonical.ENABLE_ENV, "1")
+    monkeypatch.setattr(pm_canonical, "from_env", lambda env=None: source)
+    _no_legacy_options(monkeypatch)
+    app = FastAPI()
+    app.include_router(portfolio_router.router)
+    for path in OPTIONS:
+        assert TestClient(app).get(path, headers=AUTH).status_code == 503, path
+
+
+def test_canonical_account_options_keep_the_reader_owner_scope(
+    tmp_path, monkeypatch
+) -> None:
+    """The store holds OWNER's accounts; a reader for another owner sees none."""
+    other = "00000000-0000-4000-8000-000000000002"
+    source = pm_canonical.CanonicalPositions(
+        build(tmp_path, base()), other, clock=lambda: NOW
+    )
+    monkeypatch.setenv(canonical.ENABLE_ENV, "1")
+    monkeypatch.setattr(pm_canonical, "from_env", lambda env=None: source)
+    monkeypatch.setattr(canonical, "_today", lambda: "2026-11-30")
+    _no_legacy_options(monkeypatch)
+    app = FastAPI()
+    app.include_router(portfolio_router.router)
+    client = TestClient(app)
+    assert _values(client.get("/portfolio/get_accounts", headers=AUTH)) == []
+    assert _values(client.get("/portfolio/get_snapshot_dates", headers=AUTH)) == []
+    assert BROKER not in client.get("/portfolio/positions", headers=AUTH).text
+
+
+def _legacy_frames(monkeypatch) -> None:
+    lots = pd.DataFrame(
+        [
+            {
+                "symbol": "LLL",
+                "account_name": LEGACY_ACCOUNT,
+                "owner": "Synthetic Owner",
+                "acquired": "2020-01-02",
+                "term": "Long",
+                "quantity": 1.0,
+                "avg_cost_basis": 10.0,
+                "cost_basis_total": 10.0,
+                "current_value": 12.0,
+                "total_gain_loss": 2.0,
+                "snapshot_date": LEGACY_DAY,
+            }
+        ]
+    )
+    basket = pd.DataFrame(
+        [
+            {
+                "snapshot_date": LEGACY_DAY,
+                "symbol": "LLL",
+                "total_cost_basis": 10.0,
+                "total_current_value": 12.0,
+                "total_gain_loss": 2.0,
+                "portfolio_weight_pct": 100.0,
+                "pct_return": 20.0,
+            }
+        ]
+    )
+    monkeypatch.setattr(portfolio_router, "get_positions_df", lambda **_k: lots)
+    for name in ("get_portfolio_basket_df", "get_all_basket_snapshots_df"):
+        monkeypatch.setattr(portfolio_router, name, lambda **_k: basket)
+    monkeypatch.setattr(
+        portfolio_router,
+        "get_account_options",
+        lambda: [{"value": LEGACY_ACCOUNT, "label": LEGACY_ACCOUNT}],
+    )
+    monkeypatch.setattr(
+        portfolio_router,
+        "get_snapshot_date_options",
+        lambda: [{"value": LEGACY_DAY, "label": LEGACY_DAY}],
+    )
+    monkeypatch.setattr(
+        portfolio_router,
+        "get_owner_options",
+        lambda: [{"value": "Synthetic Owner", "label": "Synthetic Owner"}],
+    )
+
+    def never(*_a, **_k):
+        raise AssertionError("canonical read in legacy mode")
+
+    monkeypatch.setattr(canonical, "read", never)
+    monkeypatch.setattr(canonical, "history", never)
+
+
+def _legacy_client(monkeypatch, mode: str | None) -> TestClient:
+    if mode is None:  # auto with no PDP setting: the labelled legacy fallback
+        monkeypatch.delenv(canonical.ENABLE_ENV, raising=False)
+    else:  # explicit legacy wins even when PDP settings are present
+        monkeypatch.setenv(canonical.ENABLE_ENV, mode)
+        monkeypatch.setenv("PDP_PORTFOLIO_DB_HOST", "x")
+    _legacy_frames(monkeypatch)
+    app = FastAPI()
+    app.include_router(portfolio_router.router)
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("mode", [None, "legacy"])
+def test_legacy_options_and_data_share_the_legacy_source(monkeypatch, mode) -> None:
+    client = _legacy_client(monkeypatch, mode)
+    accounts = _values(client.get("/portfolio/get_accounts", headers=AUTH))
+    dates = _values(client.get("/portfolio/get_snapshot_dates", headers=AUTH))
+    owners = _values(client.get("/portfolio/get_owners", headers=AUTH))
+    assert (accounts, dates, owners) == (
+        [LEGACY_ACCOUNT],
+        [LEGACY_DAY],
+        ["Synthetic Owner"],
+    )
+    rows = client.get(
+        "/portfolio/positions", params={"account": accounts[0]}, headers=AUTH
+    ).json()
+    assert {r["account_name"] for r in rows} == {LEGACY_ACCOUNT}
+    assert {r["snapshot_date"] for r in rows} == set(dates)
+
+
+@pytest.mark.parametrize("path", ROUTES)
+def test_auto_without_settings_labels_legacy_rows_not_configured(
+    monkeypatch, path
+) -> None:
+    """Same label as the advisor's default fallback (#1692)."""
+    advisor = pytest.importorskip("portfolio_utils.import_wizard.advisor_canonical")
+    rows = _legacy_client(monkeypatch, None).get(path, headers=AUTH).json()
+    assert rows
+    for row in rows:
+        assert row["cache_state"] == advisor.NOT_CONFIGURED == "not_configured"
+        assert row["warnings"] == "canonical_not_configured"
+        assert row["state_message"] == advisor.STATUS_MESSAGES["not_configured"]
+        assert canonical.CLASSIFICATION_KEY not in row  # legacy rows, as before
+
+
+@pytest.mark.parametrize("path", ROUTES)
+def test_explicit_legacy_rows_are_unlabelled(monkeypatch, path) -> None:
+    rows = _legacy_client(monkeypatch, "legacy").get(path, headers=AUTH).json()
+    assert rows
+    for row in rows:
+        assert not {"cache_state", "warnings", "state_message"} & set(row)
