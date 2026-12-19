@@ -346,6 +346,66 @@ def test_entrypoint_maps_db_to_mysql_only_when_opted_in(tmp_path):
     assert off.stdout == "|9|||"
 
 
+# --- #1484: PI_WIDGET_BACKEND_TOKEN as a file, never via generated.env --------
+PI_TOKEN_CONSUMERS = {"advisor-demo", "portfolio-intel-ux", "mcp-server"}
+
+
+def _compose_yaml() -> dict:
+    yaml = pytest.importorskip("yaml")
+    return yaml.safe_load((DOCKER_DIR / "compose.yaml").read_text())
+
+
+def test_no_service_loads_generated_env():
+    compose = _compose_yaml()
+    for name, service in compose["services"].items():
+        env_files = service.get("env_file") or []
+        assert not any("generated.env" in f for f in env_files), name
+
+
+def test_pi_widget_token_mounted_only_into_its_consumers():
+    compose = _compose_yaml()
+    assert compose["secrets"]["pi_widget_backend_token"]["file"].endswith(
+        "/secrets/pi_widget_backend_token"
+    )
+    holders = {
+        name
+        for name, service in compose["services"].items()
+        if "pi_widget_backend_token" in (service.get("secrets") or [])
+    }
+    assert holders == PI_TOKEN_CONSUMERS
+    for name in PI_TOKEN_CONSUMERS:
+        env = compose["services"][name]["environment"]
+        assert (
+            env["PI_WIDGET_BACKEND_TOKEN_FILE"] == "/run/secrets/pi_widget_backend_token"
+        ), name
+    text = (DOCKER_DIR / "compose.yaml").read_text()
+    assert "PI_WIDGET_BACKEND_TOKEN:" not in text  # never a plain env value
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="sh not available")
+@pytest.mark.parametrize("value", ["synthetic-pi-token", ""])
+def test_entrypoint_exports_pi_widget_token_from_its_file(tmp_path, value):
+    secret = tmp_path / "pi_widget_backend_token"
+    secret.write_text(value)
+    result = subprocess.run(
+        [
+            "sh",
+            _posix(DOCKER_DIR / "entrypoint.sh"),
+            "sh",
+            "-c",
+            'printf "%s|%s" "${PI_WIDGET_BACKEND_TOKEN-unset}" "$PI_WIDGET_BACKEND_TOKEN_FILE"',
+        ],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PI_WIDGET_BACKEND_TOKEN_FILE": _posix(secret),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == f"{value}|{_posix(secret)}"
+
+
 # --- #1486 F2: no access logs carrying owner/account query values ------------
 def test_api_services_run_without_access_log():
     compose = (DOCKER_DIR / "compose.yaml").read_text()
