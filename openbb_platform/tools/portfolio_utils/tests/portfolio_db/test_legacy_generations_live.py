@@ -22,7 +22,10 @@ import pytest
 from portfolio_utils.import_wizard.publish import SqlTarget, sandbox_target
 from portfolio_utils.pm import canonical, drift, rebalance, rollup
 from portfolio_utils.pm.widgets import render
-from portfolio_utils.portfolio_db import legacy_import as li
+from portfolio_utils.portfolio_db import (
+    legacy_import as li,
+    rebuild_verifier as rv,
+)
 from portfolio_utils.portfolio_db.publish import (
     legacy_generations as lg,
     snapshots as sp,
@@ -41,6 +44,7 @@ from .test_ddl_live_smoke import (
     smoke,
 )
 from .test_legacy_import_live import KEY, SNAP, legacy
+from .test_rebuild_verifier_live import Verifier, _tamper, verifier
 from .test_snapshot_publisher_live import World, cand, pos, world
 
 pytestmark = pytest.mark.integration
@@ -251,3 +255,93 @@ def test_legacy_publisher_role_is_narrow(world: World, legacy, roles):
             _exec(conn, sql)
         assert info.value.args[0] in (1142, 1143, 1044), sql
     conn.close()
+
+
+def _legacy_account(w: World) -> str:
+    return _exec(
+        w.admin(),
+        "SELECT DISTINCT account_id FROM account_snapshots WHERE owner_id = %s"
+        " AND source_kind = 'csv_legacy'",
+        (w.owner,),
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("completeness", "adapter"),
+    [("partial", "legacy_import/1"), ("legacy_unverified", None)],
+    ids=["planted-partial", "no-importer-marker"],
+)
+def test_planted_legacy_snapshot_is_never_published(
+    world: World, legacy, roles, completeness, adapter
+):
+    """Review finding 2: a newer csv_legacy row the importer did not write.
+
+    Planted by a role holding INSERT on account_snapshots (the importer's own
+    user here); it is newer than the real one, so it is the candidate, and it
+    is refused: nothing is published, not even the older genuine snapshot.
+    """
+    w = world
+    legacy_name, _ = legacy
+    importer, publisher = roles
+    _import(w, legacy_name, importer)
+    account = _legacy_account(w)
+    plant = _connect(w.s.cfg, w.s.core_db, *importer)
+    _exec(
+        plant,
+        "INSERT INTO account_snapshots (id, owner_id, account_id, resource,"
+        " source_kind, valid_as_of, observed_at, completeness, row_count,"
+        " candidate_sha256, source_ref, adapter_version) VALUES"
+        " (%s,%s,%s,'positions','csv_legacy',%s,%s,%s,0,%s,'legacy:planted',%s)",
+        (
+            str(uuid.uuid4()),
+            w.owner,
+            account,
+            NOW,
+            NOW,
+            completeness,
+            uuid.uuid4().hex * 2,
+            adapter,
+        ),
+    )
+    plant.commit()
+    plant.close()
+    assert _publish(w, publisher).outcomes == {lg.NOT_UNVERIFIED: 1}
+    assert _legacy_chain(w) == ()
+
+
+def test_verifier_answers_legacy_unverified_and_detects_tamper(
+    world: World, legacy, roles, verifier: Verifier
+):
+    """Review finding 1: a legacy generation is not a tamper ``mismatch``."""
+    w = world
+    legacy_name, _ = legacy
+    importer, publisher = roles
+    _import(w, legacy_name, importer)
+    assert _publish(w, publisher).outcomes == {lg.PUBLISHED: 1}
+    account = _legacy_account(w)
+    out = verifier.verify("positions", 1, account=account)
+    assert out.status == rv.STATUS_LEGACY_UNVERIFIED, out.as_dict()
+    assert out.mismatches == []
+    assert out.checks["snapshot.candidate_sha256"] == rv.NOT_REBUILDABLE
+    snapshot = out.snapshot_id
+    # documented limit: a changed fact value is not detectable on a legacy row,
+    # so the answer stays legacy_unverified (never match)
+    _tamper(
+        w,
+        "position_snapshots",
+        "UPDATE position_snapshots SET units = units + 1 WHERE snapshot_id = %s",
+        (snapshot,),
+    )
+    assert verifier.verify("positions", 1, account=account).status == (
+        rv.STATUS_LEGACY_UNVERIFIED
+    )
+    _tamper(
+        w,
+        "account_snapshots",
+        "UPDATE account_snapshots SET adapter_version = 'snaptrade-adapter/1'"
+        " WHERE id = %s",
+        (snapshot,),
+    )
+    out = verifier.verify("positions", 1, account=account)
+    assert out.status == rv.STATUS_MISMATCH, out.as_dict()
+    assert out.mismatches == ["legacy.adapter_version"]

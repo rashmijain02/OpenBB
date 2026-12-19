@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from portfolio_utils.portfolio_db import legacy_import as li
@@ -21,8 +22,22 @@ T1 = datetime(2026, 1, 5, 10)
 T2 = datetime(2026, 2, 5, 10)
 
 
-def snap(sid="s2", as_of=T2, observed=T2, completeness="legacy_unverified"):
-    return (sid, as_of, observed, completeness, 3, "legacy:Portfolio_Positions")
+def snap(  # pylint: disable=too-many-arguments
+    sid="s2",
+    as_of=T2,
+    observed=T2,
+    completeness="legacy_unverified",
+    adapter=f"legacy_import/{li.IMPORT_VERSION}",
+):
+    return (
+        sid,
+        as_of,
+        observed,
+        completeness,
+        3,
+        "legacy:Portfolio_Positions",
+        adapter,
+    )
 
 
 def test_first_legacy_snapshot_publishes():
@@ -50,9 +65,32 @@ def test_refusals(args, outcome):
     assert lg.decide(*args) == outcome
 
 
-def test_partial_is_publishable_but_never_verified():
-    assert lg.decide(0, [snap(completeness="partial")], None, False) is None
-    assert "complete" not in lg.UNVERIFIED
+@pytest.mark.parametrize("completeness", ["partial", "complete", "complete_empty"])
+def test_only_legacy_unverified_is_publishable(completeness):
+    """Review finding 2: a planted csv_legacy/partial row is never published."""
+    assert lg.decide(0, [snap(completeness=completeness)], None, False) == (
+        lg.NOT_UNVERIFIED
+    )
+    assert lg.UNVERIFIED == ("legacy_unverified",)
+
+
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        None,
+        "",
+        "demo-adapter/1",
+        "legacy_import/",
+        "legacy_import/1x",
+        "xlegacy_import/1",
+    ],
+)
+def test_only_the_importer_marker_is_publishable(adapter):
+    assert lg.decide(0, [snap(adapter=adapter)], None, False) == lg.NOT_UNVERIFIED
+
+
+def test_importer_marker_matches_what_the_importer_writes():
+    assert lg.is_importer_marker(f"legacy_import/{li.IMPORT_VERSION}")
 
 
 def test_receipt_hash_is_per_snapshot_and_fits_the_column():
@@ -142,12 +180,14 @@ class _Conn:  # stands in for both connections; the import itself is stubbed
         return None
 
 
-def _cli(monkeypatch, report, flag=True):
+def _cli(monkeypatch, report, flag=True, raises=None):
     calls: list[tuple] = []
     monkeypatch.setattr(li, "run_import", lambda *_a, **_k: report)
 
     def fake_run(owner_label, **kw):
         calls.append((owner_label, kw["apply"], kw["database"]))
+        if raises is not None:
+            raise raises
         rep = lg.LegacyPublishReport(apply=True)
         rep.outcomes[lg.PUBLISHED] += 1
         return rep
@@ -178,3 +218,39 @@ def test_importer_without_flag_or_with_source_change_never_publishes(monkeypatch
     changed.source_changed = True
     code, calls, _lines = _cli(monkeypatch, changed)
     assert code == 3 and not calls
+
+
+def test_importer_reports_a_publish_refusal_cleanly_after_the_import(monkeypatch):
+    """Review finding 5: a refusal is a code and a count, never a traceback."""
+    code, calls, lines = _cli(
+        monkeypatch,
+        li.Report(apply=True),
+        raises=lg.PublishRefused("non_strict_session"),
+    )
+    assert code == 2 and calls
+    assert lines[-1] == "legacy generations: refused: non_strict_session (published: 0)"
+
+
+PRIVILEGES = (
+    Path(__file__).resolve().parents[5]
+    / "specs"
+    / "gh-1540-m1-offline-contract"
+    / "privileges.md"
+)
+
+
+def test_privileges_doc_lists_the_exact_emitted_grants():
+    """Review finding 3: the role row carries every grant the step emits."""
+    doc = PRIVILEGES.read_text(encoding="utf-8")
+    row = next(
+        line for line in doc.splitlines() if line.startswith("| `pdp_legacy_publisher`")
+    )
+    grants = [
+        line.split(f" TO '{lg.ROLE}'")[0]
+        for line in lg.grants_sql().splitlines()
+        if line.startswith("GRANT ")
+    ]
+    assert len(grants) == 9
+    for grant in grants:
+        assert f"`{grant}`" in row, grant
+    assert "same publication power as `pdp_publisher`" in row

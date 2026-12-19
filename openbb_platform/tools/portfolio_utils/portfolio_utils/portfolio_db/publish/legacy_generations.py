@@ -22,8 +22,17 @@ per account:
 * picks the newest legacy snapshot by ``(valid_as_of, observed_at)``; a tie
   between two different snapshots is refused (``ambiguous_newest``), never
   resolved by an arbitrary id. A snapshot not labelled ``legacy_unverified``
-  or ``partial`` is refused (``not_unverified``): legacy data is never
-  published as verified;
+  or not carrying the importer's ``adapter_version`` marker
+  (``legacy_import/<n>``) is refused (``not_unverified``): legacy data is never
+  published as verified, and a ``partial`` or marker-less ``csv_legacy`` row
+  was not written by the importer (review of #1625). Residual risk: a trigger
+  cannot tell which account inserts (``CURRENT_USER()`` in a trigger is its
+  definer; see ``migrate_generation_intervals``), so a role holding INSERT on
+  ``account_snapshots`` (``pdp_legacy_importer``, ``pdp_publisher``) could still
+  plant a ``legacy_unverified`` row with the marker and have it published
+  here. It is published only as ``legacy_unverified`` (blocking: drift and
+  rebalance stay blocked), only on a chain no other source wrote, and
+  ``pdp_publisher`` can already publish generations itself;
 * publishes it only when it is newer than the generation in force (the
   pointer never moves back): a receipt (``snapshot:positions``, approval
   NULL, policy epoch 0, as the importer's receipts), the previous legacy
@@ -39,6 +48,13 @@ per account:
 The published generation keeps the snapshot's ``legacy_unverified`` label,
 so readers report it ``partial`` (blocking): cash coverage
 ``legacy_positions`` (#1613), and drift and rebalance stay blocked.
+
+Currency (operator note): the legacy table carries no currency, so every
+legacy position row is ``XXX`` (ISO 4217 "no currency", never assumed USD). A
+household that mixes a legacy account with a USD account (SnapTrade, CSV,
+manual) therefore reads as ``mixed_currency``: nothing is summed and the read
+is blocking. That is intended (fail closed), not a publish failure; it clears
+once a non-legacy source publishes that account's positions.
 
 Only older legacy snapshots stay unpublished evidence; history before the
 first publish is not backfilled into generations.
@@ -97,7 +113,9 @@ PUBLISHER_VERSION = "legacy_generations/1"  # fits lineage normalizer_version
 SOURCE_KIND = "csv_legacy"
 RESOURCE = "positions"
 RECEIPT_TARGET = _snap.RECEIPT_TARGET[RESOURCE]
-UNVERIFIED = ("legacy_unverified", "partial")
+UNVERIFIED = ("legacy_unverified",)  # never "partial": the importer never writes it
+# adapter_version the importer stamps on every snapshot (legacy_import/<n>)
+IMPORTER_MARKER = "legacy_import/"
 
 PUBLISHED = "published"
 ALREADY_CURRENT = "already_current"
@@ -134,8 +152,8 @@ SQL_NON_LEGACY_IN_CHAIN = (
 )
 # The two newest legacy snapshots (two, to detect a tie).
 SQL_NEWEST_LEGACY = (
-    "SELECT id, valid_as_of, observed_at, completeness, row_count, source_ref "
-    "FROM account_snapshots WHERE owner_id = %s AND account_id = %s "
+    "SELECT id, valid_as_of, observed_at, completeness, row_count, source_ref, "
+    "adapter_version FROM account_snapshots WHERE owner_id = %s AND account_id = %s "
     "AND resource = 'positions' AND source_kind = 'csv_legacy' "
     "ORDER BY valid_as_of DESC, observed_at DESC LIMIT 2"
 )
@@ -143,6 +161,9 @@ SQL_RECEIPT = (
     "SELECT id FROM ingest_receipts WHERE owner_id = %s AND target = %s "
     "AND candidate_sha256 = %s"
 )
+
+
+PublishRefused = _snap.PublishRefused  # the session check refuses (code only)
 
 
 class LegacyPublishError(RuntimeError):
@@ -173,6 +194,14 @@ def receipt_sha256(snapshot_id: str) -> str:
     return hashlib.sha256(f"{PUBLISHER_VERSION}:{snapshot_id}".encode()).hexdigest()
 
 
+def is_importer_marker(adapter_version: Any) -> bool:
+    """Return True for the importer's ``legacy_import/<n>`` adapter version only."""
+    if not isinstance(adapter_version, str):
+        return False
+    rest = adapter_version[len(IMPORTER_MARKER) :]
+    return adapter_version.startswith(IMPORTER_MARKER) and rest.isdigit()
+
+
 def decide(
     non_legacy: int,
     newest: list[tuple],
@@ -182,7 +211,7 @@ def decide(
     """Outcome for one chain; None means publish ``newest[0]``.
 
     ``newest`` holds up to two ``(id, valid_as_of, observed_at, completeness,
-    ...)`` rows, newest first; ``effective`` is ``(snapshot_id, valid_as_of,
+    row_count, source_ref, adapter_version)`` rows, newest first; ``effective`` is ``(snapshot_id, valid_as_of,
     observed_at)`` of the generation in force, or None.
     """
     if non_legacy:
@@ -190,7 +219,7 @@ def decide(
     top = newest[0]
     if len(newest) > 1 and tuple(newest[1][1:3]) == tuple(top[1:3]):
         return AMBIGUOUS
-    if top[3] not in UNVERIFIED:
+    if top[3] not in UNVERIFIED or not is_importer_marker(top[6]):
         return NOT_UNVERIFIED
     if effective is not None and effective[0] == top[0]:
         return ALREADY_CURRENT
@@ -248,7 +277,7 @@ def _publish_chain(  # pylint: disable=too-many-arguments,too-many-locals
         return outcome
     if not apply:
         return PUBLISHED
-    _id, as_of, _observed, _completeness, row_count, source_ref = newest[0]
+    _id, as_of, _observed, _completeness, row_count, source_ref, _adapter = newest[0]
     stamp = _snap._db_ts(now())  # pylint: disable=protected-access
     receipt_id = str(uuid.uuid4())
     counts = json.dumps({"rows": int(row_count), RESOURCE: int(row_count)})
@@ -395,7 +424,8 @@ def grants_sql(database: str = PORTFOLIO_DATABASE) -> str:
             f"CREATE ROLE IF NOT EXISTS {role};",
             f"GRANT SELECT (id, label) ON {db}.owners TO {role};",
             "GRANT SELECT (id, owner_id, account_id, resource, source_kind, "
-            "valid_as_of, observed_at, completeness, row_count, source_ref) "
+            "valid_as_of, observed_at, completeness, row_count, source_ref, "
+            "adapter_version) "
             f"ON {db}.account_snapshots TO {role};",
             f"GRANT SELECT, INSERT ON {db}.canonical_generations TO {role};",
             "GRANT UPDATE (effective_marker, superseded_at) ON "
@@ -499,7 +529,7 @@ def main(
     except (MissingSettings, TargetMismatch, MissingOwner) as exc:
         out(f"aborted: {exc}")
         return 2
-    except _snap.PublishRefused as exc:
+    except PublishRefused as exc:
         out(f"refused: {exc.code}")
         return 2
     except LegacyPublishError as exc:

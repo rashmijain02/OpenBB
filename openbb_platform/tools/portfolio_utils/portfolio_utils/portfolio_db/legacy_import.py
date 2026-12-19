@@ -61,6 +61,9 @@ runs the separate :mod:`.publish.legacy_generations` step after the import
 commits, on its own ``pdp_legacy_publisher`` connection, so the newest legacy
 positions snapshot of each legacy account becomes the effective (still
 ``legacy_unverified``) generation and a re-import supersedes it atomically.
+Legacy rows carry currency ``XXX``, so a household that mixes a legacy account
+with a USD account reads as ``mixed_currency`` (fail closed; see
+:mod:`.publish.legacy_generations`).
 """
 
 # CLI: prints are its output (counts and fixed names only, never values).
@@ -1455,6 +1458,10 @@ def _publish_generations(
         )
     except (MissingSettings, TargetMismatch, lg.MissingOwner) as exc:
         out(f"aborted: {exc}")
+        return 2
+    except lg.PublishRefused as exc:
+        # the import above is committed; the publish step wrote nothing
+        out(f"legacy generations: refused: {exc.code} (published: 0)")
         return 2
     except lg.LegacyPublishError as exc:
         out(f"failed: {exc}")
