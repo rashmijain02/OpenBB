@@ -46,7 +46,9 @@ read-only consistent-snapshot transaction as the restricted ``pdp_reader``
   and an erasure restore only follows an erased interval). A generation put
   back in force later is shown again. A chain with no interval yet (backfill
   not applied) keeps the business-date rule. The lineage counts the excluded
-  generations (``rolled_back_excluded``), never names them.
+  generations (``rolled_back_excluded``), never names them; it counts only
+  generations history would otherwise have listed (never those of an
+  ``excluded``-lifecycle account).
 * **Lineage and privacy.** Every row carries ``source``, ``as_of``,
   ``cache_state`` and ``privacy_classification: private_no_model``; the first
   row carries ``provenance`` (coverage per masked account, generation ids, no
@@ -507,8 +509,12 @@ def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
     gens: dict[str, _Gen] = {}
     mask = _pm().mask_label
     away = rolled_away(extra[1]) if len(extra) > 1 else set()
+    # #1775: count only generations history would have listed (the intervals
+    # also cover excluded-lifecycle accounts the history query leaves out)
+    skipped: set[str] = set()
     for gid, acct, no, valid, comp, name, iid, *values in extra[0] if extra else []:
         if str(gid) in away:
+            skipped.add(str(gid))
             continue  # #1659: the owner rolled back from it
         gen = gens.setdefault(
             str(gid),
@@ -541,7 +547,7 @@ def history(env: Mapping[str, str] | None = None) -> tuple[list[dict], dict]:
         "cache_state": "hit" if points else "miss",
         "coverage": [dict(c) for c in prov.coverage],
         "generation_ids": sorted(gens),
-        "rolled_back_excluded": len(away),
+        "rolled_back_excluded": len(skipped),
         CLASSIFICATION_KEY: PRIVATE_NO_MODEL,
     }
     if any(p["cache_state"] != "hit" for p in points):

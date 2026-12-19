@@ -26,9 +26,9 @@ def at(day: int) -> datetime:
     return D + timedelta(days=day)
 
 
-def row(rid, gid, start, end):
-    """One interval row: (id, generation_id, in_force_from, in_force_to)."""
-    return (rid, gid, at(start), None if end is None else at(end))
+def row(rid, gid, start, end, by="publish"):
+    """One interval row: (id, generation_id, in_force_from, in_force_to, by)."""
+    return (rid, gid, at(start), None if end is None else at(end), by)
 
 
 # ---- the pure walk -------------------------------------------------------------
@@ -88,10 +88,36 @@ def test_zero_length_intervals_follow_insert_order():
     assert em.predecessor_in_force(rows) == "g1"
 
 
-def test_a_later_inserted_interval_is_never_a_predecessor():
-    # an interval inserted after the open one cannot precede it
-    rows = [row(5, "g9", 0, 1), row(4, None, 1, None)]
+def test_a_later_starting_interval_is_never_a_predecessor():
+    # a zero-length writer row at the open one's start, inserted after it,
+    # came after it in time: it cannot precede it
+    rows = [row(4, None, 1, None), row(5, "g9", 1, 1)]
     assert em.predecessor_in_force(rows) is None
+
+
+def test_backfill_inserted_after_live_intervals_still_chains():
+    # #1775: the backfill ran after the chain went live, so its rows have the
+    # higher ids; time order (the triggers' contract) still finds them
+    rows = [
+        row(1, "g2", 1, 2),  # live publish
+        row(2, None, 2, None),  # g3, erased, still open
+        row(3, "g0", -1, 0, "backfill"),
+        row(4, "g1", 0, 1, "backfill"),
+    ]
+    assert em.predecessor_in_force(rows) == "g2"
+    rows[0] = row(1, None, 1, 2)  # g2 erased too: walk on into the backfill
+    assert em.predecessor_in_force(rows) == "g1"
+
+
+def test_a_zero_length_backfill_row_precedes_a_writer_at_the_same_instant():
+    # backfill [t1, t1) inserted after the live [t1, t2): still before it
+    rows = [
+        row(1, None, 1, 2),
+        row(2, None, 2, None),
+        row(3, "g0", 0, 1, "backfill"),
+        row(4, "g1", 1, 1, "backfill"),
+    ]
+    assert em.predecessor_in_force(rows) == "g1"
 
 
 # ---- _restore_effective on a scripted cursor ----------------------------------
@@ -185,7 +211,7 @@ def test_interval_read_is_owner_and_chain_scoped_ids_only():
     sql = em.SQL_CHAIN_INTERVALS
     assert "owner_id = %s AND account_id = %s AND resource = %s" in sql
     cols = sql.split("SELECT ", 1)[1].split(" FROM", 1)[0]
-    assert cols == "id, generation_id, in_force_from, in_force_to"
+    assert cols == "id, generation_id, in_force_from, in_force_to, opened_by"
 
 
 # ---- canary: an erased generation is never restored ----------------------------
