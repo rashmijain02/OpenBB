@@ -651,13 +651,14 @@ def _check_approval(
     # Any hold or rejection naming the same ref wins over the approval (#1606),
     # including one recorded after it. Automatic rows give way to the owner's own
     # acceptance and, for a cancelled revision, the engine's source-cancellation
-    # record is tolerated; an owner hold or rejection always wins.
+    # record is tolerated; an owner rejection always wins, and an owner hold
+    # wins unless the owner released it for this batch hash (#1626).
     cur.execute(SQL_REF_DECISIONS, (c.owner_id, candidate_ref))
 
     def cancel_record(row: tuple) -> bool:
         return cancels and row[1] == "rejected" and row[3] == CLASS_CANCELLED
 
-    if _snap.blocking_decisions(cur.fetchall(), ref, cancel_record):
+    if _snap.blocking_decisions(cur.fetchall(), ref, cancel_record, c.candidate_sha256):
         raise PublishRefused("approval_overridden")
 
 

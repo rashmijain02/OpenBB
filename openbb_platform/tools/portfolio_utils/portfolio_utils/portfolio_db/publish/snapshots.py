@@ -202,9 +202,11 @@ SQL_APPROVAL = (
     "WHERE owner_id = %s AND id = %s FOR SHARE"
 )
 # Every decision naming the same ref (#1606): an owner rejection or any hold or
-# rejection recorded after the approval wins over it. Locking read, same txn.
+# rejection recorded after the approval wins over it, unless the owner released
+# that hold for this exact candidate hash (#1626). Locking read, same txn.
 SQL_REF_DECISIONS = (
-    "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
+    "SELECT id, outcome, decided_by, discrepancy_class, owner_review_sha256 "
+    "FROM reconciliation_decisions "
     "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
 )
 # #1578: an automatic approval publishes only while its approval policy is still
@@ -811,7 +813,7 @@ def _check_approval(cur: Any, c: SnapshotCandidate, ref: str, epoch: int) -> Non
     if int(decision_epoch) != epoch:
         raise PublishRefused("policy_epoch_changed")
     cur.execute(SQL_REF_DECISIONS, (c.owner_id, c.candidate_ref))
-    if blocking_decisions(cur.fetchall(), ref):
+    if blocking_decisions(cur.fetchall(), ref, candidate_sha256=c.candidate_sha256):
         raise PublishRefused("approval_overridden")
 
 
@@ -860,20 +862,69 @@ def check_owner_review(
         raise PublishRefused("approval_hash_mismatch")
 
 
-def blocking_decisions(rows: Any, approval_id: str, tolerated: Any = None) -> list:
+OUTCOME_HELD = "deferred"
+OUTCOME_RELEASED = "released"
+DECIDED_BY_OWNER = "owner"
+
+
+def owner_hold_blocks(decisions: Any, candidate_sha256: str | None) -> bool:
+    """Whether an owner hold still stops ``candidate_sha256`` (#1606, #1626).
+
+    ``decisions`` are ``(outcome, decided_by, owner_review_sha256)`` triples for
+    one ref. A hold is final for its candidate unless the owner releases it for
+    the same ref **and** the same reviewed hash: an owner ``released`` row
+    bound to that hash. Rows are append-only, so the state is counted, never
+    ordered: per hash, the hold is released while the owner's releases are at
+    least as many as the owner's holds (a hold after a release holds again).
+    Any owner hold of another hash, or of a hash that is not released, blocks;
+    a release by anyone but the owner never counts.
+    """
+    holds: dict[Any, int] = {}
+    releases: dict[Any, int] = {}
+    for outcome, decided_by, review in decisions:
+        if decided_by != DECIDED_BY_OWNER:
+            continue
+        if outcome == OUTCOME_HELD:
+            holds[review] = holds.get(review, 0) + 1
+        elif outcome == OUTCOME_RELEASED:
+            releases[review] = releases.get(review, 0) + 1
+    if not holds:
+        return False
+    if candidate_sha256 is None or set(holds) != {candidate_sha256}:
+        return True
+    return releases.get(candidate_sha256, 0) < holds[candidate_sha256]
+
+
+def blocking_decisions(
+    rows: Any,
+    approval_id: str,
+    tolerated: Any = None,
+    candidate_sha256: str | None = None,
+) -> list:
     """Holds/rejections naming the approved ref that win over the approval (#1606).
 
-    An owner hold or rejection always wins. An automatic hold or rejection wins
+    An owner rejection always wins. An owner hold wins unless the owner released
+    it for this exact ``candidate_sha256`` (#1626, :func:`owner_hold_blocks`;
+    rows carry ``owner_review_sha256`` as their fifth column, and without a
+    candidate hash no release is honoured). An automatic hold or rejection wins
     too, unless the approval is the owner's own acceptance (only the owner
-    releases a hold). ``tolerated(row)`` exempts specific automatic rows.
+    releases a hold). ``tolerated(row)`` exempts specific automatic rows. An
+    owner release row itself never blocks.
     """
     rows = [tuple(r) for r in rows]
-    by_owner = any(r[0] == approval_id and r[2] == "owner" for r in rows)
+    by_owner = any(r[0] == approval_id and r[2] == DECIDED_BY_OWNER for r in rows)
+    released = candidate_sha256 is not None and not owner_hold_blocks(
+        [(r[1], r[2], r[4] if len(r) > 4 else None) for r in rows],
+        candidate_sha256,
+    )
     out = []
     for r in rows:
         if r[1] == "accepted":
             continue
-        if r[2] != "owner" and (by_owner or (tolerated and tolerated(r))):
+        if r[2] == DECIDED_BY_OWNER:
+            if r[1] == OUTCOME_RELEASED or (r[1] == OUTCOME_HELD and released):
+                continue
+        elif by_owner or (tolerated and tolerated(r)):
             continue
         out.append(r)
     return out
