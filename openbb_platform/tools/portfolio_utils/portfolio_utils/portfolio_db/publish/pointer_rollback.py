@@ -180,7 +180,7 @@ SQL_INSERT_DECISION = (
 SQL_LIST_CHAIN = (
     "SELECT g.id, g.generation_no, g.effective_marker, g.valid_as_of, "
     "g.published_at, g.superseded_at, r.source_kind, r.status, "
-    "s.completeness, s.row_count "
+    "s.completeness, s.row_count, r.approval_ref IS NOT NULL "
     "FROM canonical_generations g "
     "JOIN ingest_receipts r ON r.owner_id = g.owner_id AND r.id = g.receipt_id "
     "LEFT JOIN account_snapshots s ON s.owner_id = g.owner_id "
@@ -323,11 +323,11 @@ def _check_accepted(cur: Any, owner: str, receipt: tuple) -> None:
     if status != "committed":
         raise RollbackRefused("target_not_accepted")
     if approval_ref is None:
-        # Every generation comes from a publisher, which always records an
-        # approval ref. The legacy CSV importer (#1553) writes snapshots and
-        # receipts but never a canonical_generations row (csv_legacy is not a
-        # publishable source), so no legacy import can be a target here. A
-        # generation without an approval is therefore not accepted: fail closed.
+        # Only csv_legacy generations (#1625) have no approval: the legacy
+        # generations step publishes them with approval_ref NULL because legacy
+        # data is never reconciled or accepted (legacy_unverified). They are
+        # never a rollback target (list_chain never suggests one); any other
+        # generation without an approval is not accepted either: fail closed.
         raise RollbackRefused("target_not_accepted")
     cur.execute(SQL_APPROVAL, (owner, approval_ref))
     row = cur.fetchone()
@@ -571,10 +571,13 @@ def list_chain(
         }
         for r in rows
     ]
+    # #1625: a csv_legacy generation has no approval, so the POST refuses it
+    # (target_not_accepted); never suggest it.
+    approved = {r[0] for r in rows if r[10]}
     effective = next((g for g in generations if g["effective"]), None)
-    # A hint, not a restriction: the newest earlier generation with a committed
-    # receipt whose source is not a fenced connector (PRD 21 step 3's "last
-    # accepted non-SnapTrade generation"). The POST still runs every check.
+    # A hint, not a restriction: the newest earlier generation with a committed,
+    # approved receipt whose source is not a fenced connector (PRD 21 step 3's
+    # "last accepted non-SnapTrade generation"). The POST still runs every check.
     below = effective["generation_no"] if effective else head + 1
     suggested = next(
         (
@@ -582,6 +585,7 @@ def list_chain(
             for g in generations  # newest first
             if g["generation_no"] < below
             and g["receipt_status"] == "committed"
+            and g["generation_id"] in approved
             and g["source_kind"] not in _snap.FENCED_SOURCES
         ),
         None,

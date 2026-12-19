@@ -187,6 +187,7 @@ class Cursor:
                         s.receipts[g["receipt_id"]]["status"],
                         "complete",
                         3,
+                        s.receipts[g["receipt_id"]]["approval_ref"] is not None,
                     )
                     for g in chain
                 ]
@@ -906,3 +907,16 @@ def test_list_suggests_the_newest_earlier_committed_non_snaptrade_generation():
     out = pr.list_chain(conn, OWNER, ACCOUNT, "positions")
     assert [g["generation_id"] for g in out["generations"] if g["suggested"]] == [g2]
     assert len(out["generations"]) == 5  # every generation is listed
+
+
+def test_list_never_suggests_a_legacy_generation_without_approval():
+    """#1625: csv_legacy generations have no approval; the POST refuses them."""
+    conn = FakeConn()
+    g1 = conn.gen(1, source="manual")
+    g2 = conn.gen(2, source="csv_legacy", approval=False)
+    conn.gen(3, source="manual", effective=True)
+    out = pr.list_chain(conn, OWNER, ACCOUNT, "positions")
+    assert [g["generation_id"] for g in out["generations"] if g["suggested"]] == [g1]
+    with pytest.raises(pr.RollbackRefused) as info:
+        run(conn, req(g2, conn.effective()[0]))
+    assert info.value.code == "target_not_accepted"
