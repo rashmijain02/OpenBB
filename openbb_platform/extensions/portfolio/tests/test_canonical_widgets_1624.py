@@ -112,6 +112,7 @@ class Gen:
     effective: bool = True
     cash: bool = True  # an effective balances generation beside the positions
     positions: bool = True  # False: a balances-only account (no positions gen)
+    lifecycle: str = "active"
 
 
 # (account, generation id or None when erased, number, from, to, opened_by)
@@ -163,7 +164,7 @@ def build(tmp_path: Path, gens: list[Gen], intervals: tuple[Interval, ...] = ())
         ).fetchone():
             conn.execute(
                 "INSERT INTO accounts VALUES (?,?,?,?,?)",
-                (g.account, OWNER, g.label, "masked", "active"),
+                (g.account, OWNER, g.label, "masked", g.lifecycle),
             )
         if g.cash and g.effective:
             bid, bsnap = f"b{n}", f"bs{n}"
@@ -588,6 +589,36 @@ def test_history_excludes_a_generation_the_owner_rolled_away_from(on) -> None:
     assert prov["generation_ids"] == ["g0"]
     assert prov["rolled_back_excluded"] == 1  # a count, never an id
     assert "g1" not in json.dumps(rows)
+
+
+def test_rolled_back_count_skips_an_excluded_lifecycle_account(on) -> None:
+    # #1775: a2 (excluded lifecycle) also rolled g3 back to g2; history never
+    # lists a2, so its rolled-away generation is not counted either
+    ivs = (
+        ("a1", "g0", 1, T1, T2, "publish"),
+        ("a1", "g1", 2, T2, T3, "publish"),
+        ("a1", "g0", 1, T3, None, "rollback"),
+        ("a2", "g2", 1, T1, T2, "publish"),
+        ("a2", "g3", 2, T2, T3, "publish"),
+        ("a2", "g2", 1, T3, None, "rollback"),
+    )
+    gens = [
+        *_chain(True, False),
+        Gen("a2", IRA, [Lot("CCC", "50.00")], valid=D20, lifecycle="excluded"),
+        Gen(
+            "a2",
+            IRA,
+            [Lot("CCC", "60.00")],
+            valid=D25,
+            no=2,
+            effective=False,
+            lifecycle="excluded",
+        ),
+    ]
+    rows = on(gens, intervals=ivs).get("/portfolio/snapshots", headers=AUTH).json()
+    prov = rows[0]["provenance"]
+    assert prov["generation_ids"] == ["g0"]
+    assert prov["rolled_back_excluded"] == 1  # a1's g1 only
 
 
 def test_history_keeps_a_generation_rolled_back_to_again(on) -> None:
