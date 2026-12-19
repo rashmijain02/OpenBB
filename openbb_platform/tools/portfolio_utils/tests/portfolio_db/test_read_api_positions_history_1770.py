@@ -159,17 +159,23 @@ class World:
             self._open(back, gen["account"], self.gens[back]["no"], "erasure_restore")
 
 
+ACTIVE_OWNER = (
+    "JOIN owners o ON o.owner_id = %s AND o.id = g.owner_id AND o.status = 'active'"
+)
+
+
 class WorldSession:
     """Answers the three #1770 reads as their SQL does (owner, lifecycle)."""
 
     def __init__(self, w: World) -> None:
         self.w = w
 
-    def _visible(self, gen, owner, res) -> bool:
+    def _visible(self, gen, owner, res, query) -> bool:
         acct_owner, lifecycle = self.w.accounts[gen["account"]]
+        active = self.w.owners.get(owner) == "active"
         return (
             gen["owner"] == owner == acct_owner
-            and self.w.owners.get(owner) == "active"
+            and (active or ACTIVE_OWNER not in QUERIES[query])
             and lifecycle != "excluded"
             and gen["res"] == res
         )
@@ -177,7 +183,7 @@ class WorldSession:
     def positions_history(self, owner_id):
         out = []
         for gen in sorted(self.w.gens.values(), key=lambda g: g["id"]):
-            if not self._visible(gen, owner_id, "positions"):
+            if not self._visible(gen, owner_id, "positions", "positions_history"):
                 continue
             if not (gen["effective"] or gen["superseded_at"] is not None):
                 continue
@@ -213,7 +219,8 @@ class WorldSession:
         return [
             {"account_id": g["account"], "valid_as_of": g["valid"]}
             for g in self.w.gens.values()
-            if self._visible(g, owner_id, "balances") and g["effective"]
+            if self._visible(g, owner_id, "balances", "balances_effective")
+            and g["effective"]
         ]
 
 
@@ -397,7 +404,8 @@ def test_canary_erased_generation_never_appears(world, client_for):
 
 def test_rollback_stays_in_force_across_an_erased_interval(world, client_for):
     """The erased rollback target keeps its (lower) number in the chain, so the
-    generation the owner rolled back from stays out after the erasure."""
+    generation the owner rolled back from stays out after the erasure.
+    """
     g1 = world.publish(ACCT_A, at(1), [lot(1, "100", "90")])
     g2 = world.publish(ACCT_A, at(2), [lot(1, CANARY_VALUE, "90")])
     g3 = world.publish(ACCT_A, at(3), [lot(1, "300", "90")])
@@ -512,6 +520,14 @@ def test_inactive_owner_reads_nothing(world):
     world.publish(ACCT_A, at(1), [lot(1, "1", "1")])
     world.owners[OWNER] = "erased"
     assert service(world).positions_history(OWNER)["cache_state"] == "miss"
+
+
+def test_inactive_owner_balances_only_account_reveals_nothing(world):
+    world.publish(ACCT_A, at(1), [], res="balances")
+    world.owners[OWNER] = "erased"
+    body = service(world).positions_history(OWNER)
+    assert body["cache_state"] == "miss" and body["data"] is None
+    assert body["meta"]["accounts"] == 0
 
 
 @pytest.mark.parametrize("param", ["live", "refresh", "provider"])

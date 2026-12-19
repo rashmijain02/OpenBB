@@ -160,9 +160,11 @@ QUERIES: dict[str, str] = {
     "i.generation_no, i.in_force_from FROM canonical_generation_intervals i "
     "WHERE i.owner_id = %s AND i.resource = 'positions'",
     # accounts with an effective balances generation (a balances-only account
-    # keeps every history point partial)
+    # keeps every history point partial); an inactive owner reads nothing
     "balances_effective": "SELECT g.account_id, s.valid_as_of "
-    "FROM canonical_generations g JOIN account_snapshots s ON s.owner_id = %s "
+    "FROM canonical_generations g JOIN owners o ON o.owner_id = %s "
+    "AND o.id = g.owner_id AND o.status = 'active' "
+    "JOIN account_snapshots s ON s.owner_id = %s "
     "AND s.owner_id = g.owner_id AND s.id = g.snapshot_id "
     "JOIN accounts a ON a.owner_id = %s AND a.owner_id = g.owner_id "
     "AND a.id = g.account_id AND a.lifecycle <> 'excluded' "
@@ -418,7 +420,7 @@ class SqlSession:
 
     def balances_effective(self, owner_id: str) -> list[dict[str, Any]]:
         """Account id and ``valid_as_of`` of each effective balances generation."""
-        return self._rows("balances_effective", (owner_id,) * 3)
+        return self._rows("balances_effective", (owner_id,) * 4)
 
     def activity_horizon(
         self, owner_id: str, account_id: str, k: datetime
