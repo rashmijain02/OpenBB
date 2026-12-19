@@ -134,7 +134,9 @@ def test_revokes_close_first_and_keep_every_trigger_column():
     # #1673's trg_activity_revisions_bu_v2 reads every revision column as
     # definer, so none of the hashed revision columns is revoked
     assert "activity_revisions" not in revoked
-    assert {"trade_date", "trade_at", "account_id"} <= revoked["activities"]
+    assert {"trade_date", "trade_at"} <= revoked["activities"]
+    # #1607's activity_supersessions guard reads activities.account_id
+    assert "account_id" not in revoked["activities"]
 
 
 def _trigger_column_maps() -> dict[str, dict[str, set[str]]]:

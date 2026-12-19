@@ -241,6 +241,7 @@ def _portfolio_migrations() -> list[Any]:
     # pylint: disable=import-outside-toplevel
     from . import (
         migrate_activity_lifecycle,
+        migrate_activity_supersession,
         migrate_auto_decision_guard,
         migrate_auto_publish,
         migrate_compat,
@@ -299,6 +300,7 @@ def _portfolio_migrations() -> list[Any]:
             migrate_erasure_era,  # #1751
             migrate_sweep_classification,  # #1634
             migrate_hold_release,  # #1626
+            migrate_activity_supersession,  # #1607
             migrate_mapping,
             migrate_compat,
         )

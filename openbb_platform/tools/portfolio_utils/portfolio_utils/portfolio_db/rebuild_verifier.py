@@ -263,6 +263,12 @@ SQL_REVISIONS = (
     "WHERE r.owner_id = %s AND r.generation_id = %s"
 )
 
+# #1607: supersessions this checkpoint recorded (ids only)
+SQL_SUPERSESSIONS = (
+    "SELECT retiring_revision_id, new_activity_id FROM activity_supersessions "
+    "WHERE owner_id = %s AND generation_id = %s"
+)
+
 
 def mirror_sql(schema: str) -> dict[str, str]:
     """Mirror statements, schema-qualified with a validated name."""
@@ -841,6 +847,10 @@ class _Run:
             counts.get(a, 0)
             for a in (_act.ROW_CREATED, _act.ROW_CORRECTED, _act.ROW_CANCELLED)
         )
+        # #1607: a supersession writes the new activity's revision 1 and the
+        # old activity's retiring revision
+        superseded = counts.get(_act.ROW_SUPERSEDED, 0)
+        written += 2 * superseded
         if written and not revisions:
             self.mark("rows", MISSING)
             return
@@ -897,6 +907,14 @@ class _Run:
         if bad:
             res.field_mismatches["revision_content"] = bad
         self.check("revisions.content_sha256", bad == 0)
+        # #1607: follow the cross-activity link: one row per superseded row,
+        # its retiring revision and the new activity both written here
+        links = self.all(SQL_SUPERSESSIONS, (self.owner, gen_id))
+        ids = {r[0] for r in revisions}
+        self.check(
+            "supersessions",
+            len(links) == superseded and all(lk[0] in ids for lk in links),
+        )
         self.check("lineage", lineage_bad == 0)
 
 
