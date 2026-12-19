@@ -13,8 +13,10 @@ dropped afterwards). All data is synthetic.
 
 from __future__ import annotations
 
+import threading
 import uuid
 
+import pymysql
 import pytest
 from portfolio_utils.portfolio_db import migrate_hold_release as mh
 from portfolio_utils.portfolio_db.publish import (
@@ -133,6 +135,113 @@ def test_activity_release_frees_only_the_reviewed_batch_hash(owned: Owned):
         _publish_acts(w, full, approvals)
     o.record(req("release", full.candidate_sha256))
     assert _publish_acts(w, full, approvals).counts["created"] == 1
+
+
+def test_holds_of_two_hashes_both_released_free_the_activity(owned: Owned):
+    """#1626 review: hold A, release A, hold B (unreleased A variant) -> B."""
+    o, w = owned, owned.w
+    a = act_row(w, f"snaptrade:rel2:{w.account}:A", amount="-11")
+    full = act_cand(w, [a], "batch:rel-two")
+    approvals = _approve_batch(o, full)
+    targets = (od.OwnerTarget(full.revision_ref(a)),)
+    other = "e" * 64
+
+    def req(action, sha):
+        return od.OwnerDecisionRequest(
+            owner_id=w.owner,
+            action=action,
+            reviewed_sha256=sha,
+            source_kind=full.source_kind,
+            candidate_epoch=full.policy_epoch,
+            targets=targets,
+        )
+
+    o.record(req("hold", other))
+    o.record(req("hold", full.candidate_sha256))
+    o.record(req("release", full.candidate_sha256))
+    # A (other) is held and unreleased, B released: B is still blocked
+    with pytest.raises(ap.PublishRefused) as info:
+        _publish_acts(w, full, approvals)
+    assert info.value.code == "approval_overridden"
+    # releasing A as well frees B
+    o.record(req("release", other))
+    assert _publish_acts(w, full, approvals).counts["created"] == 1
+
+
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "READ COMMITTED"])
+def test_racing_releases_cannot_outnumber_the_hold(owned: Owned, isolation: str):
+    """#1626 review (low): two direct-SQL releases of one hold; one is refused.
+
+    The second session waits on the first one's release and is then refused
+    (the trigger's counts are ``FOR SHARE`` locking reads), at either level.
+    """
+    w = owned.w
+    ref = "snapshot:" + ("6" if isolation == "REPEATABLE READ" else "5") * 64
+    sha = "6" * 64
+    admin = w.admin()
+    admin.autocommit(True)
+    _exec(
+        admin,
+        SQL_WITH_REVIEW,
+        (str(uuid.uuid4()), w.owner, ref, "deferred", "owner", sha),
+    )
+    first, second = w.admin(), w.admin()
+    for conn in (first, second):
+        _exec(conn, f"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}")
+        conn.autocommit(False)
+    _exec(second, "SET SESSION innodb_lock_wait_timeout = 20")
+    # the second session takes its read view before the first one releases
+    _exec(
+        second,
+        "SELECT COUNT(*) FROM reconciliation_decisions WHERE candidate_ref = %s",
+        (ref,),
+    ).fetchall()
+    release = (str(uuid.uuid4()), w.owner, ref, "released", "owner", sha)
+    _exec(first, SQL_WITH_REVIEW, release)
+    out: dict[str, int] = {}
+
+    def race() -> None:
+        try:
+            _exec(
+                second,
+                SQL_WITH_REVIEW,
+                (str(uuid.uuid4()), w.owner, ref, "released", "owner", sha),
+            )
+            second.commit()
+            out["ok"] = 1
+        except pymysql.MySQLError as exc:
+            out["err"] = int(exc.args[0])
+            second.rollback()
+
+    t = threading.Thread(target=race)
+    t.start()
+    t.join(1.0)
+    first.commit()
+    t.join(30)
+    first.close()
+    second.close()
+    assert "err" in out, "a second release of one hold was written"
+    assert out["err"] in (ER_SIGNAL, 1213)
+    rel = _exec(
+        admin,
+        "SELECT COUNT(*) FROM reconciliation_decisions"
+        " WHERE candidate_ref = %s AND outcome = 'released'",
+        (ref,),
+    ).fetchone()[0]
+    assert int(rel) == 1
+    # so a later hold of that hash holds again
+    _exec(
+        admin,
+        SQL_WITH_REVIEW,
+        (str(uuid.uuid4()), w.owner, ref, "deferred", "owner", sha),
+    )
+    rows = _exec(
+        admin,
+        "SELECT outcome, decided_by, owner_review_sha256 FROM"
+        " reconciliation_decisions WHERE candidate_ref = %s",
+        (ref,),
+    ).fetchall()
+    assert sp.owner_hold_blocks(rows, sha)
 
 
 def test_database_refuses_a_release_without_a_matching_hold(owned: Owned):

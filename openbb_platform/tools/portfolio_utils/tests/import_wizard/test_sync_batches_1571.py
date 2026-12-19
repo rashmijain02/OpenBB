@@ -476,6 +476,35 @@ def test_owner_release_reopens_the_held_candidate(h: Harness) -> None:
     assert h.row("positions")["review_state"] == "approved"
 
 
+def test_released_holds_of_two_hashes_no_longer_show_held(h: Harness) -> None:
+    """#1626 review: hold A, release A, hold B, release B -> B is reviewable."""
+    row = _ids(h)["activities"]
+
+    def hold_release(sha: str, bid: str) -> None:
+        held = {"action": "hold", "candidate_sha256": sha, "confirm_final": True}
+        assert h.decide(h.login(), bid, held).status_code == 200
+        rel = {"action": "release", "candidate_sha256": sha}
+        assert h.decide(h.login(), bid, rel).status_code == 200
+
+    hold_release(row["candidate_sha256"], row["batch_id"])
+    wider = activities(rows=(*activities().rows, act_row("tx-4")))
+    h.source.batches[1] = staged(wider)
+    after = h.row("activities")
+    assert after["candidate_sha256"] != row["candidate_sha256"]
+    held = {
+        "action": "hold",
+        "candidate_sha256": after["candidate_sha256"],
+        "confirm_final": True,
+    }
+    assert h.decide(h.login(), after["batch_id"], held).status_code == 200
+    assert h.row("activities")["review_state"].startswith("held by owner")
+    rel = {"action": "release", "candidate_sha256": after["candidate_sha256"]}
+    assert h.decide(h.login(), after["batch_id"], rel).status_code == 200
+    final = h.row("activities")
+    assert not final["review_state"].startswith("held by owner")
+    assert not final["next_action"].startswith("release the hold")
+
+
 def test_partial_snapshot_cannot_be_approved(h: Harness) -> None:
     h.source.batches[0] = staged(snapshot(completeness="partial"))
     row = _ids(h)["positions"]

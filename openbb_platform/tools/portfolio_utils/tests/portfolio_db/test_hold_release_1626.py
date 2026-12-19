@@ -135,6 +135,7 @@ def test_approval_after_a_release_of_the_same_hash_is_written(conn):
 
 def test_a_release_does_not_free_another_hash(conn):
     record(conn, "hold")
+    record(conn, "hold", sha=OTHER)
     record(conn, "release")
     with pytest.raises(od.OwnerDecisionRefused) as info:
         record(conn, "approve", sha=OTHER)
@@ -159,7 +160,8 @@ def test_hold_state_counts_holds_and_releases_per_hash():
     assert sp.owner_hold_blocks(held, SHA)
     released = held + [("released", "owner", SHA)]
     assert not sp.owner_hold_blocks(released, SHA)
-    assert sp.owner_hold_blocks(released, OTHER)
+    # once every held hash is released the ref is free for any hash
+    assert not sp.owner_hold_blocks(released, OTHER)
     assert sp.owner_hold_blocks(released, None)
     again = released + [("deferred", "owner", SHA)]
     assert sp.owner_hold_blocks(again, SHA)
@@ -168,6 +170,76 @@ def test_hold_state_counts_holds_and_releases_per_hash():
     # a hold of another hash blocks even when this hash is released
     mixed = released + [("deferred", "owner", OTHER)]
     assert sp.owner_hold_blocks(mixed, SHA)
+
+
+def _h(sha):
+    return ("deferred", "owner", sha)
+
+
+def _r(sha):
+    return ("released", "owner", sha)
+
+
+def test_holds_of_two_hashes_both_released_free_the_ref():
+    # review finding 1: hold A, release A, hold B, release B -> B publishes
+    seq = [_h(SHA), _r(SHA), _h(OTHER), _r(OTHER)]
+    assert not sp.owner_hold_blocks(seq, OTHER)
+    assert not sp.owner_hold_blocks(seq, SHA)
+    # a third hash never held is free too once every hold is released
+    assert not sp.owner_hold_blocks(seq, "d" * 64)
+
+
+def test_an_unreleased_hold_of_another_hash_still_blocks():
+    # A held and unreleased, B held and released -> B is still blocked
+    seq = [_h(SHA), _h(OTHER), _r(OTHER)]
+    assert sp.owner_hold_blocks(seq, OTHER)
+    assert sp.owner_hold_blocks(seq, SHA)
+    # and a candidate whose own hash was never held is blocked as well
+    assert sp.owner_hold_blocks(seq, "d" * 64)
+
+
+def test_releasing_one_hash_never_frees_another():
+    assert sp.owner_hold_blocks([_h(OTHER), _r(SHA)], OTHER)
+    assert sp.owner_hold_blocks([_h(SHA), _h(OTHER), _r(SHA)], OTHER)
+    assert sp.owner_hold_blocks([_h(OTHER), _r(SHA), _r(SHA)], SHA)
+
+
+def test_owner_path_frees_b_after_both_hashes_are_held_and_released(conn):
+    record(conn, "hold")
+    record(conn, "release")
+    record(conn, "hold", sha=OTHER)
+    with pytest.raises(od.OwnerDecisionRefused):
+        record(conn, "approve", sha=OTHER)
+    record(conn, "release", sha=OTHER)
+    assert record(conn, "approve", sha=OTHER).counts["inserted"] == 2
+
+
+def test_snapshot_publishes_after_holds_of_two_hashes_are_released():
+    conn = tsp.FakeConn()
+    conn.seed_epoch(tsp.OWNER, 1)
+    c = tsp.cand()
+    did = _snap_seed(conn, c, "accepted", c.candidate_sha256)
+    _snap_seed(conn, c, "deferred", OTHER)
+    _snap_seed(conn, c, "released", OTHER)
+    _snap_seed(conn, c, "deferred", c.candidate_sha256)
+    with pytest.raises(sp.PublishRefused):
+        sp.publish_snapshot(conn, c, approval_ref=did)
+    _snap_seed(conn, c, "released", c.candidate_sha256)
+    assert sp.publish_snapshot(conn, c, approval_ref=did).generation_no == 1
+
+
+def test_persister_hands_over_after_holds_of_two_hashes_are_released(state):
+    ref = REF[key("C")]
+    owner_row(state, OWNER_P, str(uuid.UUID(int=81)), ref, "deferred", review=OTHER)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=82)), ref, "released", review=OTHER)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=83)), ref, "deferred", review=PSHA)
+    owner_row(state, OWNER_P, str(uuid.UUID(int=84)), ref, "accepted", review=PSHA)
+    assert persist(PersistConn(state), apply=True).statuses[key("C")] == (
+        "owner_pending"
+    )
+    owner_row(state, OWNER_P, str(uuid.UUID(int=85)), ref, "released", review=PSHA)
+    rep = persist(PersistConn(state), apply=True)
+    assert rep.statuses[key("C")] == "owner_accepted"
 
 
 # ---- the publishers -----------------------------------------------------------
@@ -198,6 +270,7 @@ def test_snapshot_release_of_another_hash_does_not_free_it():
     conn.seed_epoch(tsp.OWNER, 1)
     c = tsp.cand()
     did = _snap_seed(conn, c, "accepted", c.candidate_sha256)
+    _snap_seed(conn, c, "deferred", c.candidate_sha256)
     _snap_seed(conn, c, "deferred", OTHER)
     _snap_seed(conn, c, "released", OTHER)
     with pytest.raises(sp.PublishRefused) as info:
@@ -268,6 +341,7 @@ def test_persister_returns_the_approval_after_a_release(state):
 
 def test_persister_ignores_a_release_of_another_hash(state):
     ref = REF[key("C")]
+    owner_row(state, OWNER_P, str(uuid.UUID(int=97)), ref, "deferred", review=PSHA)
     owner_row(state, OWNER_P, str(uuid.UUID(int=94)), ref, "deferred", review=OTHER)
     owner_row(state, OWNER_P, str(uuid.UUID(int=95)), ref, "released", review=OTHER)
     owner_row(state, OWNER_P, str(uuid.UUID(int=96)), ref, "accepted", review=PSHA)

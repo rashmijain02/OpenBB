@@ -18,6 +18,13 @@ append-only (the ``migrate_owner_decisions`` UPDATE trigger and the
   already released hold is refused for every account; ``auto_policy`` can
   never write one (``pdp_reconciler``'s column INSERT cannot name the review
   column, and the trigger refuses any non-owner release anyway).
+  Both counts are explicit locking reads (``FOR SHARE``, which needs only the
+  column SELECT below), so two racing releases of one hold, even by direct
+  SQL, serialize: the second waits for the first, then sees its release and
+  is refused. Releases therefore never outnumber holds, and a later hold is
+  never silently pre-released. (MySQL 8.4 already locks these trigger reads
+  under an INSERT at READ COMMITTED and REPEATABLE READ; ``FOR SHARE`` states
+  it rather than relying on that.)
 
 The publishers (``publish/snapshots.py``, ``publish/activities.py``) and the
 persister (``publish/decisions.py``) honour a release only for the exact
@@ -96,7 +103,7 @@ def _count(outcome: str) -> str:
         f"(SELECT COUNT(*) FROM {TABLE} d WHERE d.owner_id = NEW.owner_id "  # noqa: S608
         "AND d.candidate_ref = NEW.candidate_ref AND d.decided_by = 'owner' "
         f"AND d.outcome = '{outcome}' "
-        "AND d.owner_review_sha256 = NEW.owner_review_sha256)"
+        "AND d.owner_review_sha256 = NEW.owner_review_sha256 FOR SHARE)"
     )
 
 

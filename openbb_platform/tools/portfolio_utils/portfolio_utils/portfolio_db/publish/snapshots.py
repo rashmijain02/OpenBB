@@ -876,8 +876,14 @@ def owner_hold_blocks(decisions: Any, candidate_sha256: str | None) -> bool:
     bound to that hash. Rows are append-only, so the state is counted, never
     ordered: per hash, the hold is released while the owner's releases are at
     least as many as the owner's holds (a hold after a release holds again).
-    Any owner hold of another hash, or of a hash that is not released, blocks;
-    a release by anyone but the owner never counts.
+
+    The ref is blocked while **any** hash still has an unreleased owner hold,
+    whichever hash the candidate carries: an unreleased hold of another hash
+    blocks this one too, and a release of hash A never frees hash B (to free B
+    the owner holds and releases B). Once every held hash is released the ref
+    is free again, so a ref that recurs across batch hashes is not blocked for
+    good. A release by anyone but the owner never counts; without a candidate
+    hash (``None``) no release is honoured.
     """
     holds: dict[Any, int] = {}
     releases: dict[Any, int] = {}
@@ -890,9 +896,9 @@ def owner_hold_blocks(decisions: Any, candidate_sha256: str | None) -> bool:
             releases[review] = releases.get(review, 0) + 1
     if not holds:
         return False
-    if candidate_sha256 is None or set(holds) != {candidate_sha256}:
+    if candidate_sha256 is None:
         return True
-    return releases.get(candidate_sha256, 0) < holds[candidate_sha256]
+    return any(n > releases.get(review, 0) for review, n in holds.items())
 
 
 def blocking_decisions(

@@ -54,6 +54,8 @@ def test_release_trigger_binds_owner_ref_and_hash():
     assert body.count("d.owner_review_sha256 = NEW.owner_review_sha256") == 2
     assert body.count("d.candidate_ref = NEW.candidate_ref") == 2
     assert body.count("SIGNAL SQLSTATE '45000'") == 2
+    # both counts are locking reads, so racing releases serialize (#1626 review)
+    assert body.count("= NEW.owner_review_sha256 FOR SHARE)") == 2
     # no DELETE/UPDATE trigger is touched: decisions stay append-only
     assert all("DELETE" not in t.ddl for t in mh.MIGRATION.tables)
 
