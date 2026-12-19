@@ -522,6 +522,57 @@ def test_erasure_walks_erased_predecessors_to_the_rollback_target(world: World):
     assert g3 not in repr(env) and g4 not in repr(env)
 
 
+def test_erasure_without_its_predecessor_restores_the_newest_remaining(
+    world: World, monkeypatch
+):
+    """#1775: the erased generation's predecessor is gone, so the restore
+    falls back to the newest remaining generation.
+
+    g1, g2 CSV and the owner's rollback to g1 ran on pre-#1643 code (no
+    interval; backfill not applied), then g3 SnapTrade opened the chain's
+    first interval. Erasing g3 finds no predecessor interval (the triggers
+    refuse deleting a CSV generation row, so this is how one goes missing
+    live) and restores g2, the newest remaining, which clears its
+    ``superseded_at``: the pre-#1643 window rule answers g2 inside the
+    rollback period again. The as-of read never does (the #1643 behaviour
+    on the fallback path); it answers "erased" for g3's period and g2 after.
+    """
+    from portfolio_utils.portfolio_db import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        intervals as iv,
+    )
+
+    e = Env(world)
+    w = e.w
+    control = control_for(w)
+    with monkeypatch.context() as old_code:
+        old_code.setattr(iv, "move", lambda _cur, _chain, at, *_a, **_k: at)
+        g1 = publish(e, 0, "csv_import")
+        g2 = publish(e, 1, "csv_import")
+        d1 = rollback(e, g1, g2)
+    assert intervals(w) == []
+    g3 = publish(e, 2, "snaptrade")
+    assert e.effective_id() == g3
+    _gap()
+    assert _erase(w, control, _store(w))["status"] == "erased"
+    assert e.effective_id() == g2  # the newest remaining, not g1
+    hist = intervals(w)
+    assert [(h[0], h[4]) for h in hist] == [
+        (None, "publish"),  # g3, erased: bounds kept, id cleared
+        (g2, "erasure_restore"),  # the fallback
+    ]
+    r1 = decided_at(w, d1.decision_id)
+    t3, erased_at = hist[0][2], hist[0][3]
+    assert hist[1][2] == erased_at
+    # g2's reopened window covers the rollback period (the #1643 bug); the
+    # interval read has no generation in force there, and never g2
+    assert window_as_of(w, mid(r1, t3)) == g2
+    assert as_of(w, mid(r1, t3)) == (None, False)
+    assert as_of(w, mid(t3, erased_at)) == (None, True)  # erased
+    assert as_of(w, erased_at.replace(year=erased_at.year + 1)) == (g2, False)
+    for when in (published_at(w, g1), r1, t3, erased_at):
+        assert as_of(w, when)[0] != g3, when
+
+
 def _backfill_reproduces_erasure(w: World, gens: tuple[str, str]) -> None:
     """#1643 review: the backfill over the rows of an erased successor.
 

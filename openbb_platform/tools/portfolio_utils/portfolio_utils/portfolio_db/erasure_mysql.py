@@ -133,10 +133,12 @@ SQL_LOCK_CHAIN_HEAD = (
     "SELECT id FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
     "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
 )
-# #1658: one chain's in-force intervals (ids and instants only), for the
-# predecessor walk of the restore; the restore candidate, locked in its chain.
+# #1658: one chain's in-force intervals (ids, instants and writer labels only),
+# for the predecessor walk of the restore; the restore candidate, locked in its
+# chain.
 SQL_CHAIN_INTERVALS = (
-    f"SELECT id, generation_id, in_force_from, in_force_to FROM {_intervals.TABLE} "
+    "SELECT id, generation_id, in_force_from, in_force_to, opened_by "
+    f"FROM {_intervals.TABLE} "
     "WHERE owner_id = %s AND account_id = %s AND resource = %s ORDER BY id"
 )
 SQL_RESTORE_CANDIDATE = (
@@ -248,19 +250,32 @@ def nearest_survivors(
     return sorted(out, key=lambda r: (str(r[0]), str(r[1])))
 
 
-def predecessor_in_force(rows: Sequence[tuple[Any, Any, Any, Any]]) -> Any:
+def _chain_order(row: Sequence[Any]) -> tuple[Any, bool, Any]:
+    """Return an interval row's place in time order (#1775).
+
+    The #1643 triggers let a writer open an interval only at or after the
+    chain's latest bound and a ``backfill`` row end only at or before its
+    earliest start, so ``in_force_from`` orders the chain even when the
+    backfill was inserted after live rows (higher ids). At one instant a
+    backfill row comes first, then insert order (writers close and open at
+    the same instant, so zero-length intervals chain by id).
+    """
+    return (row[2], row[4] != "backfill", row[0])
+
+
+def predecessor_in_force(rows: Sequence[tuple[Any, Any, Any, Any, Any]]) -> Any:
     """Return the generation in force before the erased open interval (#1658).
 
-    ``rows`` are one chain's ``(id, generation_id, in_force_from, in_force_to)``
-    interval rows. Starting at the open interval (only when it is erased:
-    ``generation_id`` cleared), each step goes to the interval that ends where
-    the current one starts, inserted before it (the newest such row: writers
-    close and open at the same instant, so zero-length intervals chain by
-    insert order). Erased intervals are walked through; the first one with a
-    generation id is the answer, the nearest surviving predecessor (as #1673
-    re-points revisions). ``None`` when there is no open erased interval or
-    no surviving predecessor: the caller falls back to the newest remaining
-    generation.
+    ``rows`` are one chain's ``(id, generation_id, in_force_from, in_force_to,
+    opened_by)`` interval rows. Starting at the open interval (only when it is
+    erased: ``generation_id`` cleared), each step goes to the interval that
+    ends where the current one starts and comes before it in time order (the
+    latest such row; :func:`_chain_order`, not the id alone, so a backfill
+    inserted after live intervals still chains, #1775). Erased intervals are
+    walked through; the first one with a generation id is the answer, the
+    nearest surviving predecessor (as #1673 re-points revisions). ``None``
+    when there is no open erased interval or no surviving predecessor: the
+    caller falls back to the newest remaining generation.
     """
     open_rows = [r for r in rows if r[3] is None]
     if len(open_rows) != 1 or open_rows[0][1] is not None:
@@ -273,12 +288,12 @@ def predecessor_in_force(rows: Sequence[tuple[Any, Any, Any, Any]]) -> Any:
             for r in rows
             if r[3] is not None
             and r[3] == current[2]
-            and r[0] < current[0]
+            and _chain_order(r) < _chain_order(current)
             and r[0] not in seen
         ]
         if not before:
             return None
-        current = max(before, key=lambda r: r[0])
+        current = max(before, key=_chain_order)
         if current[1] is not None:
             return current[1]
 
