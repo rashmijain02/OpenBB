@@ -1036,3 +1036,30 @@ def test_genuine_pre_1643_erasure_still_sets_p(world: World, monkeypatch):
     w = world
     _old_code_then_backfill(w, monkeypatch, erase_before=True)
     assert _p_flag(w) == 1
+
+
+def test_history_query_as_reader_excludes_the_rolled_away_generation(world: World):
+    """#1659: the widgets' interval query runs as ``pdp_reader`` (no new grant)
+    and, on the writers' real rows, names exactly the generation the owner
+    rolled back from; a generation put back in force later is kept.
+    """
+    canonical = pytest.importorskip("openbb_portfolio.canonical")
+    e = Env(world)
+    w = e.w
+    g1 = publish(e, 0, "csv_import")
+    g2 = publish(e, 1, "csv_import")
+    rollback(e, g1, g2)
+
+    def away() -> set[str]:
+        conn = w.reader_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(canonical._INTERVALS_SQL, (w.owner,))
+            return canonical.rolled_away(list(cur.fetchall()))
+        finally:
+            conn.close()
+
+    assert away() == {g2}
+    g3 = publish(e, 2, "csv_import")
+    rollback(e, g2, g3)  # g2 back in force; g3 rolled away from
+    assert away() == {g3}
