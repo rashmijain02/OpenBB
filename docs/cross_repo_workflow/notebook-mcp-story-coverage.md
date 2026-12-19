@@ -318,6 +318,12 @@ trade thesis.
 All rows are **source scoped; runtime parity unverified**. "Existing primitives"
 means names matched the richer audited API catalog, not all required stages.
 N17-N20 and N23-N24 qualify every row in addition to the bridge owners shown.
+Bridges N04-N09 are delivered; only N10 is still planned. Each row ends with a
+status tag: "bridges delivered, all stages ready" or "bridges delivered, stages
+awaiting N10". They mirror the inventory CSV's `coverage_disposition` column;
+`bridge_delivery` gives the state per owner. "Ready" means every stage this
+notebook needs is bound, even if `bridge_delivery` still lists N10 as planned
+for it.
 
 ### Portfolio
 
