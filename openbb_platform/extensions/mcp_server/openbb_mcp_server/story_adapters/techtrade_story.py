@@ -13,6 +13,10 @@ calculations the TechTrade notebooks run on top of the engine's outputs:
 - ``POST /replay``: chapter 6's forward-bar replay and discipline summary.
 - ``POST /indicator_config``: chapter 5's default indicator config, the
   tuned-segment summary and a candidate's knob diff.
+- ``POST /limit_entry``: chapter 1 section 4.6's patient limit entry: a plan
+  built from caller-supplied synthetic levels, its ``entry_mode`` orders and
+  paper fills over caller-supplied bars (#1753). It reads no provider, no
+  account and no held position.
 
 The math is :mod:`openbb_techtrade.engine.story_analytics`. Provider data
 comes through three seams (``_daily_closes``, ``_forward_bars``,
@@ -28,12 +32,14 @@ import inspect
 import logging
 import math
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 import pandas as pd
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from openbb_core.app.service.auth_service import AuthService
 from openbb_techtrade.engine.indicators import DEFAULT_CONFIG, build_indicator_panel
+from openbb_techtrade.engine.plan import build_plans, materialize_orders
 from openbb_techtrade.engine.story_analytics import (
     actionable_plans,
     config_diff,
@@ -42,14 +48,29 @@ from openbb_techtrade.engine.story_analytics import (
     replay_summary,
     round_trip_pnl,
 )
+from openbb_techtrade.execution.broker import PaperBroker, simulate
+from openbb_techtrade.models import EntryExitRule, MoverSignal
 from openbb_techtrade.tuning.tuned_defaults import read_tuned
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_PLANS = 200
 MAX_FILLS = 100
 MAX_REPLAYS = 25
+MAX_SCENARIOS = 10
+MAX_SCENARIO_BARS = 250
+# The engine's stop rule (build_plans sizes every preset with the default
+# EntryExitRule) and its abstract sizing notional (engine.plan).
+_STOP_MULT = Decimal(str(EntryExitRule().atr_stop_mult))
+_SIZING_NOTIONAL = Decimal("100000")
 _SYMBOL = Annotated[
     str, Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9.\-^=]+$")
 ]
@@ -73,6 +94,17 @@ _NON_NEGATIVE = Annotated[
 ]
 _POSITIVE = Annotated[
     float, BeforeValidator(_json_safe), Field(gt=0, allow_inf_nan=False)
+]
+_PRICE = Annotated[
+    Decimal,
+    BeforeValidator(_json_safe),
+    Field(
+        ge=Decimal("0.0001"),
+        le=10_000_000,
+        max_digits=16,
+        decimal_places=6,
+        allow_inf_nan=False,
+    ),
 ]
 
 
@@ -297,6 +329,239 @@ def run_replay(request: ReplayRequest) -> dict[str, Any]:
     return {"outcomes": outcomes, "summary": replay_summary(outcomes)}
 
 
+class Bar(_Strict):
+    """One synthetic daily bar after the plan date."""
+
+    session: date
+    open: _PRICE
+    high: _PRICE
+    low: _PRICE
+    close: _PRICE
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Bar:
+        if (
+            not self.low
+            <= min(self.open, self.close)
+            <= max(self.open, self.close)
+            <= self.high
+        ):
+            raise ValueError("a bar needs low <= open, close <= high")
+        return self
+
+
+class Scenario(_Strict):
+    """A named forward-bar path to paper-fill the orders over."""
+
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    bars: list[Bar] = Field(min_length=1, max_length=MAX_SCENARIO_BARS)
+
+
+class LimitEntryRequest(_Strict):
+    """Synthetic levels for one plan, and the bar paths to fill it over.
+
+    Nothing here is read from a provider or an account: the caller supplies
+    the signal, the levels and the bars, as notebook section 4.6 does.
+    """
+
+    symbol: _SYMBOL = "DEMO"
+    segment: Annotated[str, Field(max_length=100)] = "Synthetic"
+    as_of: date
+    preset: Literal["trend_follow", "mean_revert", "breakout"] = "trend_follow"
+    risk: Annotated[
+        float, BeforeValidator(_json_safe), Field(gt=0, le=0.1, allow_inf_nan=False)
+    ] = 0.01
+    score: Annotated[
+        float, BeforeValidator(_json_safe), Field(ge=-1, le=1, allow_inf_nan=False)
+    ] = 0.72
+    direction: Literal["long", "short", "flat"] = "long"
+    entry_price: _PRICE
+    atr: _PRICE
+    ema_fast: _PRICE | None = None
+    entry_mode: Literal["market", "limit"] = "limit"
+    slippage_bps: Annotated[
+        Decimal,
+        BeforeValidator(_json_safe),
+        Field(ge=0, le=1000, max_digits=10, decimal_places=4, allow_inf_nan=False),
+    ] = Decimal("5")
+    commission_per_share: Annotated[
+        Decimal,
+        BeforeValidator(_json_safe),
+        Field(ge=0, le=100, max_digits=10, decimal_places=6, allow_inf_nan=False),
+    ] = Decimal("0")
+    scenarios: list[Scenario] = Field(default_factory=list, max_length=MAX_SCENARIOS)
+
+    @model_validator(mode="after")
+    def _sane_levels(self) -> LimitEntryRequest:
+        """Reject levels whose stop is not a price or whose size breaks the notional.
+
+        The stop sits ``atr_stop_mult`` ATRs from the entry (the engine's rule)
+        and sizing risks ``risk`` of the abstract sizing notional per stop
+        distance, so the market position's notional is
+        ``entry * risk / (atr_stop_mult * atr)`` of that notional.
+        """
+        distance = _STOP_MULT * self.atr
+        if self.direction == "long" and self.entry_price - distance <= 0:
+            raise ValueError("the stop (entry - ATR multiple) must be a positive price")
+        if self.entry_price * Decimal(str(self.risk)) > distance:
+            raise ValueError("the position notional exceeds the sizing notional")
+        return self
+
+    @model_validator(mode="after")
+    def _forward_only(self) -> LimitEntryRequest:
+        for scenario in self.scenarios:
+            sessions = [candle.session for candle in scenario.bars]
+            if sessions[0] <= self.as_of:
+                raise ValueError(
+                    f"scenario {scenario.name!r} starts on or before as_of"
+                    " (look-ahead)"
+                )
+            if any(b <= a for a, b in zip(sessions, sessions[1:])):
+                raise ValueError(
+                    f"scenario {scenario.name!r} sessions must strictly increase"
+                )
+        return self
+
+
+def _unprocessable(code: str) -> HTTPException:
+    return HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"error": code})
+
+
+def _text(value: Any) -> str | None:
+    return None if value is None else str(value)
+
+
+def run_limit_entry(request: LimitEntryRequest) -> dict[str, Any]:
+    """Build the plan, its orders and each scenario's paper fills offline.
+
+    An engine error is a generic 422: no message or value is echoed.
+    """
+    try:
+        result = _limit_entry(request)
+    except (ValueError, ArithmeticError) as exc:
+        logger.warning("story limit entry rejected: %s", type(exc).__name__)
+        raise _unprocessable("limit_entry_unprocessable") from exc
+    if any(
+        order["intent"] in ("entry", "entry_limit")
+        and Decimal(order["quantity"])
+        * Decimal(order["limit_price"] or request.entry_price)
+        > _SIZING_NOTIONAL
+        for order in result["orders"]
+    ):
+        raise _unprocessable("position_notional_exceeds_sizing_notional")
+    return result
+
+
+def _limit_entry(request: LimitEntryRequest) -> dict[str, Any]:
+    symbol = request.symbol.upper()
+    signal = MoverSignal(
+        symbol=symbol,
+        segment=request.segment,
+        as_of=request.as_of,
+        score=request.score,
+        direction=request.direction,
+        votes=[],
+        rank_in_segment=1,
+    )
+    levels = (
+        request.entry_price,
+        float(request.atr),
+        None if request.ema_fast is None else float(request.ema_fast),
+    )
+    plan = build_plans(
+        symbols=[symbol],
+        preset=request.preset,
+        risk=request.risk,
+        as_of=request.as_of,
+        signal_fetcher=lambda *_args, **_kwargs: [signal],
+        level_fetcher=lambda _symbol, *, as_of: levels,
+    )[0]
+    rec = plan.recommendation
+    orders = materialize_orders(plan, entry_mode=request.entry_mode)
+    broker = PaperBroker(
+        commission_per_share=request.commission_per_share,
+        slippage_bps=request.slippage_bps,
+    )
+    scenarios = []
+    for scenario in request.scenarios:
+        bars = [
+            {**candle.model_dump(exclude={"session"}), "date": candle.session}
+            for candle in scenario.bars
+        ]
+        cancellations: list[dict] = []
+        fills = simulate(orders, bars, broker=broker, cancellations=cancellations)
+        outcome = "filled" if fills else "expired" if cancellations else "no-fill"
+        scenarios.append(
+            {
+                "name": scenario.name,
+                "bars": len(bars),
+                "outcome": outcome,
+                "fills": [
+                    {
+                        "order_ref": fill.order_ref,
+                        "side": fill.side,
+                        "quantity": str(fill.quantity),
+                        "price": str(fill.price),
+                        "slippage": str(fill.slippage),
+                        "commission": str(fill.commission),
+                        "timestamp": fill.timestamp.isoformat(),
+                    }
+                    for fill in fills
+                ],
+                "cancellations": [
+                    {
+                        "order_ref": str(item["order_ref"]),
+                        "reason": str(item["reason"]),
+                        "bars": int(item["bars"]),
+                    }
+                    for item in cancellations
+                ],
+            }
+        )
+    plan_view = {
+        "action": rec.action if rec else None,
+        "conviction": rec.conviction if rec else None,
+        "entry_price": _text(rec.entry_price if rec else None),
+        "stop_price": _text(rec.stop_price if rec else None),
+        "target_price": _text(rec.target_price if rec else None),
+        "position_size": _text(rec.position_size if rec else None),
+        "risk_reward": rec.risk_reward if rec else None,
+        "time_stop_bars": rec.time_stop_bars if rec else None,
+        "limit_available": bool(rec and rec.entry_limit_price is not None),
+        "entry_limit_price": _text(rec.entry_limit_price if rec else None),
+        "entry_limit_expiry_bars": rec.entry_limit_expiry_bars if rec else None,
+        "limit_position_size": _text(rec.limit_position_size if rec else None),
+        "limit_risk_reward": rec.limit_risk_reward if rec else None,
+    }
+    return {
+        "synthetic": True,
+        "symbol": symbol,
+        "as_of": request.as_of.isoformat(),
+        "preset": request.preset,
+        "entry_mode": request.entry_mode,
+        "plan": plan_view,
+        "orders": [
+            {
+                "intent": order.intent,
+                "side": order.side,
+                "quantity": str(order.quantity),
+                "order_type": order.order_type,
+                "limit_price": _text(order.limit_price),
+                "stop_price": _text(order.stop_price),
+                "tif": order.tif,
+                "expiry_bars": order.expiry_bars,
+            }
+            for order in orders
+        ],
+        "workbook_limit_columns": {
+            "Limit Entry": plan_view["entry_limit_price"],
+            "Limit Shares": plan_view["limit_position_size"],
+            "Limit R:R": plan_view["limit_risk_reward"],
+        },
+        "scenarios": scenarios,
+    }
+
+
 def tunable_knobs() -> list[dict[str, Any]]:
     """Return the period knobs tuning searches over, with their ranges."""
     # The knob table is pure data; reading it does not import tuneta.
@@ -469,6 +734,19 @@ def build_router() -> APIRouter:  # noqa: PLR0915
                 inspect.signature(build_indicator_panel).parameters
             ),
         }
+
+    @_route("/limit_entry", "story_limit_entry_paper_fills")
+    def story_limit_entry_paper_fills(request: LimitEntryRequest) -> dict[str, Any]:
+        """Plan a patient limit entry and paper-fill it over synthetic bars.
+
+        Synthetic only: the caller gives the signal score, the entry, ATR and
+        EMA-20 levels and the forward bars; nothing is read from a provider,
+        an account or a held position. The limit is max(EMA-20, entry - ATR),
+        re-sized to the same risk on the abstract 100000 notional. A resting
+        limit fills on touch at the limit, on a gap-through at the open, or
+        expires after ``entry_limit_expiry_bars`` bars.
+        """
+        return run_limit_entry(request)
 
     return router
 

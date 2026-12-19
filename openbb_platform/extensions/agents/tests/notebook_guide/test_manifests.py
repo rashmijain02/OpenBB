@@ -238,6 +238,7 @@ def _stage(manifest, prefix):
         ("portfolio_yfinance/05", "4-", "platform:story_brinson_attribution"),
         ("techtrade/01", "3-", "platform:story_market_weather"),
         ("techtrade/02", "6-", "platform:story_actionable_plans"),
+        ("techtrade/01", "4-", "platform:story_limit_entry_paper_fills"),
         ("techtrade/03", "6-", "platform:story_round_trip_pnl"),
         ("techtrade/05", "7-", "platform:story_indicator_config"),
         ("techtrade/06", "4-", "platform:story_replay_recommendations"),

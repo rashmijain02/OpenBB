@@ -130,6 +130,7 @@ _WEATHER = "platform:story_market_weather"
 _INSTITUTIONAL = "platform:story_institutional_summary"
 _PLANS = "platform:story_actionable_plans"
 _PNL = "platform:story_round_trip_pnl"
+_LIMIT = "platform:story_limit_entry_paper_fills"
 _REPLAY = "platform:story_replay_recommendations"
 _CONFIG = "platform:story_indicator_config"
 _STATE = "story:state"
@@ -275,10 +276,8 @@ REVIEWED_BINDINGS: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {
                 "3-fundamentals-the-analysis-7-phase-pipeline",
                 (_SINGLE_NAME, _WEATHER, _INSTITUTIONAL),
             ),
-            # Section 4.6 (limit-entry demo) has no story tool yet. _PLANS is a
-            # placeholder that only satisfies the story:analytics drain test; it
-            # is NOT tool coverage. The missing tool is tracked by #1753.
-            ("techtrade/01", "4-technical-setup-the-techtrade-engine", (_PLANS,)),
+            # Section 4.6's limit-entry plan, orders and paper fills (#1753).
+            ("techtrade/01", "4-technical-setup-the-techtrade-engine", (_LIMIT,)),
             ("techtrade/02", "5-quick-look-ranking", (_PLANS,)),
             ("techtrade/02", "6-filter-to-today-s-actionable-list", (_PLANS,)),
             (
@@ -598,6 +597,7 @@ ANALYSIS_TOOL_PREFIXES = (
     "story_round_trip_",
     "story_replay_",
     "story_indicator_",
+    "story_limit_entry_",
     "story_run_",
 )
 PRIVATE_TOOL_PREFIXES = ("portfolio_portfolio_", "portfolio_espp_")
