@@ -316,6 +316,32 @@ def test_stale_boundary_is_the_shared_inclusive_36_hours(tmp_path, observed, sta
     assert got.provenance.cache_state == state
 
 
+def test_undated_generation_beside_a_fresh_one_is_unknown_not_fresh(tmp_path):
+    # #1729: one fresh account plus one never-synced account is not "fresh".
+    fresh = "2026-07-01 08:00:00"  # 4 h before NOW
+    got = _source(
+        tmp_path,
+        [
+            gen(observed=fresh),
+            bal(observed=fresh),
+            gen(ROTH, observed=None),
+            bal(ROTH, observed=None),
+        ],
+    ).read("2026-07-01")
+    assert got.provenance.freshness == "unknown"
+    assert got.provenance.cache_state == "hit"  # unknown is not stale
+    assert got.positions
+
+
+def test_undated_generation_never_hides_a_stale_one(tmp_path):
+    old = "2026-06-29 12:00:00"  # 48 h before NOW: warn
+    gens = [gen(observed=old), bal(observed=old)]
+    gens += [gen(ROTH, observed=None), bal(ROTH, observed=None)]
+    got = _source(tmp_path, gens).read("2026-07-01")
+    assert got.provenance.freshness == "warn"  # the worse class wins
+    assert got.provenance.cache_state == "stale"
+
+
 def test_store_failure_is_unavailable(tmp_path):
     def boom():
         raise sqlite3.OperationalError("no")

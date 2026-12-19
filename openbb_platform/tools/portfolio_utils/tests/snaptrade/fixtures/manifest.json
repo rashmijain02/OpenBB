@@ -525,6 +525,34 @@
       "at": [
         "AT-13"
       ]
+    },
+    {
+      "file": "positions/positions_unvested_award_reported_as_stock.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "unvested_award_reported_as_stock"
+      ],
+      "at": [
+        "AT-13"
+      ]
+    },
+    {
+      "file": "transactions/transactions_sell_with_wash_sale_field.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "sell_with_wash_sale_field"
+      ],
+      "at": [
+        "AT-13"
+      ]
     }
   ]
 }
