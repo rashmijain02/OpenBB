@@ -111,9 +111,14 @@ settings answer 503, never legacy); `1`/`true`/`on` requires canonical;
 is read as `on` (fail closed). The MCP inventory is unchanged (no `/portfolio/`
 route is composed in any profile, #1689).
 
-Deploy note (#1729): until the import wizard's visible PDP settings have been
-checked on the target host, keep `IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` pinned
-there. The deploy defaults are intentionally not changed by the code. Known gap:
+Deploy note (#1729): this change flips a default. A host that has any PDP
+setting and leaves `PORTFOLIO_WIDGETS_CANONICAL` unset now serves all seven
+`portfolio_*` widgets from canonical on restart (503/403 if the settings are
+incomplete or the owner token is missing), with AI retrieval disabled for them.
+Until the visible PDP settings have been checked on the target host, pin BOTH
+`IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` and `PORTFOLIO_WIDGETS_CANONICAL=legacy`
+there; switching either needs owner approval. The code does not change deploy
+files (`deploy/docker` sets neither flag). Known gap:
 the advisor history chart reads the store in-process (`pm_canonical` as
 `pdp_reader`); a fully canonical history needs a history-series route on the read
 API, tracked as a follow-up. Live test:
