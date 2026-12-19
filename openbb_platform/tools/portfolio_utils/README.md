@@ -119,9 +119,11 @@ Until the visible PDP settings have been checked on the target host, pin BOTH
 `IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` and `PORTFOLIO_WIDGETS_CANONICAL=legacy`
 there; switching either needs owner approval. The code does not change deploy
 files (`deploy/docker` sets neither flag). Known gap:
-the advisor history chart reads the store in-process (`pm_canonical` as
-`pdp_reader`); a fully canonical history needs a history-series route on the read
-API, tracked as a follow-up. Live test:
+the advisor history chart still reads the store in-process (`pm_canonical` as
+`pdp_reader`). The read API now serves the same canonical positions-history
+series at `GET /api/v1/portfolio/positions/history` (#1770: token-gated, owner
+from the token binding, rolled-away #1659 and erased #1658 generations left
+out, restricted for every MCP profile), but the chart does not call it yet. Live test:
 `tests/portfolio_db/test_demo_seed_live.py` (throwaway MySQL, `PDP_DDL_SMOKE_*`).
 
 ## Docs
