@@ -44,7 +44,11 @@ def test_retired_names_are_derived_from_the_drops():
     assert retired["trg_connector_bindings_bu"] == {
         ("portfolio_connector_secret_ref_update", "1")
     }
-    assert len(retired) == 8
+    # #1607: migrate_activity_supersession retires the v1 lifecycle INSERT guard
+    assert retired["trg_activity_revision_lifecycles_bi"] == {
+        ("portfolio_activity_supersession", "1")
+    }
+    assert len(retired) == 9
     # a v2 replacement is not retired
     assert "trg_connector_bindings_bi_v2" not in retired
 

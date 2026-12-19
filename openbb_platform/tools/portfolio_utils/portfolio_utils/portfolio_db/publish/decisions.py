@@ -39,6 +39,11 @@ every ref from it and checks each one against the engine before writing:
   sharing the ref is never handed to the publisher (which would refuse it with
   ``approval_hash_mismatch``). With no matching acceptance the ref is
   ``owner_pending``. Several matching acceptances resolve to the lowest id.
+  A row that declares a header change (``header_change``, a supersession,
+  #1607) is always ``owner_pending`` until the owner accepts it: no automatic
+  row is ever written for it, whatever the engine decided. Its trade date is
+  the corrected one, so it is compared with the engine's current revision
+  like any correction.
   Only ``auto_policy`` rows are written, never an owner row.
 
   **Any other stager** that builds the publisher's ``approvals`` map (or a
@@ -209,6 +214,7 @@ class _Bound:
     key: str  # publisher key (lineage_key or candidate_ref)
     ref: str  # reconciliation_decisions.candidate_ref
     decision: Decision
+    owner_only: bool = False  # #1607: a header change needs the owner
 
 
 @dataclass(frozen=True)
@@ -330,7 +336,7 @@ def _bind_activities(
         d = _one_decision(
             result, ev.evidence_id, RESOURCE_ACTIVITIES, source_account_id
         )
-        out.append(_Bound(r.lineage_key, c.revision_ref(r), d))
+        out.append(_Bound(r.lineage_key, c.revision_ref(r), d, r.header_change))
     return sorted(out, key=lambda b: b.ref)
 
 
@@ -475,8 +481,10 @@ def _plan_one(  # pylint: disable=too-many-return-statements
     owner_rows = [r for r in existing if r[2] == DECIDED_OWNER]
     if owner_rows:
         return _plan_owner(b.key, owner_rows, ctx["epoch"], ctx["candidate_sha256"])
-    if d.decided_by != DECIDED_AUTO:
-        return _Plan(b.key, ST_OWNER_PENDING, "skipped", None)  # never forge
+    if d.decided_by != DECIDED_AUTO or b.owner_only:
+        # never forge an owner row; a header change (supersession, #1607) is
+        # never approved by policy (owner decision G2)
+        return _Plan(b.key, ST_OWNER_PENDING, "skipped", None)
     status = _status(d, fact_decisions)
     if status == ST_NOT_PUBLISHABLE:
         return _Plan(b.key, status, "skipped", None)

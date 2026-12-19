@@ -263,6 +263,12 @@ before it can be granted on, so phase 1 has the owner create it):
    every UPDATE for every account. `--apply` redeclares both append-only tombstone triggers, so it refuses an
    undeclared trigger on the table (#1727, #1754) and verifies their stored definition, definer and `sql_mode`
    before the ALTER. No UPDATE, no `GRANT OPTION`, no `*.*`. Re-run is a no-op.
+20. `migrate_activity_supersession` (#1607, after step 17; runbook row 21): `--emit-grants=roles` (owner; it only
+   ensures `pdp_publisher`, `pdp_reader` and `pdp_migrator` exist), `--apply` as `pdp_migrator`, `--emit-grants=tables`
+   (owner), THEN deploy the activity publisher. It creates `activity_supersessions` and replaces
+   `trg_activity_revision_lifecycles_bi` with `trg_activity_revision_lifecycles_bi_v2` (new first, then the old one
+   dropped). The publisher's lineage lookup reads the new table on every correction, so a publisher deployed before
+   this step fails closed (1146/1142, nothing written). See "Activity supersession (#1607)". Re-run is a no-op.
 
 Trigger prerequisites (verified on MySQL 8.4 by the live smoke test, #1550):
 
@@ -781,6 +787,43 @@ opt-in, owner, after a backup; two-phase grant text). Low-severity follow-ups of
   Phase 2 only revokes; the new eraser does not need it.
 - Tests: `tests/portfolio_db/test_erasure_lifecycle_guard_1703.py` (offline),
   `test_erasure_lifecycle_guard_live_1703.py` (live, restricted users, throwaway MySQL 8.4).
+
+### Activity supersession (#1607)
+
+`migrate_activity_supersession` (openbb_portfolio, after `portfolio_erasure_lifecycle_guard`; dry run by default,
+`--apply` opt-in, owner, after a backup; two-phase grant text; refuses `openbb_fmp_cache_test` and every other schema
+but its own). Owner decision G2 (2026-12-18): a source correction that changes an activity's header (class, trade
+date or time, settle date, instrument) **supersedes** the activity. Headers, the `(trade_date, id)` keyset and
+`activity_revisions` stay immutable; no role gets UPDATE on a header column.
+
+- **One publish transaction** (`publish/activities.py`): a NEW activity with the corrected header and its revision 1
+  (same lineage key, `supersedes_revision_id` NULL), a publisher-written retiring revision on the OLD activity (its
+  effective content, `lifecycle='cancelled'`), the old pointer moved there with status `superseded` (existing
+  column UPDATE `activities (status, effective_revision_id)`), one `activity_supersessions` row (old, new, retiring
+  revision, generation) and both lifecycle rows. The row must declare `header_change` (part of its `revision_ref`);
+  an undeclared change is refused (`header_change_undeclared`), a declared one without a change too
+  (`header_change_mismatch`). The approval must be an **owner** decision (`supersession_needs_owner`); the decision
+  persister reports such a row `owner_pending` and never writes an automatic approval for it. The lineage lookup
+  skips superseded activities, so a later correction lands on the live head.
+- **`activity_supersessions`**: ids only. PK `(owner_id, old_activity_id)`, unique new activity and retiring revision
+  (a linear chain). Owner-scoped FKs to `activities` (both sides), `activity_revisions` and `canonical_generations`,
+  all `ON DELETE CASCADE`: the #1580 erasure removes the link with either side in the same row operation and needs
+  no privilege on this table. `BEFORE UPDATE` / `BEFORE DELETE` refuse every direct change (cascades fire no
+  trigger). `BEFORE INSERT` admits a row only when the old activity is `superseded` with the retiring revision of
+  this generation as its effective revision, and the new activity is `effective` on the same account with its
+  revision 1 of the same generation as its effective revision.
+- **Lifecycle guard v2.** `trg_activity_revision_lifecycles_bi_v2` keeps every #1683 check and also admits a
+  `cancelled` publisher row on a `superseded` activity, only for the `retiring_revision_id` of its supersession row.
+- **Reads.** The current read filters `status = 'effective'` (the old activity drops out); the as-known-at read
+  (#1653) picks the newest revision known at K, so a cut before the supersession still shows the old header and a
+  later cut shows only the new activity (the old one's pick is the cancelled retiring revision). The #1649
+  rebuild verifier counts two revisions per superseded row and checks the generation's supersession rows. The
+  #1673 re-point is unaffected: the cross-activity link is not a `supersedes_revision_id` link.
+- **Grants.** `pdp_publisher`: `SELECT, INSERT` on `activity_supersessions`. `pdp_reader` (and so the verifier user):
+  `SELECT`. `pdp_migrator` (definer): `SELECT` on what the triggers read (`MIGRATOR_GUARD_COLUMNS`, also kept by the
+  #1683 post-backfill revokes). No UPDATE or DELETE, no `GRANT OPTION`, no `*.*`.
+- Tests: `tests/portfolio_db/test_activity_supersession_1607.py` (offline),
+  `test_activity_supersession_live_1607.py` (live, restricted users, throwaway MySQL 8.4).
 
 ## 4. Pre-apply audit (owner runs at G2/G3)
 
