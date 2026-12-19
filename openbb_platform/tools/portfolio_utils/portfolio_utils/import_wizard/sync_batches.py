@@ -38,9 +38,13 @@ Routes (behind the app's widget-token gate)::
     GET  /advisor/connectors/snaptrade/sync-batches
     POST /connectors/snaptrade/sync-batches/{batch_id}/decision
 
-A hold is final for that exact candidate (an owner hold always wins and a
-later approval is refused), so it is labelled "hold (final for this
-candidate)" and the route asks for ``confirm_final: true`` before writing it.
+A hold is final for that exact candidate unless the owner releases it (an
+unreleased owner hold always wins and a later approval is refused), so it is
+labelled "hold (final for this candidate unless the owner releases it)" and the
+route asks for ``confirm_final: true`` before writing it. ``release`` (#1626)
+writes an owner release bound to the held refs and the same candidate hash;
+the decision store refuses it without such a hold. After a release the batch
+is reviewable again; a release frees only that exact hash.
 :func:`_find` resolves a handle to the newest staged candidate in its slot
 (latest retrieval time), whatever order the source yields batches in (#1626).
 An older candidate in the same slot is superseded: deciding on it answers 409
@@ -108,7 +112,7 @@ BATCH_PATHS = (LIST_PATH, DECISION_PATH)
 BATCH_ID = re.compile(r"batch_[0-9a-f]{24}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 BODY_LIMIT = 4096
-FINAL = "final for this candidate"
+FINAL = "final for this candidate unless the owner releases it"
 HOLD_LABEL = f"hold ({FINAL})"
 SUPERSEDED = "superseded: a newer candidate was retrieved for this batch"
 AMBIGUOUS = "ambiguous: several different newest candidates for this batch"
@@ -252,7 +256,17 @@ def review_state(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     owner = [d for ref in refs for d in rows[ref] if d.decided_by == od.DECIDED_OWNER]
     if any(d.outcome == "rejected" for d in owner):
         return "rejected by owner"
-    if any(d.outcome == "deferred" for d in owner):
+    if any(
+        _snap.owner_hold_blocks(
+            [
+                (d.outcome, d.decided_by, d.reviewed_sha256)
+                for d in rows[ref]
+                if d.decided_by == od.DECIDED_OWNER
+            ],
+            c.candidate_sha256,
+        )
+        for ref in refs
+    ):
         return f"held by owner ({FINAL})"
     current = sum(
         1
@@ -303,6 +317,8 @@ def review_state(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
 def _next_action(state: str) -> str:
     if state == "awaiting owner review" or state.startswith("held by reconciliation"):
         return f"approve, {HOLD_LABEL} or reject this exact candidate"
+    if state.startswith("held by owner"):
+        return "release the hold for this exact candidate, or reject it"
     if state.startswith("approval invalidated"):
         return "review the changed candidate and approve it again"
     if state == "approved":
@@ -417,7 +433,8 @@ BATCH_WIDGETS: dict[str, dict[str, Any]] = {
         "duplicates, corrections, unmatched and quarantined records and "
         "discrepancy classes, all masked. Approval binds the exact candidate "
         "hash; any change invalidates it. Approve, hold (final for this "
-        "candidate; asks for confirmation) or reject through the "
+        "candidate unless the owner releases it; asks for confirmation), "
+        "release a hold of this exact candidate, or reject through the "
         "owner-session decision route.",
         "category": "Documents & Review",
         "subCategory": "API sync batches",
@@ -578,16 +595,17 @@ def register(
         reviewed = body.get("candidate_sha256")
         if not isinstance(action, str) or action not in od.ACTIONS:
             raise HTTPException(
-                422, {"message": f"choose approve, {HOLD_LABEL} or reject"}
+                422,
+                {"message": f"choose approve, {HOLD_LABEL}, release or reject"},
             )
         if not isinstance(reviewed, str) or not _SHA.fullmatch(reviewed):
             raise HTTPException(422, {"message": "candidate_sha256 is required"})
         if action == "hold" and body.get("confirm_final") is not True:
-            # confirm step: a hold cannot be released for this candidate
+            # confirm step: a hold stays until the owner releases it
             raise HTTPException(
                 409,
                 {
-                    "message": "a hold is final for this candidate; resend with "
+                    "message": f"a hold is {FINAL}; resend with "
                     "confirm_final=true to confirm",
                     "reason": "confirm_required",
                 },

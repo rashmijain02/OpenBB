@@ -22,11 +22,21 @@ This module writes that decision into ``reconciliation_decisions`` as
   refuse an approval from an older epoch. The caller must pass the epoch the
   candidate was staged under: if it is not current, nothing is written
   (``policy_epoch_changed``).
-* **Most restrictive wins.** Rows are append-only. A hold or rejection always
-  wins over an acceptance in the publishers (#1606), so an approval after an
-  owner hold or rejection of the same ref is refused instead of written
-  (``owner_hold_or_rejection``). An owner acceptance does release an
-  automatic hold, as the publishers already allow.
+* **Most restrictive wins.** Rows are append-only. A rejection always wins
+  over an acceptance in the publishers (#1606). A hold is final for its
+  candidate **unless the owner releases it for the same hash** (#1626): a
+  ``release`` writes an owner ``released`` row bound to the held ref and the
+  hash the hold was given to. It is refused without such a hold
+  (``no_owner_hold``), for another hash (``release_hash_mismatch``) or after a
+  rejection (``owner_rejection``); the ``migrate_hold_release`` trigger
+  refuses the same rows (and any release that is not an owner row) in the
+  database. A release frees only that hash: the publishers and an approval
+  here still see a hold of any other hash (:func:`..snapshots.owner_hold_blocks`).
+  An approval after an unreleased owner hold or a rejection of the same ref is
+  refused instead of written (``owner_hold_or_rejection``). Holds and releases
+  alternate per ref and hash: a hold after a release holds again, and each
+  takes a new row id (a sequence number in :func:`owner_row_id`). An owner
+  acceptance also releases an automatic hold, as the publishers already allow.
 * **Deterministic and idempotent.** The row id is a UUIDv5 over owner, ref,
   reviewed hash, outcome and epoch; a resubmission resolves to ``existing``.
   All refs of one request are written in one transaction or not at all.
@@ -63,8 +73,12 @@ ACTIONS: Mapping[str, str] = {
     "approve": "accepted",
     "hold": "deferred",
     "reject": "rejected",
+    "release": "released",
 }
-HOLD_LABEL = "hold (final for this candidate)"
+HOLD_LABEL = "hold (final for this candidate unless the owner releases it)"
+OUTCOME_HELD = _snap.OUTCOME_HELD
+OUTCOME_RELEASED = _snap.OUTCOME_RELEASED
+CLASS_HOLD_RELEASED = "owner_hold_released"
 SOURCE_KINDS = frozenset({"snaptrade", "csv_import", "manual"})
 ID_NAMESPACE = uuid.UUID("1571a0e2-0d3c-5b7e-9a1f-157115711571")
 MAX_ATTEMPTS = 3
@@ -171,14 +185,23 @@ class DecisionState:
     rows: Mapping[str, tuple[StoredDecision, ...]] = field(repr=False)
 
 
-def owner_row_id(
-    owner_id: str, ref: str, reviewed_sha256: str, outcome: str, epoch: int
+def owner_row_id(  # pylint: disable=too-many-arguments
+    owner_id: str,
+    ref: str,
+    reviewed_sha256: str,
+    outcome: str,
+    epoch: int,
+    seq: int = 0,
 ) -> str:
-    """Deterministic row id: same owner decision on the same candidate, same id."""
-    name = "|".join(
-        (WRITER_VERSION, owner_id, ref, reviewed_sha256, outcome, str(int(epoch)))
-    )
-    return str(uuid.uuid5(ID_NAMESPACE, name))
+    """Deterministic row id: same owner decision on the same candidate, same id.
+
+    ``seq`` numbers the holds (and releases) of one ref and hash: the first is
+    0 (the pre-#1626 id), a hold after a release is 1, and so on.
+    """
+    parts = [WRITER_VERSION, owner_id, ref, reviewed_sha256, outcome, str(int(epoch))]
+    if seq:
+        parts.append(str(int(seq)))
+    return str(uuid.uuid5(ID_NAMESPACE, "|".join(parts)))
 
 
 def _owner_class(action: str, target: OwnerTarget) -> str:
@@ -188,6 +211,8 @@ def _owner_class(action: str, target: OwnerTarget) -> str:
         return CLASS_OWNER_REJECTED
     if action == "approve" and target.cancelled:
         return CLASS_CANCELLED
+    if action == "release":
+        return CLASS_HOLD_RELEASED
     return CLASS_APPROVAL
 
 
@@ -238,6 +263,56 @@ def _rows(cur: Any, sql: str, owner_id: str, ref: str) -> tuple[StoredDecision, 
     )
 
 
+def _hold_counts(owner: list[StoredDecision], sha: str) -> tuple[list[str], int]:
+    holds = sorted(
+        d.id for d in owner if d.outcome == OUTCOME_HELD and d.reviewed_sha256 == sha
+    )
+    releases = sum(
+        1 for d in owner if d.outcome == OUTCOME_RELEASED and d.reviewed_sha256 == sha
+    )
+    return holds, releases
+
+
+def _plan_target(
+    owner: list[StoredDecision], outcome: str, sha: str
+) -> tuple[str | None, int]:
+    """(existing row id or ``None``, sequence number) for one ref; may refuse.
+
+    Holds and releases of one ref and hash alternate (#1626): a hold while
+    held, or a release while released, resolves to an existing row instead of
+    writing another one.
+    """
+    triples = [(d.outcome, d.decided_by, d.reviewed_sha256) for d in owner]
+    rejected = any(d.outcome == "rejected" for d in owner)
+    holds, releases = _hold_counts(owner, sha)
+    if outcome == "accepted":
+        if rejected or _snap.owner_hold_blocks(triples, sha):
+            # a hold is final for this candidate unless released for this hash
+            raise OwnerDecisionRefused("owner_hold_or_rejection")
+        return None, 0
+    if outcome == OUTCOME_RELEASED:
+        if rejected:
+            raise OwnerDecisionRefused("owner_rejection")
+        if not holds:
+            held = any(d.outcome == OUTCOME_HELD for d in owner)
+            raise OwnerDecisionRefused(
+                "release_hash_mismatch" if held else "no_owner_hold"
+            )
+        if releases >= len(holds):
+            mine = sorted(
+                d.id
+                for d in owner
+                if d.outcome == OUTCOME_RELEASED and d.reviewed_sha256 == sha
+            )
+            return mine[-1], 0
+        return None, releases
+    if outcome == OUTCOME_HELD:
+        if len(holds) > releases:
+            return holds[-1], 0
+        return None, len(holds)
+    return None, 0
+
+
 def _rollback(conn: Any) -> None:
     try:
         conn.rollback()
@@ -262,10 +337,14 @@ def _txn(
     for t in req.targets:
         existing = _rows(cur, SQL_REF_ROWS_LOCKED, req.owner_id, t.ref)
         owner = [d for d in existing if d.decided_by == DECIDED_OWNER]
-        if outcome == "accepted" and any(d.outcome != "accepted" for d in owner):
-            # a hold is final for this candidate (HOLD_LABEL), like a rejection
-            raise OwnerDecisionRefused("owner_hold_or_rejection")
-        rid = owner_row_id(req.owner_id, t.ref, req.reviewed_sha256, outcome, epoch)
+        found, seq = _plan_target(owner, outcome, req.reviewed_sha256)
+        if found is not None:
+            ids[t.ref] = found
+            counts["existing"] += 1
+            continue
+        rid = owner_row_id(
+            req.owner_id, t.ref, req.reviewed_sha256, outcome, epoch, seq
+        )
         ids[t.ref] = rid
         if any(d.id == rid for d in existing):
             counts["existing"] += 1

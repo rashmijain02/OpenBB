@@ -177,7 +177,13 @@ class Cursor:
         elif sql == ap.SQL_REF_DECISIONS:
             owner, ref = params
             self._rows = sorted(
-                (did, d[0], d[4] if len(d) > 4 else "owner", d[3])
+                (
+                    did,
+                    d[0],
+                    d[4] if len(d) > 4 else "owner",
+                    d[3],
+                    d[6] if len(d) > 6 else None,
+                )
                 for (o, did), d in s.decisions.items()
                 if o == owner and d[1] == ref
             )
