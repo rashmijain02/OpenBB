@@ -7,6 +7,9 @@ by hand.
 
 # pylint: disable=redefined-outer-name,unused-argument
 
+from datetime import date, timedelta
+from decimal import InvalidOperation
+
 import pandas as pd
 import pytest
 from fastapi import FastAPI
@@ -294,6 +297,10 @@ def test_unknown_candidate_knob_is_rejected(client):
             "round_trip_pnl",
             '{"fills": [{"side": "buy", "price": Infinity, "quantity": 1}]}',
         ),
+        (
+            "limit_entry",
+            '{"as_of": "2024-01-12", "entry_price": 121.4, "atr": NaN}',
+        ),
     ],
 )
 def test_non_finite_numbers_are_a_clean_422(client, path, body):
@@ -327,13 +334,14 @@ TOOLS = {
     "story_replay_recommendations",
     "story_institutional_summary",
     "story_indicator_config",
+    "story_limit_entry_paper_fills",
 }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["portfolio-read", "portfolio-ops"])
 async def test_portfolio_profiles_expose_the_tools(profile, providers):
-    """Both Portfolio profiles admit the six tools."""
+    """Both Portfolio profiles admit the seven tools."""
     names = {tool.name for tool in await (await _server(profile)).list_tools()}
     assert names >= TOOLS
 
@@ -357,3 +365,285 @@ async def test_round_trip_over_mcp(providers):
     ]
     result = await mcp.call_tool("story_round_trip_pnl", {"fills": fills})
     assert result.structured_content["gross"] == pytest.approx(100.0)
+
+
+# --- #1753: limit-entry planning and paper fills (techtrade/01 section 4.6) ---
+
+# The notebook's synthetic levels: entry 121.40, ATR 1.90, EMA-20 120.00.
+# Hand-worked: stop = 121.40 - 2 x 1.90 = 117.60; target = 121.40 + 2 x 3.80 =
+# 129.00; limit = max(120.00, 121.40 - 1.90 = 119.50) = 120.00. The 1% risk
+# budget on the abstract 100000 notional is 1000: market shares
+# floor(1000 / 3.80) = 263, limit shares floor(1000 / 2.40) = 416 and the
+# limit R:R is (129.00 - 120.00) / 2.40 = 3.75.
+LIMIT_BODY = {
+    "as_of": "2024-01-12",
+    "score": 0.72,
+    "entry_price": "121.40",
+    "atr": "1.90",
+    "ema_fast": "120.00",
+    "slippage_bps": "0",
+}
+
+
+def _bar(session, o, h, low, c):
+    return {"session": session, "open": o, "high": h, "low": low, "close": c}
+
+
+TOUCH = [
+    _bar("2024-01-16", "121.4", "122.5", "120.5", "122"),
+    _bar("2024-01-17", "122.0", "122.4", "119.9", "121"),
+    _bar("2024-01-18", "121.0", "129.5", "120.8", "129"),
+]
+GAP = [
+    _bar("2024-01-16", "121.4", "122.5", "120.5", "122"),
+    _bar("2024-01-17", "118.5", "119.5", "118.0", "119"),
+    _bar("2024-01-18", "119.0", "129.5", "118.8", "129"),
+]
+EXPIRED = [
+    _bar("2024-01-16", "122", "123", "121", "122.5"),
+    _bar("2024-01-17", "122", "123", "121", "122.5"),
+    _bar("2024-01-18", "122", "123", "121", "122.5"),
+    _bar("2024-01-19", "121", "122", "119", "120"),
+]
+
+
+LONG_PATH = [
+    _bar(str(date(2024, 1, 13) + timedelta(days=i)), "121", "122", "120", "121")
+    for i in range(251)
+]
+
+
+def _limit(client, **overrides):
+    return client.post(f"{PREFIX}/limit_entry", json={**LIMIT_BODY, **overrides})
+
+
+def test_limit_entry_plan_matches_the_hand_worked_levels(client):
+    """The plan carries the patient limit entry beside the market entry."""
+    response = _limit(client)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["synthetic"] is True
+    plan = body["plan"]
+    assert plan["action"] == "BUY"
+    assert plan["limit_available"] is True
+    assert float(plan["entry_price"]) == pytest.approx(121.40)
+    assert float(plan["stop_price"]) == pytest.approx(117.60)
+    assert float(plan["target_price"]) == pytest.approx(129.00)
+    assert float(plan["position_size"]) == 263
+    assert float(plan["entry_limit_price"]) == pytest.approx(120.00)
+    assert float(plan["limit_position_size"]) == 416
+    assert plan["limit_risk_reward"] == pytest.approx(3.75)
+    assert plan["entry_limit_expiry_bars"] == 3
+    assert body["workbook_limit_columns"] == {
+        "Limit Entry": plan["entry_limit_price"],
+        "Limit Shares": plan["limit_position_size"],
+        "Limit R:R": plan["limit_risk_reward"],
+    }
+
+
+def test_limit_mode_swaps_the_entry_for_a_gtc_limit_leg(client):
+    """entry_mode=limit: a GTC entry_limit at 120.00 and every leg re-sized."""
+    orders = _limit(client).json()["orders"]
+    entry = orders[0]
+    assert entry["intent"] == "entry_limit"
+    assert entry["order_type"] == "limit"
+    assert entry["tif"] == "gtc"
+    assert entry["expiry_bars"] == 3
+    assert float(entry["limit_price"]) == pytest.approx(120.00)
+    assert {float(order["quantity"]) for order in orders} == {416}
+    assert "entry" not in {order["intent"] for order in orders}
+
+
+def test_market_mode_keeps_the_market_entry(client):
+    """entry_mode=market leaves the plan's orders unchanged."""
+    orders = _limit(client, entry_mode="market").json()["orders"]
+    assert orders[0]["intent"] == "entry"
+    assert orders[0]["order_type"] == "market"
+    assert float(orders[0]["quantity"]) == 263
+
+
+def test_breakout_preset_has_no_limit_entry(client):
+    """Breakout plans stay market-only: the limit fields are null."""
+    body = _limit(client, preset="breakout").json()
+    assert body["plan"]["limit_available"] is False
+    assert body["plan"]["entry_limit_price"] is None
+    assert body["plan"]["limit_position_size"] is None
+    assert body["orders"][0]["intent"] == "entry"
+
+
+def test_limit_paper_fill_outcomes(client):
+    """Touch fills at the limit, a gap-through at the open, else it expires."""
+    scenarios = [
+        {"name": "touch", "bars": TOUCH},
+        {"name": "gap", "bars": GAP},
+        {"name": "expired", "bars": EXPIRED},
+    ]
+    response = _limit(client, scenarios=scenarios)
+    assert response.status_code == 200, response.text
+    touch, gap, expired = response.json()["scenarios"]
+
+    assert touch["outcome"] == "filled"
+    assert touch["fills"][0]["order_ref"] == "DEMO:entry_limit"
+    assert float(touch["fills"][0]["price"]) == pytest.approx(120.00)
+    assert touch["fills"][0]["timestamp"].startswith("2024-01-17")
+    # Bar 3's high 129.5 reaches the 129.00 target.
+    assert touch["fills"][1]["order_ref"] == "DEMO:exit_target"
+    assert float(touch["fills"][1]["price"]) == pytest.approx(129.00)
+    assert touch["cancellations"] == []
+
+    assert gap["outcome"] == "filled"
+    assert float(gap["fills"][0]["price"]) == pytest.approx(118.50)
+
+    assert expired["outcome"] == "expired"
+    assert expired["fills"] == []
+    assert expired["cancellations"] == [
+        {"order_ref": "DEMO:entry_limit", "reason": "expired", "bars": 3}
+    ]
+
+
+def test_slippage_is_adverse_on_the_limit_fill(client):
+    """10 bps of slippage on a 120.00 buy costs 0.12 a share."""
+    body = _limit(
+        client, slippage_bps="10", scenarios=[{"name": "touch", "bars": TOUCH}]
+    ).json()
+    fill = body["scenarios"][0]["fills"][0]
+    assert float(fill["price"]) == pytest.approx(120.12)
+
+
+def test_limit_entry_never_calls_a_provider(client, monkeypatch):
+    """Synthetic only: no Platform provider is touched."""
+
+    def _refuse():
+        raise AssertionError("the limit-entry tool must not call a provider")
+
+    monkeypatch.setattr(techtrade_story, "_obb", _refuse)
+    response = _limit(client, scenarios=[{"name": "touch", "bars": TOUCH}])
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # A bar on the plan date would be look-ahead.
+        {"scenarios": [{"name": "x", "bars": [_bar("2024-01-12", 1, 2, 1, 1)]}]},
+        # Sessions must strictly increase.
+        {"scenarios": [{"name": "x", "bars": [TOUCH[1], TOUCH[0]]}]},
+        # A low above the high is not a bar.
+        {"scenarios": [{"name": "x", "bars": [_bar("2024-01-16", 2, 1, 3, 2)]}]},
+        {"scenarios": [{"name": str(i), "bars": TOUCH} for i in range(11)]},
+        # 251 valid, strictly increasing bars: one over the per-scenario cap.
+        {"scenarios": [{"name": "x", "bars": LONG_PATH}]},
+        {"account_id": "anything"},
+        {"risk": 0.5},
+        {"entry_price": "0"},
+    ],
+)
+def test_limit_entry_rejects_bad_input(client, overrides):
+    """Look-ahead, malformed or unbounded input is a 422."""
+    assert _limit(client, **overrides).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_limit_entry_over_mcp(providers):
+    """A real MCP tool call returns the expired-limit cancellation."""
+    mcp = await _server("portfolio-read")
+    result = await mcp.call_tool(
+        "story_limit_entry_paper_fills",
+        {**LIMIT_BODY, "scenarios": [{"name": "expired", "bars": EXPIRED}]},
+    )
+    scenario = result.structured_content["scenarios"][0]
+    assert scenario["outcome"] == "expired"
+
+
+def test_the_bar_cap_admits_exactly_250_bars(client):
+    """The 251-bar rejection is the cap, not another check."""
+    path = LONG_PATH[:250]
+    response = _limit(client, scenarios=[{"name": "x", "bars": path}])
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # 2 x 99.9 ATR below 100 is a negative stop.
+        {"entry_price": "100", "atr": "99.9", "ema_fast": None},
+        {"entry_price": "100", "atr": "1000", "ema_fast": None},
+        # Exactly at zero is not a price either.
+        {"entry_price": "100", "atr": "50", "ema_fast": None},
+        # 1000 risk / 0.0002 a share would be 5M shares of a 10M stock.
+        {"entry_price": "10000000", "atr": "0.0001", "ema_fast": None},
+        # 1% of 100 over 2 x 0.49 is just over the 100k notional.
+        {"entry_price": "100", "atr": "0.49", "ema_fast": None},
+    ],
+)
+def test_degenerate_levels_are_a_422(client, overrides):
+    """A non-positive stop or a position above the sizing notional is refused.
+
+    The request validator refuses it (a validation error list) before the
+    engine runs, not the post-build notional check.
+    """
+    response = _limit(client, **overrides)
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_a_short_plan_may_have_a_wide_stop(client):
+    """A short's stop sits above the entry, so a wide ATR is still a price."""
+    response = _limit(client, direction="short", score=-0.72, atr="60", ema_fast=None)
+    assert response.status_code == 200, response.text
+
+
+def test_the_market_notional_boundary_is_admitted(client):
+    """At 0.50 ATR the market leg is exactly the 100k notional: admitted."""
+    response = _limit(
+        client, entry_price="100", atr="0.5", ema_fast=None, entry_mode="market"
+    )
+    assert response.status_code == 200, response.text
+    assert float(response.json()["orders"][0]["quantity"]) == 1000
+
+
+def test_an_oversized_limit_leg_is_a_422(client):
+    """The tighter limit stop can size past the notional: 1666 x 99.60."""
+    response = _limit(client, entry_price="100", atr="0.5", ema_fast="99.6")
+    assert response.status_code == 422
+    assert "position_notional_exceeds_sizing_notional" in response.text
+
+
+def test_a_well_formed_ema_is_admitted(client):
+    """Control for the cases below: a 2-place EMA-20 is a 200."""
+    assert _limit(client, ema_fast="120.11").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1e-30",  # the 500 the review found, via rules.position_size
+        "0.00005",  # below the 0.0001 floor
+        "120.1111111",  # 7 decimal places
+        "1" + "0" * 200_000,  # a 200k-digit value
+    ],
+)
+def test_tiny_or_long_decimals_are_a_422(client, value):
+    """Prices below the floor or past the digit limits never reach the engine.
+
+    The EMA-20 is the probe: no other level check would catch it.
+    """
+    for field in ("ema_fast", "atr", "entry_price"):
+        response = _limit(client, **{field: value})
+        assert response.status_code == 422, field
+        assert isinstance(response.json()["detail"], list), field
+
+
+@pytest.mark.parametrize("error", [InvalidOperation, ZeroDivisionError, ValueError])
+def test_engine_errors_are_a_generic_422(client, monkeypatch, error):
+    """An engine failure is a 422 with a code, never its message."""
+
+    def _boom(*_args, **_kwargs):
+        raise error("secret-detail 123.45")
+
+    monkeypatch.setattr(techtrade_story, "build_plans", _boom)
+    response = _limit(client)
+    assert response.status_code == 422
+    assert response.json()["detail"] == {"error": "limit_entry_unprocessable"}
+    assert "secret-detail" not in response.text
+    assert "123.45" not in response.text

@@ -40,6 +40,16 @@ Rules (PRD 12.2 PM rows, FR-036, AT-11):
   its cash is whatever sweep rows the CSV positions hold, counted once as
   holdings (never a separate ``CASH`` row, never added twice). The read is
   ``partial`` regardless of the completeness label (legacy cash is unverified).
+* **Owner sweep classification (#1634).** In the same snapshot the reader
+  reads the owner's ``sweep_classifications`` and the effective generations'
+  ``unresolved`` rows (instrument and ``cash_equivalent``). A row whose
+  instrument has a classification in force on the generation's market day
+  takes its ``'yes'``/``'no'`` (the #1572 rule,
+  ``account_value.sweep_rule_at``): a ``'yes'`` is left out beside a cash
+  balance (counted once), and the account's cash coverage is ``unresolved``
+  only while an unclassified cash-equivalent row remains. Coverage carries
+  ``sweep_classified`` (a row count). When either read fails (table or grant
+  not there yet) nothing is classified: fail closed, never a guess.
 * **Currencies are never summed together.** More than one currency across the
   read gives ``mixed_currency``: no value is summed (all values unknown) and
   the read is blocking.
@@ -58,12 +68,16 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from portfolio_utils import ai_privacy
-from portfolio_utils.import_wizard.account_value import market_day
-from portfolio_utils.portfolio_db import freshness
+from portfolio_utils.import_wizard.account_value import (
+    SweepRule,
+    market_day,
+    sweep_rule_at,
+)
+from portfolio_utils.portfolio_db import freshness, sweep_classification
 
 from .rollup import Position, mask_label
 
@@ -118,6 +132,17 @@ _BALANCE_ROWS_SQL = (  # noqa: S608
     "WHERE g.owner_id = %s AND g.effective_marker = 1 "
     "AND g.resource = 'balances' GROUP BY g.id"
 )
+# #1634: optional (a missing table or grant is "no classification"): the
+# unresolved rows of the effective positions generations, by instrument.
+_SWEEP_ROWS_SQL = (  # noqa: S608
+    "SELECT g.id, i.primary_symbol, p.instrument_id, p.cash_equivalent "
+    "FROM canonical_generations g JOIN position_snapshots p "
+    "ON p.owner_id = g.owner_id AND p.snapshot_id = g.snapshot_id "
+    "JOIN instruments i ON i.owner_id = p.owner_id AND i.id = p.instrument_id "
+    "WHERE g.owner_id = %s AND g.effective_marker = 1 "
+    "AND g.resource = 'positions' AND p.counted_in_cash = 'unresolved'"
+)
+_OPTIONAL = (sweep_classification.RULES_SQL, _SWEEP_ROWS_SQL)
 
 
 @dataclass(frozen=True)
@@ -130,7 +155,9 @@ class Provenance:
     coverage: tuple[dict[str, Any], ...] = ()
     excluded_after_as_of: int = 0
     # #1692: the shared class (fresh/warn/escalate/unknown) of the oldest
-    # retrieval read; None for a historical (as-of before today) read
+    # retrieval read; None for a historical (as-of before today) read. A
+    # generation with no observed time classifies ``unknown`` (#1729), so one
+    # fresh account beside a never-synced one is ``unknown``, not ``fresh``.
     freshness: str | None = None
 
     @property
@@ -156,6 +183,9 @@ class CanonicalRead:
 
     positions: list[Position] = field(default_factory=list)
     provenance: Provenance = field(default_factory=lambda: Provenance("miss"))
+    # #1634: the owner's sweep classifications per account id, read in the
+    # same snapshot (empty when unreadable: fail closed)
+    sweep_rules: dict[str, tuple[SweepRule, ...]] = field(default_factory=dict)
 
     @property
     def positions_as_of(self) -> str | None:
@@ -172,7 +202,7 @@ _SEVERITY = {
 
 
 def _worst(classes: list[str] | None) -> str | None:
-    """Return the most severe shared class; ``unknown`` when nothing was dated."""
+    """Return the most severe shared class; ``unknown`` for an empty list."""
     if classes is None:
         return None
     return max(classes, key=_SEVERITY.__getitem__, default=freshness.UNKNOWN)
@@ -196,6 +226,7 @@ class _Account:
     label: str
     positions: _Gen | None = None
     balances: _Gen | None = None
+    account_id: str = ""
 
 
 class Conflict(Exception):
@@ -261,7 +292,7 @@ class CanonicalPositions:
     # -- store -----------------------------------------------------------------
     def _fetch(self, extra: tuple[str, ...] = ()) -> tuple[list, ...]:
         base = (_GENERATIONS_SQL, _POSITIONS_SQL, _BALANCES_SQL, _BALANCE_ROWS_SQL)
-        return self._run((*base, *extra))
+        return self._run((*base, *extra), _OPTIONAL)
 
     def query(self, sql: str) -> list:
         """Rows of one owner-scoped statement in its own read-only snapshot.
@@ -270,17 +301,28 @@ class CanonicalPositions:
         """
         return self._run((sql,))[0]
 
-    def _run(self, statements: tuple[str, ...]) -> tuple[list, ...]:
+    def _run(
+        self, statements: tuple[str, ...], optional: tuple[str, ...] = ()
+    ) -> tuple[Any, ...]:
+        """Rows of each statement; an ``optional`` one that fails gives None."""
         conn = self._target.connect()
         try:
             cur = self._target.cursor(conn)
             if getattr(self._target, "dialect", "") == "mysql":
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            out = []
+            out: list[Any] = []
             for sql in statements:
                 cur.execute(sql, (self._owner,))
                 out.append(list(cur.fetchall()))
+            for sql in optional:
+                try:
+                    cur.execute(sql, (self._owner,))
+                    out.append(list(cur.fetchall()))
+                except Exception as exc:  # pylint: disable=broad-except
+                    # expected until migrate_sweep_classification is applied
+                    LOG.info("canonical optional read failed: %s", type(exc).__name__)
+                    out.append(None)
             return tuple(out)
         finally:
             for action in ("rollback", "close"):
@@ -305,23 +347,28 @@ class CanonicalPositions:
         rows are ``[]`` unless the read is usable (not unavailable or conflict).
         """
         try:
-            gens, rows, cash, bal_counts, *more = self._fetch(extra)
+            fetched = self._fetch(extra)
         except Exception as exc:  # pylint: disable=broad-except
             LOG.warning("canonical positions unavailable: %s", type(exc).__name__)
             return CanonicalRead(provenance=Provenance("unavailable")), []
+        gens, rows, cash, bal_counts = fetched[:4]
+        more = list(fetched[4 : 4 + len(extra)])
+        rule_rows, sweep_rows = fetched[4 + len(extra) :]
+        sweep = _SweepInput.load(rule_rows, sweep_rows)
         try:
             accounts = self._accounts(gens)
         except Conflict:
             LOG.warning("canonical read refused: mixed generations")
             return CanonicalRead(provenance=Provenance("conflict")), []
         if not accounts:
-            return CanonicalRead(provenance=Provenance("miss")), list(more)
+            return CanonicalRead(provenance=Provenance("miss")), more
         try:
-            got = self._build(accounts, rows, cash, dict(bal_counts), as_of)
+            got = self._build(accounts, rows, cash, dict(bal_counts), as_of, sweep)
         except Conflict:
             LOG.warning("canonical read refused: generation changed")
             return CanonicalRead(provenance=Provenance("conflict")), []
-        return got, list(more)
+        got.sweep_rules = sweep.rules
+        return got, more
 
     @staticmethod
     def _accounts(gens: list[tuple]) -> dict[str, _Account]:
@@ -329,7 +376,9 @@ class CanonicalPositions:
         for row in gens:
             acct, resource, gid, no, src, comp, count, valid, seen, label, cu = row[:11]
             newer = row[11] if len(row) > 11 else 0
-            entry = accounts.setdefault(str(acct), _Account(str(label or "")))
+            entry = accounts.setdefault(
+                str(acct), _Account(str(label or ""), account_id=str(acct))
+            )
             if getattr(entry, resource) is not None:
                 raise Conflict  # two effective generations: never summed
             setattr(
@@ -349,13 +398,14 @@ class CanonicalPositions:
             )
         return accounts
 
-    def _build(  # pylint: disable=too-many-locals
+    def _build(  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
         self,
         accounts: dict[str, _Account],
         rows: list[tuple],
         cash: list[tuple],
         bal_counts: dict[Any, Any],
         as_of: str,
+        sweep: _SweepInput | None = None,
     ) -> CanonicalRead:
         by_gen: dict[str, list[tuple]] = {}
         for row in rows:
@@ -366,7 +416,7 @@ class CanonicalPositions:
         bound = _day(as_of)
         reference = self._clock()
         current = bound >= market_day(reference).isoformat()
-        state = _Acc()
+        state = _Acc(sweep=sweep or _SweepInput())
         for acct in sorted(accounts.values(), key=lambda a: a.label):
             self._account(acct, by_gen, cash_by_gen, bal_counts, bound, state)
         if not state.covered:
@@ -382,7 +432,6 @@ class CanonicalPositions:
                     escalate_after=max(self._stale_after, freshness.ESCALATE_AFTER),
                 )
                 for seen in state.observed
-                if seen
             ]
             if current
             else None
@@ -456,11 +505,20 @@ class CanonicalPositions:
         sweep_in_cash = bool(cash_rows)  # rows counted_in_cash='yes' are inside it
         if pos is not None and pos in usable:
             mine = by_gen.get(pos.gen_id, [])
-            skipped = [r for r in mine if r[5] == "yes" and sweep_in_cash]
+            classified, cleared = st.sweep.resolve(pos.gen_id, acct.account_id, pos.day)
+            if cleared:
+                entry["sweep_classified"] = cleared  # #1634 owner classification
+
+            def counted(row: tuple) -> str:
+                if row[5] == "unresolved":
+                    return classified.get(str(row[1]), "unresolved")
+                return str(row[5])
+
+            skipped = [r for r in mine if counted(r) == "yes" and sweep_in_cash]
             kept = [r for r in mine if r not in skipped]
             st.currencies.update(str(r[4] or "XXX") for r in kept)
             st.positions += self._rows(label, pos.day, kept)
-            if pos.cash_unresolved and sweep_in_cash:
+            if pos.cash_unresolved - cleared > 0 and sweep_in_cash:
                 # #1572 resolver rule: a position that may be inside the cash
                 # balance and is not explicitly non-cash makes the cash coverage
                 # unresolved (loud, never double counted).
@@ -511,6 +569,53 @@ class CanonicalPositions:
 
 
 @dataclass
+class _SweepInput:  # #1634: owner classifications and the rows they may resolve
+    rules: dict[str, tuple[SweepRule, ...]] = field(default_factory=dict)
+    rows: dict[str, list[tuple]] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, rule_rows: list | None, sweep_rows: list | None) -> _SweepInput:
+        """Parse both optional reads; either missing means no classification."""
+        if not rule_rows or sweep_rows is None:
+            return cls()
+        rows: dict[str, list[tuple]] = {}
+        for row in sweep_rows:
+            rows.setdefault(str(row[0]), []).append(row)
+        return cls(sweep_classification.rules_by_account(rule_rows), rows)
+
+    def resolve(
+        self, gen_id: str, account_id: str, day: str
+    ) -> tuple[dict[str, str], int]:
+        """Classified value per symbol, and the cash-equivalent rows it clears.
+
+        A symbol is classified only when every unresolved row of it in the
+        generation resolves to the same value (never a partial guess).
+        """
+        rules = self.rules.get(account_id, ())
+        rows = self.rows.get(gen_id, [])
+        if not rules or not rows:
+            return {}, 0
+        try:
+            at = date.fromisoformat(day)
+        except ValueError:
+            return {}, 0
+        values: dict[str, set[str | None]] = {}
+        for _gid, sym, iid, _cash_eq in rows:
+            values.setdefault(str(sym), set()).add(sweep_rule_at(rules, str(iid), at))
+        classified = {
+            sym: next(iter(v))
+            for sym, v in values.items()
+            if len(v) == 1 and None not in v
+        }
+        cleared = sum(
+            1
+            for _gid, sym, _iid, cash_eq in rows
+            if str(sym) in classified and (cash_eq is None or int(cash_eq) == 1)
+        )
+        return classified, cleared  # type: ignore[return-value]
+
+
+@dataclass
 class _Acc:  # accumulator of one read
     positions: list[Position] = field(default_factory=list)
     coverage: list[dict[str, Any]] = field(default_factory=list)
@@ -521,6 +626,7 @@ class _Acc:  # accumulator of one read
     excluded: int = 0
     partial: bool = False
     covered: bool = False
+    sweep: _SweepInput = field(default_factory=_SweepInput)
 
 
 class CanonicalConfigError(ValueError):

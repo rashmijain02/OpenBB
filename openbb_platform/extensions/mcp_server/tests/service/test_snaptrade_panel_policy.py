@@ -48,6 +48,8 @@ PANEL_OPERATIONS = (
     # owner-approved pointer rollback (#1640)
     ("GET", "/owner/pointer-rollback"),
     ("POST", "/owner/pointer-rollback"),
+    # owner-approved sweep classification (#1634)
+    ("POST", "/owner/sweep-classification"),
 )
 SCOPES = (
     "portfolio-venv-core-in-process",
@@ -129,3 +131,16 @@ def test_pointer_rollback_route_is_named_in_the_rule(policy) -> None:
         owners["deny-snaptrade-connector-panel"]
     ]
     assert any("#1640" in issue for issue in family.owner_issues)
+
+
+def test_sweep_classification_route_is_named_in_the_rule(policy) -> None:
+    """The #1634 owner sweep classification route is deny-for-AI, by name."""
+    rule = next(
+        r for r in policy.document.rules if r.id == "deny-snaptrade-connector-panel"
+    )
+    assert "/owner/sweep-classification" in rule.paths
+    owners = policy.document.traceability.rule_owners
+    family = policy.document.traceability.work_families[
+        owners["deny-snaptrade-connector-panel"]
+    ]
+    assert any("#1634" in issue for issue in family.owner_issues)

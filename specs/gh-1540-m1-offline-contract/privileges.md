@@ -263,7 +263,10 @@ before it can be granted on, so phase 1 has the owner create it):
    every UPDATE for every account. `--apply` redeclares both append-only tombstone triggers, so it refuses an
    undeclared trigger on the table (#1727, #1754) and verifies their stored definition, definer and `sql_mode`
    before the ALTER. No UPDATE, no `GRANT OPTION`, no `*.*`. Re-run is a no-op.
-20. `migrate_hold_release` (#1626 option b, owner decision 2026-12-18; after steps 4 and 5; runbook row 21):
+20. `migrate_sweep_classification` (#1634, after `migrate_facts`; runbook row 21): `--emit-grants=roles` (owner; it
+   only ensures `pdp_owner_control` and `pdp_reader` exist), `--apply` as `pdp_migrator`, `--emit-grants=tables`
+   (owner). See "Sweep classification (#1634)".
+21. `migrate_hold_release` (#1626 option b, owner decision 2026-12-18; after steps 4 and 5; runbook row 22):
    `--emit-grants=roles` (owner) **before** `--apply`: `GRANT SELECT (owner_id, candidate_ref, decided_by, outcome,
    owner_review_sha256) ON openbb_portfolio.reconciliation_decisions TO 'pdp_migrator'` (the trigger definer reads
    them; the columns exist, so there is no 1143 window). Then `--apply` as `pdp_migrator`: it appends `released` to
@@ -795,6 +798,35 @@ opt-in, owner, after a backup; two-phase grant text). Low-severity follow-ups of
   Phase 2 only revokes; the new eraser does not need it.
 - Tests: `tests/portfolio_db/test_erasure_lifecycle_guard_1703.py` (offline),
   `test_erasure_lifecycle_guard_live_1703.py` (live, restricted users, throwaway MySQL 8.4).
+
+### Sweep classification (#1634)
+
+`migrate_sweep_classification` (openbb_portfolio, after `portfolio_facts`; dry run by default, `--apply` opt-in, owner;
+two-phase grant text; refuses `openbb_fmp_cache_test` and `openbb_fmp_cache` by name) adds the append-only table
+`sweep_classifications`: the owner's statement that one instrument of one account is (`counted_in_cash='yes'`) or is
+not (`'no'`) already inside that account's cash balance from `effective_from` (a market day) on; `'unresolved'`
+withdraws an earlier classification. Granularity is per account **and** instrument, effective-dated (the G2 default
+for #1624 item 4; the owner may amend). The newest `effective_from` on or before the holdings' market day wins, on the
+same day the later `decided_at`; two newest rows that disagree resolve to nothing. Rows carry ids, the value, the date,
+`decided_by='owner'`, `channel='owner_session'`, a SHA-256 over all of them and the decision time: no amount, label or
+symbol. `BEFORE UPDATE` / `BEFORE DELETE` triggers refuse every change, for every account including the administrator.
+
+- **Writer.** The import wizard's `POST /owner/sweep-classification` (bearer token + owner session + CSRF; deny-for-AI
+  in `capability_policy.json`) runs `portfolio_db/sweep_classification.py` as `pdp_owner_control`
+  (`PDP_PORTFOLIO_DB_*`). Phase 2: `SELECT` and a column-restricted `INSERT (id, owner_id, account_id, instrument_id,
+  counted_in_cash, effective_from, decided_by, channel, decision_sha256, decided_at)` on the table; column `SELECT
+  accounts (id, owner_id, lifecycle)` and `instruments (id, owner_id)` for its checks (unknown or excluded account,
+  unknown instrument are refused). No table-level INSERT, no UPDATE or DELETE.
+- **Readers.** `pdp_reader`: `SELECT` on the table. The PM canonical reader reads it, and the effective generations'
+  `unresolved` rows (`position_snapshots` joined to `instruments`), in its one read-only snapshot; the advisor reader
+  hands the same rows to the #1572 resolver. A classified `'yes'` is left out beside a cash balance (counted once), a
+  `'no'` is a holding, and `sweep_unresolved` (resolver) / cash coverage `unresolved` (PM) clears only when no
+  unclassified cash-equivalent row remains. A broker-reported `yes`/`no` is never overridden.
+- **Before phase 2** the readers fail closed: an unreadable table or grant is no classification, so the blocker stays;
+  the route answers 503 without settings and fails (1142) without the grant, writing nothing.
+- No `GRANT OPTION`, no `LOCK TABLES`, no `*.*`.
+- Tests: `tests/portfolio_db/test_migrate_sweep_classification.py`, `tests/import_wizard/test_sweep_classification_1634.py`
+  (offline), `tests/portfolio_db/test_sweep_classification_live.py` (live, restricted users, throwaway MySQL 8.4).
 
 ## 4. Pre-apply audit (owner runs at G2/G3)
 
