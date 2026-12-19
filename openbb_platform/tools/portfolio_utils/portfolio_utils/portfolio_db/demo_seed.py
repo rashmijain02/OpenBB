@@ -266,6 +266,7 @@ def _portfolio_migrations() -> list[Any]:
         migrate_policy_uniqueness,
         migrate_publication,
         migrate_publisher_decision_revoke,
+        migrate_sweep_classification,
     )
 
     return [
@@ -295,6 +296,7 @@ def _portfolio_migrations() -> list[Any]:
             migrate_activity_lifecycle,
             migrate_erasure_lifecycle_guard,
             migrate_erasure_era,  # #1751
+            migrate_sweep_classification,  # #1634
             migrate_mapping,
             migrate_compat,
         )
