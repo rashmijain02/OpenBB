@@ -90,7 +90,7 @@ Use the specific host the Workspace backend connects from; never `%`.
 
 Then set `PDP_PORTFOLIO_DB_NAME=openbb_portfolio_demo` (and `HOST/PORT/USER/
 PASSWORD` for that user), `PDP_READ_API_OWNER_ID=<demo owner id>`,
-`PORTFOLIO_WIDGETS_CANONICAL=1`, and for the mirror status API
+`PORTFOLIO_WIDGETS_CANONICAL=1` (optional: see below), and for the mirror status API
 `PDP_MIRROR_DB_NAME=openbb_snaptrade_cache_demo`. The reader settings accept
 exactly these two demo names besides the live ones.
 
@@ -101,7 +101,22 @@ them is present (incomplete settings answer 503). Without any of them they
 show the legacy register labelled `cache_state=not_configured`. The documented
 fallback is `IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` (or `0`), which serves the
 legacy register exactly as before. Canonical rows carry the shared freshness
-class, `cache_state`, `warnings` and, for an empty state, one `state_message`. Live test:
+class, `cache_state`, `warnings` and, for an empty state, one `state_message`.
+
+The `portfolio_*` widgets follow the same rule (#1729):
+`PORTFOLIO_WIDGETS_CANONICAL` unset or `auto` serves canonical whenever any
+`PDP_PORTFOLIO_DB_*` or `PDP_READ_API_OWNER_ID` setting is present (incomplete
+settings answer 503, never legacy); `1`/`true`/`on` requires canonical;
+`0`/`false`/`off`/`legacy` serves the legacy tables as before; any other value
+is read as `on` (fail closed). The MCP inventory is unchanged (no `/portfolio/`
+route is composed in any profile, #1689).
+
+Deploy note (#1729): until the import wizard's visible PDP settings have been
+checked on the target host, keep `IMPORT_WIZARD_ADVISOR_CANONICAL=legacy` pinned
+there. The deploy defaults are intentionally not changed by the code. Known gap:
+the advisor history chart reads the store in-process (`pm_canonical` as
+`pdp_reader`); a fully canonical history needs a history-series route on the read
+API, tracked as a follow-up. Live test:
 `tests/portfolio_db/test_demo_seed_live.py` (throwaway MySQL, `PDP_DDL_SMOKE_*`).
 
 ## Docs
