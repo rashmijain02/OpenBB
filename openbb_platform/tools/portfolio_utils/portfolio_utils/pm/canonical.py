@@ -130,7 +130,9 @@ class Provenance:
     coverage: tuple[dict[str, Any], ...] = ()
     excluded_after_as_of: int = 0
     # #1692: the shared class (fresh/warn/escalate/unknown) of the oldest
-    # retrieval read; None for a historical (as-of before today) read
+    # retrieval read; None for a historical (as-of before today) read. A
+    # generation with no observed time classifies ``unknown`` (#1729), so one
+    # fresh account beside a never-synced one is ``unknown``, not ``fresh``.
     freshness: str | None = None
 
     @property
@@ -172,7 +174,7 @@ _SEVERITY = {
 
 
 def _worst(classes: list[str] | None) -> str | None:
-    """Return the most severe shared class; ``unknown`` when nothing was dated."""
+    """Return the most severe shared class; ``unknown`` for an empty list."""
     if classes is None:
         return None
     return max(classes, key=_SEVERITY.__getitem__, default=freshness.UNKNOWN)
@@ -382,7 +384,6 @@ class CanonicalPositions:
                     escalate_after=max(self._stale_after, freshness.ESCALATE_AFTER),
                 )
                 for seen in state.observed
-                if seen
             ]
             if current
             else None
