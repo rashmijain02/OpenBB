@@ -6,7 +6,9 @@ modes and fail-closed parsing as the advisor flag
 
 * unset or ``auto`` (the default): canonical whenever any ``PDP_PORTFOLIO_DB_*``
   or ``PDP_READ_API_OWNER_ID`` setting is present; present but incomplete is a
-  503 (names only), never a fallback. None present: the legacy tables answer;
+  503 (names only), never a fallback. None present: the legacy tables answer,
+  their rows labelled ``cache_state`` ``not_configured`` with the warning
+  ``canonical_not_configured``, as the advisor labels them (#1771);
 * ``1``/``true``/``yes``/``on``: canonical required (missing settings: 503);
 * ``0``/``false``/``no``/``off``/``legacy``: the legacy fallback, exactly as
   before #1624: every ``/portfolio/*`` route answers from the legacy
@@ -53,6 +55,10 @@ read-only consistent-snapshot transaction as the restricted ``pdp_reader``
   the owner token, and the Portfolio MCP composition withholds these routes
   while the flag is on (a static capability policy cannot follow a runtime
   flag, so the flag-off MCP inventory is unchanged).
+* **Dropdown options (#1771)** follow the same flag: accounts are the
+  account names of the current read's lots, snapshot dates the days of its
+  effective generations (newest first), owners none (the owner filter is
+  refused). Without the owner token they answer as before (403 or ``[]``).
 * **Fail closed.** Enabled but misconfigured, or a store that is unavailable
   or changed mid-read (``conflict``), is :class:`CanonicalUnavailable` (503,
   names only), never a fallback to the legacy tables.
@@ -93,6 +99,10 @@ CONFIG_ENVS = (
 CLASSIFICATION_KEY = "privacy_classification"
 PRIVATE_NO_MODEL = "private_no_model"
 NO_HISTORICAL_SNAPSHOT = "no_historical_snapshot"
+#: The advisor's default-fallback label (#1692), pinned equal by a test.
+NOT_CONFIGURED = "not_configured"
+NOT_CONFIGURED_WARNING = "canonical_not_configured"
+NOT_CONFIGURED_MESSAGE = "Canonical source not configured: showing the legacy register."
 WIDGET_IDS = (
     "portfolio_positions",
     "portfolio_summary",
@@ -595,6 +605,52 @@ def label(records: list[dict[str, Any]], lineage: dict[str, Any]) -> list[dict]:
     return out
 
 
+def fallback_rows(
+    rows: list[dict[str, Any]], env: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """Label legacy rows ``not_configured`` in ``auto`` mode with no PDP setting.
+
+    The advisor's default-fallback label (#1692, #1771). Explicit ``legacy``
+    rows are unchanged; the rows are not stamped ``private_no_model``.
+    """
+    env = os.environ if env is None else env
+    if mode(env) != MODE_AUTO or configured(env):
+        return rows
+    stamp = {
+        "cache_state": NOT_CONFIGURED,
+        "warnings": NOT_CONFIGURED_WARNING,
+        "state_message": NOT_CONFIGURED_MESSAGE,
+    }
+    return [{**row, **stamp} for row in rows]
+
+
+# -- widget dropdown options (#1771) ----------------------------------------------------
+def account_options(env: Mapping[str, str] | None = None) -> list[str]:
+    """Account names the holdings widgets filter on: the read's lots, as of today."""
+    got = read(None, env)
+    return sorted({str(a) for a in got.lots["account_name"] if a})
+
+
+def owner_options(env: Mapping[str, str] | None = None) -> list[str]:
+    """No options: canonical accounts carry no owner (the owner filter is a 422).
+
+    The store is still read, so an unavailable source fails closed (503)
+    exactly as the data routes do.
+    """
+    read(None, env)
+    return []
+
+
+def snapshot_date_options(env: Mapping[str, str] | None = None) -> list[str]:
+    """Days of the effective generations, newest first (each has a snapshot).
+
+    A superseded generation's day is a history point but not a holdings
+    as-of: the holdings read only effective generations.
+    """
+    got = read(None, env)
+    return sorted({str(d) for d in got.lots["snapshot_date"] if d}, reverse=True)
+
+
 def manifest_controls(widgets: dict[str, Any]) -> dict[str, Any]:
     """With the flag on, the ``portfolio_*`` widgets disable AI retrieval."""
     if not enabled():
@@ -612,16 +668,20 @@ __all__ = [
     "CanonicalRequestError",
     "CanonicalUnavailable",
     "Read",
+    "account_options",
     "allocation",
     "bound",
     "cost_basis",
     "enabled",
+    "fallback_rows",
     "history",
     "label",
     "manifest_controls",
+    "owner_options",
     "performance",
     "positions",
     "read",
+    "snapshot_date_options",
     "summary",
     "tax_summary",
 ]

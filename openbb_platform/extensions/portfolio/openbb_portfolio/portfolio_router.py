@@ -50,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
 
@@ -306,6 +307,22 @@ async def get_symbols():
     return get_distinct_symbols()
 
 
+def _canonical_options(request: Request, values: Callable[[], list[str]]) -> list[dict]:
+    """Dropdown options from the canonical source (#1771; flag on only).
+
+    Without the owner token: 403, or ``[]`` when no token is configured
+    (nothing is read). An unavailable store is 503 (names only), never the
+    legacy options.
+    """
+    if not authorized(request):
+        return []
+    try:
+        found = values()
+    except canonical.CanonicalUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return [{"value": v, "label": v} for v in found]
+
+
 @router.get(
     "/portfolio/get_accounts",
     include_in_schema=False,
@@ -313,6 +330,8 @@ async def get_symbols():
 )
 async def get_accounts(request: Request):
     """Account options for an authorized connection; [] otherwise."""
+    if canonical.enabled():
+        return _canonical_options(request, canonical.account_options)
     if authorized(request):
         return get_account_options()
     return get_distinct_accounts()
@@ -325,6 +344,8 @@ async def get_accounts(request: Request):
 )
 async def get_owners(request: Request):
     """Owner options for an authorized connection; [] otherwise."""
+    if canonical.enabled():
+        return _canonical_options(request, canonical.owner_options)
     if authorized(request):
         return get_owner_options()
     return get_distinct_owners()
@@ -337,6 +358,8 @@ async def get_owners(request: Request):
 )
 async def get_snapshot_dates(request: Request):
     """Position snapshot dates (newest first) for an authorized connection; [] otherwise."""
+    if canonical.enabled():
+        return _canonical_options(request, canonical.snapshot_date_options)
     if authorized(request):
         return get_snapshot_date_options()
     return []
@@ -363,6 +386,11 @@ def _canonical_rows(request: Request, snapshot_date: str | None, view) -> list[d
     except canonical.CanonicalUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return canonical.label(df_to_records(frame), got.lineage)
+
+
+def _legacy(frame: pd.DataFrame) -> list[dict]:
+    """Legacy token-gated rows; ``not_configured`` in auto without settings."""
+    return canonical.fallback_rows(df_to_records(frame))
 
 
 def _raw_positions_blocked() -> NoReturn:
@@ -397,7 +425,7 @@ async def portfolio_positions(
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df(snapshot_date=snapshot_date)
-    return df_to_records(holdings.positions_detail(df, account=account, owner=owner))
+    return _legacy(holdings.positions_detail(df, account=account, owner=owner))
 
 
 @router.get("/portfolio/summary", openapi_extra={"mcp_config": {"tags": ["portfolio"]}})
@@ -420,7 +448,7 @@ async def portfolio_summary(
         df = df.sort_values("portfolio_weight_pct", ascending=False).reset_index(
             drop=True
         )
-    return _private_records(df)
+    return canonical.fallback_rows(_private_records(df))
 
 
 @router.get(
@@ -438,7 +466,7 @@ async def portfolio_allocation(
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
-    return df_to_records(holdings.allocation_by_account(df, owner=owner))
+    return _legacy(holdings.allocation_by_account(df, owner=owner))
 
 
 @router.get(
@@ -459,7 +487,7 @@ async def portfolio_cost_basis(
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
-    return df_to_records(holdings.cost_basis_lots(df, symbol=symbol, account=account))
+    return _legacy(holdings.cost_basis_lots(df, symbol=symbol, account=account))
 
 
 @router.get(
@@ -477,7 +505,7 @@ async def portfolio_tax_summary(
     if not authorized(request):
         _raw_positions_blocked()
     df = get_positions_df()
-    return df_to_records(holdings.tax_summary(df, owner=owner))
+    return _legacy(holdings.tax_summary(df, owner=owner))
 
 
 @router.get(
@@ -496,7 +524,7 @@ async def portfolio_performance(
     if df.empty:
         return []
     result = df.sort_values("pct_return", ascending=False).reset_index(drop=True)
-    return _private_records(result)
+    return canonical.fallback_rows(_private_records(result))
 
 
 @router.get(
@@ -530,7 +558,7 @@ async def portfolio_snapshots(request: Request):
         .sort_values("snapshot_date")
         .reset_index(drop=True)
     )
-    return _private_records(result)
+    return canonical.fallback_rows(_private_records(result))
 
 
 # --------------------------------------------------------------------------- #
