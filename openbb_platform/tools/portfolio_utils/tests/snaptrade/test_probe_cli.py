@@ -11,6 +11,7 @@ are the canary values. No test makes or could make a live SnapTrade call.
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import io
 import json
 import logging
@@ -22,7 +23,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from portfolio_utils.snaptrade import ALLOWLIST, TransportResponse, probe
+from portfolio_utils.portfolio_db.connector_control import ConsentRecord
+from portfolio_utils.snaptrade import ALLOWLIST, TransportResponse, g0_consent, probe
 from portfolio_utils.snaptrade.cost_guard import CostGuard
 
 from .adapter_support import CANARY_CLIENT_ID, CANARY_CONSUMER_KEY, ok_json
@@ -37,7 +39,9 @@ from .isolation import (
 # 2026-12-16T03:00:00Z: six hours after the fixtures' data_freshness.as_of.
 NOW = 1797390000
 CONFIRM = probe.CONFIRM_PHRASE + "\n"
-CONSENT = ["--g0-consent", "G0-consent-record-a"]
+CONSENT = ["--g0-consent", g0_consent.G0_POLICY_VERSION]
+OWNER = "00000000-0000-4000-8000-0000000000aa"
+OWNER_ENV = {g0_consent.OWNER_ID_ENV: OWNER}
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-")
 
 ACCT = {
@@ -108,18 +112,95 @@ def _env(**extra: str) -> dict[str, str]:
     return {
         probe.ENV_CLIENT_ID: CANARY_CLIENT_ID,
         probe.ENV_CONSUMER_KEY: CANARY_CONSUMER_KEY,
+        **OWNER_ENV,
         **extra,
     }
 
 
-def run(
+CONSENT_ID = "G0-consent-record-a"  # a record id: never asked for or printed
+NOW_DT = dt.datetime.fromtimestamp(NOW, dt.timezone.utc)
+
+
+def g0_record(record_id: str = CONSENT_ID, **changes: Any) -> ConsentRecord:
+    """Return a synthetic G0 approval, 30 days old, for the current version."""
+    fields: dict[str, Any] = {
+        "id": record_id,
+        "owner_id": OWNER,
+        "provider": "snaptrade",
+        "policy_version": g0_consent.G0_POLICY_VERSION,
+        "approved_resources": ("accounts", "balances", "positions", "transactions"),
+        "approved_at": NOW_DT - dt.timedelta(days=30),
+        "gate_ref": g0_consent.G0_GATE_REF,
+        **changes,
+    }
+    return ConsentRecord(**fields)
+
+
+@dataclass
+class FakeConsentStore:
+    """Durable-store stand-in: matches rows like the SQL, records lookups."""
+
+    records: dict[str, ConsentRecord] = field(default_factory=dict)
+    lookups: list[tuple[str, str, str]] = field(default_factory=list)
+
+    def consent_record_for(
+        self, owner_id: str, provider: str, policy_version: str
+    ) -> ConsentRecord | None:
+        """Record the lookup and return the matching row, if any."""
+        self.lookups.append((owner_id, provider, policy_version))
+        return next(
+            (
+                r
+                for r in self.records.values()
+                if (r.owner_id, r.provider, r.policy_version)
+                == (owner_id, provider, policy_version)
+            ),
+            None,
+        )
+
+
+def approved_store() -> FakeConsentStore:
+    return FakeConsentStore({CONSENT_ID: g0_record()})
+
+
+def render_with_orders() -> str:
+    """Run the probe stack with orders below ``main`` and render the matrix.
+
+    ``main`` refuses ``--include-orders`` with ``--live`` (orders cannot be
+    approved, D6), so the orders column is exercised here, offline, on the
+    fake transport behind the same cost guard.
+    """
+    clock = _Clock()
+    reader = probe.build_probe_reader(
+        probe.PersonalApiKey(
+            client_id=CANARY_CLIENT_ID, consumer_key=CANARY_CONSUMER_KEY
+        ),
+        include_orders=True,
+        transport=RoutingTransport(),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    result = probe.run_probe(reader, include_orders=True, max_pages=10)
+    return probe.render(result, include_orders=True)
+
+
+_DEFAULT_STORE: Any = object()
+
+
+def run(  # pylint: disable=too-many-arguments
     argv: list[str],
     *,
     stdin: str = "",
     environ: Mapping[str, str] | None = None,
     transport: RoutingTransport | None = None,
+    consent_store: Any = _DEFAULT_STORE,
 ) -> tuple[int, str, str, RoutingTransport]:
     transport = transport or RoutingTransport()
+    extra: dict[str, Any] = {}
+    if consent_store is _DEFAULT_STORE:
+        extra["consent_store"] = approved_store()
+    elif consent_store is not None:
+        extra["consent_store"] = consent_store
     out, err = io.StringIO(), io.StringIO()
     clock = _Clock()
     code = probe.main(
@@ -131,6 +212,7 @@ def run(
         transport=transport,
         clock=clock,
         sleep=clock.sleep,
+        **extra,
     )
     return code, out.getvalue(), err.getvalue(), transport
 
@@ -195,7 +277,7 @@ def test_live_needs_exact_typed_confirmation(typed):
     code, out, err, transport = run(["--live", *CONSENT], stdin=typed)
     assert code == probe.EXIT_REFUSED
     assert transport.calls == []
-    assert "no network call" in (out + err).lower()
+    assert "no snaptrade call" in (out + err).lower()
 
 
 def test_confirmation_prompt_goes_to_stderr_not_the_matrix():
@@ -225,7 +307,9 @@ def test_no_argument_can_carry_the_key():
 
 
 def test_live_without_credentials_stops_before_any_call():
-    code, out, err, transport = run(["--live", *CONSENT], stdin=CONFIRM, environ={})
+    code, out, err, transport = run(
+        ["--live", *CONSENT], stdin=CONFIRM, environ=OWNER_ENV
+    )
     assert code == probe.EXIT_NO_CREDENTIALS
     assert transport.calls == []
     assert "not configured" in (out + err).lower()
@@ -240,7 +324,9 @@ def test_secret_file_is_used_and_never_echoed(tmp_path):
         encoding="utf-8",
     )
     code, out, err, transport = run(
-        ["--live", *CONSENT, "--secret-file", str(secret)], stdin=CONFIRM, environ={}
+        ["--live", *CONSENT, "--secret-file", str(secret)],
+        stdin=CONFIRM,
+        environ=OWNER_ENV,
     )
     assert code == 0
     assert transport.calls
@@ -260,7 +346,7 @@ def test_secret_file_from_environment_variable(tmp_path):
     code, _, _, transport = run(
         ["--live", *CONSENT],
         stdin=CONFIRM,
-        environ={probe.ENV_SECRET_FILE: str(secret)},
+        environ={probe.ENV_SECRET_FILE: str(secret), **OWNER_ENV},
     )
     assert code == 0
     assert transport.calls
@@ -279,7 +365,9 @@ def test_bad_secret_file_fails_closed_without_leaking(tmp_path, content):
     secret = tmp_path / "snaptrade.json"
     secret.write_text(content, encoding="utf-8")
     code, out, err, transport = run(
-        ["--live", *CONSENT, "--secret-file", str(secret)], stdin=CONFIRM, environ={}
+        ["--live", *CONSENT, "--secret-file", str(secret)],
+        stdin=CONFIRM,
+        environ=OWNER_ENV,
     )
     assert code == probe.EXIT_NO_CREDENTIALS
     assert transport.calls == []
@@ -338,8 +426,7 @@ def test_live_run_sends_only_probe_read_operations():
 
 
 def test_matrix_states_counts_and_support():
-    code, out, _, _ = run(["--live", *CONSENT, "--include-orders"], stdin=CONFIRM)
-    assert code == 0
+    out = render_with_orders()
     rows = _rows(out)
     a_pos = rows[("A", "positions")]
     assert (a_pos["state"], a_pos["support"], a_pos["count"]) == (
@@ -489,9 +576,9 @@ def _all_fixture_strings() -> set[str]:
 @pytest.fixture
 def live_output(caplog):
     caplog.set_level(logging.DEBUG)
-    code, out, err, _ = run(["--live", *CONSENT, "--include-orders"], stdin=CONFIRM)
+    code, out, err, _ = run(["--live", *CONSENT], stdin=CONFIRM)
     assert code == 0
-    return out, err, caplog.text
+    return out + "\n" + render_with_orders(), err, caplog.text
 
 
 def test_matrix_has_no_digits_except_counts(live_output):

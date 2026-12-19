@@ -336,7 +336,10 @@ PATHS = (
 )
 
 
-def test_flag_off_routes_and_manifest_are_unchanged(household) -> None:
+def test_flag_off_routes_and_manifest_are_unchanged(household, monkeypatch) -> None:
+    # #1692: "off" is now the explicit legacy fallback (unset is canonical
+    # whenever PDP settings exist, see test_advisor_canonical_default_1692)
+    monkeypatch.setenv(ac.ENABLE_ENV, "legacy")
     client = TestClient(create_app(household))
     params = {"as_of": AS_OF.isoformat()}
     kpis = client.get(PATHS[0], params=params, headers=AUTH)

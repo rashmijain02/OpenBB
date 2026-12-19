@@ -18,6 +18,8 @@ from typing import Any
 
 from portfolio_utils.portfolio_db.publish import activities as ap
 
+from . import interval_fakes
+
 DEFAULT_POLICY = "auto-policy-open"
 
 
@@ -36,9 +38,12 @@ class State:
     )
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     generations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    intervals: list[dict[str, Any]] = field(default_factory=list)  # #1643
     activities: dict[str, dict[str, Any]] = field(default_factory=dict)
     revisions: dict[str, dict[str, Any]] = field(default_factory=dict)
     links: list[dict[str, Any]] = field(default_factory=list)
+    # #1683 activity_revision_lifecycles by revision_id
+    lifecycles: dict[str, dict[str, Any]] = field(default_factory=dict)
     lineage: list[dict[str, Any]] = field(default_factory=list)
     privacy: list[dict[str, Any]] = field(default_factory=list)
     # FS-038 connector fence: the owner's SnapTrade binding states and consent.
@@ -89,6 +94,8 @@ class Cursor:
             hook()
         self._rows, self.rowcount = [], 0
         s = self.s
+        if interval_fakes.handle(s, self, sql, params):  # #1643
+            return
         if sql == ap.SQL_DATABASE:
             self._rows = [(conn.database,)]
         elif sql == ap.SQL_SQL_MODE:
@@ -261,6 +268,8 @@ class Cursor:
                 ):
                     raise DuplicateKey()
             s.links.append(rec)
+        elif sql == ap.SQL_INSERT_LIFECYCLE:
+            self._lifecycle(dict(zip(ap.LIFECYCLE_COLUMNS, params)))
         elif sql == ap.SQL_SET_EFFECTIVE:
             status, new_rev, owner, aid, old_rev = params
             a = s.activities.get(aid)
@@ -281,6 +290,28 @@ class Cursor:
             s.privacy.append(rec)
         else:  # pragma: no cover - a new statement needs a handler
             raise AssertionError("unexpected SQL")
+
+    def _lifecycle(self, rec: dict[str, Any]) -> None:
+        """Mimic the #1683 table: PK, FK and the publisher-row trigger checks."""
+        s = self.s
+        rev = s.revisions[rec["revision_id"]]  # FK
+        if rec["revision_id"] in s.lifecycles:
+            raise DuplicateKey()
+        gen = s.generations[rev["generation_id"]]
+        head = max(
+            g["generation_no"]
+            for g in s.generations.values()
+            if (g["owner_id"], g["account_id"], g["resource"])
+            == (gen["owner_id"], gen["account_id"], gen["resource"])
+        )
+        act = s.activities[rev["activity_id"]]
+        status = "rejected" if rec["lifecycle"] == "cancelled" else "effective"
+        assert rec["recorded_by"] == "publisher"
+        assert gen["generation_no"] == head, "not of the chain head"
+        assert act["effective_revision_id"] == rec["revision_id"], "not effective"
+        assert act["status"] == status, "contradicts the status"
+        assert rec["lifecycle"] == "active" or rev["supersedes_revision_id"]
+        s.lifecycles[rec["revision_id"]] = rec
 
 
 class FakeConn:
@@ -364,6 +395,7 @@ class FakeConn:
             "activities": len(s.activities),
             "revisions": len(s.revisions),
             "links": len(s.links),
+            "lifecycles": len(s.lifecycles),
             "lineage": len(s.lineage),
             "privacy": len(s.privacy),
         }

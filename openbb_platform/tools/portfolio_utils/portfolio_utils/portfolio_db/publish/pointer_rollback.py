@@ -11,11 +11,12 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   decisions are untouched. Only the two pointer columns move: the current
   generation gets ``effective_marker = NULL, superseded_at = now`` and the
   target ``effective_marker = 1, superseded_at = NULL`` (its previous
-  ``superseded_at`` is kept in the decision row). As-known-at reads of the read
-  API (``published_at``/``superseded_at`` windows, newest generation number
-  first) keep answering the history correctly, because a move that would make
-  the target's reopened window cover a lower generation's time in force is
-  refused (``history_conflict``; general fix tracked in #1643).
+  ``superseded_at`` is kept in the decision row). The chain's in-force history
+  is recorded in ``canonical_generation_intervals`` in the same transaction
+  (#1643): the current generation's open interval is closed at the decision
+  instant and the target's opened there. As-known-at reads of the read API use
+  those intervals, so any sequence of rollbacks keeps the history exact (the
+  earlier ``history_conflict`` refusal is no longer needed and was removed).
 * **Refusals (codes, nothing written):** ``unsupported_resource`` (activities
   have per-activity revision pointers, not a snapshot generation; out of
   scope), ``no_effective_generation``, ``stale_pointer`` (the caller's
@@ -25,8 +26,7 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   ``target_not_earlier``, ``target_erased`` (its receipt is ``erased``),
   ``target_not_accepted`` (receipt not ``committed``, approval missing or not
   ``accepted``, or a later hold or rejection of the same candidate),
-  ``history_conflict`` (a lower generation was in force after the target was
-  first superseded, see above), for a SnapTrade target the erasure fence of
+  for a SnapTrade target the erasure fence of
   the publishers (``restore_fence_closed``, ``connector_erased``, ledger
   codes): erased data is never resurrected, and ``connector_fence_open`` (PRD
   21 steps 1-2: the generation rolled away from, or a newer one, is SnapTrade
@@ -50,6 +50,20 @@ append-only ``pointer_rollback_decisions`` row, in one InnoDB transaction.
   every check, then rolls back). Callers: the import wizard's owner route
   (owner session + CSRF + bearer token, channel ``owner_session``) and this
   module's CLI (channel ``operator_cli``). MCP profiles cannot reach the route.
+  Also SELECT/INSERT and column UPDATE ``(in_force_to)`` on the intervals
+  (``migrate_generation_intervals``).
+* **Operator CLI (#1696).** Bound to the owner like ``connector_cli`` (#1646):
+  ``--owner`` must equal ``IMPORT_WIZARD_OWNER_ID`` or the CLI refuses before
+  any connection. The reason comes from ``--reason-file`` and only
+  ``sha256:<hex>`` of its normalised text is stored in the decision's
+  ``reason`` column; the text never reaches the row, the output or the logs
+  (an unsalted hash can still confirm a guessed reason). The removed inline
+  ``--reason`` is refused (``reason_flag_removed``) before parsing, so its
+  text is never echoed by an argparse error (#1714). Any other argparse error
+  (a mistyped flag, a bad choice) prints only ``{"refused":
+  "arguments_invalid"}`` (#1740). The reason file must hold one line, as the
+  owner route requires (#1740). The owner route stores the same
+  ``sha256:<hex>`` for the same reason.
 
 Logs and exceptions carry codes, ids and counts only, never values or reasons.
 """
@@ -66,12 +80,20 @@ import logging
 import os
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .. import intervals as _intervals
 from .._migrate import default_connect
+from ..operator_auth import (
+    OWNER_ID_ENV,
+    QuietArgumentParser,
+    Refused,
+    check_owner,
+    reason_digest,
+)
 from . import snapshots as _snap
 
 logger = logging.getLogger(__name__)
@@ -113,17 +135,6 @@ SQL_APPROVAL = (
 SQL_REF_DECISIONS = (
     "SELECT id, outcome, decided_by, discrepancy_class FROM reconciliation_decisions "
     "WHERE owner_id = %s AND candidate_ref = %s ORDER BY id FOR SHARE"
-)
-# History guard (review of #1640; the general fix is #1643). Making the target
-# effective again sets its superseded_at to NULL, so its as-known-at window
-# becomes open-ended from its original published_at. That is only correct while
-# no LOWER generation of the chain was in force after the target was first
-# superseded (i.e. after an earlier rollback below it). Count such generations;
-# the chain head lock keeps the chain still while this runs.
-SQL_HISTORY_CONFLICTS = (
-    "SELECT COUNT(*) FROM canonical_generations WHERE owner_id = %s "
-    "AND account_id = %s AND resource = %s AND generation_no < %s "
-    "AND superseded_at > %s"
 )
 # PRD 21 steps 1-2: source kinds of the generation being rolled away from and of
 # every newer generation of the chain (the head lock keeps the chain still).
@@ -181,6 +192,15 @@ SQL_LIST_DECISIONS = (
     "SELECT id, from_generation_no, to_generation_no, to_source_kind, channel, "
     "decided_at FROM pointer_rollback_decisions WHERE owner_id = %s "
     "AND account_id = %s AND resource = %s ORDER BY decided_at DESC, id LIMIT 50"
+)
+# The owner's rollback account picker (#1716): ids and masked labels only, of
+# accounts that have a positions or balances chain.
+SQL_LIST_ACCOUNTS = (
+    "SELECT a.id, a.masked_label FROM accounts a "
+    "WHERE a.owner_id = %s AND EXISTS (SELECT 1 FROM canonical_generations g "
+    "WHERE g.owner_id = a.owner_id AND g.account_id = a.id "
+    "AND g.resource IN ('positions', 'balances')) "
+    "ORDER BY a.masked_label, a.id LIMIT 200"
 )
 
 
@@ -318,26 +338,6 @@ def _check_accepted(cur: Any, owner: str, receipt: tuple) -> None:
         raise RollbackRefused("target_not_accepted")
 
 
-def _check_history(
-    cur: Any, req: RollbackRequest, target_no: int, prior_superseded: Any
-) -> None:
-    """Refuse a move that would rewrite as-known-at history (``history_conflict``).
-
-    See :data:`SQL_HISTORY_CONFLICTS`. A non-effective target always has a
-    ``superseded_at``; a NULL one is inconsistent and refused too (fail closed).
-    Tracked for a general fix (also erasure's ``_restore_effective``) in #1643.
-    """
-    if prior_superseded is None:
-        raise RollbackRefused("history_conflict")
-    cur.execute(
-        SQL_HISTORY_CONFLICTS,
-        (req.owner_id, req.account_id, req.resource, target_no, prior_superseded),
-    )
-    row = cur.fetchone()
-    if row is None or int(row[0]) != 0:
-        raise RollbackRefused("history_conflict")
-
-
 def _check_connector_fence(cur: Any, req: RollbackRequest, current_no: int) -> None:
     """PRD 21 steps 1-2 before step 3 (``connector_fence_open``).
 
@@ -401,7 +401,6 @@ def _rollback_txn(  # pylint: disable=too-many-locals
     if receipt is None:
         raise RollbackRefused("target_not_accepted")
     _check_accepted(cur, owner, receipt)
-    _check_history(cur, req, int(tno), prior_superseded)
     source_kind = str(receipt[0])
     provider = _snap.FENCED_SOURCES.get(source_kind)
     if provider is not None:
@@ -447,6 +446,15 @@ def _rollback_txn(  # pylint: disable=too-many-locals
     cur.execute(SQL_SET_TARGET, (owner, tid))
     if cur.rowcount != 1:
         raise RollbackFailed("target_pointer_moved")
+    # #1643: the in-force history (as-of reads), same transaction
+    _intervals.move(
+        cur,
+        (owner, req.account_id, req.resource),
+        stamp,
+        "rollback",
+        (tid, int(tno)),
+        RollbackFailed,
+    )
     cur.execute(
         SQL_INSERT_DECISION,
         (
@@ -600,6 +608,18 @@ def list_chain(
     }
 
 
+def list_accounts(conn: Any, owner_id: str) -> list[dict[str, Any]]:
+    """Return the owner's accounts that have a chain: id and masked label only."""
+    if not _is_id(owner_id):
+        raise RollbackRefused("invalid_id")
+    cur = conn.cursor()
+    cur.execute(SQL_LIST_ACCOUNTS, (owner_id,))
+    return [
+        {"account_id": r[0], "label": "" if r[1] is None else str(r[1])}
+        for r in cur.fetchall()
+    ]
+
+
 def connect_rollback(
     database: str = PORTFOLIO_DATABASE,
     connect: Callable[..., Any] = default_connect,
@@ -638,6 +658,18 @@ class MySqlPointerRollbackStore:
                 except Exception:  # noqa: BLE001  # pylint: disable=broad-except
                     logger.debug("rollback store cleanup failed")
 
+    def accounts(self, owner_id: str) -> list[dict[str, Any]]:
+        """See :func:`list_accounts`."""
+        conn = self._connect()
+        try:
+            return list_accounts(conn, owner_id)
+        finally:
+            for action in ("rollback", "close"):
+                try:
+                    getattr(conn, action)()
+                except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+                    logger.debug("rollback store cleanup failed")
+
     def rollback(self, req: RollbackRequest, *, apply: bool) -> RollbackResult:
         """See :func:`rollback_pointer`."""
         conn = self._connect()
@@ -659,19 +691,34 @@ def store_from_env() -> MySqlPointerRollbackStore | None:
 
 # ---- operator CLI -------------------------------------------------------------
 
+LEGACY_REASON_FLAG = "--reason"
+
+
+def _has_legacy_reason(argv: Sequence[str]) -> bool:
+    """Return True when argv carries the removed inline ``--reason`` anywhere."""
+    return any(
+        arg == LEGACY_REASON_FLAG or arg.startswith(f"{LEGACY_REASON_FLAG}=")
+        for arg in argv
+    )
+
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    # argparse errors print a fixed code, never the offending token (#1740)
+    p = QuietArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.publish.pointer_rollback",
+        allow_abbrev=False,
         description=(
             "Owner-approved rollback of one account/resource's effective "
             "generation (#1640). Dry run unless --apply. Needs the "
-            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user."
+            "PDP_POINTER_ROLLBACK_DB_* settings of the owner's rollback user "
+            f"and {OWNER_ID_ENV}."
         ),
     )
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("list", "rollback"):
-        s = sub.add_parser(name)
+        # no prefix matching: the removed inline ``--reason`` must not be taken
+        # as an abbreviation of ``--reason-file`` (#1696)
+        s = sub.add_parser(name, allow_abbrev=False)
         s.add_argument("--owner", required=True)
         s.add_argument("--account", required=True)
         s.add_argument("--resource", required=True, choices=RESOURCES)
@@ -682,7 +729,13 @@ def _parser() -> argparse.ArgumentParser:
                 required=True,
                 help="generation id the operator saw as effective",
             )
-            s.add_argument("--reason", required=True)
+            s.add_argument(
+                "--reason-file",
+                required=True,
+                help="file with a one-line reason; only its unsalted SHA-256 "
+                "is stored, which a dictionary can guess, so never put secrets, "
+                "credentials, account numbers or personal data in it",
+            )
             s.add_argument("--apply", action="store_true")
     return p
 
@@ -692,9 +745,29 @@ def main(
     *,
     connect: Callable[[], Any] | None = None,
     out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
-    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes)."""
+    """CLI entry point: 0 ok, 2 refused, 1 failure. Prints JSON (ids, codes).
+
+    Refuses before connecting unless ``--owner`` is the configured owner
+    (``IMPORT_WIZARD_OWNER_ID``) and, for ``rollback``, the reason file is
+    readable and valid. ``environ`` defaults to ``os.environ``.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _has_legacy_reason(argv):
+        # before argparse: its errors would echo the reason text (#1714)
+        out(json.dumps({"refused": "reason_flag_removed"}))
+        return 2
     args = _parser().parse_args(argv)
+    env = os.environ if environ is None else environ
+    reason: str | None = None
+    try:
+        check_owner(args.owner, env)
+        if args.command == "rollback":
+            reason = f"sha256:{reason_digest(args.reason_file)}"
+    except Refused as exc:
+        out(json.dumps({"refused": exc.code}))
+        return 2
     try:
         conn = (connect or connect_rollback)()
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
@@ -710,7 +783,7 @@ def main(
                 resource=args.resource,
                 to_generation_id=args.to,
                 expected_current_generation_id=args.expect_current,
-                reason=args.reason,
+                reason=reason or "",
                 channel="operator_cli",
             )
             body = rollback_pointer(conn, req, apply=args.apply).as_dict()

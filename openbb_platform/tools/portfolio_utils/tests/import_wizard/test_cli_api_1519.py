@@ -46,8 +46,8 @@ def _upload(client: TestClient, name: str, document: str, **extra) -> str:
 
 def test_routes_are_token_gated(client: TestClient) -> None:
     for path in ("/api/templates", "/api/templates/holding_map_csv"):
-        assert client.get(path).status_code == 403
-    assert client.get("/api/uploads/x/summary").status_code == 403
+        assert client.get(path).status_code == 401
+    assert client.get("/api/uploads/x/summary").status_code == 401
 
 
 def test_summary_has_counts_hash_and_masked_labels_only(client: TestClient) -> None:

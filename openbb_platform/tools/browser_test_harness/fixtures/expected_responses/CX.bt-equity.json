@@ -1,0 +1,63 @@
+{
+  "body": {
+    "data": [
+      {
+        "hovertemplate": "%{x}<br>Growth of 1: %{y:.4f}<extra></extra>",
+        "mode": "lines",
+        "name": "BT-0000000002 (adjusted prices)",
+        "type": "scatter",
+        "x": [
+          "2024-01-01",
+          "2024-02-01",
+          "2024-03-01",
+          "2024-04-01"
+        ],
+        "y": [
+          1.0,
+          1.01,
+          1.02,
+          1.03
+        ]
+      },
+      {
+        "hovertemplate": "%{x}<br>Growth of 1: %{y:.4f}<extra></extra>",
+        "mode": "lines",
+        "name": "BT-0000000001 (adjusted prices)",
+        "type": "scatter",
+        "x": [
+          "2024-01-01",
+          "2024-02-01",
+          "2024-03-01",
+          "2024-04-01"
+        ],
+        "y": [
+          1.0,
+          1.01,
+          1.02,
+          1.03
+        ]
+      }
+    ],
+    "layout": {
+      "meta": {
+        "asOf": "<observed-at>",
+        "reason": "backtest run store",
+        "source": "backtest-run-store",
+        "state": "live"
+      },
+      "xaxis": {
+        "title": {
+          "text": "Date"
+        }
+      },
+      "yaxis": {
+        "title": {
+          "text": "Growth of 1"
+        }
+      }
+    }
+  },
+  "endpoint": "pi/backtest/lab/equity",
+  "params": {},
+  "status_code": 200
+}

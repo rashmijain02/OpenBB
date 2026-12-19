@@ -1,7 +1,7 @@
 """Token-gated routes and widgets for report export (#1516, AC-25 part b).
 
 Registered on the import-wizard app, whose token middleware covers every path
-except /health, /widgets.json and /apps.json: these answer 403 without or with
+except /health, /widgets.json and /apps.json: these answer 401 without or with
 a wrong token and 503 when no token is configured.
 
 * ``GET  /advisor/reports/preview``            ``adv_rep_preview`` (read-only)

@@ -31,6 +31,7 @@ import pymysql
 import pytest
 from portfolio_utils.portfolio_db import (
     _migrate,
+    migrate_auto_decision_guard,
     migrate_compat,
     migrate_connector_guards,
     migrate_decision_immutability,
@@ -176,18 +177,17 @@ def _apply_guards(applied: Schemas, admin) -> None:
 
 
 def _apply_decision_rules(applied: Schemas, admin) -> None:
-    """#1571 owner review column and triggers, then #1626 no-DELETE trigger.
+    """#1571 owner review column and triggers, #1626 no-DELETE trigger, #1645 guard.
 
     The publishers read ``owner_review_sha256`` (#1626), so every publisher
     world carries it; each runs as ``pdp_migrator``, twice (no-op re-run).
+    #1645 (an ``auto_policy`` row needs the reconciler's ``tolerance``) has its
+    definer grant in phase 1, applied before its ``--apply``.
     """
 
-    def scoped(phase: str) -> list[str]:
+    def scoped(phase: str, module=migrate_owner_decisions) -> list[str]:
         lines: list[str] = []
-        assert (
-            migrate_owner_decisions.run([f"--emit-grants={phase}"], out=lines.append)
-            == 0
-        )
+        assert module.run([f"--emit-grants={phase}"], out=lines.append) == 0
         return _scoped(
             "\n".join(lines), applied.tag, "openbb_portfolio", applied.core_db
         )
@@ -202,7 +202,11 @@ def _apply_decision_rules(applied: Schemas, admin) -> None:
     for migration in (
         migrate_owner_decisions.MIGRATION,
         migrate_decision_immutability.MIGRATION,
+        migrate_auto_decision_guard.MIGRATION,
     ):
+        if migration is migrate_auto_decision_guard.MIGRATION:
+            for stmt in scoped("roles", migrate_auto_decision_guard):
+                _exec(admin, stmt)
         scratch = dataclasses.replace(migration, database=applied.core_db)
         for _ in range(2):
             assert (

@@ -11,6 +11,28 @@ Reused by ``migrate_core`` (FS-011) and the fact/publication migrations
   ``CREATE TRIGGER``) carries ``guard = (sql, params)``, an ``information_schema``
   query that returns a row when the object already exists; it is then skipped.
   :func:`fk_guard` and :func:`trigger` build the two kinds.
+* A trigger built by :func:`trigger` also carries ``expect``
+  (:class:`TriggerDefinition`). When its guard finds a trigger of that name,
+  ``--apply`` compares the stored definition (``information_schema.TRIGGERS``:
+  ``ACTION_STATEMENT`` whitespace-normalised, timing, event, table, and
+  ``DEFINER`` against ``CURRENT_USER()``) and refuses (exit 2, version not
+  recorded) on any difference, naming the trigger and the differing fields only
+  (#1681). It never replaces the trigger itself: the owner inspects it
+  (``SHOW CREATE TRIGGER``), drops it, and re-runs ``--apply``. The stored
+  ``SQL_MODE`` must equal the applying session's (as a set of flags), and a
+  body may not contain ``--`` or ``#`` (:func:`trigger` raises ``ValueError``),
+  because whitespace normalisation could otherwise hide a planted copy that
+  turns a line comment into code (#1727).
+* Before any DDL, ``--apply`` also refuses (exit 2) when a table this
+  migration puts triggers on carries a trigger that no portfolio_db migration
+  declares for that table (:func:`declared_portfolio_triggers`), for example
+  one ordered with ``FOLLOWS`` that rewrites ``NEW`` after the guard (#1727).
+  A declared name that a migration drops (``DROP TRIGGER IF EXISTS``, derived
+  from the DDL, :func:`retired_portfolio_triggers`) is admitted only while that
+  migration is not recorded in ``schema_migrations`` (#1754). Residual, by
+  design: an existing trigger that another, already applied migration owns is
+  checked by name only; its definition is verified when its own migration is
+  (re-)applied, not by this one.
 * ``requires``: ``(name, version)`` rows that must be in ``schema_migrations``;
   ``--apply`` aborts (exit 2) before any DDL when one is missing.
 * ``checks``: :class:`Check` ``(code, sql)`` preflights; ``sql`` returns one
@@ -48,8 +70,12 @@ imports ``openbb_fmp_cached`` and never prints host, user or password.
 from __future__ import annotations
 
 import argparse
+import functools
+import importlib
 import os
-from collections.abc import Callable
+import pkgutil
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -88,12 +114,30 @@ class MissingPrerequisite(RuntimeError):
     """A migration this one must run after has not been applied."""
 
 
+class TriggerMismatch(RuntimeError):
+    """A trigger with the expected name exists but its definition differs (#1681)."""
+
+
+class UnexpectedTrigger(TriggerMismatch):
+    """A table carries a trigger no declared migration creates on it (#1727)."""
+
+
+class TriggerDefinition(NamedTuple):
+    """What an existing trigger must match; ``statement`` is ``BEGIN ... END``."""
+
+    table: str
+    timing: str
+    event: str
+    statement: str
+
+
 class Table(NamedTuple):
-    """One DDL statement: its name, SQL and optional ``information_schema`` guard."""
+    """One DDL statement: name, SQL, optional guard and expected trigger definition."""
 
     name: str
     ddl: str
     guard: tuple[str, tuple[str, ...]] | None = None
+    expect: TriggerDefinition | None = None
 
 
 _FK_EXISTS = (
@@ -104,6 +148,22 @@ _FK_EXISTS = (
 _TRIGGER_EXISTS = (
     "SELECT 1 FROM information_schema.TRIGGERS WHERE "
     "TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
+)
+_TRIGGER_DEFINITION = (
+    "SELECT ACTION_STATEMENT, ACTION_TIMING, EVENT_MANIPULATION, "
+    "EVENT_OBJECT_TABLE, DEFINER, SQL_MODE FROM information_schema.TRIGGERS "
+    "WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = %s"
+)
+_SESSION_IDENTITY = "SELECT CURRENT_USER(), @@SESSION.sql_mode"
+_LINE_COMMENT_MARKERS = ("--", "#")
+# any case and spacing, optionally back-quoted; a test holds every migration to it
+_DROP_TRIGGER_DDL = re.compile(
+    r"DROP\s+TRIGGER\s+IF\s+EXISTS\s+(?P<q>`?)(?P<name>\w+)(?P=q)", re.IGNORECASE
+)
+_TRIGGER_DDL = re.compile(
+    r"CREATE TRIGGER (\w+) (BEFORE|AFTER) (INSERT|UPDATE|DELETE) ON (\w+) "
+    r"FOR EACH ROW\n(BEGIN\n.*\nEND)",
+    re.DOTALL,
 )
 
 
@@ -119,17 +179,240 @@ def fk_guard(table: str, constraint: str) -> tuple[str, tuple[str, ...]]:
     return (_FK_EXISTS, (table, constraint))
 
 
-def trigger(name: str, table: str, event: str, body: str) -> Table:
-    """Build a guarded ``BEFORE <event>`` row trigger (``body`` is the BEGIN..END content).
+def trigger(
+    name: str, table: str, event: str, body: str, timing: str = "BEFORE"
+) -> Table:
+    """Build a guarded ``<timing> <event>`` row trigger (``body`` is the BEGIN..END content).
 
     Triggers run as their definer (the migrator account), which therefore needs
     SELECT on every column the body reads, including ``OLD.``/``NEW.`` columns.
+    ``body`` may not contain a ``--`` or ``#`` line comment (#1727).
     """
+    check_trigger_body(name, body)
     ddl = (
-        f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW\n"
+        f"CREATE TRIGGER {name} {timing} {event} ON {table} FOR EACH ROW\n"
         f"BEGIN\n{body}\nEND"
     )
-    return Table(name, ddl, (_TRIGGER_EXISTS, (name,)))
+    expect = TriggerDefinition(table, timing, event, f"BEGIN\n{body}\nEND")
+    return Table(name, ddl, (_TRIGGER_EXISTS, (name,)), expect)
+
+
+def check_trigger_body(name: str, body: str) -> None:
+    """Refuse ``--`` / ``#`` in a trigger body (#1727).
+
+    Verification compares bodies with whitespace collapsed. A line comment would
+    let a planted copy swap the newline that ends the comment for a space and so
+    comment out the code after it while still comparing equal.
+    """
+    if any(marker in body for marker in _LINE_COMMENT_MARKERS):
+        raise ValueError(
+            f"{name}: trigger bodies may not contain '--' or '#' "
+            "(a line comment defeats definition verification)"
+        )
+
+
+def definition_from_ddl(ddl: str) -> TriggerDefinition:
+    """Return the expected definition of a ``CREATE TRIGGER`` built like :func:`trigger`."""
+    found = _TRIGGER_DDL.fullmatch(ddl)
+    if found is None:
+        raise ValueError("not a CREATE TRIGGER ... FOR EACH ROW BEGIN..END statement")
+    _name, timing, event, table, statement = found.groups()
+    return TriggerDefinition(table, timing, event, statement)
+
+
+def _modes(sql_mode: str) -> frozenset[str]:
+    return frozenset(m.strip().upper() for m in sql_mode.split(",") if m.strip())
+
+
+def _normalise(statement: str) -> str:
+    """Collapse whitespace runs (MySQL keeps the body text as sent)."""
+    return " ".join(statement.split())
+
+
+def _trigger_differences(
+    row: tuple | None, expect: TriggerDefinition, definer: str, sql_mode: str
+) -> list[str]:
+    """Names of the fields in which ``row`` differs from ``expect`` (no values)."""
+    if row is None:
+        return ["missing"]
+    statement, timing, event, table, found_definer, found_mode = (
+        "" if v is None else str(v) for v in row
+    )
+    diffs = []
+    if _normalise(statement) != _normalise(expect.statement):
+        diffs.append("statement")
+    if timing.upper() != expect.timing.upper():
+        diffs.append("timing")
+    if event.upper() != expect.event.upper():
+        diffs.append("event")
+    if table.lower() != expect.table.lower():
+        diffs.append("table")
+    if found_definer != definer:
+        diffs.append("definer")
+    if _modes(found_mode) != _modes(sql_mode):
+        diffs.append("sql_mode")
+    return diffs
+
+
+def session_identity(cur: Any) -> tuple[str, str]:
+    """``(CURRENT_USER(), @@SESSION.sql_mode)``: what a trigger created now stores."""
+    cur.execute(_SESSION_IDENTITY)
+    found = cur.fetchone()
+    if not found:
+        return "", ""
+    return str(found[0] or ""), str(found[1] or "")
+
+
+def verify_trigger(
+    cur: Any,
+    name: str,
+    expect: TriggerDefinition,
+    definer: str,
+    sql_mode: str = "",
+    alternatives: Iterable[TriggerDefinition] = (),
+) -> None:
+    """Refuse when an existing trigger's definition is not the expected one.
+
+    ``alternatives`` are other declared definitions under the same name (a later
+    migration that replaces the trigger); matching any of them is accepted, and
+    a refusal reports the differences from ``expect``.
+    """
+    cur.execute(_TRIGGER_DEFINITION, (name,))
+    row = cur.fetchone()
+    diffs = _trigger_differences(row, expect, definer, sql_mode)
+    if diffs and any(
+        not _trigger_differences(row, alt, definer, sql_mode) for alt in alternatives
+    ):
+        return
+    if diffs:
+        raise TriggerMismatch(
+            f"{name} exists but differs from this migration "
+            f"({', '.join(diffs)}); inspect it with SHOW CREATE TRIGGER "
+            f"{name}, then DROP TRIGGER {name} and re-run --apply"
+        )
+
+
+def refuse_unexpected_triggers(
+    cur: Any, allowed: Mapping[str, Collection[str]]
+) -> None:
+    """Refuse when a table in ``allowed`` carries a trigger not listed for it.
+
+    One parameterised ``information_schema.TRIGGERS`` query (``LIMIT 1``);
+    reports the trigger and table names only.
+    """
+    tables = sorted(allowed)
+    pairs = [(t, n) for t in tables for n in sorted(allowed[t])]
+    if not tables or not pairs:
+        return
+    # Only "%s" placeholders are joined in; every value is a bound parameter.
+    sql = (
+        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS "  # noqa: S608
+        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN ("
+        + ", ".join(["%s"] * len(tables))
+        + ") AND (EVENT_OBJECT_TABLE, TRIGGER_NAME) NOT IN ("
+        + ", ".join(["(%s, %s)"] * len(pairs))
+        + ") LIMIT 1"
+    )
+    cur.execute(sql, (*tables, *(v for pair in pairs for v in pair)))
+    found = cur.fetchone()
+    if found:
+        name, table = str(found[0]), str(found[1])
+        raise UnexpectedTrigger(
+            f"unexpected trigger {name} on {table}: no migration declares it; "
+            f"inspect it with SHOW CREATE TRIGGER {name}, then DROP TRIGGER "
+            f"{name} if it is not yours and re-run --apply"
+        )
+
+
+def declared_triggers(tables: Iterable[Table]) -> dict[str, frozenset[str]]:
+    """``{table: trigger names}`` for every verified trigger in ``tables``."""
+    out: dict[str, set[str]] = {}
+    for t in tables:
+        if t.expect is not None:
+            out.setdefault(t.expect.table, set()).add(t.name)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+@functools.cache
+def portfolio_migrations() -> tuple[Migration, ...]:
+    """Every :class:`Migration` defined in a ``portfolio_db.migrate_*`` module."""
+    package = importlib.import_module(__package__ or "portfolio_utils.portfolio_db")
+    found: list[Migration] = []
+    for info in pkgutil.iter_modules(package.__path__):
+        if info.name.startswith("migrate_"):
+            module = importlib.import_module(f"{package.__name__}.{info.name}")
+            found.extend(v for v in vars(module).values() if isinstance(v, Migration))
+    return tuple(found)
+
+
+@functools.cache
+def declared_portfolio_triggers() -> dict[str, frozenset[str]]:
+    """Triggers every ``portfolio_db.migrate_*`` migration declares, per table."""
+    return declared_triggers(t for mig in portfolio_migrations() for t in mig.tables)
+
+
+def _retired_triggers(
+    migrations: Iterable[Migration],
+) -> dict[str, frozenset[tuple[str, str]]]:
+    """``{trigger name: {(migration, version)}}`` for every ``DROP TRIGGER``.
+
+    A drop retires a name unless the same migration also declares it (drop and
+    re-create in one migration).
+    """
+    out: dict[str, set[tuple[str, str]]] = {}
+    for mig in migrations:
+        own = {t.name for t in mig.tables if t.expect is not None}
+        for t in mig.tables:
+            found = _DROP_TRIGGER_DDL.fullmatch(t.ddl.strip())
+            if found and found.group("name") not in own:
+                out.setdefault(found.group("name"), set()).add((mig.name, mig.version))
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+@functools.cache
+def retired_portfolio_triggers() -> dict[str, frozenset[tuple[str, str]]]:
+    """Return the declared trigger names a later migration drops (#1754)."""
+    return _retired_triggers(portfolio_migrations())
+
+
+def _is_recorded(cur: Any, row: tuple[str, str]) -> bool:
+    cur.execute("SELECT 1 FROM schema_migrations WHERE name = %s AND version = %s", row)
+    return cur.fetchone() is not None
+
+
+def admitted_portfolio_triggers(
+    cur: Any, tables: Iterable[str]
+) -> dict[str, frozenset[str]]:
+    """Return declared triggers per table, minus names whose drop is recorded.
+
+    A name that a migration drops is admitted only while that migration is not
+    yet in ``schema_migrations``; afterwards a trigger under the retired name is
+    as unexpected as any other. One version lookup per dropping migration that
+    retires a name on ``tables``; none when no name there is retired.
+    """
+    registry = declared_portfolio_triggers()
+    retired = retired_portfolio_triggers()
+    recorded: dict[tuple[str, str], bool] = {}
+
+    def dropped(name: str) -> bool:
+        for row in sorted(retired.get(name, ())):
+            if row not in recorded:
+                recorded[row] = _is_recorded(cur, row)
+            if recorded[row]:
+                return True
+        return False
+
+    return {
+        t: frozenset(n for n in registry.get(t, ()) if not dropped(n)) for t in tables
+    }
+
+
+def _allowed_triggers(cur: Any, migration: Migration) -> dict[str, frozenset[str]]:
+    own = declared_triggers(migration.tables)
+    if not own:
+        return {}
+    admitted = admitted_portfolio_triggers(cur, own)
+    return {t: names | admitted[t] for t, names in own.items()}
 
 
 def signal(message: str) -> str:
@@ -167,15 +450,21 @@ def resolve_target(name: str, allowed: str = PORTFOLIO_DATABASE) -> str:
 DEFAULT_ENV_PREFIX = "PDP_PORTFOLIO_DB_"
 
 
-def default_connect(database: str, env_prefix: str = DEFAULT_ENV_PREFIX) -> Any:
+def default_connect(
+    database: str,
+    env_prefix: str = DEFAULT_ENV_PREFIX,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Any:
     """Open a pymysql connection from ``<env_prefix>HOST/PORT/USER/PASSWORD``.
 
     Per-component settings block (privileges.md section 5): never falls back to
     ``DB_*``, ``MYSQL_*`` or ``user_settings``. Lazy pymysql import, no fmp_cached.
+    The settings come from ``environ`` when given, else ``os.environ``.
     """
     import pymysql  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
-    env = os.environ
+    env = os.environ if environ is None else environ
     user = env.get(f"{env_prefix}USER")
     password = env.get(f"{env_prefix}PASSWORD")
     missing = [
@@ -260,10 +549,16 @@ def _apply(migration: Migration, target: str, conn: Any, out: Callable[[str], An
             raise PreflightRefused(
                 f"{check.code}: {count} row(s); resolve them, then re-run"
             )
+    refuse_unexpected_triggers(cur, _allowed_triggers(cur, migration))
+    identity: tuple[str, str] | None = None
     for table in migration.tables:
         if table.guard is not None:
             cur.execute(*table.guard)
             if cur.fetchone() is not None:
+                if table.expect is not None:
+                    if identity is None:
+                        identity = session_identity(cur)
+                    verify_trigger(cur, table.name, table.expect, *identity)
                 out(f"{table.name} already present")
                 continue
         cur.execute(table.ddl)
@@ -331,7 +626,12 @@ def run_migration(
     try:
         _apply(migration, target, conn, out)
         return 0
-    except (TargetMismatch, MissingPrerequisite, PreflightRefused) as exc:
+    except (
+        TargetMismatch,
+        MissingPrerequisite,
+        PreflightRefused,
+        TriggerMismatch,
+    ) as exc:
         out(f"aborted: {exc}")
         return 2
     except _db_error_types() as exc:

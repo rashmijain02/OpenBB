@@ -58,7 +58,10 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 
 from portfolio_utils import ai_privacy
-from portfolio_utils.portfolio_db import freshness as shared_freshness
+from portfolio_utils.portfolio_db import (
+    freshness as shared_freshness,
+    wire_contract as wc,
+)
 from portfolio_utils.portfolio_db.connector_control import (
     PROVIDERS,
     ConnectorControl,
@@ -98,7 +101,9 @@ ERROR_CATEGORIES = frozenset(
     {"auth", "rate_limited", "timeout", "unavailable", "configuration", "validation"}
 )
 FAILED_RUN_STATES = frozenset({"failed", "cancelled"})
-COVERAGE_COMPLETE = frozenset({"complete", "verified_empty"})
+COVERAGE_COMPLETE = frozenset({"complete", "verified_empty"})  # mirror DB states
+# #1695: shown with the read API's ``cache_state`` spelling.
+COVERAGE_LABELS = {"verified_empty": wc.VERIFIED_EMPTY}
 COVERAGE_LIMIT = 500
 COVERAGE_MAX_PAGES = 20  # beyond this, coverage is reported unknown
 SYNC_RUNS_LIMIT = 20
@@ -182,9 +187,7 @@ def _parse_instant(value: Any) -> datetime | None:
 
 
 def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return wc.instant(value)
 
 
 def freshness(
@@ -262,6 +265,7 @@ def _coverage_text(rows: list[dict[str, Any]]) -> str:
     parts = []
     for row in sorted(rows, key=lambda r: str(r.get("resource") or "")):
         state = str(row.get("state") or "unknown")
+        state = COVERAGE_LABELS.get(state, state)
         through = row.get("complete_through")
         text = f"{row.get('resource')}: {state}"
         if through:
@@ -292,7 +296,10 @@ def status_row(
         if isinstance(v, int) and not isinstance(v, bool) and v >= 0
     }
     retrieved = _parse_instant(control.get("last_successful_retrieval_at"))
-    mirror_success = _parse_instant(summary.get("last_success_at"))
+    # #1695: the mirror's canonical name; ``last_success_at`` is deprecated.
+    mirror_success = _parse_instant(
+        summary.get(wc.LAST_RETRIEVAL) or summary.get("last_success_at")
+    )
     if mirror_success and (retrieved is None or mirror_success > retrieved):
         retrieved = mirror_success
     latest = _latest_coverage(coverage)
@@ -322,6 +329,7 @@ def status_row(
         r for r in runs if isinstance(r, dict) and r.get("state") in FINISHED_RUN_STATES
     ]
     last_error = finished[0].get("error_class") if finished else None
+    published = _iso(_parse_instant(control.get(wc.LAST_PUBLICATION)))
     return {
         "source": SOURCE_LABEL,
         "provider": PROVIDER,
@@ -332,8 +340,10 @@ def status_row(
         "blocked_reason": control.get("blocked_reason"),
         "policy_epoch": control.get("policy_epoch"),
         "queued_jobs": control.get("queued_jobs"),
-        "last_successful_retrieval_at": _iso(retrieved),
-        "last_successful_publication_at": control.get("last_publication_at"),
+        wc.LAST_RETRIEVAL: _iso(retrieved),
+        # #1695: normalised to ``Z``; the old key is a deprecated alias.
+        wc.LAST_PUBLICATION: published,
+        "last_successful_publication_at": published,
         "data_as_of": _data_as_of(latest) if coverage is not None else None,
         "freshness": freshness(retrieved, now, known=sync is not None),
         "error_category": error_category(last_error) if sync is not None else None,
@@ -393,7 +403,13 @@ def review_rows(
     now = now or datetime.now(timezone.utc)
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
-        raise HTTPException(503, {"message": "account mapping review not configured"})
+        raise HTTPException(
+            503,
+            {
+                "message": "account mapping review not configured",
+                **wc.NOT_CONFIGURED_503,
+            },
+        )
     body = _mirror_read(sources, "coverage")
     coverage = _latest_coverage(body)
     labels = {a.id: a.masked_label for a in engine.accounts(owner_id)}
@@ -469,7 +485,13 @@ def _next_action(state: str, item: Any) -> str:
 def _find(sources: PanelSources, owner_id: str, ref: str) -> DiscoveredAccount:
     engine, scope = sources.mapping, sources.scope
     if engine is None or scope is None:
-        raise HTTPException(503, {"message": "account mapping review not configured"})
+        raise HTTPException(
+            503,
+            {
+                "message": "account mapping review not configured",
+                **wc.NOT_CONFIGURED_503,
+            },
+        )
     if not _REF.fullmatch(ref):
         raise HTTPException(404, {"message": "unknown account"})
     for rec in engine.discoveries(owner_id):
@@ -549,7 +571,7 @@ PANEL_WIDGETS: dict[str, dict[str, Any]] = {
                     _col("freshness", "Freshness"),
                     _col("last_successful_retrieval_at", "Last retrieved (UTC)"),
                     _col("data_as_of", "Data as of"),
-                    _col("last_successful_publication_at", "Last accepted (UTC)"),
+                    _col(wc.LAST_PUBLICATION, "Last accepted (UTC)"),
                     _col("error_category", "Last error"),
                     _col("coverage_complete", "Complete", cellDataType="number"),
                     _col("coverage_incomplete", "Not complete", cellDataType="number"),
@@ -646,7 +668,11 @@ def register(
         engine = sources.mapping
         if engine is None:  # _find already checked; keeps the type narrow
             raise HTTPException(
-                503, {"message": "account mapping review not configured"}
+                503,
+                {
+                    "message": "account mapping review not configured",
+                    **wc.NOT_CONFIGURED_503,
+                },
             )
         control = sources.control()
         # Fence ordering (#1558/#1569). The mapping engine and the control plane
@@ -667,7 +693,11 @@ def register(
         except Exception as exc:  # noqa: BLE001  # store outage: no decision
             LOG.warning("connector panel: epoch fence failed (%s)", type(exc).__name__)
             raise HTTPException(
-                503, {"message": "policy fence unavailable; no decision recorded"}
+                503,
+                {
+                    "message": "policy fence unavailable; no decision recorded",
+                    **wc.UNAVAILABLE_503,
+                },
             ) from exc
         at = now()
         try:
@@ -689,6 +719,10 @@ def register(
                     "message": "decision recorded; second policy fence failed, retry "
                     "a read before publishing",
                     "decision_id": decision.id,
+                    # #1695 review: the decision stands, so repeating the
+                    # POST is not safe; the client must re-read instead.
+                    "code": wc.PARTIALLY_APPLIED,
+                    "retryable": False,
                 },
             ) from exc
         state = engine.link_state(who, rec.source_key)

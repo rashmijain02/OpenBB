@@ -170,8 +170,8 @@ ROUTES = ("health", "coverage", "reconciliation", "refresh_log")
 def test_routes_are_token_gated(env, route: str, monkeypatch) -> None:
     _, client = env
     url = f"/advisor/accounts/{route}"
-    assert client.get(url).status_code == 403
-    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get(url, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")
     assert client.get(url, headers=AUTH).status_code == 503
@@ -323,7 +323,10 @@ def test_unavailable_register_is_not_zero(env) -> None:
     # The sandbox recreates its tables on connect; simulate a broken source.
     wizard.target.read_rows = lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
     cards = client.get("/advisor/accounts/health", headers=AUTH).json()
-    assert cards == [{"label": "Account register", "value": "unavailable"}]
+    plain = [{k: c[k] for k in ("label", "value")} for c in cards]
+    assert plain == [{"label": "Account register", "value": "unavailable"}]
+    # #1692: no PDP settings, so the legacy card says it is not canonical
+    assert cards[0]["cache_state"] == "not_configured"
 
 
 def test_widgets_are_served_without_mock_labels(env) -> None:
@@ -339,7 +342,7 @@ def test_widgets_are_served_without_mock_labels(env) -> None:
     assert served["adv_acct_kpis"]["type"] == "metric"
     assert served["adv_ov_coverage"]["type"] == "markdown"
     assert client.get("/options/accounts", headers=AUTH).json()[0]["value"] == ""
-    assert client.get("/options/accounts").status_code == 403
+    assert client.get("/options/accounts").status_code == 401
 
 
 def test_parse_as_of_defaults() -> None:

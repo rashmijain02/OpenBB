@@ -1,7 +1,7 @@
 """Tests for the profile-gated Portfolio route composition seam."""
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from openbb_mcp_server.adapters.portfolio import (
@@ -13,15 +13,9 @@ from openbb_mcp_server.models.settings import MCPSettings
 from openbb_mcp_server.service.exposure_policy import ExposurePolicy
 from openbb_portfolio.portfolio_router import router as portfolio_router
 
+# #1689: only public market and stock reads are composed; every /portfolio/
+# and /espp/ route carries Fidelity facts and is withheld from every profile.
 APPROVED_PATHS = {
-    "/portfolio/positions",
-    "/portfolio/summary",
-    "/portfolio/allocation",
-    "/portfolio/cost_basis",
-    "/portfolio/tax_summary",
-    "/portfolio/performance",
-    "/portfolio/snapshots",
-    "/espp/purchases",
     "/equity/historical",
     "/market/quote",
     "/market/historical",
@@ -48,19 +42,17 @@ EXCLUDED_PATHS = {
     "/query",
     "/viewer",
 }
-BLOCKED_PRIVATE_PATHS = {
+WITHHELD_PRIVATE_PATHS = {
     "/portfolio/positions",
     "/portfolio/allocation",
     "/portfolio/cost_basis",
     "/portfolio/tax_summary",
-}
-DIRECT_PRIVATE_PATHS = {
     "/portfolio/summary",
     "/portfolio/performance",
     "/portfolio/snapshots",
     "/espp/purchases",
 }
-DIRECT_PROVIDER_PATHS = APPROVED_PATHS - BLOCKED_PRIVATE_PATHS - DIRECT_PRIVATE_PATHS
+DIRECT_PROVIDER_PATHS = APPROVED_PATHS
 
 
 def _api_routes(app: FastAPI) -> list[APIRoute]:
@@ -97,6 +89,7 @@ def test_composition_adds_only_approved_business_routes_without_mutating_source(
     composed_paths = {route.path for route in _api_routes(composed)}
     assert composed_paths >= APPROVED_PATHS
     assert EXCLUDED_PATHS.isdisjoint(composed_paths)
+    assert WITHHELD_PRIVATE_PATHS.isdisjoint(composed_paths)
     assert "/api/v1/equity/quote" in composed_paths
 
 
@@ -136,21 +129,20 @@ def test_composition_preserves_app_inclusion_dependencies():
 
     async def authenticate():
         calls.append("authenticated")
+        raise HTTPException(status_code=401, detail="synthetic")
 
     app = FastAPI()
     app.include_router(portfolio_router, dependencies=[Depends(authenticate)])
-    source = next(
-        route for route in _api_routes(app) if route.path == "/portfolio/positions"
-    )
+    source = next(route for route in _api_routes(app) if route.path == "/stock/profile")
 
     composed = compose_portfolio_app(app)
     copied = next(
-        route for route in _api_routes(composed) if route.path == "/portfolio/positions"
+        route for route in _api_routes(composed) if route.path == "/stock/profile"
     )
 
     assert copied.dependant is source.dependant  # codespell:ignore dependant
-    response = TestClient(composed).get("/portfolio/positions")
-    assert response.status_code == 403
+    response = TestClient(composed).get("/stock/profile", params={"symbol": "SYNTH"})
+    assert response.status_code == 401
     assert calls == ["authenticated"]
 
 
@@ -243,7 +235,9 @@ def test_composition_rebuilds_middleware_around_the_isolated_router():
     composed = compose_portfolio_app(app)
 
     assert TestClient(composed).post("/query").status_code == 404
-    assert TestClient(composed).get("/portfolio/positions").status_code == 403
+    # #1689: withheld private routes are not composed at all.
+    assert TestClient(composed).get("/portfolio/positions").status_code == 404
+    assert TestClient(composed).get("/portfolio/summary").status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -309,7 +303,7 @@ def test_mcp_server_gates_composition_by_profile(monkeypatch, profile, expected_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["portfolio-read", "portfolio-ops"])
 async def test_portfolio_profiles_admit_exactly_approved_direct_operations(profile):
-    """Both Portfolio profiles expose 15 direct tools while blocked reads stay hidden."""
+    """Both Portfolio profiles expose 11 provider tools; private reads stay hidden."""
     settings = MCPSettings(
         api_prefix="/api/v1",
         capability_profile=profile,
@@ -324,11 +318,11 @@ async def test_portfolio_profiles_admit_exactly_approved_direct_operations(profi
     names = {tool.name for tool in await mcp.list_tools()}
     expected = {
         f"portfolio_{path.strip('/').replace('/', '_')}"
-        for path in DIRECT_PRIVATE_PATHS | DIRECT_PROVIDER_PATHS
+        for path in DIRECT_PROVIDER_PATHS
     }
     blocked = {
         f"portfolio_{path.strip('/').replace('/', '_')}"
-        for path in BLOCKED_PRIVATE_PATHS
+        for path in WITHHELD_PRIVATE_PATHS
     }
 
     assert expected <= names
@@ -353,32 +347,27 @@ async def test_standard_profile_cannot_discover_portfolio_operations():
 
 
 def test_all_19_portfolio_operation_dispositions_are_explicit():
-    """The policy accounts for every composed operation without prefix fallback."""
+    """The policy accounts for every Portfolio operation without prefix fallback."""
     policy = ExposurePolicy.load()
     assert APPROVED_PATHS == APPROVED_PORTFOLIO_PATHS
-    decisions = {path: policy.classify_path("GET", path) for path in APPROVED_PATHS}
+    paths = APPROVED_PATHS | WITHHELD_PRIVATE_PATHS
+    decisions = {path: policy.classify_path("GET", path) for path in paths}
 
     assert len(decisions) == 19
     assert {
         path
         for path, decision in decisions.items()
         if decision.disposition == "restricted"
-    } == BLOCKED_PRIVATE_PATHS
-    assert {
-        path
-        for path, decision in decisions.items()
-        if decision.disposition == "direct"
-        and decision.access_class == "private_portfolio_read"
-    } == DIRECT_PRIVATE_PATHS
+    } == WITHHELD_PRIVATE_PATHS
     assert {
         path
         for path, decision in decisions.items()
         if decision.disposition == "direct" and decision.access_class == "provider_read"
     } == DIRECT_PROVIDER_PATHS
-    for path in DIRECT_PRIVATE_PATHS | DIRECT_PROVIDER_PATHS:
+    for path in DIRECT_PROVIDER_PATHS:
         assert policy.is_operation_admitted("GET", path, "portfolio-read")
         assert policy.is_operation_admitted("GET", path, "portfolio-ops")
         assert not policy.is_operation_admitted("GET", path, "platform-standard")
-    for path in BLOCKED_PRIVATE_PATHS:
-        assert not policy.is_operation_admitted("GET", path, "portfolio-read")
-        assert not policy.is_operation_admitted("GET", path, "portfolio-ops")
+    for path in WITHHELD_PRIVATE_PATHS:
+        for profile in ("platform-standard", "portfolio-read", "portfolio-ops"):
+            assert not policy.is_operation_admitted("GET", path, profile)

@@ -240,6 +240,142 @@ _COVERAGE_STEPS: tuple[Step, ...] = (
         params={},
         tags=("coverage",),
     ),
+    Step(
+        id="CX.tt-watchlist-signals",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/02-morning-scan.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="morning-scan",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — ti_scr_watch",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Watchlist signal rows, or an empty state when no watchlist is configured.",
+        endpoint="tt/watchlist/signals",
+        params={"owner": "demo-owner", "account": "demo-account"},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.tt-watchlist-votes",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/03-single-position-deep-dive.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="position-workbench",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — tt_votes",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Indicator vote rows for the ticker.",
+        endpoint="tt/watchlist/votes",
+        params={"symbol": "SYN1"},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-positions",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — id_positions",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Paper positions for the session (PAPER ONLY), or an empty state.",
+        endpoint="tt/intraday/positions",
+        params={},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-alerts",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — id_alerts_mgr",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Intraday alert rows (PAPER ONLY), or an empty state.",
+        endpoint="tt/intraday/alerts",
+        params={},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-risk-gates",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — id_risk_gates",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Risk gate G1-G8 rows (PAPER ONLY).",
+        endpoint="tt/intraday/gates",
+        params={},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-eod",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — id_eod",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="EOD report body (PAPER ONLY), or an empty state.",
+        endpoint="tt/intraday/eod",
+        params={},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-sectors",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — id_sector_counts",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Exposure-by-sector rows (PAPER ONLY), or an empty state.",
+        endpoint="tt/intraday/sectors",
+        params={},
+        tags=("coverage",),
+    ),
+    Step(
+        id="CX.id-cooldowns",
+        story="techtrade",
+        notebook_ref="notebooks/techtrade/08-t5-paper-trading-engine-walkthrough.ipynb",
+        persona=Persona.SYSTEMATIC_TRADER,
+        tab_id="engine-status",
+        action=ActionKind.OBSERVE,
+        human_title="Coverage — ti_risk_cooldowns",
+        human_description=(
+            "Widget-completeness coverage step (#1706). The widget's default "
+            "endpoint responds with the expected shape."
+        ),
+        human_expected="Cooldown and cap rows (PAPER ONLY).",
+        endpoint="tt/intraday/cooldowns",
+        params={},
+        tags=("coverage",),
+    ),
 )
 
 _ALL_STEPS: tuple[Step, ...] = _STEPS + _COVERAGE_STEPS

@@ -1,0 +1,43 @@
+{
+  "body": [
+    {
+      "as_of_session": "2025-01-02",
+      "computed_at": "2025-01-02T22:00:00+00:00",
+      "data_as_of": "2025-01-02",
+      "data_source": "eod-snapshot",
+      "data_state": "cached",
+      "direction": "long",
+      "family": "trend",
+      "freshness": "green",
+      "missed_sessions": 0,
+      "name": "ema",
+      "score": 0.5,
+      "state": "fresh",
+      "symbol": "SYN1",
+      "vote": 1.0,
+      "weight": 1.0
+    },
+    {
+      "as_of_session": "2025-01-02",
+      "computed_at": "2025-01-02T22:00:00+00:00",
+      "data_as_of": "2025-01-02",
+      "data_source": "eod-snapshot",
+      "data_state": "cached",
+      "direction": "long",
+      "family": "momentum",
+      "freshness": "green",
+      "missed_sessions": 0,
+      "name": "rsi",
+      "score": 0.5,
+      "state": "fresh",
+      "symbol": "SYN1",
+      "vote": 0.0,
+      "weight": 1.0
+    }
+  ],
+  "endpoint": "tt/watchlist/votes",
+  "params": {
+    "symbol": "SYN1"
+  },
+  "status_code": 200
+}

@@ -50,7 +50,13 @@ STATUS_WIDGET_IDS = frozenset({"snaptrade_status"})
 
 STATUS_PROVIDERS = frozenset({"snaptrade"})
 STATUS_FLAGS = ("read_only", "configured")
-STATUS_TIMESTAMPS = ("last_successful_retrieval_at", "last_successful_publication_at")
+# #1695: ``last_publication_at`` is the canonical name; the panel still sends
+# ``last_successful_publication_at`` as a deprecated alias for one release.
+STATUS_TIMESTAMPS = (
+    "last_successful_retrieval_at",
+    "last_publication_at",
+    "last_successful_publication_at",
+)
 ERROR_CATEGORIES = frozenset(
     {
         "none",

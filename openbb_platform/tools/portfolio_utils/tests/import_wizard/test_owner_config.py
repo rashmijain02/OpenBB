@@ -427,8 +427,8 @@ def test_config_routes_are_token_gated(
     client: TestClient, monkeypatch, view: str
 ) -> None:
     url = f"/pm/config/{view}"
-    assert client.get(url).status_code == 403
-    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert (
         client.get(url, headers=AUTH, params={"as_of": "2026-01-01"}).status_code == 200
     )
@@ -553,7 +553,7 @@ def _accept_config(client: TestClient, data: bytes) -> None:
 
 def test_household_options_list_configured_households(client: TestClient) -> None:
     url = "/options/households"
-    assert client.get(url).status_code == 403
+    assert client.get(url).status_code == 401
     assert client.get(url, headers=AUTH).json() == []
     _accept_config(client, config_bytes())
     _accept_config(client, config_bytes(household="second-household"))

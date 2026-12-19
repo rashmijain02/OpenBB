@@ -79,6 +79,11 @@ Operator CLI (dry run unless ``--apply``)::
     python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid>
     python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --reapply [--apply]
     python -m portfolio_utils.portfolio_db.erasure_ledger --owner <uuid> --anchor [--apply]
+
+Every ``--owner`` call is bound to the owner like ``connector_cli`` (#1646,
+#1696): ``--owner`` must equal ``IMPORT_WIZARD_OWNER_ID`` (refused
+``owner_unconfigured`` / ``owner_mismatch`` otherwise). ``--provider`` takes
+the connector providers only.
 """
 
 # CLI: prints are its output (counts and reason classes only).
@@ -102,12 +107,14 @@ from typing import Any, Protocol
 
 from .connector_control import (
     LOCKED_SECRET_PREFIX,
+    PROVIDERS,
     ControlRepository,
     LedgerAnchor,
     LifecycleEvent,
     PolicyChange,
     Tombstone,
 )
+from .operator_auth import Refused, check_owner
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure_ledger")
 
@@ -480,15 +487,18 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     repo: ControlRepository | None = None,
     store: ErasureApplier | None = None,
     out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
     """Operator CLI: ledger status (default), ``--create``, ``--reapply [--apply]``,
     ``--anchor [--apply]``.
 
-    Dry run unless ``--apply``. Prints counts and reason classes only. The
+    Dry run unless ``--apply``. Prints one JSON object (#1695): counts and
+    reason classes only; ``{"refused": code}`` exits 2, ``{"error": code}`` 1. The
     erasure and the anchor backfill run as ``pdp_eraser`` (``PDP_ERASER_DB_*``);
     the tombstone and anchor reads and the binding lock go through the control
-    plane (``PDP_PORTFOLIO_DB_*``, a ``pdp_owner_control`` user). ``repo`` and
-    ``store`` are injectable for tests.
+    plane (``PDP_PORTFOLIO_DB_*``, a ``pdp_owner_control`` user). ``--owner``
+    must be ``IMPORT_WIZARD_OWNER_ID`` (``environ``, default ``os.environ``).
+    ``repo`` and ``store`` are injectable for tests.
     """
     parser = argparse.ArgumentParser(
         prog="python -m portfolio_utils.portfolio_db.erasure_ledger",
@@ -496,7 +506,7 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
         "default).",
     )
     parser.add_argument("--owner", help="owner id (UUID)")
-    parser.add_argument("--provider", default="snaptrade")
+    parser.add_argument("--provider", default="snaptrade", choices=sorted(PROVIDERS))
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--create", action="store_true", help="create the ledger")
     action.add_argument(
@@ -514,36 +524,41 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
     try:
         ledger = ledger_from_env()
     except LedgerError as exc:
-        out(f"refused: {exc.code}")
+        _emit(out, refused=exc.code)
         return 2
     if args.create:
         try:
             TombstoneLedger.create(ledger.path)
         except FileExistsError:
-            out("refused: ledger_exists")
+            _emit(out, refused="ledger_exists")
             return 2
         except OSError as exc:
-            out(f"error: {type(exc).__name__}")
+            _emit(out, error=type(exc).__name__)
             return 1
-        out("ledger created (0 tombstones)")
+        _emit(out, action="create", tombstones=0)
         return 0
     if args.apply and not (args.reapply or args.anchor):
-        out("refused: --apply needs --reapply or --anchor")
+        _emit(out, refused="apply_needs_reapply_or_anchor")
         return 2
     if not args.owner or not _UUID.match(args.owner):
-        out("refused: --owner must be a UUID")
+        _emit(out, refused="invalid_owner")
+        return 2
+    try:
+        check_owner(args.owner, os.environ if environ is None else environ)
+    except Refused as exc:
+        _emit(out, refused=exc.code)
         return 2
     try:
         all_entries, chain = ledger.state()
     except LedgerError as exc:
-        out(f"refused: {exc.code}")
+        _emit(out, refused=exc.code)
         return 2
     entries = [t for t in all_entries if t.provider == args.provider]
     try:
         repo = repo or _control_repo()
         reason = anchor_refusal(chain, repo.ledger_anchor(args.owner))
         if reason:
-            out(f"refused: {reason}")
+            _emit(out, refused=reason)
             return 2
         if args.anchor:
             return _anchor_action(args, all_entries, chain, repo, store, out)
@@ -553,20 +568,31 @@ def main(  # noqa: PLR0911  # pylint: disable=too-many-return-statements
             (t.binding_id for t in repo.tombstones(args.owner, args.provider)),
         )
         mine = sum(1 for t in entries if t.owner_id == args.owner)
-        out(f"ledger: {mine} tombstones for this owner, {len(todo)} pending")
         if not args.reapply:
-            out("fence: " + ("closed" if todo else "open"))
+            _emit(
+                out,
+                action="status",
+                tombstones=mine,
+                pending=len(todo),
+                fence="closed" if todo else "open",
+            )
             return 0
         if not args.apply:
-            out(f"dry run: would re-apply {len(todo)} (add --apply)")
+            _emit(out, action="reapply", dry_run=True, pending=len(todo))
             return 0
         report = reapply(
             ledger, repo, store or _eraser_store(), args.owner, args.provider, True
         )
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
-        out(f"error: {getattr(exc, 'reason', None) or type(exc).__name__}")
+        _emit(out, error=getattr(exc, "reason", None) or type(exc).__name__)
         return 1
-    out(f"re-applied {report.reapplied}, {report.erased_rows} rows erased")
+    _emit(
+        out,
+        action="reapply",
+        dry_run=False,
+        reapplied=report.reapplied,
+        erased_rows=report.erased_rows,
+    )
     return 0
 
 
@@ -580,22 +606,27 @@ def _anchor_action(  # pylint: disable=too-many-arguments,too-many-positional-ar
 ) -> int:
     """``--anchor``: write the first anchor of an owner erased before #1637."""
     if repo.ledger_anchor(args.owner) is not None:
-        out("anchor: present, unchanged")  # never moved by this tool
+        _emit(out, action="anchor", anchor="present_unchanged")  # never moved here
         return 0
     db = repo.tombstones(args.owner, args.provider)
     if missing_from_ledger(entries, args.owner, db):
-        out("refused: ledger_incomplete")
+        _emit(out, refused="ledger_incomplete")
         return 2
     tail = tail_anchor(chain)
     if not args.apply:
-        out(f"dry run: would anchor {tail.entry_count} entries (add --apply)")
+        _emit(out, action="anchor", dry_run=True, entries=tail.entry_count)
         return 0
     writer: AnchorWriter = store or _eraser_store()
     if not writer.anchor(args.owner, chain):
-        out("anchor: present, unchanged")
+        _emit(out, action="anchor", anchor="present_unchanged")
         return 0
-    out(f"anchored {tail.entry_count} entries")
+    _emit(out, action="anchor", dry_run=False, entries=tail.entry_count)
     return 0
+
+
+def _emit(out: Callable[[str], None], **body: Any) -> None:
+    """Print one JSON object (#1695), like the other PDP operator CLIs."""
+    out(json.dumps(body, sort_keys=True))
 
 
 def _control_repo() -> ControlRepository:

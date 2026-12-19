@@ -168,6 +168,8 @@ def _response(body: dict[str, Any], status: int = 200) -> JSONResponse:
     headers = dict(_HEADERS)
     if status == 503:
         headers["Retry-After"] = RETRY_AFTER_S
+    elif status == 401:  # RFC 9110: name the scheme the caller must use (#1695)
+        headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse(body, status_code=status, headers=headers)
 
 

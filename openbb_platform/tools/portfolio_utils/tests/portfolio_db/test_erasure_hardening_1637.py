@@ -13,6 +13,7 @@ All data is synthetic.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import shutil
@@ -159,8 +160,17 @@ def test_reapply_and_cli_refuse_a_tampered_ledger(tmp_path, monkeypatch, kind, c
     assert info.value.code == code
     monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
     lines: list[str] = []
-    assert el.main(["--owner", OWNER], repo=repo, store=store, out=lines.append) == 2
-    assert lines == [f"refused: {code}"]
+    assert (
+        el.main(
+            ["--owner", OWNER],
+            repo=repo,
+            store=store,
+            out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": OWNER},
+        )
+        == 2
+    )
+    assert lines == [json.dumps({"refused": code})]
 
 
 def test_store_refuses_a_chain_that_does_not_extend_the_anchor(tmp_path):
@@ -382,18 +392,27 @@ def _pre_1637_world(tmp_path, monkeypatch):
 
 def _cli(args, repo, store) -> tuple[int, list[str]]:
     lines: list[str] = []
-    code = el.main(["--owner", OWNER, *args], repo=repo, store=store, out=lines.append)
-    return code, lines
+    code = el.main(
+        ["--owner", OWNER, *args],
+        repo=repo,
+        store=store,
+        out=lines.append,
+        environ={"IMPORT_WIZARD_OWNER_ID": OWNER},
+    )
+    return code, [json.loads(line) for line in lines]  # #1695: JSON output
 
 
 def test_anchor_backfill_is_a_dry_run_by_default(tmp_path, monkeypatch):
     repo, store, ledger = _pre_1637_world(tmp_path, monkeypatch)
     assert _cli(["--anchor"], repo, store) == (
         0,
-        ["dry run: would anchor 2 entries (add --apply)"],
+        [{"action": "anchor", "dry_run": True, "entries": 2}],
     )
     assert OWNER not in repo.anchors
-    assert _cli(["--anchor", "--apply"], repo, store) == (0, ["anchored 2 entries"])
+    assert _cli(["--anchor", "--apply"], repo, store) == (
+        0,
+        [{"action": "anchor", "dry_run": False, "entries": 2}],
+    )
     chain = ledger.chain()
     assert repo.anchors[OWNER] == cc.LedgerAnchor(2, chain[2])
     # the fences now check the file for this owner
@@ -407,7 +426,7 @@ def test_anchor_backfill_never_moves_an_existing_anchor(tmp_path, monkeypatch):
     ledger.append(_tomb("t-later", OTHER, "b-later"))  # the file grows
     assert _cli(["--anchor", "--apply"], repo, store) == (
         0,
-        ["anchor: present, unchanged"],
+        [{"action": "anchor", "anchor": "present_unchanged"}],
     )
     assert repo.anchors[OWNER] == before
     assert store.anchor(OWNER, ledger.chain()) is False  # the store refuses too
@@ -420,7 +439,7 @@ def test_anchor_backfill_refuses_a_ledger_missing_a_db_tombstone(tmp_path, monke
     forged = el.TombstoneLedger.create(ledger.path)
     forged.append(_tomb("forged-1", OTHER))
     for args in (["--anchor"], ["--anchor", "--apply"]):
-        assert _cli(args, repo, store) == (2, ["refused: ledger_incomplete"])
+        assert _cli(args, repo, store) == (2, [{"refused": "ledger_incomplete"}])
     assert OWNER not in repo.anchors
 
 
@@ -429,7 +448,7 @@ def test_anchor_backfill_refuses_a_tampered_ledger(tmp_path, monkeypatch, kind, 
     _, repo, store, ledger, older = _erased_world(tmp_path)
     monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
     _tamper(ledger.path, kind, older)
-    assert _cli(["--anchor", "--apply"], repo, store) == (2, [f"refused: {code}"])
+    assert _cli(["--anchor", "--apply"], repo, store) == (2, [{"refused": code}])
     assert repo.anchors[OWNER].entry_count == 2
 
 
@@ -437,7 +456,7 @@ def test_apply_needs_an_action(tmp_path, monkeypatch):
     repo, store, _ = _pre_1637_world(tmp_path, monkeypatch)
     assert _cli(["--apply"], repo, store) == (
         2,
-        ["refused: --apply needs --reapply or --anchor"],
+        [{"refused": "apply_needs_reapply_or_anchor"}],
     )
 
 

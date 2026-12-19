@@ -22,9 +22,21 @@ required before the original `JobService` dependency is returned.
 - List the two definitions: `portfolio.position_history` and
   `portfolio.etf_holdings`.
 - Read aggregate worker/queue health.
-- Read a durable run by its returned run ID.
+- Read the status of a durable run by its returned run ID.
 - Enqueue either allowlisted definition with its typed parameters and an
   optional bounded idempotency key.
+
+### Run responses are status-only (#1689)
+
+Both jobs read the held symbols from `Portfolio_Positions`, so a full run
+carries held tickers and holdings-derived counts. `cache_jobs_run` and both
+trigger tools therefore return a status-only view: run ID, job name, source,
+status, attempt, timestamps, the error class (`error_type`), `has_warnings`,
+the handler `outcome` token, and the readiness `data_status` and
+`target_date`. Parameters, warning text, error messages and result summaries
+(`requested_symbols`, `portfolio_etf_count`, per-symbol counts) are never
+returned through MCP. Operators read the full run through the core
+`/api/v1/jobs` API or the worker logs on the host.
 
 Idempotency keys are namespaced by job. Reusing a key for the same job returns
 the same durable run; a cross-job collision is rejected.
@@ -34,7 +46,7 @@ the same durable run; a cross-job collision is rejected.
 Run IDs and queue state are stored in the core SQLite job store and remain
 queryable after MCP or worker restart. An absent worker is reported in health;
 it is not presented as successful execution. Partial item failures are retained
-as bounded warnings on the durable job result.
+as bounded warnings on the durable job result; MCP reports only their count.
 
 ## Deliberately unavailable
 

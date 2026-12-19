@@ -82,6 +82,12 @@ class CoverageSnapshot(BaseModel):
     stale_prompt_references: tuple[str, ...]
     scope_limitations: tuple[str, ...]
     access_grants: dict[str, AccessGrant]
+    # Approved tool name -> the capabilities that expose it, so a lost tool
+    # can be traced to its capabilities' reviewed withdrawal (#1689).
+    tool_capabilities: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Capability IDs the policy explicitly withdraws (#1707). A lost
+    # capability is a reviewed withdrawal only when it is listed here.
+    declared_withdrawals: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def require_sorted_unique_sequences(self) -> CoverageSnapshot:
@@ -95,6 +101,7 @@ class CoverageSnapshot(BaseModel):
             "duplicate_names",
             "stale_prompt_references",
             "scope_limitations",
+            "declared_withdrawals",
         ):
             values = getattr(self, field_name)
             if values != tuple(sorted(set(values))):
@@ -121,6 +128,7 @@ class CoverageDiff(BaseModel):
     unreviewed_widening: tuple[str, ...]
     unevidenced_additions: tuple[str, ...]
     reviewed_additions: tuple[str, ...]
+    reviewed_withdrawals: tuple[str, ...] = ()
 
 
 def _digest(value: object) -> str:
@@ -445,6 +453,7 @@ def build_coverage_snapshot(
     disposition_by_rank = {
         rank: disposition for disposition, rank in _DISPOSITION_EXPOSURE.items()
     }
+    tool_capabilities: dict[str, set[str]] = {}
     for capability_id, source_disposition in source_dispositions.items():
         policy_grant = grants[capability_id]
         effective_rank = min(
@@ -458,6 +467,8 @@ def build_coverage_snapshot(
         if effective.disposition in _APPROVED_DISPOSITIONS:
             approved.add(capability_id)
             tools.update(source_tools.get(capability_id, ()))
+            for tool_name in source_tools.get(capability_id, ()):
+                tool_capabilities.setdefault(tool_name, set()).add(capability_id)
 
     for record in document.capabilities.records:
         if record.surface not in {"agents", "daytrade"} or not record.tool_name:
@@ -485,6 +496,9 @@ def build_coverage_snapshot(
         if decision.disposition in _APPROVED_DISPOSITIONS:
             approved.add(decision.capability_id)
             tools.add(record.tool_name)
+            tool_capabilities.setdefault(record.tool_name, set()).add(
+                decision.capability_id
+            )
 
     prompts_path = assets / "server_prompts.json"
     prompts = json.loads(prompts_path.read_text(encoding="utf-8"))
@@ -545,11 +559,26 @@ def build_coverage_snapshot(
         stale_prompt_references=tuple(sorted(stale)),
         scope_limitations=tuple(sorted(document.scope_limitations)),
         access_grants=dict(sorted(grants.items())),
+        tool_capabilities={
+            name: tuple(sorted(ids)) for name, ids in sorted(tool_capabilities.items())
+        },
+        declared_withdrawals=tuple(
+            sorted(policy.document.traceability.reviewed_withdrawals)
+        ),
     )
+
+
+def _exposes_nothing(grant: AccessGrant) -> bool:
+    """Return whether a grant is denied to every profile."""
+    return _DISPOSITION_EXPOSURE[grant.disposition] == 0 and not grant.admitted_profiles
 
 
 def _is_wider(base: AccessGrant, head: AccessGrant) -> bool:
     """Return whether the head grant exposes an existing capability more broadly."""
+    if _exposes_nothing(head):
+        # A grant denied to every profile exposes nothing, so a higher
+        # sensitivity label on it is a narrowing, not a widening (#1689).
+        return False
     return (
         _DISPOSITION_EXPOSURE[head.disposition]
         > _DISPOSITION_EXPOSURE[base.disposition]
@@ -574,6 +603,37 @@ def _mapped_content_changed(
         for path, digest in head.test_evidence.items()
     )
     return implementation_changed and tests_changed
+
+
+def _tests_changed(head: AccessGrant) -> bool:
+    """Return whether a mapped regression test changed against the baseline."""
+    return any(
+        path in head.baseline_test_evidence
+        and digest != head.baseline_test_evidence[path]
+        for path, digest in head.test_evidence.items()
+    )
+
+
+def _is_reviewed_withdrawal(capability_id: str, head: CoverageSnapshot) -> bool:
+    """Accept a lost capability only when the head policy explicitly denies it.
+
+    The head policy must declare the exact capability ID in
+    ``traceability.reviewed_withdrawals`` (#1707), and the head grant must
+    deny it to every profile under an owned rule whose family evidence is
+    complete, whose tests ran, and whose mapped regression test changed in
+    this change. A changed family test alone is not enough: it need not
+    mention the capability. A capability that merely disappears (no head
+    grant), is undeclared, or is still admitted somewhere stays blocking.
+    """
+    grant = head.access_grants.get(capability_id)
+    return (
+        capability_id in head.declared_withdrawals
+        and grant is not None
+        and _exposes_nothing(grant)
+        and grant.evidence_complete
+        and grant.tests_verified
+        and _tests_changed(grant)
+    )
 
 
 def _is_policy_bootstrap(
@@ -682,12 +742,24 @@ def compare_snapshots(
         for reference in head.stale_prompt_references
         if reference.split(":", 1)[0] not in base_stale_prompts
     }
+    lost_capabilities = (base_capabilities - head_capabilities) | (
+        base_policy_capabilities - head_policy_capabilities
+    )
+    reviewed_withdrawals = {
+        capability_id
+        for capability_id in lost_capabilities
+        if _is_reviewed_withdrawal(capability_id, head)
+    }
+    lost_tools = set()
+    for tool_name in set(base.approved_tools) - set(head.approved_tools):
+        sources = base.tool_capabilities.get(tool_name, ())
+        if not sources or not set(sources) <= reviewed_withdrawals:
+            lost_tools.add(tool_name)
     sections = {
         "profile_mismatch": set(profile_mismatch),
-        "lost_capabilities": (base_capabilities - head_capabilities)
-        | (base_policy_capabilities - head_policy_capabilities),
+        "lost_capabilities": lost_capabilities - reviewed_withdrawals,
         "lost_models": set(base.routed_models) - set(head.routed_models),
-        "lost_tools": set(base.approved_tools) - set(head.approved_tools),
+        "lost_tools": lost_tools,
         "unknown_capabilities": set(head.unknown_capabilities)
         - set(base.unknown_capabilities),
         "duplicate_names": set(head.duplicate_names),
@@ -704,6 +776,7 @@ def compare_snapshots(
         reviewed_additions=tuple(
             sorted(additions - unevidenced_additions | policy_bootstrap_additions)
         ),
+        reviewed_withdrawals=tuple(sorted(reviewed_withdrawals)),
     )
 
 

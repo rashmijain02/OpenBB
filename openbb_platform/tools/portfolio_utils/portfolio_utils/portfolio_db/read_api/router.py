@@ -19,6 +19,11 @@ Routes::
     GET /api/v1/portfolio/accounts
     GET /api/v1/portfolio/accounts/{account_id}
     GET /api/v1/portfolio/accounts/{account_id}/{positions|balances|activities|orders}
+
+Query parameters of a resource read: ``cursor``, ``limit``, ``as_of`` (an
+instant; on activities the business cut, see ``service``), ``as_known_at``
+(activities only: the knowledge cut, #1684), ``start_date`` / ``end_date``
+(activities only). Future cuts on activities are refused.
 """
 
 from __future__ import annotations
@@ -93,6 +98,8 @@ def _response(body: dict[str, Any], status: int = 200) -> JSONResponse:
     headers = dict(_HEADERS)
     if status == 503:
         headers["Retry-After"] = RETRY_AFTER_S
+    elif status == 401:  # RFC 9110: name the scheme the caller must use (#1695)
+        headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse(body, status_code=status, headers=headers)
 
 
@@ -110,15 +117,15 @@ def _int(value: str | None, default: int) -> int:
         raise InvalidRequest("limit must be an integer") from None
 
 
-def _instant(value: str | None) -> datetime | None:
+def _instant(value: str | None, name: str = "as_of") -> datetime | None:
     if value is None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise InvalidRequest("as_of must be an ISO 8601 timestamp") from None
+        raise InvalidRequest(f"{name} must be an ISO 8601 timestamp") from None
     if parsed.tzinfo is None:
-        raise InvalidRequest("as_of must be timezone-qualified")
+        raise InvalidRequest(f"{name} must be timezone-qualified")
     return parsed
 
 
@@ -177,6 +184,7 @@ def build_router(get_service: Callable[[], ReadService]) -> APIRouter:
                 cursor=q.get("cursor"),
                 limit=_int(q.get("limit"), DEFAULT_LIMIT),
                 as_of=_instant(q.get("as_of")),
+                as_known_at=_instant(q.get("as_known_at"), "as_known_at"),
                 start_date=_day(q.get("start_date"), "start_date"),
                 end_date=_day(q.get("end_date"), "end_date"),
             ),

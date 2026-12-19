@@ -501,12 +501,24 @@ GALLERY_ONLY = "GALLERY-ONLY (API-verified)"
 #: offers them in the widget gallery, so a workspace run verifies their story
 #: steps through the backend and reports ``GALLERY-ONLY``. Do not list a
 #: placed widget here: a placed widget must be seen on its tab.
-# The data and ops health widgets (#1514) are placed by the advisor-demo app,
-# not by this backend's apps.json.
+# The data and ops health widgets (#1514) are placed only by advisor-demo,
+# not this backend's apps.json.
 # So are the paper sizer and paper batches widgets (#1510).
+# The backtest lab, intraday session, watchlist, N-PORT, ETF overlap and alert
+# rules widgets (#1706) exist in widgets.json but no app tab places them.
 GALLERY_ONLY_WIDGETS: frozenset[str] = frozenset(
     {
         "adv_set_cache",
+        "bt_cpcv",
+        "bt_equity",
+        "bt_runs",
+        "bt_verdicts",
+        "bt_walkforward",
+        "id_alerts_mgr",
+        "id_eod",
+        "id_positions",
+        "id_risk_gates",
+        "id_sector_counts",
         "ops_cache_kpis",
         "ops_coverage",
         "ops_freshness",
@@ -514,19 +526,25 @@ GALLERY_ONLY_WIDGETS: frozenset[str] = frozenset(
         "ops_mcp",
         "ops_readiness",
         "ops_warming",
+        "pi_alert_rules",
         "pi_charting",
         "pi_company_filings",
         "pi_earnings_transcripts",
+        "pi_etf_overlap",
         "pi_insider_trading",
         "pi_institutional_ownership",
         "pi_management_team",
+        "pi_nport",
         "pi_plan_blocked",
         "pi_price_performance",
         "pi_stock_ownership",
         "pi_stock_splits",
         "ti_plan_sizer",
+        "ti_risk_cooldowns",
+        "ti_scr_watch",
         "tt_batches",
         "tt_execute_paper_status",
+        "tt_votes",
     }
 )
 

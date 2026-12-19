@@ -1,0 +1,6 @@
+{
+  "body": "#### EOD report (PAPER ONLY) \u00b7 2025-01-02\n\n- Session: `s20250102143000` (ended; stale (latest session is 2025-01-02))\n- Orders: 3 \u00b7 Fills: 3\n- Realized P&L: -100.00 (session end, authoritative)\n- Commissions: 3.00\n- Open positions: 1\n- Gate vetoes: G5 \u00d71\n- Alerts fired: 1\n\n_Paper only. Read from the session journal; no orders are placed here._\n\n---\n\n**Data state:** Stale - latest paper session is 2025-01-02. Source: `intraday-session`; as of 2025-01-02.",
+  "endpoint": "tt/intraday/eod",
+  "params": {},
+  "status_code": 200
+}

@@ -497,6 +497,34 @@
       "at": [
         "AT-18"
       ]
+    },
+    {
+      "file": "positions/positions_unvested_stock_plan.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/positions/all",
+      "status": 200,
+      "schema": "AllAccountPositionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "unvested_stock_plan_award"
+      ],
+      "at": [
+        "AT-13"
+      ]
+    },
+    {
+      "file": "transactions/transactions_unknown_wash_sale.json",
+      "method": "GET",
+      "path": "/accounts/{accountId}/transactions",
+      "status": 200,
+      "schema": "AccountTransactionsResponse",
+      "conformance": "valid",
+      "edges": [
+        "unknown_wash_sale_adjustment"
+      ],
+      "at": [
+        "AT-13"
+      ]
     }
   ]
 }

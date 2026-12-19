@@ -1,0 +1,29 @@
+{
+  "body": [
+    {
+      "alert": "alert-1",
+      "condition": "crosses up 50",
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "fired": "2025-01-02T14:34:00+00:00",
+      "fired_count": 1,
+      "state": "fired",
+      "symbol": "SYN1"
+    },
+    {
+      "alert": "alert-2",
+      "condition": "|change| \u2265 5.0% (session)",
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "fired": null,
+      "fired_count": 0,
+      "state": "inactive",
+      "symbol": "SYN2"
+    }
+  ],
+  "endpoint": "tt/intraday/alerts",
+  "params": {},
+  "status_code": 200
+}

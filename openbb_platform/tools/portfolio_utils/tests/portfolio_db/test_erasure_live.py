@@ -466,6 +466,7 @@ def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
             repo=control.repo,
             store=store,
             out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
         )
         == 0
     )
@@ -475,6 +476,7 @@ def test_retry_after_incomplete_reapplies_the_first_tombstone(world: World):
         repo=control.repo,
         store=store,
         out=lines.append,
+        environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
     )
     assert code == 0, lines
     tomb = _exec(w.admin(), "SELECT id FROM erasure_tombstones").fetchall()
@@ -747,9 +749,15 @@ def test_ledger_tail_anchor_detects_truncation_rollback_and_replacement(
         assert gate() == code, kind
         lines: list[str] = []
         assert (
-            el.main(["--owner", w.owner], repo=control.repo, out=lines.append) == 2
+            el.main(
+                ["--owner", w.owner],
+                repo=control.repo,
+                out=lines.append,
+                environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
+            )
+            == 2
         ), kind
-        assert lines == [f"refused: {code}"], kind
+        assert lines == [json.dumps({"refused": code})], kind
     # CSV is never fenced by the connector ledger
     csv = sl.cand(
         w,
@@ -865,12 +873,19 @@ def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
             repo=control.repo,
             store=store,
             out=lines.append,
+            environ={"IMPORT_WIZARD_OWNER_ID": w.owner},
         )
         return code, lines
 
-    assert cli("--anchor") == (0, ["dry run: would anchor 1 entries (add --apply)"])
+    assert cli("--anchor") == (
+        0,
+        [json.dumps({"action": "anchor", "dry_run": True, "entries": 1})],
+    )
     assert w.count("erasure_ledger_anchors") == 0
-    assert cli("--anchor", "--apply") == (0, ["anchored 1 entries"])
+    assert cli("--anchor", "--apply") == (
+        0,
+        [json.dumps({"action": "anchor", "dry_run": False, "entries": 1})],
+    )
     row = _exec(
         admin,
         "SELECT entry_count, tail_sha256 FROM erasure_ledger_anchors"
@@ -881,7 +896,10 @@ def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
     ledger.append(  # another owner's later erasure grows the file
         cc.Tombstone(_uid(), _uid(), "snaptrade", _uid(), "0" * 64, "1" * 64, sl.T0)
     )
-    assert cli("--anchor", "--apply") == (0, ["anchor: present, unchanged"])
+    assert cli("--anchor", "--apply") == (
+        0,
+        [json.dumps({"action": "anchor", "anchor": "present_unchanged"})],
+    )
     assert store.anchor(w.owner, ledger.chain()) is False
     again = _exec(
         admin,
@@ -892,4 +910,7 @@ def test_anchor_backfill_for_an_owner_erased_before_1637(world: World):
     assert again == row
     # the anchor now fences this owner: a rolled-back file is refused
     ledger.path.write_text(ledger.path.read_text().splitlines()[0] + "\n")
-    assert cli("--anchor", "--apply") == (2, ["refused: ledger_truncated"])
+    assert cli("--anchor", "--apply") == (
+        2,
+        [json.dumps({"refused": "ledger_truncated"})],
+    )

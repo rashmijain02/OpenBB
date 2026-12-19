@@ -1,0 +1,25 @@
+{
+  "body": [
+    {
+      "data_as_of": "2025-01-02",
+      "data_source": "portfolio-positions",
+      "data_state": "stale",
+      "fund_a": "SYNA",
+      "fund_b": "SYNB",
+      "note": "",
+      "overlap_pct": 50.0,
+      "pair": "SYNA / SYNB",
+      "shared": 2,
+      "source": "etf_holdings cache / etf_holdings cache",
+      "state": "known",
+      "top_shared": "Synthetic Company 1, Synthetic Company 2",
+      "weight_a_pct": 60.0,
+      "weight_b_pct": 30.0
+    }
+  ],
+  "endpoint": "pi/etf_overlap",
+  "params": {
+    "owner": "synthetic-household"
+  },
+  "status_code": 200
+}

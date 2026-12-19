@@ -2,8 +2,9 @@
 
 Operator procedures for the SnapTrade/Fidelity connector and the canonical
 `openbb_portfolio` store (issue #1585, program `portfolio-data-platform`).
-Covers migration order, immediate rollback, recovery, the metrics allowlist,
-credential rotation/revocation and the rollback drill.
+Covers migration order, immediate rollback, recovery (including the read-only
+rebuild verifier), the metrics allowlist, credential rotation/revocation and the
+rollback drill.
 
 All data in examples is synthetic. Replace `<...>` placeholders; never paste
 real secrets, account numbers or balances into tickets, logs or shell history.
@@ -63,6 +64,38 @@ Order and the special cases:
 | 6 | `migrate_auto_publish` (#1578) | Requires `migrate_policy_uniqueness`. `--emit-grants=roles` **before** `--apply` (the preflight reads with it), then `--emit-grants=tables` **immediately**: until then every policy INSERT or UPDATE fails with 1143. `--apply` refuses while an open auto-mode policy has no `account_id`. Enables no auto-publish by itself. |
 | 7 | `migrate_pointer_rollback` (#1640) | Requires `migrate_erasure_hardening` (5d; the rollback reuses the publishers' erasure fence, which reads `erasure_ledger_anchors`). `--emit-grants=roles`, `--apply`, `--emit-grants=tables`, then create the rollback user (`REQUIRE SSL`, `pdp_pointer_rollback` as its only and default role) and set `PDP_POINTER_ROLLBACK_DB_HOST/PORT/USER/PASSWORD` for the import wizard and the operator CLI. Until then the rollback route answers 503. |
 | 8 | `migrate_lifecycle_channel` (#1646) | After `migrate_core`. `--apply` only (no grants). Two guarded `ALTER TABLE` statements, each a no-op on re-run: an INSTANT `ADD COLUMN` of `channel` and `reason_sha256` on `connector_lifecycle_events`, then `ADD CONSTRAINT chk_lifecycle_reason_sha256 CHECK`, which on MySQL 8.4 **copies the table** (`ALGORITHM=COPY`; INPLACE fails with 1845) and blocks writes to it while it runs. The table is small; run this step in the maintenance window. Needed before the operator connector CLI's `--apply` (without it the CLI's change rolls back and exits 1, errno 1054); the wizard routes do not need it. |
+| 9 | `migrate_generation_intervals` (#1643) | Requires `migrate_pointer_rollback` (7). Owner, after a backup, in this order only: (a) `--emit-grants=roles`; (b) `--apply`; (c) `--emit-grants=tables`; (d) deploy the code that writes and reads the in-force intervals, with every old publisher, rollback and erasure process stopped (the new code fails closed until (c): no publish, rollback or erasure commits); (e) `--backfill` (dry run: counts only); (f) `--backfill --apply`, immediately after (e); (g) **required, only after (f):** `--emit-revokes` and apply its text. It first sets the one-row closed flag (`generation_interval_backfill_closed`; from then on every `backfill` interval row is refused, by anyone, for good), then revokes the migrator's INSERT on `canonical_generation_intervals`, its INSERT and UPDATE on `generation_interval_backfill_sessions` and the backfill-only column SELECTs (SELECT on those tables and the trigger's chain columns stay, the INSERT trigger reads them as definer). Applied before (f), it closes the backfill without one. Until (g), only a migrator session can write a `backfill` row; no writer role has any grant on the gate tables. Never backfill before the deploy: old code moving a pointer after the backfill leaves a stale open interval that the new code closes late, and closed intervals cannot be corrected. The backfill only writes before each chain's first existing interval (the INSERT trigger refuses anything else), so re-running it writes nothing; until (f), as-of reads before a chain's first interval answer `miss`. Details: privileges.md, "Generation in-force intervals (#1643)". |
+| 10 | `migrate_auto_decision_guard` (#1645) | Requires `migrate_owner_decisions` (3). `--emit-grants=roles` **before** `--apply` (it grants the trigger definer `SELECT (decided_by, tolerance)`; the column exists, so no 1143 window); no phase-2 grants. Adds a `BEFORE INSERT` trigger that refuses an `auto_policy` decision without the reconciler's `tolerance`, so the owner roles cannot insert a held automatic row that would block auto-publish. Before `--apply`, run the read-only preflight `SELECT COUNT(*) FROM reconciliation_decisions WHERE decided_by='auto_policy' AND (tolerance IS NULL OR JSON_TYPE(tolerance)<>'OBJECT')`; if it is non-zero, the owner reviews those refs (each such row holds auto-publish for its ref and cannot be deleted) and releases each with a hash-bound owner acceptance. Re-run is a no-op. |
+| 11 | `migrate_publisher_decision_revoke` (#1670) | Independent of rows 3-10 (needs only `migrate_publication`); apply before, or in the same window as, row 10 (#1645), because that guard relies on the publisher having no INSERT on `reconciliation_decisions`. Owner applies `--emit-grants` (one `REVOKE IF EXISTS INSERT ON openbb_portfolio.reconciliation_decisions FROM 'pdp_publisher' IGNORE UNKNOWN USER`; warns and changes nothing on a database provisioned after #1606), then `--apply` as `pdp_migrator` records the version (no DDL). It removes the table-level INSERT the first `migrate_publication` granted, which let the publisher write `tolerance` and `owner_review_sha256`. Check below. Re-run is a no-op. |
+| 12 | `migrate_owner_control_update_revoke` (#1674) | Requires only `migrate_core` (1); independent of the other rows. `--emit-grants=roles` (only ensures the role), `--apply` as `pdp_migrator` (no DDL; records the version), then `--emit-grants=tables`, applied in full: per table (`consent_policies`, `connector_bindings`, `account_source_links`) a `REVOKE IF EXISTS UPDATE ... FROM 'pdp_owner_control' IGNORE UNKNOWN USER` followed by the column `GRANT UPDATE (...)` current code grants. On MySQL 8.4 the revoke also silently drops the column UPDATE grants (no warning), on a newer database too; only the following GRANT restores them. Apply the tables text as one script that stops on the first error; if anything fails, re-run the whole text. Between REVOKE and GRANT the control plane gets 1142/1143, and if the GRANT is never applied, consent revocation, disconnect, link close and the mapping `lock_owner` read break. Removes the table-level UPDATE a pre-#1611 `migrate_core` granted. On a newer database the end state equals the start state. Check below. Re-run is a no-op. |
+| 13 | `migrate_consent_revocation_final` (#1677) | Requires only `migrate_core` (1); independent of the other rows (row and step numbers may need renumbering at merge). `--emit-grants=roles` **before** `--apply` (it grants the trigger definer `SELECT (revoked_at)` on `consent_policies`; the column exists, so no 1143 window; without it every consent UPDATE, revocation included, fails with 1143), then `--apply` as `pdp_migrator`; no phase-2 grants. Adds a `BEFORE UPDATE` trigger that lets `revoked_at` go from NULL to a timestamp once and refuses any later change (back to NULL or to another time), for every account, so a consent revocation can never be undone. Control-plane revocation is unaffected. Re-run is a no-op. |
+| 14 | `migrate_owner_control_binding_insert_revoke` (#1678) | Requires only `migrate_core` (1); independent of the other rows (either order with row 12). Owner applies `--emit-grants` (one `REVOKE IF EXISTS INSERT ON openbb_portfolio.connector_bindings FROM 'pdp_owner_control' IGNORE UNKNOWN USER`; warns and changes nothing on a database provisioned after #1678), then `--apply` as `pdp_migrator` records the version (no DDL). It removes the unused table-level INSERT every earlier `migrate_core` granted, which let the control plane add a binding for any owner or provider; no code creates bindings as that role. The column `UPDATE (state, secret_ref, disconnected_at)` survives the revoke on MySQL 8.4, so nothing is re-granted. Check below. Re-run is a no-op. |
+| 15 | `migrate_erasure_repoint` (#1673) | Requires `migrate_erasure_hardening` (5d); independent of rows 6-14 (row and step numbers may need renumbering at merge). Owner, after a backup: `--emit-grants=roles`, `--apply` as `pdp_migrator`, `--emit-grants=tables`, then deploy the eraser code. Adds `erasure_revision_repoints` (append-only, ids only) and replaces `trg_activity_revisions_bu` with `trg_activity_revisions_bu_v2` (new first, then the old one dropped), which still refuses every revision UPDATE except the re-point of `supersedes_revision_id` that a ledger row's own INSERT trigger makes, together with the delete of the revisions it skips (one statement; `pdp_eraser` has no UPDATE on revisions). Erasure then re-points a kept revision's link off an erased SnapTrade-only revision to the nearest surviving predecessor (NULL when none survives) instead of failing with 1451. Eraser code deployed before the phase-2 grants fails closed (1143, `incomplete`) for any erasure that touches an activity revision; finish it with `erasure_ledger --reapply --apply` after the grants. Do not re-run `migrate_facts --apply` with its version row removed after this step without re-running this one: it would recreate the old trigger and block re-points. Details: privileges.md, "Erasure re-point (#1673)". Re-run is a no-op. |
+| 16 | `migrate_activity_lifecycle` (#1683) | Requires `migrate_generation_intervals` (9) and `migrate_erasure_repoint` (15); apply after row 15. Owner, after a backup, in this order only: (a) `--emit-grants=roles`; (b) `--apply`; (c) `--emit-grants=tables`; (d) deploy the activity publisher and the eraser **together**, with every old publisher and erasure process stopped (until (c) the new code fails closed: no activity publish or erasure commits); (e) `--backfill` (dry run: counts only); (f) `--backfill --apply`; (g) **required, only after (f):** `--emit-revokes` and apply its text (sets `activity_lifecycle_backfill_closed`, then `REVOKE IF EXISTS` the migrator's backfill grants; the revokes keep every column the triggers of rows 5d, 9, 14 (#1673 `trg_activity_revisions_bu_v2`) and this row read as definer; re-running it is a no-op). The backfill records the lifecycle of every published activity revision without one, only when the stored `content_sha256` proves it under a pinned publisher version; a non-zero `lifecycle_unprovable` count exits 1 and leaves those revisions unrecorded (an as-known-at read that picks one answers `history_unavailable`); report the count to the owner, never the rows. Live data: nothing published yet (owner, #1653 Q6), so (f) is expected to record nothing. Details: privileges.md, "Activity revision lifecycle (#1653)". |
+| 17 | `migrate_connector_binding_creation` (#1710, G-7) | Requires `migrate_connector_guards` (4); independent of rows 5-16 (row and step numbers may need renumbering at merge). `--emit-grants=roles` **before** `--apply` (it grants the trigger definer `SELECT (owner_id, provider, secret_ref, state)` on `connector_bindings`; the columns exist, so no 1143 window; without it every binding insert fails with 1143), then `--apply` as `pdp_migrator`; no phase-2 grants. `--apply` refuses (exit 2, count only) while any owner already has two bindings for one provider; resolve those first. Adds `UNIQUE KEY uq_connector_bindings_owner_provider (owner_id, provider)` and replaces `trg_connector_bindings_bi` with `trg_connector_bindings_bi_v2` (new first, then the old one dropped), which refuses, for every account including the admin, a second binding per owner and provider (in any state, so a second row can no longer hide a paused or disconnected one from the fetch gate), an initial state other than `consent_required`, a `secret_ref` outside `^[A-Za-z0-9._-]{1,64}\z` and a locked ref (the #1630 rule). The binding-creation step's checks (#1682) then also hold in the database. Re-run is a no-op. Details: privileges.md, step 16. |
+| 18 | `migrate_erasure_lifecycle_guard` (#1703, #1704) | Requires `migrate_activity_lifecycle` (16); apply after row 16. Owner, after a backup: `--emit-grants=roles`, `--apply` as `pdp_migrator`, `--emit-grants=tables` (applied in full: it also revokes `pdp_eraser`'s DELETE on `activity_revision_lifecycles`), then deploy the eraser code. Replaces the re-point ledger's insert guard with `trg_erasure_revision_repoints_bi_v2` (also refuses a walk that skips an activity's `effective_revision_id`) and the lifecycle delete guard with `trg_activity_revision_lifecycles_erase_bd_v2` (refuses every direct delete), new guards first, then the old ones dropped; and, in one atomic `ALTER TABLE`, turns the lifecycle table's revision FK into `fk_activity_revision_lifecycles_revision_cascade` (`ON DELETE CASCADE`), so a lifecycle row goes only with its revision and stays when the revision delete fails (also under `DELETE IGNORE`). It needs no INSERT on the table, so it applies after row 16 (g). Between `--apply` and the deploy an erasure fails closed (`incomplete`; the old eraser still deletes lifecycle rows itself); finish it with `erasure_ledger --reapply --apply` after the deploy. Re-running `migrate_erasure_repoint` or `migrate_activity_lifecycle` with their version rows removed would recreate a v1 guard next to its v2 one; that is harmless (both must pass, and v2 is stricter). Details: privileges.md, "Erasure and lifecycle guard hardening (#1703, #1704)". Re-run is a no-op. |
+| 19 | `migrate_connector_secret_ref_update` (#1726, G-7) | Requires `migrate_connector_binding_creation` (17). No new grants: `--emit-grants=roles` only repeats the migrator's `SELECT (secret_ref, state)` on `connector_bindings` (idempotent), then `--apply` as `pdp_migrator`. **Before `--apply`**, count (counts only, never the rows) the live bindings with an empty ref: `SELECT COUNT(*) FROM connector_bindings WHERE (secret_ref = '' OR secret_ref IS NULL) AND NOT (state <=> 'disconnected');`. A disconnect locks such a row as `locked:<binding id>`, which the new trigger refuses (the CLI would surface a raw database error), so repair each one first (set a valid `secret_ref` name, or disconnect it before this migration). `--apply` itself refuses (exit 2, `empty_secret_ref_not_disconnected` and the count only) while the count is non-zero. Replaces `trg_connector_bindings_bu` with `trg_connector_bindings_bu_v2` (new first, then the old one dropped), which refuses, for every account including the admin, an UPDATE that changes `secret_ref` (compared byte for byte and null-safe, so `SET secret_ref = NULL` under a non-strict `sql_mode` is refused too) to a value that neither matches `^[A-Za-z0-9._-]{1,64}\z` nor is exactly `locked:` plus the old value's first 64 characters (what a disconnect writes), and keeps the #1630 locked-ref rule. An UPDATE that leaves `secret_ref` unchanged is not checked, so a legacy row stays updatable. Messages are fixed and carry no value. Known limit (from #1630, unchanged): the locked-ref rule is one lock deep, so a ref locked twice by direct SQL (`locked:locked:X`) may be updated to `X`. Re-run is a no-op. Details: privileges.md, step 18. |
+| 20 | `migrate_erasure_era` (#1751) | Requires `migrate_activity_lifecycle` (16). Owner, after a backup: `--emit-grants=roles` (only ensures `pdp_reader` and `pdp_migrator` exist), `--apply` as `pdp_migrator`, `--emit-grants=tables` (one column grant: `pdp_reader` `SELECT (erasure_era)` on `erasure_tombstones`), then deploy the eraser and the read API **together**. Adds `erasure_tombstones.erasure_era` (`ENUM('unproven','intervals') NOT NULL DEFAULT 'unproven'`) with `ALGORITHM=INSTANT`: metadata only, **no table copy** and no row rewrite. Every existing tombstone becomes `unproven` and is never re-marked (whether an old erasure was recorded cannot be proven), so the read API's pre-#1643 flag `p` keeps the interval-timing rule for it (fail-closed). New erasures write `intervals` only when every generation they delete had an in-force interval; `p` ignores those, which removes the spurious `erased_revisions_omitted` warnings and `history_unavailable` refusals for an erasure that leaves a chain with no generation. The value is write-once (`trg_erasure_tombstones_bu` refuses every UPDATE). Before the ALTER, `--apply` refuses (exit 2) any trigger on `erasure_tombstones` that no migration declares and verifies the definition, definer and `sql_mode` of both append-only triggers (#1727); on a mismatch it changes nothing: inspect with `SHOW CREATE TRIGGER`. Code deployed before `--apply` fails closed: an erasure rolls back (1054, `incomplete`; finish it with `erasure_ledger --reapply --apply` after the deploy) and as-known-at reads fail (1054, or 1143 before the grant). Details: privileges.md, step 19. Re-run is a no-op. |
+
+Check the publisher's decision grants (after step 11, and after any restore):
+
+```sql
+SHOW GRANTS FOR 'pdp_publisher';
+```
+
+The publisher's `SHOW GRANTS` line for `reconciliation_decisions` must contain no `INSERT` (real output is like ``GRANT SELECT ON `openbb_portfolio`.`reconciliation_decisions` TO `pdp_publisher`@`%` ``). Any `INSERT` on that table means step 11 was not applied: apply it, then re-check. An `INSERT` by a `pdp_publisher` user then fails with 1142 (or 1143 naming columns).
+
+Owners of databases provisioned before #1606 should also re-review `decided_by='owner'` and tolerance decision rows created before the revoke, because decision rows cannot be attributed to a writer.
+
+Check the owner-control grants (after step 12, and after any restore):
+
+```sql
+SHOW GRANTS FOR 'pdp_owner_control';
+```
+
+Each line for `consent_policies`, `connector_bindings` and `account_source_links` must contain no table-level `UPDATE`: only `SELECT, INSERT` and `UPDATE (<columns>)`. A bare `UPDATE` in the privilege list means step 12 was not applied: apply it, then re-check.
+
+After step 14 the `connector_bindings` line must also contain no `INSERT`: only `SELECT` and `UPDATE (<columns>)`. An `INSERT` there means step 14 was not applied: apply it, then re-check.
 
 Other modules: `migrate_mapping` and `migrate_compat` require
 `migrate_publication`; `migrate_compat_views` requires `migrate_core` and takes
@@ -70,6 +103,43 @@ Other modules: `migrate_mapping` and `migrate_compat` require
 
 Check what is recorded: `schema_migrations` in each schema holds
 `(name, version)` rows; a re-run of `--apply` skips a recorded migration.
+
+### Trigger-mismatch refusal (#1681, #1727)
+
+`--apply` never trusts a trigger by its name alone. This applies to every
+`openbb_portfolio` migration and to both mirror migrations
+(`migrate_source_mirror`, `migrate_mirror_erasure`). It refuses with exit 2 and
+does not record the version in two cases:
+
+- **A trigger exists under an expected name, but its definition differs.**
+  Output: `aborted: <trigger> exists but differs from this migration (<fields>)`.
+  The mirror modules print `refusing: ...` on stderr instead. `<fields>` lists
+  only field names: `statement` (the body, compared with whitespace collapsed),
+  `timing`, `event`, `table`, `definer` (must be the applying account,
+  `CURRENT_USER()`), `sql_mode` (must equal the applying session's
+  `@@SESSION.sql_mode`) or `missing`.
+- **An undeclared trigger is on a guarded table.** Output: `unexpected trigger
+  <trigger> on <table>: no migration declares it`. The table must carry only
+  the triggers that the migrations declare for it. A trigger under any other
+  name is refused, for example one ordered with `FOLLOWS` that rewrites `NEW`
+  after the guard has run.
+
+Remedy (owner, as admin, after a backup):
+
+1. Inspect the trigger without changing it: `SHOW CREATE TRIGGER <trigger>;`.
+   Note its definer and `sql_mode`, and where it came from. A trigger nobody
+   created on purpose is a security event, so keep its text with the incident
+   notes before you drop it.
+2. Drop it: `DROP TRIGGER <trigger>;`.
+3. Re-run the same migration's `--apply` as `pdp_migrator` (for the mirror, as
+   the account that applies the mirror migrations). The migration then creates
+   the trigger it declares, with the right definer and `sql_mode`.
+
+A `sql_mode`-only difference means the trigger was created by a session whose
+`sql_mode` differs from the migrator's (for example a client that sets its own
+mode). Apply migrations from the documented client with the server default
+`sql_mode`. Do not change the session mode to match a trigger you did not
+create.
 
 Erasure prerequisites on the Docker host (once, before `compose up` of the
 import wizard and the worker):
@@ -85,6 +155,84 @@ an absolute path. The wizard has it read-write, the worker read-only. Keep a
 copy of the ledger outside the database backups. Set `PDP_ERASER_DB_*` (a user
 holding only `pdp_eraser`) **only during an erasure window** and unset it
 afterwards; without `PDP_ERASER_DB_USER` erasure answers 503.
+
+### Create the connector binding (#1682)
+
+Once per owner and provider, before the owner's first consent approval. No
+module creates a `connector_bindings` row and no service role may (#1678); the
+owner does it here as the admin account that applies the `--emit-grants` text.
+Why an operator step and not a role, and the threats each check closes:
+privileges.md, "Binding creation (#1682)". Live SnapTrade onboarding is owner
+gate G3 (#1575/#1576).
+
+Preconditions:
+
+- Steps 1, 4 (`migrate_connector_guards` with its phase-2 grants: the insert
+  trigger reads the locked refs as definer, or the insert fails 1143), 5b and 5d
+  are applied, and the erasure ledger exists.
+- `IMPORT_WIZARD_OWNER_ID` is set; the owner UUID below must equal it and exist
+  in `owners`.
+- `SNAPTRADE_WORKER_CREDENTIAL_REF` is set; the `secret_ref` below must equal it,
+  match `^[A-Za-z0-9._-]{1,64}\z` and never have been used by this owner (a
+  disconnect locks a name for good). It is a secret-store **name**, never the
+  key.
+- The erasure fence is open: `python -m portfolio_utils.portfolio_db.erasure_ledger
+  --owner <owner-uuid>` prints one JSON object with `"fence": "open"` (#1695). If the
+  ledger or the database holds any SnapTrade tombstone for the owner, stop: reconnecting
+  after an erasure is an open owner decision (privileges.md, "Erasure (#1580)").
+
+Three guards are operator preconditions that the SQL cannot check: the owner
+UUID equals `IMPORT_WIZARD_OWNER_ID`, `@ref` equals
+`SNAPTRADE_WORKER_CREDENTIAL_REF`, and the ledger fence is open (above). The
+other guards (owner exists, ref naming, no binding, no tombstone) are in the
+`INSERT ... WHERE` of one `REPEATABLE READ` transaction, so a failed check
+inserts nothing. Keep the isolation line: under `READ COMMITTED` the locking
+read takes no gap lock, and two concurrent runs can both insert.
+
+```sql
+SET @owner = '<owner-uuid>', @ref = '<secret-store-name>', @id = UUID();
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+SELECT COUNT(*) FROM openbb_portfolio.owners WHERE id = @owner;                 -- expect 1
+SELECT COUNT(*) FROM openbb_portfolio.connector_bindings
+ WHERE owner_id = @owner AND provider = 'snaptrade' FOR UPDATE;                 -- expect 0 (locks the key range)
+SELECT COUNT(*) FROM openbb_portfolio.erasure_tombstones
+ WHERE owner_id = @owner AND provider = 'snaptrade';                            -- expect 0
+INSERT INTO openbb_portfolio.connector_bindings (id, owner_id, provider, secret_ref, state)
+SELECT @id, @owner, 'snaptrade', @ref, 'consent_required' FROM DUAL
+ WHERE @ref REGEXP '^[A-Za-z0-9._-]{1,64}\\z'                                -- \z, not $: $ also matches before a trailing newline
+   AND EXISTS (SELECT 1 FROM openbb_portfolio.owners WHERE id = @owner)
+   AND NOT EXISTS (SELECT 1 FROM openbb_portfolio.connector_bindings
+                    WHERE owner_id = @owner AND provider = 'snaptrade')
+   AND NOT EXISTS (SELECT 1 FROM openbb_portfolio.erasure_tombstones
+                    WHERE owner_id = @owner AND provider = 'snaptrade');
+SELECT ROW_COUNT();                                                             -- expect 1
+COMMIT;   -- or ROLLBACK if any "expect" line differs
+```
+
+Rules:
+
+- One binding per owner and provider, ever. A new credential is a reconnect
+  with a new `secret_ref` on the existing row (section 5), never a second row:
+  the control plane and the worker act on the first row by id, so a second row
+  can hide a paused or disconnected one.
+- State is always `consent_required`, never `ready`; the owner's consent
+  approval in the wizard moves it to `ready`.
+- Known audit gap: the step writes no `connector_lifecycle_events` row (the
+  event ENUM has no creation event); only the binding's `created_at` records
+  it. Note the date in the owner's change log.
+- Never `UPDATE` or `DELETE` a binding by hand; every later change goes through
+  the wizard or `connector_cli` (section 3, step 1; section 4, step 3).
+
+Check (no secret in the output):
+
+```bash
+python -m portfolio_utils.portfolio_db.connector_cli status --owner <owner-uuid> --provider snaptrade
+```
+
+It must show `connection_state` `consent_required`. Then the owner approves
+consent in the wizard (`ready`), and the worker can be enabled (section 4,
+step 4).
 
 ## 3. Immediate rollback (PRD section 21, steps 1-6)
 
@@ -199,7 +347,9 @@ curl -s -b jar -H @hdr \
 ```
 
 Check (dry run, writes nothing), then apply. Put the reason in a file so the
-body is built by jq, never by hand:
+body is built by jq, never by hand. The route keeps only `sha256:<hex>` of the
+normalised reason in the decision row, the same value the operator CLI stores
+for the same reason file (#1714):
 
 ```bash
 TO=<target generation_id>; CUR=<effective_generation_id from the listing>
@@ -216,30 +366,68 @@ body false | curl -s -b jar -H @hdr -H 'Content-Type: application/json' \
 
 A refusal is HTTP 409 with a `reason` code: `stale_pointer` (list again),
 `target_not_earlier`, `target_not_accepted`, `target_erased`,
-`connector_fence_open` (finish steps 1-2), `history_conflict` (see below),
+`connector_fence_open` (finish steps 1-2),
 `restore_fence_closed` / `connector_erased` (SnapTrade target behind the
 erasure fence). Without the wizard, the operator CLI does the same with channel
 `operator_cli` (dry run unless `--apply`; `PDP_POINTER_ROLLBACK_DB_*` in the
-environment, never on the command line):
+environment, never on the command line). Like `connector_cli`, it refuses unless
+`--owner` equals `IMPORT_WIZARD_OWNER_ID` (so do `erasure_ledger --owner` and
+`rebuild_verifier`). The reason is read from a file and only its SHA-256 is
+stored (#1696). The removed inline `--reason` is refused with
+`{"refused": "reason_flag_removed"}` without echoing its text (#1714). Any other
+argument error (a mistyped flag, a bad choice) prints only
+`{"refused": "arguments_invalid"}` on stderr, here and in `connector_cli`
+(#1740). A reason is one line on every channel: the route and every reason
+file refuse an interior line break or other control character
+(`reason_invalid`; a final newline is fine) (#1740). **Rule:** the reason is
+stored as an unsalted SHA-256 digest, which can be guessed with a dictionary, so
+a reason must never contain secrets, credentials, account numbers or personal
+data (owner decision, #1740):
 
 ```bash
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback list \
     --owner <owner-uuid> --account "$A" --resource "$RES"
 python -m portfolio_utils.portfolio_db.publish.pointer_rollback rollback \
     --owner <owner-uuid> --account "$A" --resource "$RES" \
-    --to "$TO" --expect-current "$CUR" --reason "<short reason>"      # add --apply
+    --to "$TO" --expect-current "$CUR" --reason-file reason.txt       # add --apply
+```
+
+**Redacting pre-#1714 raw reasons (#1740, one-off, owner).** Decisions the
+owner route wrote before #1714 (and older operator CLI rows) may hold the reason
+text. `redact_rollback_reasons` rewrites each reason that is not already
+`sha256:<hex>` to the hash the CLI and route store today, printing counts only.
+It is an owner-approved exception to the append-only rule: as the migrator
+(`PDP_PORTFOLIO_DB_*`, the trigger's definer) it checks
+`trg_pointer_rollback_decisions_bu` is exactly the migration's, drops it,
+updates `reason` only in one transaction, and re-creates and re-verifies the
+same trigger (`trigger_restore_failed`, exit 1, if it cannot: recreate it from
+the `migrate_pointer_rollback` dry-run DDL at once). The rollback role has no
+UPDATE, but the trigger guards every owner's and account's decisions, so run
+the script with no other admin or root session open and the rollback route idle
+(wizard stopped, no operator CLI running); it takes no table lock. If a run is
+killed between the drop and the re-create, a re-run refuses `trigger_missing`;
+then run `redact_rollback_reasons --restore-trigger`, which re-creates and
+verifies the migration's exact trigger and refuses `trigger_present` if one
+exists. `decision_sha256` is left as written: it still commits to the original
+decision but can no longer be recomputed from a redacted row. Take a backup
+first:
+
+```bash
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --emit-grants  # run the GRANT
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons               # counts only
+python -m portfolio_utils.portfolio_db.redact_rollback_reasons --apply       # then the REVOKE
 ```
 
 The rollback stays in place only while SnapTrade stays stopped for the account:
 a later accepted publish supersedes it once the connector resumes and the link
 is included. Read paths label the generation `rolled_back`.
 
-History caveat (#1643): re-activating a generation reopens its as-of window.
-A rollback to a generation older than one that was itself restored by an
-earlier rollback would make as-of reads in between return the wrong
-generation, so it is refused (`history_conflict`); pick the generation the
-earlier rollback restored, or wait for #1643. Erasure's restore of the previous
-generation reopens a window the same way.
+As-of history (#1643): every pointer move records the period each generation was
+in force (`canonical_generation_intervals`), so as-of reads stay exact after any
+sequence of rollbacks, publishes and erasure restores. A rollback to a
+generation older than one an earlier rollback restored is allowed (the #1640
+`history_conflict` refusal is gone). An as-of instant when an erased generation
+was in force answers `miss` with the warning `generation_erased`.
 
 **Step 4: keep historical receipts and source versions.** Nothing to run.
 Do not run erasure, `DELETE` or any prune on `openbb_portfolio` or
@@ -264,7 +452,7 @@ source dates and the last committed receipt/checkpoint.
 1. Check the erasure fence (after any database restore, before enabling jobs):
 
    ```bash
-   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # fence: open|closed
+   python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid>            # {"fence": "open"|"closed", ...}
    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply  # dry run
    python -m portfolio_utils.portfolio_db.erasure_ledger --owner <owner-uuid> --reapply --apply
    ```
@@ -299,6 +487,92 @@ source dates and the last committed receipt/checkpoint.
    to keep every batch in review. A newer accepted publish supersedes a
    pointer rollback (section 3, step 3).
 
+### Verify a generation against its retained evidence (SC-017)
+
+Read-only. Use it after a restore, before trusting an old generation, or when a
+reader shows numbers you doubt. It rebuilds one accepted canonical generation
+from retained evidence with the publisher's own normalization and hash code and
+compares it with the stored receipt and hashes:
+
+```bash
+python -m portfolio_utils.portfolio_db.rebuild_verifier --emit-grants   # owner applies once
+python -m portfolio_utils.portfolio_db.rebuild_verifier --owner <owner-uuid> \
+  --account <account-uuid> --resource positions --generation <generation-id-or-number>
+```
+
+Settings: `PDP_VERIFIER_DB_*` (a user holding all of `pdp_reader` and
+`pdp_mirror_reader`, which include amount columns, plus the emitted
+`pdp_generation_verifier` column grants; see privileges.md).
+`--mirror-schema` names the mirror schema on the same server (default
+`openbb_snaptrade_cache`); `--no-mirror` skips the mirror rebuild.
+
+What it compares:
+
+- positions and balances: the snapshot rows rebuilt into a candidate, whose hash
+  must equal the snapshot's, the receipt's, the accepted decision's ref and the
+  owner's reviewed hash; row counts, receipt target/source/status, as-of and
+  lineage;
+- SnapTrade generations: the mirror batch named by `source_ref` (complete, same
+  adapter version and row count, linked to the account), with the fields the
+  mirror carries (units, price, currency, cash-equivalent flag, cost basis when
+  its semantics are stated; balance amounts) replacing the stored ones before
+  re-hashing; the other fields are listed as `carried_fields`;
+- activities: each revision of the checkpoint rebuilt and re-hashed; the batch
+  hash itself is `not_rebuildable` (unchanged rows write nothing).
+
+What a `match` does not prove (SC-017 is partial):
+
+- Only SnapTrade positions and balances are rebuilt from independent evidence
+  (the mirror), and only for the fields the mirror carries.
+- Fields the mirror does not carry (for example market value) are checked only
+  against the receipt hash. That hash is a plain SHA-256 over stored values, so
+  a consistent edit that recomputes the hashes passes.
+- CSV and legacy generations get internal-consistency checks only.
+- Activities: revision hashes are self-hashes and the batch hash is not
+  rebuildable, so deleting a revision while adjusting `record_counts` passes.
+- Typed mirror rows are trusted, not checked against their payloads here.
+- `source_ref` is not part of the publisher's hash; repointing it is caught only
+  through the snapshot's lineage row.
+- Deleting the account's `account_source_links` rows together with a
+  `source_kind` flip and a repointed `source_ref` (the same storage-level
+  tampering) returns a plain `match`.
+- No production writer yet produces SnapTrade `batch:` source refs or SnapTrade
+  instrument aliases, so on real data a SnapTrade positions generation currently
+  ends as `evidence_missing`.
+
+"Is SnapTrade" is read from the account's `account_source_links` as well as the
+stored `source_kind`. When the mirror rebuild is required (a SnapTrade-linked
+account) but does not run (`--no-mirror`, a SnapTrade activity checkpoint, or a
+non-SnapTrade generation with no mirror batch on a linked account), the answer is
+`match_without_mirror`, never `match`.
+
+Output is one JSON object with ids, counts, check states and 12-character hash
+prefixes, never amounts, symbols, account or instrument ids. Exit codes: `0`
+match, `7` match without the required mirror rebuild, `3` mismatch
+(`mismatches` and `field_mismatches` name the parts), `4` evidence missing
+(snapshot rows, alias or mirror batch no longer retained), `5` erased, `6` not
+found, `2` refused input, `1` failure (a database error prints the error class
+and errno only). A mismatch is an integrity incident: stop publication
+(section 3, step 1) and keep the evidence; do not "fix" rows by hand.
+
+`erased` needs account- and target-scoped evidence: the generation's own receipt
+is marked `erased`, or the generation row is gone, the account has a SnapTrade
+link to a binding with an erasure tombstone, and a SnapTrade receipt of that
+target is marked `erased`. Even then a generation that never existed on that
+account cannot be told apart, because erasure deletes the generation row and
+receipts carry no account id. With owner-level evidence only, the answer is
+`not_found` with `erasure_possible: true`. Generation numbers are reused after
+an erasure, so name an erased generation by its id.
+
+The run is one `READ ONLY` transaction. It holds shared metadata locks on every
+table it read until the rollback, so it can delay concurrent DDL or migrations;
+do not run it while a migration is being applied.
+
+Live test on a throwaway database: `scripts/pdp_rebuild_verifier_live.sh
+<python-executable>` (`mysql:8.4` on a free random `127.0.0.1` port, never 3306,
+`PDP_LIVE_PORT` overrides; synthetic data; the container and the password file
+are removed afterwards).
+
 ## 5. Credential rotation and revocation
 
 Never print, log or commit any of these values.
@@ -322,6 +596,23 @@ SnapTrade API key pair (client id and consumer key):
    credentials; rotate by adding a new key id and making it `active`, and keep
    the old key until old payloads are no longer needed (losing it makes stored
    payloads unreadable). Back the line up with the other secrets.
+
+G0 consent and the live SnapTrade probe (#1711):
+
+1. `python -m portfolio_utils.snaptrade.probe --live --g0-consent <policy-version>`
+   needs `IMPORT_WIZARD_CONTROL_STORE=mysql`, `IMPORT_WIZARD_OWNER_ID` and the
+   `PDP_PORTFOLIO_DB_*` settings in the same environment. It reads the owner's
+   `consent_policies` row for that version and refuses unless it is an
+   unrevoked, unexpired G0 approval (`gate_ref` `G0-1543`) for the current
+   `G0_POLICY_VERSION` in `portfolio_utils/snaptrade/g0_consent.py`. A refusal
+   prints a fixed reason token; no SnapTrade call is made (the consent store
+   may have been read). `--live --include-orders` is always refused: orders
+   cannot be approved.
+2. Re-consent after a revocation needs a code change. `consent_policies` is
+   unique on (owner_id, provider, policy_version) and a revoked row keeps its
+   key, so the same `G0_POLICY_VERSION` can never be approved again. Bump the
+   constant (and the #1543 packet's `policy_version`), ship it, then have the
+   owner approve the new version.
 
 Database roles (`pdp_sync_writer`, `pdp_publisher`, `pdp_owner_control`,
 `pdp_owner_reviewer`, `pdp_eraser`, `pdp_migrator`, `pdp_reader`, ...):
@@ -414,13 +705,83 @@ Forbidden in any log, metric, label, trace, ticket or dashboard:
 If a metric needs a dimension, use a closed enum (state, resource kind,
 reason class), never a free-text or id-valued label.
 
+### Metrics exporter (#1647)
+
+`portfolio_utils.portfolio_db.metrics_exporter` turns the two shipped surfaces
+into Prometheus text format (0.0.4). It reads only:
+
+- the worker health file (`$SNAPTRADE_WORKER_STATE_DIR/health.json`, or
+  `--health-file`), read-only, at most 64 KiB, known fields only; and
+- with `--control`, the connector status (`ConnectorControl.status`, the call
+  behind the wizard status route and `connector_cli status`). It reads the
+  binding, consent and policy epoch, never a fact table. It needs
+  `IMPORT_WIZARD_OWNER_ID` and the `PDP_PORTFOLIO_DB_*` settings, as the CLI
+  does. `queued_jobs` and the last retrieval/publication timestamps are not
+  exported: that call has no job queue and always reports `0`/`null`.
+
+It does not import the SnapTrade adapter, makes no SnapTrade or brokerage
+call, writes nothing and never enqueues a job.
+
+Label keys allowed in code (anything else is refused with `LabelRefused`):
+`source`, `provider`, `state`, `outcome`, `freshness`, `window`, `counter`,
+`connection_state`, `reason`, `blocked_reason`. Each key has a closed enum
+(`LABEL_ALLOWLIST` in the module). Before the enum check, every value is
+refused if it looks like an email, an amount, an account number (four or more
+digits), a symbol (any upper-case letter), a hex id or UUID, a path or URL, or
+contains whitespace. The collectors map codes they do not know to `other`, so
+a new reason code shows up as `other`, never as free text. Owner ids, binding
+ids, secret references and timestamps are never labels; ages are exported as
+values (`*_age_seconds`, `*_in_seconds`).
+
+Run it on the host that holds the health file (the worker's state dir is
+mode 700; run as the same user or inside the worker container):
+
+```bash
+# one exposition on stdout (manual check or a node_exporter textfile collector)
+SNAPTRADE_WORKER_STATE_DIR=<state-dir> \
+  python -m portfolio_utils.portfolio_db.metrics_exporter --once
+
+# serve GET /metrics on loopback (default 127.0.0.1:9647); health file only
+python -m portfolio_utils.portfolio_db.metrics_exporter --host 127.0.0.1 --port 9647
+
+# add the connector status: run once per interval from a timer (systemd timer
+# or cron) into a node_exporter textfile collector, never as a server
+IMPORT_WIZARD_OWNER_ID=<owner-uuid> \
+  python -m portfolio_utils.portfolio_db.metrics_exporter --control --once \
+  > <textfile-dir>/snaptrade_control.prom.tmp \
+  && mv <textfile-dir>/snaptrade_control.prom.tmp <textfile-dir>/snaptrade_control.prom
+```
+
+`--control` is refused in serve mode (`{"refused": "control_requires_once"}`,
+exit 2) and there is no override flag. The status call uses the
+`pdp_owner_control` credentials and takes `FOR SHARE` locks on every read; a
+long-lived scrape target would hold those credentials for its whole life and
+let any local scraper take those locks at will. Use `--control --once` on a
+timer, as above. A read-only reader role for the status call is follow-up
+#1666 (read-only `pdp_metrics_reader` role and non-locking status snapshot);
+serve mode may accept `--control` once it uses that role.
+
+`--host` accepts `localhost`, `127.0.0.0/8` and `::1` only; any other address
+or host name (including `0.0.0.0`) is refused with `{"refused":
+"bind_not_loopback"}` and exit 2 before a socket is opened. Ports below 1024
+are refused (`port_invalid`). Only `/metrics` is served; request lines are not
+logged. The server handles one request at a time (so at most one collection
+runs at once) and drops a client that has not sent a complete request within
+5 seconds, including one that trickles bytes; `SO_REUSEADDR` is off. A request
+error is logged by exception class only, with no client address or traceback.
+The health file is opened without following a symlink (where the platform
+supports it) and read only if it is a regular file. A source that cannot be read reports
+`snaptrade_exporter_source_up{source="..."} 0`; a database error is logged by
+class name only. Exit codes: 0 ok, 2 refused, 1 failure.
+
 ## 8. Known gaps
 
 | Id | Item | Status |
 |---|---|---|
 | G-1 | Recorded owner-approved rollback of account/resource active source pointers (rollback step 3) | Resolved by #1640: `/owner/pointer-rollback` and the `pointer_rollback` CLI (section 3, step 3). |
 | G-2 | `migrate_auto_publish` and the auto-publish kill switch | Resolved: merged with #1578 (section 2, step 6; revoke route in section 4). |
-| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Open, #1643. A pointer rollback that would rewrite history is refused (`history_conflict`); erasure's restore is not guarded yet. |
+| G-6 | As-of history after re-activating an older generation (pointer rollback, erasure restore) | Resolved by #1643: in-force intervals (section 2, step 9); erased periods answer `generation_erased`. |
 | G-3 | Worker pause by the operator without the wizard (a CLI for the control plane) | Resolved by #1646: `python -m portfolio_utils.portfolio_db.connector_cli status\|pause\|resume\|disconnect` (section 3, step 1; section 4, step 3). Reconnect stays a wizard route. |
-| G-4 | A metrics exporter with an enforced label allowlist | Not implemented; the allowlist above is a policy, enforced today only by the shape of the status route and the health file. |
+| G-4 | A metrics exporter with an enforced label allowlist | Resolved by #1647: `python -m portfolio_utils.portfolio_db.metrics_exporter` (section 7, "Metrics exporter"). Label keys and values are limited in code to the allowlist; it binds to loopback only. |
 | G-5 | Drill coverage beyond positions snapshots and activities: balances, BofA flows, legacy compat tables | Resolved by #1648: the drill covers balances (CSV and SnapTrade, refusals while paused or disconnected), BofA flows (legacy `bank_transactions`, the only place BofA data lives; section 6) and every legacy table and compat view. Not covered: the `legacy_import` `csv_legacy` backfill path (legacy to canonical); it is not part of the drill. |
+| G-7 | How a `connector_bindings` row is created | Documented by #1682: owner-run operator step (section 2, "Create the connector binding"). Enforced by the database since #1710 (section 2, row 17): a second binding per owner and provider, a non-`consent_required` initial state and a malformed `secret_ref` are refused on INSERT for every account; #1726 (row 19) also refuses a malformed `secret_ref` on UPDATE. Creation writes no `connector_lifecycle_events` row (known audit gap; only `created_at`). |

@@ -503,18 +503,27 @@ def test_reconnect_stuck_in_verifying_is_recovered_by_reconnecting_again():
 # -- operator CLI (#1580 review) --------------------------------------------------
 
 
-def _cli(argv, repo=None, store=None):
+OWNER_ENV = {"IMPORT_WIZARD_OWNER_ID": OWNER}
+
+
+def _cli(argv, repo=None, store=None, environ=None):
     lines: list[str] = []
-    code = el.main(argv, repo=repo, store=store, out=lines.append)
-    return code, lines
+    code = el.main(
+        argv,
+        repo=repo,
+        store=store,
+        out=lines.append,
+        environ=OWNER_ENV if environ is None else environ,
+    )
+    return code, [json.loads(line) for line in lines]  # #1695: JSON output
 
 
 def test_cli_creates_the_ledger_once(tmp_path, monkeypatch):
     path = tmp_path / "new.ledger"
     monkeypatch.setenv(el.LEDGER_ENV, str(path))
-    assert _cli(["--create"]) == (0, ["ledger created (0 tombstones)"])
+    assert _cli(["--create"]) == (0, [{"action": "create", "tombstones": 0}])
     assert el.TombstoneLedger(path).entries() == ()
-    assert _cli(["--create"]) == (2, ["refused: ledger_exists"])
+    assert _cli(["--create"]) == (2, [{"refused": "ledger_exists"}])
     monkeypatch.setenv(el.LEDGER_ENV, "relative.ledger")
     assert _cli(["--create"])[0] == 2
 
@@ -526,15 +535,20 @@ def test_cli_reapply_is_a_dry_run_unless_apply(tmp_path, monkeypatch):
     confirm(svc, svc.preview(OWNER, "snaptrade", "owner"))
     store.fail = False
     code, lines = _cli(["--owner", OWNER], repo, store)
-    assert code == 0 and lines[-1] == "fence: closed"
+    assert code == 0 and lines[-1]["fence"] == "closed"
     code, lines = _cli(["--owner", OWNER, "--reapply"], repo, store)
-    assert code == 0 and "dry run: would re-apply 1" in lines[-1]
+    assert code == 0 and lines[-1] == {
+        "action": "reapply",
+        "dry_run": True,
+        "pending": 1,
+    }
     assert repo.erasures == [] and len(store.canonical) == 7  # nothing changed
     assert _cli(["--owner", OWNER, "--apply"], repo, store)[0] == 2
     code, lines = _cli(["--owner", OWNER, "--reapply", "--apply"], repo, store)
-    assert code == 0 and lines[-1] == "re-applied 1, 6 rows erased"
-    assert _cli(["--owner", OWNER], repo, store)[1][-1] == "fence: open"
-    assert KEY_NAME not in " ".join(lines) and OWNER not in " ".join(lines)
+    assert code == 0 and lines[-1]["reapplied"] == 1
+    assert lines[-1]["erased_rows"] == 6
+    assert _cli(["--owner", OWNER], repo, store)[1][-1]["fence"] == "open"
+    assert KEY_NAME not in json.dumps(lines) and OWNER not in json.dumps(lines)
 
 
 def test_cli_refuses_bad_input_and_damaged_ledgers(tmp_path, monkeypatch):
@@ -542,12 +556,50 @@ def test_cli_refuses_bad_input_and_damaged_ledgers(tmp_path, monkeypatch):
     monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
     assert _cli(["--owner", "nope"], repo, store) == (
         2,
-        ["refused: --owner must be a UUID"],
+        [{"refused": "invalid_owner"}],
     )
     ledger.path.write_text("{not json\n")
-    assert _cli(["--owner", OWNER], repo, store) == (2, ["refused: ledger_corrupt"])
+    assert _cli(["--owner", OWNER], repo, store) == (2, [{"refused": "ledger_corrupt"}])
     monkeypatch.delenv(el.LEDGER_ENV)
     assert _cli(["--owner", OWNER], repo, store) == (
         2,
-        ["refused: ledger_unconfigured"],
+        [{"refused": "ledger_unconfigured"}],
     )
+
+
+# -- #1696: the operator CLI is bound to the configured owner ----------------------
+
+
+@pytest.mark.parametrize(
+    ("environ", "code"),
+    [({}, "owner_unconfigured"), ({"IMPORT_WIZARD_OWNER_ID": OTHER}, "owner_mismatch")],
+)
+@pytest.mark.parametrize("extra", [[], ["--reapply", "--apply"], ["--anchor"]])
+def test_cli_requires_the_owner_binding(tmp_path, monkeypatch, environ, code, extra):
+    svc, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    store.fail = True
+    confirm(svc, svc.preview(OWNER, "snaptrade", "owner"))
+    store.fail = False
+    before = len(store.canonical)
+    assert _cli(["--owner", OWNER, *extra], repo, store, environ) == (
+        2,
+        [{"refused": code}],
+    )
+    assert repo.erasures == [] and len(store.canonical) == before
+
+
+def test_cli_create_needs_no_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv(el.LEDGER_ENV, str(tmp_path / "new.ledger"))
+    assert _cli(["--create"], environ={}) == (
+        0,
+        [{"action": "create", "tombstones": 0}],
+    )
+
+
+def test_cli_provider_has_fixed_choices(tmp_path, monkeypatch):
+    _, repo, store, ledger, _ = world(tmp_path=tmp_path)
+    monkeypatch.setenv(el.LEDGER_ENV, str(ledger.path))
+    with pytest.raises(SystemExit) as info:
+        _cli(["--owner", OWNER, "--provider", "bogus"], repo, store)
+    assert info.value.code == 2

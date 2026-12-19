@@ -12,6 +12,7 @@ rollback) is in ``test_pointer_rollback_live.py``. Synthetic data only.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import uuid
@@ -23,11 +24,14 @@ import pytest
 from portfolio_utils.portfolio_db import (
     connector_control as cc,
     erasure_ledger as el,
+    intervals as iv,
 )
 from portfolio_utils.portfolio_db.publish import (
     pointer_rollback as pr,
     snapshots as sp,
 )
+
+from . import interval_fakes
 
 OWNER = "0000000a-0000-4000-8000-000000000001"
 OTHER_OWNER = "0000000a-0000-4000-8000-0000000000ff"
@@ -53,6 +57,7 @@ class State:
     # PRD 21 steps 1-2 done by default: the connector is paused
     connector_states: list[str] = field(default_factory=lambda: ["paused"])
     link_kinds: list[str] = field(default_factory=lambda: ["snaptrade"])
+    intervals: list[dict[str, Any]] = field(default_factory=list)  # #1643
 
 
 class Cursor:
@@ -79,6 +84,8 @@ class Cursor:
         conn, s = self.conn, self.conn.work
         conn.log.append(sql)
         self._rows, self.rowcount = [], 0
+        if interval_fakes.handle(s, self, sql, params):  # #1643
+            return
         if sql == pr.SQL_DATABASE:
             self._rows = [(conn.database,)]
         elif sql == sp.SQL_SQL_MODE:
@@ -128,19 +135,6 @@ class Cursor:
                 for k, d in s.decisions.items()
                 if d["owner_id"] == owner and d["candidate_ref"] == ref
             )
-        elif sql == pr.SQL_HISTORY_CONFLICTS:
-            owner, account, resource, below, prior = params
-            self._rows = [
-                (
-                    sum(
-                        1
-                        for g in self._chain(owner, account, resource)
-                        if g["generation_no"] < below
-                        and g["superseded_at"] is not None
-                        and g["superseded_at"] > prior
-                    ),
-                )
-            ]
         elif sql == pr.SQL_NEWER_SOURCES:
             owner, account, resource, from_no = params
             self._rows = [
@@ -389,11 +383,12 @@ def test_statement_order(world):
         pr.SQL_LOCK_TARGET,
         pr.SQL_TARGET_RECEIPT,
         pr.SQL_APPROVAL,
-        pr.SQL_HISTORY_CONFLICTS,
         pr.SQL_NEWER_SOURCES,
         sp.SQL_CONNECTOR_STATES,
         pr.SQL_UNSET_CURRENT,
         pr.SQL_SET_TARGET,
+        iv.SQL_LOCK_OPEN,
+        iv.SQL_OPEN,
         pr.SQL_INSERT_DECISION,
         "COMMIT",
     ]
@@ -601,9 +596,11 @@ def test_list_chain_labels_the_rollback(world):
         pr.list_chain(conn, OWNER, ACCOUNT, "activities")
 
 
-def test_cli_is_dry_run_unless_apply(world):
-    conn, g1, g2 = world
-    args = [
+ENV = {"IMPORT_WIZARD_OWNER_ID": OWNER}
+
+
+def _cli_args(g1: str, g2: str, reason_file: Any) -> list[str]:
+    return [
         "rollback",
         "--owner",
         OWNER,
@@ -615,47 +612,240 @@ def test_cli_is_dry_run_unless_apply(world):
         g1,
         "--expect-current",
         g2,
-        "--reason",
-        REASON,
+        "--reason-file",
+        str(reason_file),
     ]
+
+
+@pytest.fixture
+def reason_file(tmp_path):
+    path = tmp_path / "reason.txt"
+    path.write_text(REASON + "\r\n", encoding="utf-8")
+    return path
+
+
+def test_cli_is_dry_run_unless_apply(world, reason_file):
+    conn, g1, g2 = world
+    args = _cli_args(g1, g2, reason_file)
     lines: list[str] = []
-    assert pr.main(args, connect=lambda: conn, out=lines.append) == 0
+    assert pr.main(args, connect=lambda: conn, out=lines.append, environ=ENV) == 0
     assert json.loads(lines[-1])["applied"] is False and conn.effective() == [g2]
-    assert pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append) == 0
+    assert (
+        pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append, environ=ENV)
+        == 0
+    )
     assert conn.effective() == [g1]
     assert conn.committed.rollbacks[0]["channel"] == "operator_cli"
-    assert pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append) == 2
+    assert (
+        pr.main([*args, "--apply"], connect=lambda: conn, out=lines.append, environ=ENV)
+        == 2
+    )
     assert json.loads(lines[-1]) == {"refused": "stale_pointer"}
     assert REASON not in "".join(lines)
 
 
-# ---- history guard (#1640 review; general fix #1643) ------------------------------
+# ---- #1696: reason from a file (hash only) and the owner binding ----------------
 
 
-def test_second_rollback_below_an_earlier_one_is_a_history_conflict():
-    # g1 csv, g2 csv, g3 snaptrade -> roll back to g1 at T -> g4 supersedes g1
+def test_cli_stores_only_the_reason_hash(world, reason_file, caplog):
+    conn, g1, g2 = world
+    lines: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        code = pr.main(
+            [*_cli_args(g1, g2, reason_file), "--apply"],
+            connect=lambda: conn,
+            out=lines.append,
+            environ=ENV,
+        )
+    assert code == 0, lines
+    digest = hashlib.sha256(REASON.encode("utf-8")).hexdigest()
+    row = conn.committed.rollbacks[0]
+    assert row["reason"] == f"sha256:{digest}"
+    assert "disputed" not in json.dumps(row, default=str)
+    assert "disputed" not in "".join(lines) and "disputed" not in caplog.text
+
+
+LEGACY_REASON = "canary-1714 legacy inline reason text"
+
+
+def _legacy_argvs(g1: str, g2: str, reason_file: Any) -> list[list[str]]:
+    full = _cli_args(g1, g2, reason_file)
+    listing = full[:7]
+    return [
+        # #1714: with --reason-file present argparse used to echo the text
+        [*full, "--reason", LEGACY_REASON],
+        [*full, "--apply", f"--reason={LEGACY_REASON}"],
+        [*full[:-2], "--reason", LEGACY_REASON],  # without --reason-file
+        [*full[:-2], "--reason", LEGACY_REASON, *full[-2:]],  # before --reason-file
+        [*full, "--reason", *LEGACY_REASON.split()],  # unquoted: several tokens
+        ["--reason", LEGACY_REASON, *full],  # before the subcommand
+        [*listing, "--reason", LEGACY_REASON],
+    ]
+
+
+@pytest.mark.parametrize("which", range(7))
+def test_cli_refuses_legacy_inline_reason_without_echo(
+    world, reason_file, capsys, caplog, which
+):
+    conn, g1, g2 = world
+    argv = _legacy_argvs(g1, g2, reason_file)[which]
+    connects: list[int] = []
+    with caplog.at_level(logging.DEBUG):
+        code = pr.main(
+            argv,
+            connect=lambda: connects.append(1) or conn,
+            out=print,
+            environ=ENV,
+        )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert json.loads(captured.out) == {"refused": "reason_flag_removed"}
+    assert connects == [] and conn.committed.rollbacks == []
+    for word in ("canary-1714", "legacy", "inline"):
+        assert word not in captured.out
+        assert word not in captured.err
+        assert word not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        (None, "reason_unreadable"),
+        ("  \n", "reason_invalid"),
+        ("x" * 501, "reason_invalid"),
+    ],
+)
+def test_cli_refuses_a_bad_reason_file(world, tmp_path, content, code):
+    conn, g1, g2 = world
+    path = tmp_path / "r.txt"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    lines: list[str] = []
+    connects: list[int] = []
+
+    def connect():
+        connects.append(1)
+        return conn
+
+    rc = pr.main(
+        [*_cli_args(g1, g2, path), "--apply"],
+        connect=connect,
+        out=lines.append,
+        environ=ENV,
+    )
+    assert rc == 2 and json.loads(lines[-1]) == {"refused": code}
+    assert connects == [] and conn.committed.rollbacks == []
+
+
+@pytest.mark.parametrize(
+    ("environ", "code"),
+    [
+        ({}, "owner_unconfigured"),
+        ({"IMPORT_WIZARD_OWNER_ID": OTHER_OWNER}, "owner_mismatch"),
+    ],
+)
+@pytest.mark.parametrize("command", ["list", "rollback"])
+def test_cli_requires_the_owner_binding(world, reason_file, environ, code, command):
+    conn, g1, g2 = world
+    args = _cli_args(g1, g2, reason_file)
+    if command == "list":
+        args = ["list", *args[1:7]]
+    lines: list[str] = []
+    connects: list[int] = []
+
+    def connect():
+        connects.append(1)
+        return conn
+
+    rc = pr.main(args, connect=connect, out=lines.append, environ=environ)
+    assert rc == 2 and json.loads(lines[-1]) == {"refused": code}
+    assert connects == []
+
+
+def test_cli_list_with_the_owner_binding(world):
+    conn, _g1, g2 = world
+    lines: list[str] = []
+    args = ["list", "--owner", OWNER, "--account", ACCOUNT, "--resource", "positions"]
+    assert pr.main(args, connect=lambda: conn, out=lines.append, environ=ENV) == 0
+    assert json.loads(lines[-1])["effective_generation_id"] == g2
+
+
+# ---- in-force history (#1643; replaces the #1640 history_conflict guard) --------
+
+
+def _open(conn, gid, at, account=ACCOUNT, resource="positions"):
+    """Seed the chain's open interval (what the publisher wrote for ``gid``)."""
+    conn.committed.intervals.append(
+        {
+            "id": len(conn.committed.intervals) + 1,
+            "owner_id": OWNER,
+            "account_id": account,
+            "resource": resource,
+            "generation_id": gid,
+            "generation_no": None,
+            "in_force_from": at,
+            "in_force_to": None,
+            "opened_by": "publish",
+        }
+    )
+
+
+def test_rollback_closes_the_open_interval_and_opens_the_target():
+    conn = FakeConn()
+    g1 = conn.gen(1)
+    g2 = conn.gen(2, source="snaptrade", effective=True)
+    t2 = datetime(2026, 12, 3)
+    _open(conn, g2, t2)
+    run(conn, req(g1, g2))
+    stamp = NOW.replace(tzinfo=None)
+    assert interval_fakes.history(conn.committed, ACCOUNT, "positions") == [
+        (g2, t2, stamp, "publish"),
+        (g1, stamp, None, "rollback"),
+    ]
+
+
+def test_dry_run_writes_no_interval(world):
+    conn, g1, g2 = world
+    run(conn, req(g1, g2), apply=False)
+    assert conn.committed.intervals == []
+
+
+def test_second_rollback_below_an_earlier_one_is_allowed_and_history_exact():
+    # g1 csv, g2 csv, g3 snaptrade -> roll back to g1 -> g4 -> roll back to g2:
+    # the #1640 guard refused the last move (history_conflict); the intervals
+    # keep every earlier period exact, so it is allowed now.
     conn = FakeConn()
     g1 = conn.gen(1)
     g2 = conn.gen(2)
     g3 = conn.gen(3, source="snaptrade", effective=True)
-    run(conn, req(g1, g3))
+    _open(conn, g3, datetime(2026, 12, 4))
+    t_rb1 = datetime(2026, 12, 10, 12)
+    pr.rollback_pointer(conn, req(g1, g3), apply=True, now=lambda: t_rb1)
     gens = conn.committed.generations
     later = datetime(2026, 12, 20)
     g4 = conn.gen(4, source="snaptrade")
     gens[g1].update(effective_marker=None, superseded_at=later)
     gens[g4].update(effective_marker=1, superseded_at=None)
-    # g2 was first superseded on 12-03, but g1 was in force until 12-20
-    assert refused(conn, req(g2, g4)) == "history_conflict"
-    # rolling back to g1 again is still consistent (no lower generation)
-    assert run(conn, req(g1, g4)).to_generation_no == 1
+    ints = conn.committed.intervals
+    ints[-1]["in_force_to"] = later
+    _open(conn, g4, later)
+    t_rb2 = datetime(2026, 12, 22)
+    result = pr.rollback_pointer(conn, req(g2, g4), apply=True, now=lambda: t_rb2)
+    assert result.to_generation_no == 2
+    st = conn.committed
+    at = interval_fakes.in_force
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 5)) == g3
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 15)) == g1
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 21)) == g4
+    assert at(st, ACCOUNT, "positions", datetime(2026, 12, 23)) == g2
 
 
-def test_a_target_without_a_superseded_at_is_refused():
+def test_a_target_without_a_superseded_at_is_no_longer_refused():
     conn = FakeConn()
     g1 = conn.gen(1)
     g2 = conn.gen(2, effective=True)
     conn.committed.generations[g1]["superseded_at"] = None
-    assert refused(conn, req(g1, g2)) == "history_conflict"
+    assert run(conn, req(g1, g2)).to_generation_no == 1
 
 
 # ---- connector fence (PRD 21 steps 1-2) -------------------------------------------

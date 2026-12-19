@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from ...db_tls import DbTlsError, tls_kwargs
@@ -24,9 +25,15 @@ SETTING_NAMES = ("HOST", "PORT", "USER", "PASSWORD", "NAME")
 TLS_SETTING = "TLS"
 TLS_CA_SETTING = "TLS_CA"
 CANONICAL_DATABASE = "openbb_portfolio"
+#: The synthetic-only demo schema (#1686); never holds real data.
+DEMO_DATABASE = CANONICAL_DATABASE + "_demo"
 _TEST_SCHEMA = re.compile(r"pdp_test_[a-z0-9_]{1,48}")
 CONNECT_TIMEOUT_S = 5
 READ_TIMEOUT_S = 15
+#: #1653 3.6 (owner Q7): an as-known-at cut within this horizon of the reader's
+#: clock may still gain rows from a publish that has not committed yet; it is
+#: answered with the ``as_known_at_unsettled`` warning.
+SETTLE_HORIZON = timedelta(minutes=5)
 
 
 class ReaderConfigError(ValueError):
@@ -35,7 +42,9 @@ class ReaderConfigError(ValueError):
 
 def allowed_database(name: str) -> bool:
     """Return True for the canonical schema or a throwaway test schema."""
-    return name == CANONICAL_DATABASE or bool(_TEST_SCHEMA.fullmatch(name))
+    return name in (CANONICAL_DATABASE, DEMO_DATABASE) or bool(
+        _TEST_SCHEMA.fullmatch(name)
+    )
 
 
 @dataclass(frozen=True)

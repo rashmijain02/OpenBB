@@ -802,10 +802,19 @@ class MirrorRepository:
         connect: Callable[[], Any],
         keys: KeyProvider,
         storage: StoragePolicy,
+        *,
+        database: str = TARGET_DATABASE,
     ) -> None:
-        """Bind a connection factory, the caller's keys and a storage policy."""
+        """Bind a connection factory, the caller's keys and a storage policy.
+
+        ``database`` is the schema every transaction must resolve to: the mirror,
+        or exactly ``TARGET_DATABASE + "_demo"`` (#1686 demo seed).
+        """
         if not isinstance(storage, StoragePolicy):
             raise TypeError("a StoragePolicy is required")
+        if database not in (TARGET_DATABASE, TARGET_DATABASE + "_demo"):
+            raise MirrorTargetError("only the mirror or its _demo copy is allowed")
+        self._database = database
         self._connect = connect
         self._cipher = PayloadCipher(keys)
         self._storage = storage
@@ -829,9 +838,9 @@ class MirrorRepository:
             cur = conn.cursor()
             cur.execute("SELECT DATABASE()")
             row = cur.fetchone()
-            if not row or row[0] != TARGET_DATABASE:
+            if not row or row[0] != self._database:
                 raise MirrorTargetError(
-                    f"connection does not resolve to {TARGET_DATABASE!r}; "
+                    f"connection does not resolve to {self._database!r}; "
                     "nothing written"
                 )
             if hasattr(conn, "begin"):

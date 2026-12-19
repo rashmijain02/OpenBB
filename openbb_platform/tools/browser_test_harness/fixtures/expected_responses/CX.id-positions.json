@@ -1,0 +1,19 @@
+{
+  "body": [
+    {
+      "bracket": "unknown: bracket legs are not journaled by the session",
+      "data_as_of": "2025-01-02",
+      "data_source": "intraday-session",
+      "data_state": "stale",
+      "entry": 50,
+      "qty": 100,
+      "side": "LONG",
+      "stop": null,
+      "symbol": "SYN1",
+      "target": null
+    }
+  ],
+  "endpoint": "tt/intraday/positions",
+  "params": {},
+  "status_code": 200
+}

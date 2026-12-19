@@ -21,9 +21,39 @@ Scope, never widened:
   When an erased generation was effective, the newest remaining (CSV, manual)
   generation of that account and resource becomes effective again, so CSV and
   Bank of America views keep working (FR-046).
+* **In-force history** (#1643, ``canonical_generation_intervals``): intervals
+  of erased generations keep their bounds with ``generation_id`` cleared, so an
+  as-of read inside one answers "erased" (no data), never another generation;
+  a restore closes the chain's open interval at the erasure instant and opens
+  the restored generation's there. Each affected chain's head generation is
+  locked ``FOR UPDATE`` (chains in sorted order) before any activity mark or
+  interval row, the
+  same order as the publishers and the rollback, so they never deadlock.
+* **Erasure era** (#1751, ``migrate_erasure_era``): the tombstone records
+  ``erasure_era = 'intervals'`` only when every generation the erasure
+  deletes had an in-force interval (checked before the ids are cleared), so
+  the read API's pre-#1643 flag ``p`` can ignore it even when no
+  ``erasure_restore`` interval was written (no generation left); otherwise
+  ``'unproven'`` and ``p`` keeps the interval-timing rule (fail-closed).
+* **Revision lifecycles** (#1683, ``activity_revision_lifecycles``): the
+  lifecycle row of each revision it deletes goes with that revision. Since
+  #1704 the eraser no longer deletes them itself: the lifecycle FK cascades
+  from the revision delete (``migrate_erasure_lifecycle_guard``), so a
+  lifecycle row never goes while its revision stays. The count is of the rows
+  locked (``FOR SHARE``, after the chain heads) just before the revision
+  deletes, i.e. the rows the cascade removes, not the plan's.
 * An activity shared with another source whose *effective* revision came from
   SnapTrade is refused (``shared_activity_effective``): nothing is erased, the
   owner resolves the activity first.
+* A kept revision whose ``supersedes_revision_id`` names an erased revision
+  (#1673) is re-pointed to its nearest surviving predecessor (NULL when none
+  survives), so the RESTRICT FK never fails the erasure. The eraser only
+  inserts the ``erasure_revision_repoints`` row (ids only, with the tombstone
+  id); that row's trigger re-points the link and deletes the skipped
+  revisions in the same statement, so a link never moves off a revision that
+  survives. The other erased revisions are deleted newest ``revision_no``
+  first, so a link between two erased revisions never blocks the delete
+  either (``migrate_erasure_repoint``).
 * Each activity to delete is first marked in ``erasure_activity_marks`` while
   its SnapTrade link still exists (#1637): the ``activities`` delete guard
   requires the mark, so an activity with no source link is never deletable.
@@ -63,6 +93,7 @@ from ..snaptrade_cache.migrate_mirror_erasure import (
     ERASURES,
     OBSERVATIONS,
 )
+from . import intervals as _intervals
 from ._migrate import (
     MIRROR_DATABASE,
     PORTFOLIO_DATABASE,
@@ -78,6 +109,11 @@ from .erasure_ledger import (
     anchor_refusal,
     tail_anchor,
 )
+from .migrate_erasure_era import (
+    COLUMN as ERA_COLUMN,
+    DEFAULT as ERA_UNPROVEN,
+    PROVEN as ERA_PROVEN,
+)
 
 LOG = logging.getLogger("portfolio_utils.portfolio_db.erasure_mysql")
 
@@ -85,8 +121,23 @@ ENV_PREFIX = "PDP_ERASER_DB_"
 SOURCE = "snaptrade"
 CHUNK = 500
 _IDENT = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+# #1643: the publishers' chain lock row (``publish.snapshots.SQL_LOCK_CHAIN``).
+SQL_LOCK_CHAIN_HEAD = (
+    "SELECT id FROM canonical_generations WHERE owner_id = %s AND account_id = %s "
+    "AND resource = %s ORDER BY generation_no DESC LIMIT 1 FOR UPDATE"
+)
 PRIVACY_SUBJECTS = ("account_snapshots", "activities", "activity_revisions")
+# #1683: keyed by revision_id (no id column)
+LIFECYCLES = "activity_revision_lifecycles"
+DELETE_KEYS = {LIFECYCLES: "revision_id"}
 SNAPSHOT_CHILDREN = ("balances", "position_snapshots", "open_lot_snapshots")
+# #1751: the tombstone row; ``erasure_era`` (``migrate_erasure_era``) is fixed
+# at INSERT (the table's BEFORE UPDATE trigger refuses every change).
+SQL_INSERT_TOMBSTONE = (
+    "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id, "
+    "secret_ref_sha256, preview_sha256, erased_counts, erased_at, "
+    f"{ERA_COLUMN}) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
 
 
 def _db_ts(value: datetime) -> datetime:
@@ -102,6 +153,33 @@ def _marks(n: int) -> str:
     return ", ".join(["%s"] * n)
 
 
+def erasure_era(
+    cur: Any, owner: str, generations: Sequence[Any], revisions: Sequence[Any]
+) -> str:
+    """Return the tombstone's ``erasure_era`` (#1751), before the intervals change.
+
+    ``intervals`` only when every generation this erasure deletes has at least
+    one in-force interval (each is kept, as an *erased* interval, so as-known-at
+    reads see the erasure without the pre-#1643 flag ``p``); ``unproven``
+    otherwise, and when revisions are erased with no generation (fail-closed).
+    Reads only ``generation_id`` of ``canonical_generation_intervals`` (the
+    eraser's existing SELECT); runs before ``intervals.erase_sql`` clears it.
+    """
+    if revisions and not generations:
+        return ERA_UNPROVEN
+    placed = 0
+    for part in _chunks(list(generations)):
+        cur.execute(
+            "SELECT COUNT(DISTINCT generation_id) FROM "  # noqa: S608
+            f"{_intervals.TABLE} WHERE owner_id = %s "
+            f"AND generation_id IN ({_marks(len(part))})",
+            (owner, *part),
+        )
+        row = cur.fetchone()
+        placed += int(row[0]) if row and row[0] is not None else 0
+    return ERA_PROVEN if placed == len(set(generations)) else ERA_UNPROVEN
+
+
 @dataclass
 class Plan:
     """Ids selected for erasure, per table (ids only, never values)."""
@@ -114,6 +192,35 @@ class Plan:
     receipts_to_mark: int = 0
     shared_effective: int = 0
     shared_activities: int = 0
+    # (activity, kept revision, erased predecessor, new link or None), #1673
+    repoints: list[tuple[Any, Any, Any, Any]] = field(default_factory=list)
+    # erased revision -> its supersedes_revision_id (the re-point walks), #1673
+    erased_links: dict[Any, Any] = field(default_factory=dict)
+
+
+def nearest_survivors(
+    erased: dict[Any, Any], referrers: Iterable[tuple[Any, Any, Any]]
+) -> list[tuple[Any, Any, Any, Any]]:
+    """Re-points for kept revisions that supersede an erased one (#1673).
+
+    ``erased`` maps each erased revision id to its own ``supersedes_revision_id``;
+    ``referrers`` are ``(activity_id, revision_id, supersedes_revision_id)`` rows
+    that name an erased revision. Kept referrers (not erased themselves) get the
+    nearest predecessor up the chain that is not erased, or ``None`` when every
+    predecessor is erased. Returns ``(activity, revision, from, to)`` sorted.
+    """
+    out = []
+    for activity, rev, sup in referrers:
+        if rev in erased or sup not in erased:
+            continue
+        to, seen = sup, set()
+        while to is not None and to in erased:
+            if to in seen:  # a cycle cannot be written; refuse rather than loop
+                raise RuntimeError("supersedes chain cycle")
+            seen.add(to)
+            to = erased[to]
+        out.append((activity, rev, sup, to))
+    return sorted(out, key=lambda r: (str(r[0]), str(r[1])))
 
 
 def _ids(cur: Any, sql: str, params: Sequence[Any]) -> list[Any]:
@@ -140,8 +247,11 @@ class MySqlErasureStore:
         mirror_database: str = MIRROR_DATABASE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         ledger: TombstoneLedger | None = None,
+        *,
+        allowed: str = PORTFOLIO_DATABASE,
     ) -> None:
-        self.database = resolve_target(database)
+        # ``allowed`` lets the #1686 demo seeder name its synthetic schema up front.
+        self.database = resolve_target(database, allowed)
         self.ledger = ledger
         if not _IDENT.match(mirror_database):
             raise ValueError("invalid mirror database name")
@@ -289,7 +399,41 @@ class MySqlErasureStore:
             )
         }
         revs |= {r[2] for r in links if r[1] in shared and r[2] not in kept_revs}
-        c["activity_revisions"] = sorted(r for r in revs if r is not None)
+        revs.discard(None)
+        # #1673: links into the erased set; delete newest revision_no first
+        chain = {
+            r[0]: (r[1], int(r[2]))
+            for r in _ids_in(
+                cur,
+                "SELECT id, supersedes_revision_id, revision_no FROM "
+                "activity_revisions WHERE owner_id = %s AND id IN ({marks})",
+                o,
+                sorted(revs),
+            )
+        }
+        c["activity_revisions"] = sorted(chain, key=lambda r: (-chain[r][1], r))
+        p.erased_links = {r: v[0] for r, v in chain.items()}
+        p.repoints = nearest_survivors(
+            p.erased_links,
+            _ids_in(
+                cur,
+                "SELECT activity_id, id, supersedes_revision_id FROM "
+                "activity_revisions WHERE owner_id = %s AND "
+                "supersedes_revision_id IN ({marks})",
+                o,
+                sorted(chain),
+            ),
+        )
+        c[LIFECYCLES] = sorted(
+            r[0]
+            for r in _ids_in(
+                cur,
+                f"SELECT revision_id FROM {LIFECYCLES} WHERE owner_id = %s "
+                "AND revision_id IN ({marks})",
+                o,
+                c["activity_revisions"],
+            )
+        )
         c["activities"] = exclusive
         p.shared_activities = len(shared)
         effective = _ids_in(
@@ -397,6 +541,8 @@ class MySqlErasureStore:
             derived["ingest_receipts_marked_erased"] = p.receipts_to_mark
         if p.shared_effective:
             derived["blocked_shared_activities"] = p.shared_effective
+        if p.repoints:
+            derived["activity_revisions_repointed"] = len(p.repoints)
         return ErasureScope(
             accounts=tuple(AccountRef(a, str(labels.get(a) or "")) for a in p.accounts),
             evidence=evidence,
@@ -585,7 +731,25 @@ class MySqlErasureStore:
             n = self._delete(cur, m(table), None, p.mirror.get(table, []))
             if n:
                 counts[table] = n
+        # #1643: lock each affected chain head first, in sorted order, as the
+        # publishers and the rollback do (head, then activity and interval
+        # rows), so an erasure never holds an activity mark's FK share lock or
+        # an interval lock that a publisher of the chain waits for
+        self._lock_chain_heads(cur, owner, p.chains)
         self._mark_activities(cur, owner, p.canonical.get("activities", []))
+        # #1751: whether every erased generation's period is recorded, read
+        # before the erase below clears the generation ids
+        era = erasure_era(
+            cur,
+            owner,
+            p.canonical.get("canonical_generations", []),
+            p.canonical.get("activity_revisions", []),
+        )
+        # #1643: the erased generations' in-force intervals keep their bounds
+        # but lose the generation id (an as-of read there answers "erased"),
+        # before the delete (the owner-scoped FK refuses it otherwise)
+        for part in _chunks(p.canonical.get("canonical_generations", [])):
+            cur.execute(_intervals.erase_sql(len(part)), (owner, *part))
         for table in (
             "privacy_classifications",
             "source_lineage",
@@ -598,10 +762,26 @@ class MySqlErasureStore:
             "canonical_generations",
             "account_snapshots",
         ):
-            n = self._delete(cur, table, owner, p.canonical.get(table, []))
+            n = lifecycles = 0
+            if table == "activity_revisions":  # #1673: after their links went
+                # #1704: their lifecycle rows go by the FK cascade (the eraser
+                # has no DELETE there); count what is there now, locked
+                lifecycles = self._lifecycle_rows(
+                    cur, owner, p.canonical.get(table, [])
+                )
+                r, n = self._repoint(cur, t, owner, p.repoints, p.erased_links, now)
+                if r:
+                    counts["activity_revisions_repointed"] = r
+            n += self._delete(cur, table, owner, p.canonical.get(table, []))
             if n:
                 counts[table] = n
-        self._restore_effective(cur, owner, p.chains)
+            if lifecycles:
+                counts[LIFECYCLES] = lifecycles
+        # #1734: the restore is dated at the tombstone instant (as the backfill
+        # does), not this later clock read: the read API's pre-#1643 flag p
+        # needs an interval at or before ``erased_at``, and a later start made
+        # an owner with only backfill intervals look erased before #1643
+        self._restore_effective(cur, owner, p.chains, _db_ts(t.erased_at))
         cur.execute(
             "UPDATE ingest_receipts SET status = 'erased' WHERE owner_id = %s "
             "AND source_kind = %s AND status <> 'erased'",
@@ -615,9 +795,7 @@ class MySqlErasureStore:
         )
         if cur.fetchone() is None:
             cur.execute(
-                "INSERT INTO erasure_tombstones (id, owner_id, provider, binding_id, "
-                "secret_ref_sha256, preview_sha256, erased_counts, erased_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                SQL_INSERT_TOMBSTONE,
                 (
                     t.id,
                     owner,
@@ -627,31 +805,110 @@ class MySqlErasureStore:
                     t.preview_sha256,
                     json.dumps(dict(sorted(counts.items()))),
                     _db_ts(t.erased_at),
+                    era,
                 ),
             )
         return counts
 
     @staticmethod
-    def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
+    def _lock_chain_heads(cur: Any, owner: str, chains: set[tuple[str, str]]) -> None:
+        """Lock the newest generation of each chain ``FOR UPDATE`` (#1643).
+
+        Same row and order as the publishers' ``SQL_LOCK_CHAIN``, taken before
+        any activity mark (its FK share-locks the activity) and any interval
+        row, so the "callers hold the chain head lock" rule of
+        :mod:`.intervals` holds for erasure too (no lock-order deadlock with a
+        CSV publisher of a mixed chain). Needs only the eraser's column SELECT
+        and its column UPDATE on ``canonical_generations``.
+        """
+        for account, resource in sorted(chains):
+            cur.execute(SQL_LOCK_CHAIN_HEAD, (owner, account, resource))
+            cur.fetchall()
+
+    @staticmethod
+    def _lifecycle_rows(cur: Any, owner: str, revisions: Sequence[Any]) -> int:
+        """Lock (``FOR SHARE``) and count the lifecycle rows of ``revisions``.
+
+        #1704: deleting the revisions cascades to exactly these rows (a
+        revision delete that fails rolls back its cascade and the whole
+        erasure), so this is the number the tombstone records. Taken after the
+        chain heads, the publisher's lock order; the key column SELECT is the
+        only privilege it needs.
+        """
         n = 0
+        for part in _chunks(list(revisions)):
+            cur.execute(
+                f"SELECT revision_id FROM {LIFECYCLES} WHERE owner_id = %s "  # noqa: S608
+                f"AND revision_id IN ({_marks(len(part))}) FOR SHARE",
+                (owner, *part),
+            )
+            n += len(cur.fetchall())
+        return n
+
+    @staticmethod
+    def _repoint(
+        cur: Any,
+        t: Tombstone,
+        owner: str,
+        repoints: Sequence[tuple[Any, Any, Any, Any]],
+        erased_links: dict[Any, Any],
+        now: datetime,
+    ) -> tuple[int, int]:
+        """Re-point kept links off erased revisions (#1673).
+
+        Inserts one ``erasure_revision_repoints`` row (ids only) per re-point.
+        Its ``AFTER INSERT`` trigger re-points the kept link (compare-and-set on
+        the old link) and deletes the revisions it skips in the same statement,
+        or fails the INSERT. Returns (re-points, revisions deleted by them).
+        """
+        deleted = 0
+        for activity, rev, old, new in repoints:
+            cur.execute(
+                "INSERT INTO erasure_revision_repoints (id, owner_id, tombstone_id, "
+                "activity_id, revision_id, from_revision_id, to_revision_id, "
+                "repointed_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (str(uuid.uuid4()), owner, t.id, activity, rev, old, new, now),
+            )
+            skipped = old
+            while skipped is not None and skipped != new:
+                deleted += 1
+                skipped = erased_links.get(skipped)
+        return len(repoints), deleted
+
+    @staticmethod
+    def _delete(cur: Any, table: str, owner: str | None, ids: Sequence[Any]) -> int:
+        # activity_revisions ids come newest revision_no first (#1673): a
+        # revision is deleted before the one it supersedes
+        order = " ORDER BY revision_no DESC" if table == "activity_revisions" else ""
+        n = 0
+        # mirror tables come schema-qualified (``_m``); the key is per table name
+        key = DELETE_KEYS.get(table.rsplit(".", 1)[-1], "id")
         for part in _chunks(list(ids)):
             if owner is None:  # mirror: ids were selected by binding
                 cur.execute(
-                    f"DELETE FROM {table} WHERE id IN ({_marks(len(part))})",  # noqa: S608
+                    f"DELETE FROM {table} WHERE {key} IN ({_marks(len(part))})",  # noqa: S608
                     tuple(part),
                 )
             else:
                 cur.execute(
                     f"DELETE FROM {table} WHERE owner_id = %s "  # noqa: S608
-                    f"AND id IN ({_marks(len(part))})",
+                    f"AND {key} IN ({_marks(len(part))}){order}",
                     (owner, *part),
                 )
             n += int(cur.rowcount or 0)
         return n
 
     @staticmethod
-    def _restore_effective(cur: Any, owner: str, chains: set[tuple[str, str]]) -> None:
-        """Make the newest remaining generation effective where none is left."""
+    def _restore_effective(
+        cur: Any, owner: str, chains: set[tuple[str, str]], now: datetime
+    ) -> None:
+        """Make the newest remaining generation effective where none is left.
+
+        #1643: the chain's open interval (the erased generation's) is closed
+        at the erasure instant and the restored generation's interval opened
+        there (``erasure_restore``); with nothing left, the chain has no
+        generation in force from then on.
+        """
         for account, resource in sorted(chains):
             cur.execute(
                 "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
@@ -661,9 +918,9 @@ class MySqlErasureStore:
             if cur.fetchone() is not None:
                 continue
             cur.execute(
-                "SELECT id FROM canonical_generations WHERE owner_id = %s AND "
-                "account_id = %s AND resource = %s ORDER BY generation_no DESC "
-                "LIMIT 1 FOR UPDATE",
+                "SELECT id, generation_no FROM canonical_generations WHERE "
+                "owner_id = %s AND account_id = %s AND resource = %s "
+                "ORDER BY generation_no DESC LIMIT 1 FOR UPDATE",
                 (owner, account, resource),
             )
             row = cur.fetchone()
@@ -673,6 +930,14 @@ class MySqlErasureStore:
                     "superseded_at = NULL WHERE owner_id = %s AND id = %s",
                     (owner, row[0]),
                 )
+            _intervals.move(
+                cur,
+                (owner, account, resource),
+                now,
+                "erasure_restore",
+                None if row is None else (row[0], int(row[1])),
+                RuntimeError,
+            )
 
 
 def erasure_store_from_env(

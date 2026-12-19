@@ -651,9 +651,9 @@ ROUTES = (
 def test_new_routes_are_token_gated(
     client: TestClient, monkeypatch, route: str
 ) -> None:
-    assert client.get(route).status_code == 403
+    assert client.get(route).status_code == 401
     assert (
-        client.get(route, headers={"Authorization": "Bearer wrong"}).status_code == 403
+        client.get(route, headers={"Authorization": "Bearer wrong"}).status_code == 401
     )
     assert client.get(route, headers=AUTH).status_code == 200
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")

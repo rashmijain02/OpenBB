@@ -56,7 +56,9 @@ python -m openbb_browser_test_harness.snapshot
 - Readiness gate polls `/widgets.json` before running any step (10s timeout)
 - `Popen.poll()` checked before every step's HTTP call → silent-failure guard
 - Process-group termination on teardown (Windows `CREATE_NEW_PROCESS_GROUP`, POSIX `setsid`) → no orphaned uvicorn workers
-- Refuses to run if parent env has conflicting `PI_WIDGET_BACKEND_*` set → no silent auth disable
+- Refuses to run if parent env has conflicting `PI_WIDGET_BACKEND_*`, `PI_ALLOW_DEMO_ACCOUNT` or `PI_HARNESS_TEST_MODE` set → no silent auth disable
+- **Data path (#1721):** the child gets a random per-run bearer token (sent by the client), `PI_ALLOW_DEMO_ACCOUNT=1` and synthetic seeded stores (backtest runs, N-PORT) — all child-only and gated by the explicit `PI_HARNESS_TEST_MODE=1` switch; `seeded_backend` refuses to load without it. Since #1746 the child also loads the checkout's `fmp_trading` and gets a synthetic intraday session journal and alert store, synthetic `techtrade.watchlist` snapshots (freshness judged at the seeded session, so fixtures stay deterministic) and a synthetic household (`owner=synthetic-household`) with synthetic fund holdings for ETF overlap. Only the ops health widgets still record the blocked state: they probe live providers, the cache database and MCP servers. Run with `StandaloneDriver(data_path=False)` for the plain loopback-dev backend.
+- The child imports this checkout's `portfolio_intel`/`techtrade`/`backtest` sources (PYTHONPATH), not another checkout's editable install
 
 ## Workspace mode invariants
 

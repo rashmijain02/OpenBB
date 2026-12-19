@@ -422,6 +422,23 @@ def _refused(code, conn, **kw):
     assert conn.committed.decisions == {} or code == "decision_conflict"
 
 
+@pytest.mark.parametrize("name", ["B", "C"])  # an acceptance and a held row
+def test_auto_row_without_tolerance_is_refused_before_the_database(state, name):
+    """#1645: the trigger would refuse it (1644); the persister refuses first."""
+    base = engine()
+    fact = dp.lineage_fact_key(key(name))
+    target = next(d for d in base.decisions if d.candidate_ref.startswith(fact))
+    bare = replace(
+        base,
+        decisions=tuple(
+            replace(d, tolerance=()) if d is target else d for d in base.decisions
+        ),
+    )
+    conn = FakeConn(state)
+    _refused("tolerance_missing", conn, result=bare)
+    assert dp.SQL_INSERT not in conn.log
+
+
 def test_epoch_must_be_current(state):
     state.epochs[OWNER] = [1, 2]
     _refused("policy_epoch_changed", FakeConn(state))

@@ -61,6 +61,11 @@ class Cur:
             self._row = (1,) if tuple(params) in self.conn.applied else None
         elif s.startswith("SELECT 1 FROM INFORMATION_SCHEMA"):
             self._row = (1,) if tuple(params) in self.conn.fks else None
+        elif s.startswith("SELECT CURRENT_USER"):
+            self._row = ("pdp_migrator@%", "STRICT_TRANS_TABLES")
+        elif s.startswith("SELECT ACTION_STATEMENT"):
+            # what information_schema.TRIGGERS holds for a created trigger (#1681)
+            self._row = self.conn.triggers.get(params[0])
         elif s.startswith("INSERT INTO SCHEMA_MIGRATIONS"):
             self.conn.applied.add(tuple(params))
         elif s.startswith("ALTER TABLE"):
@@ -68,6 +73,17 @@ class Cur:
             self.conn.fks.add(mt.groups())
         elif s.startswith("CREATE TRIGGER"):
             self.conn.fks.add((sql.split()[2],))
+            mt = re.match(r"CREATE TRIGGER (\w+) (\w+) (\w+) ON (\w+)", sql)
+            name, timing, event, table = mt.groups()
+            body = sql[sql.index("BEGIN") :]
+            self.conn.triggers[name] = (
+                body,
+                timing,
+                event,
+                table,
+                "pdp_migrator@%",
+                "STRICT_TRANS_TABLES",
+            )
 
     def fetchone(self):
         return self._row
@@ -77,6 +93,7 @@ class Conn:
     def __init__(self, applied=(), db="openbb_portfolio", fks=()):
         self.applied = set(applied)
         self.fks = set(fks)
+        self.triggers: dict = {}
         self.db = db
         self.log: list = []
         self.closed = False

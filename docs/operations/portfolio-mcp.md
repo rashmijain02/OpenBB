@@ -21,13 +21,111 @@ or worker is live.
 | Profile | Intended use | Private network auth | Maintenance |
 | --- | --- | --- | --- |
 | `platform-standard` | Core reviewed provider and compute tools | Optional unless deployment policy requires it | Unavailable |
-| `portfolio-read` | Sanitized Portfolio, Intelligence, cache-observability, and analytical reads | Required for HTTP | Unavailable |
-| `portfolio-ops` | Read surface plus reviewed operator actions | Required for HTTP | Disabled until explicitly enabled |
+| `portfolio-read` | Public market, stock and per-symbol Intelligence reads, cache-observability, story and analytical reads over caller-supplied inputs | Required for HTTP | Unavailable |
+| `portfolio-ops` | Read surface plus reviewed operator actions and ops status reads | Required for HTTP | Disabled until explicitly enabled |
 
 `portfolio-ops` does not imply unrestricted mutation. Cache maintenance is
 limited to five allowlisted durable job tools. Execution/broker mutations, raw
 private portfolio rows, arbitrary jobs, SQL, scripts, invalidation, and MCP job
 cancellation remain unavailable.
+
+### Fidelity data is never an MCP tool (#1689)
+
+Owner rule (2026-12-17): MCP shows status, coverage and freshness only.
+Fidelity facts and every analytic computed from Fidelity positions stay
+private in **every** profile, whatever `PORTFOLIO_WIDGETS_CANONICAL` says.
+The policy rule `deny-fidelity-derived-default` denies, by default, every
+path under `/portfolio/`, `/espp/`, `/advisor/`, `/pi/`, `/tt/position` and
+`/tt/watchlist/signals`. The Portfolio adapter no longer composes any
+`/portfolio/` or `/espp/` route.
+
+Withheld tools include `portfolio_portfolio_summary`, `_performance`,
+`_snapshots`, `portfolio_espp_purchases`, and the Intelligence x-ray,
+look-through, concentration, what-if, attribution, risk, news, events,
+sentiment, smart-money, alerts, paper, backtest-lab, N-PORT, ETF-overlap,
+basket analyst consensus, watchlist signals (held flag) and `/tt/position/*`
+tools.
+
+The only paths admitted under those prefixes are:
+
+| Kind | Paths | Profiles |
+| --- | --- | --- |
+| Status | `/pi/health/providers`, `/pi/context/provenance` | all three |
+| Ops status, coverage, freshness (FMP cache, jobs, MCP reachability) | `/pi/ops/cache/kpis`, `/pi/ops/cache/summary`, `/pi/ops/coverage`, `/pi/ops/freshness`, `/pi/ops/jobs`, `/pi/ops/mcp`, `/pi/ops/plan-limited`, `/pi/ops/readiness`, `/pi/ops/warming` | `portfolio-ops` |
+| Public per-symbol market data (caller's ticker; no basket, account or owner input) | `/pi/context/symbol` and 24 `/pi/equity/*` reads (not `basket-analyst-consensus`) | all three |
+
+The cache-job tools in `portfolio-ops` warm caches for the held symbols.
+`cache_jobs_run` and the two trigger tools return a status-only run view (state,
+timestamps, error class, a warnings flag, readiness data status from a fixed
+enum), never the held symbols, parameters, warning text, warning counts or
+holdings-derived counts (#1700); see
+[the cache-job runbook](./mcp-cache-jobs.md).
+
+`tests/app/test_fidelity_private_withheld_1689.py` enumerates the policy
+catalog and every tool a real server lists per profile, and fails if any tool
+outside that list can reach portfolio, ESPP, PI or `/tt/position` data. Every
+other listed tool (cache jobs, cache observability, prompts, story tools) must
+be classified; the cache-job and status tools are called against fixture runs
+carrying sentinel held tickers, which must not appear in any response. The
+same checks run over the real core OpenBB app (#1700): every listed core
+command is bucketed, and its path, handler and defining module are checked for
+withheld paths, scope parameters and position readers.
+`portfolio_intel_paper_alerts` is the one reviewed exception (its `account_id`
+selects an in-memory paper-trading account).
+
+The coverage gate accepts a withdrawn capability only when the policy lists
+its exact capability ID under `traceability.reviewed_withdrawals` (#1707); a
+changed family test is not enough. `traceability.reviewed_source_traces`
+records the data-source trace of admitted private-class reads; it shows that
+`/tt/audit/journal` reads only the TechTrade audit snapshot, computed from
+public segment universes and an abstract account size.
+
+### Portfolio data platform status (`pdp_status`, #1690)
+
+`pdp_status` (`GET /api/v1/pdp/status`, rule `pdp-status-only`) is the one
+portfolio data platform tool, in `portfolio-read` and `portfolio-ops`. It
+returns status only: availability, connection state, blocked reason (one of
+the shared gate's reason codes), consent state (`active`, `expired`, `invalid`,
+`revoked`, `none`; no dates or ids), pending approvals (`"0"` or `"1+"`
+bindings waiting on an owner consent or mapping decision), the freshness class
+of the shared rule (#1691: `fresh`, `warn`, `escalate`, `unknown`),
+per-resource coverage in the read API's `cache_state` words (`hit`, `stale`,
+`miss`), the erasure fence (`active` when a tombstone exists), the rolled-back
+flag and the read API's warning codes with their fixed messages. It never
+returns an amount, symbol, quantity, account or owner identifier, label or
+institution. The response model forbids extra keys;
+`tests/app/test_pdp_status_tool_1690.py` fails if any property of its schema
+names a fact.
+
+Coverage is coarse (#1736). Every coverage count is a bucket, `"0"` or `"1+"`,
+so comparing resources does not show how many accounts are not investment
+accounts. A verified-empty generation is reported as `hit` (and
+`complete_empty` as `complete`), so the tool never shows that an account holds
+no positions. The number of erasure tombstones is not reported; the erasure
+fence covers it. The blocked reason and warning messages are closed enums, and
+the contract test fails if any of these fields is widened again.
+
+By owner decision (2026-12-18, #1736) the tool also reports no policy epoch and
+no last retrieval or publication instant. Freshness is reported only as the
+shared class. The epoch is dropped rather than replaced by an opaque token: a
+token would need a server-held secret (an unkeyed hash of a small integer can
+be reversed by enumeration), and a per-process key would make the token change
+on every restart, so it would signal changes that did not happen. The tool does
+not read the epoch at all, because the gate's verdict does not depend on it.
+
+`configured` means a connector binding row exists, `connection_state` is that
+row's state, and `blocked` is the shared sync gate's verdict. A binding still
+in its default state therefore reads `configured: true`,
+`connection_state: "unconfigured"`, and `blocked: false` when consent is active,
+because the gate does not block that state.
+
+It reads through the read API's `pdp_reader` settings
+(`PDP_PORTFOLIO_DB_HOST/PORT/USER/PASSWORD/NAME`, owner `PDP_READ_API_OWNER_ID`)
+in the MCP server process. Without them it answers
+`availability: not_configured` and does not connect; a database failure answers
+`unavailable`. Neither carries error text. Mapping review items and
+reconciliation reviews are not readable by `pdp_reader`, so they are not in the
+pending approvals count.
 
 ## 2. Clean checkout and source provenance
 

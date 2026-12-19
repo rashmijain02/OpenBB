@@ -335,8 +335,8 @@ def client(tmp_path: Path, monkeypatch, loaded) -> TestClient:
 
 @pytest.mark.parametrize("url", ["/pm/rebalance_preview", "/pm/next_actions"])
 def test_routes_are_token_gated(client: TestClient, monkeypatch, url) -> None:
-    assert client.get(url).status_code == 403
-    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
     ok = client.get(url, headers=AUTH, params={"as_of": AS_OF})
     assert ok.status_code == 200 and isinstance(ok.json(), list)
     monkeypatch.delenv("IMPORT_WIZARD_TOKEN")

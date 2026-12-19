@@ -53,7 +53,8 @@ local time: its whole slot is "not reviewable" in the list and the route
 answers 409 ``naive_timestamp``.
 
 Staged batches come from a :class:`BatchSource`. No production stager exists
-yet, so the default is ``None`` and the list answers 503 (fail closed).
+yet, so the default is ``None`` and the list is empty (#1693); the decision
+route still answers 503 (fail closed).
 Logs carry counts, actions and error classes only.
 """
 
@@ -84,6 +85,10 @@ from portfolio_utils.portfolio_db.reconciliation.types import (
     CLASS_FALLBACK_ONLY,
     CLASS_SOURCE_ONLY,
     Decision,
+)
+from portfolio_utils.portfolio_db.wire_contract import (
+    NOT_CONFIGURED_503,
+    UNAVAILABLE_503,
 )
 
 from . import owner_auth
@@ -373,7 +378,10 @@ def _state(
 def review_rows(sources: ReviewSources, owner_id: str) -> list[dict[str, Any]]:
     """Return the owner's batch review rows, stamped private/no-model."""
     if sources.batches is None:
-        raise HTTPException(503, {"message": "API sync batch staging not configured"})
+        # No stager configured: an empty list ("no SnapTrade batches staged"),
+        # not an error tile (#1693). Real stager errors still propagate.
+        LOG.info("sync batches: no stager configured; empty state")
+        return []
     batches: Sequence[StagedBatch] = [
         b
         for b in sources.batches.staged_batches(owner_id)
@@ -466,7 +474,10 @@ async def _body(request: Request) -> dict[str, Any]:
 
 def _find(sources: ReviewSources, owner_id: str, handle: str) -> StagedBatch:
     if sources.batches is None or sources.decisions is None:
-        raise HTTPException(503, {"message": "API sync batch review not configured"})
+        raise HTTPException(
+            503,
+            {"message": "API sync batch review not configured", **NOT_CONFIGURED_503},
+        )
     if not BATCH_ID.fullmatch(handle):
         raise HTTPException(404, {"message": "unknown batch"})
     slot = [
@@ -593,7 +604,11 @@ def register(
         store = sources.decisions
         if store is None:  # _find checked; keeps the type narrow
             raise HTTPException(
-                503, {"message": "API sync batch review not configured"}
+                503,
+                {
+                    "message": "API sync batch review not configured",
+                    **NOT_CONFIGURED_503,
+                },
             )
         req = od.OwnerDecisionRequest(
             owner_id=who,
@@ -612,7 +627,11 @@ def register(
         ) as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             LOG.warning("sync batches: decision store failed (%s)", type(exc).__name__)
             raise HTTPException(
-                503, {"message": "decision store unavailable; nothing recorded"}
+                503,
+                {
+                    "message": "decision store unavailable; nothing recorded",
+                    **UNAVAILABLE_503,
+                },
             ) from exc
         return {
             "message": f"{action} recorded for the reviewed candidate",

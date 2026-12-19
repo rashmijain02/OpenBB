@@ -50,6 +50,12 @@ _CONSENT_SQL = (
     "WHERE owner_id = %s AND provider = %s AND revoked_at IS NULL "
     "ORDER BY approved_at DESC LIMIT 1"
 )
+# #1711: one row by its unique key, revoked rows included (the probe decides).
+CONSENT_FOR_VERSION_SQL = (
+    "SELECT id, owner_id, provider, policy_version, approved_resources, "
+    "approved_at, revoked_at, gate_ref, mode FROM consent_policies "
+    "WHERE owner_id = %s AND provider = %s AND policy_version = %s LIMIT 1"
+)
 # FS-039 (#1580): DDL in ``migrate_erasure``; digests and ids only.
 TOMBSTONES_SQL = (
     "SELECT id, owner_id, provider, binding_id, secret_ref_sha256, "
@@ -126,8 +132,11 @@ class MySqlControlRepository:
         self,
         connect: Callable[[str], Any] = default_connect,
         database: str = PORTFOLIO_DATABASE,
+        *,
+        allowed: str = PORTFOLIO_DATABASE,
     ) -> None:
-        self.database = resolve_target(database)
+        # ``allowed`` lets the #1686 demo seeder name its synthetic schema up front.
+        self.database = resolve_target(database, allowed)
         self._connect = connect
 
     def _open(self) -> Any:
@@ -157,6 +166,14 @@ class MySqlControlRepository:
     def active_consent(self, owner_id: str, provider: str) -> ConsentRecord | None:
         """See :class:`ControlRepository`."""
         return _consent(self._one(_CONSENT_SQL, (owner_id, provider)))
+
+    def consent_record_for(
+        self, owner_id: str, provider: str, policy_version: str
+    ) -> ConsentRecord | None:
+        """Return the owner's row for ``provider`` and ``policy_version`` (#1711)."""
+        return _consent(
+            self._one(CONSENT_FOR_VERSION_SQL, (owner_id, provider, policy_version))
+        )
 
     def gate_snapshot(self, owner_id: str, provider: str) -> ControlSnapshot:
         """See :class:`ControlRepository` (one locking-read transaction)."""

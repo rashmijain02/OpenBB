@@ -1,0 +1,43 @@
+{
+  "body": [
+    {
+      "backend": "synthetic",
+      "cagr": 0.1,
+      "data_as_of": "<observed-at>",
+      "data_source": "backtest-run-store",
+      "data_state": "live",
+      "mdd": -0.1,
+      "period": "2024-01-01 to 2024-12-31",
+      "price_basis": "adjusted",
+      "recorded_at": "2025-01-02T00:00:00+00:00",
+      "review": "reviewed",
+      "run_id": "BT-0000000002",
+      "sharpe": 0.5,
+      "state": "stored",
+      "strategy": "synthetic_meanrev",
+      "symbols": 2,
+      "vol": 0.2
+    },
+    {
+      "backend": "synthetic",
+      "cagr": 0.1,
+      "data_as_of": "<observed-at>",
+      "data_source": "backtest-run-store",
+      "data_state": "live",
+      "mdd": -0.1,
+      "period": "2024-01-01 to 2024-12-31",
+      "price_basis": "adjusted",
+      "recorded_at": "2025-01-01T00:00:00+00:00",
+      "review": "reviewed",
+      "run_id": "BT-0000000001",
+      "sharpe": 1.0,
+      "state": "stored",
+      "strategy": "synthetic_momentum",
+      "symbols": 2,
+      "vol": 0.2
+    }
+  ],
+  "endpoint": "pi/backtest/lab/runs",
+  "params": {},
+  "status_code": 200
+}
