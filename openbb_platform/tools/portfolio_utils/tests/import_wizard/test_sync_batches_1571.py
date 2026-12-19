@@ -428,7 +428,10 @@ def test_policy_change_invalidates_an_approval(h: Harness) -> None:
 @pytest.mark.parametrize(
     ("action", "state"),
     [
-        ("hold", "held by owner (final for this candidate)"),
+        (
+            "hold",
+            "held by owner (final for this candidate unless the owner releases it)",
+        ),
         ("reject", "rejected by owner"),
     ],
 )
@@ -452,6 +455,54 @@ def test_hold_and_reject(h: Harness, action, state) -> None:
     )
     assert again.status_code == 409
     assert again.json()["detail"]["reason"] == "owner_hold_or_rejection"
+
+
+def test_owner_release_reopens_the_held_candidate(h: Harness) -> None:
+    """#1626 option b: the owner releases a hold for the same candidate hash."""
+    row = _ids(h)["positions"]
+    sha, bid = row["candidate_sha256"], row["batch_id"]
+    early = h.decide(h.login(), bid, {"action": "release", "candidate_sha256": sha})
+    assert early.status_code == 409
+    assert early.json()["detail"]["reason"] == "no_owner_hold"
+    held = {"action": "hold", "candidate_sha256": sha, "confirm_final": True}
+    assert h.decide(h.login(), bid, held).status_code == 200
+    assert h.row("positions")["next_action"].startswith("release the hold")
+    res = h.decide(h.login(), bid, {"action": "release", "candidate_sha256": sha})
+    assert res.status_code == 200, res.text
+    assert res.json()["decision"] == "released"
+    assert h.row("positions")["review_state"] == "awaiting owner review"
+    ok = h.decide(h.login(), bid, {"action": "approve", "candidate_sha256": sha})
+    assert ok.status_code == 200, ok.text
+    assert h.row("positions")["review_state"] == "approved"
+
+
+def test_released_holds_of_two_hashes_no_longer_show_held(h: Harness) -> None:
+    """#1626 review: hold A, release A, hold B, release B -> B is reviewable."""
+    row = _ids(h)["activities"]
+
+    def hold_release(sha: str, bid: str) -> None:
+        held = {"action": "hold", "candidate_sha256": sha, "confirm_final": True}
+        assert h.decide(h.login(), bid, held).status_code == 200
+        rel = {"action": "release", "candidate_sha256": sha}
+        assert h.decide(h.login(), bid, rel).status_code == 200
+
+    hold_release(row["candidate_sha256"], row["batch_id"])
+    wider = activities(rows=(*activities().rows, act_row("tx-4")))
+    h.source.batches[1] = staged(wider)
+    after = h.row("activities")
+    assert after["candidate_sha256"] != row["candidate_sha256"]
+    held = {
+        "action": "hold",
+        "candidate_sha256": after["candidate_sha256"],
+        "confirm_final": True,
+    }
+    assert h.decide(h.login(), after["batch_id"], held).status_code == 200
+    assert h.row("activities")["review_state"].startswith("held by owner")
+    rel = {"action": "release", "candidate_sha256": after["candidate_sha256"]}
+    assert h.decide(h.login(), after["batch_id"], rel).status_code == 200
+    final = h.row("activities")
+    assert not final["review_state"].startswith("held by owner")
+    assert not final["next_action"].startswith("release the hold")
 
 
 def test_partial_snapshot_cannot_be_approved(h: Harness) -> None:
@@ -633,7 +684,10 @@ def test_hold_needs_an_explicit_final_confirmation(h: Harness, confirm) -> None:
     assert "final for this candidate" in res.json()["message"]
     assert h.conn.rows == []
     assert h.row("positions")["review_state"] == "awaiting owner review"
-    assert "hold (final for this candidate)" in h.row("positions")["next_action"]
+    assert (
+        "hold (final for this candidate unless the owner releases it)"
+        in h.row("positions")["next_action"]
+    )
 
 
 def test_widget_names_the_hold_as_final() -> None:

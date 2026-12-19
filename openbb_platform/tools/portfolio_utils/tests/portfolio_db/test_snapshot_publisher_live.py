@@ -35,6 +35,7 @@ from portfolio_utils.portfolio_db import (
     migrate_compat,
     migrate_connector_guards,
     migrate_decision_immutability,
+    migrate_hold_release,
     migrate_owner_decisions,
 )
 from portfolio_utils.portfolio_db.publish import snapshots as sp
@@ -177,7 +178,8 @@ def _apply_guards(applied: Schemas, admin) -> None:
 
 
 def _apply_decision_rules(applied: Schemas, admin) -> None:
-    """#1571 owner review column and triggers, #1626 no-DELETE trigger, #1645 guard.
+    """#1571 owner review column and triggers, #1626 no-DELETE trigger, #1645 guard,
+    #1626 owner hold release (``released`` outcome and its trigger).
 
     The publishers read ``owner_review_sha256`` (#1626), so every publisher
     world carries it; each runs as ``pdp_migrator``, twice (no-op re-run).
@@ -203,10 +205,12 @@ def _apply_decision_rules(applied: Schemas, admin) -> None:
         migrate_owner_decisions.MIGRATION,
         migrate_decision_immutability.MIGRATION,
         migrate_auto_decision_guard.MIGRATION,
+        migrate_hold_release.MIGRATION,
     ):
-        if migration is migrate_auto_decision_guard.MIGRATION:
-            for stmt in scoped("roles", migrate_auto_decision_guard):
-                _exec(admin, stmt)
+        for module in (migrate_auto_decision_guard, migrate_hold_release):
+            if migration is module.MIGRATION:
+                for stmt in scoped("roles", module):
+                    _exec(admin, stmt)
         scratch = dataclasses.replace(migration, database=applied.core_db)
         for _ in range(2):
             assert (

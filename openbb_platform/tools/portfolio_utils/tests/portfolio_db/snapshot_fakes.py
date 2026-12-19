@@ -208,11 +208,15 @@ class Cursor:
                 self._rows = [(s.policies[pid],)]
         elif sql == sp.SQL_REF_DECISIONS:
             owner, ref = params
-            self._rows = sorted(
-                (did, d[0], self.conn.decided_by.get(did, "owner"), "none")
-                for (o, did), d in s.decisions.items()
-                if o == owner and d[1] == ref
-            )
+            rows = []
+            for (o, did), d in s.decisions.items():
+                if o != owner or d[1] != ref:
+                    continue
+                by = self.conn.decided_by.get(did, "owner")
+                # default: the owner reviewed the candidate its ref names (#1626)
+                default = d[1].split(":", 1)[-1] if by == "owner" else None
+                rows.append((did, d[0], by, "none", self.conn.review.get(did, default)))
+            self._rows = sorted(rows)
         elif sql == sp.SQL_INSERT_SNAPSHOT:
             cols = sp.SNAPSHOT_COLUMNS
             rec = dict(zip(cols, params))
