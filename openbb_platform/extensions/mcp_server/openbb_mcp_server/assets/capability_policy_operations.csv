@@ -617,3 +617,4 @@ portfolio-venv-core-in-process,GET,/api/v1/snaptrade_cached/accounts,not-mounted
 portfolio-venv-core-in-process,GET,/api/v1/snaptrade_cached/positions,not-mounted-in-default-core-app,,False,
 portfolio-venv-core-in-process,GET,/api/v1/snaptrade_cached/balances,not-mounted-in-default-core-app,,False,
 portfolio-venv-core-in-process,GET,/api/v1/snaptrade_cached/activities,not-mounted-in-default-core-app,,False,
+portfolio-venv-core-in-process,GET,/api/v1/portfolio/positions/history,not-mounted-in-default-core-app,,False,

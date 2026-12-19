@@ -48,7 +48,7 @@ Legend:
 | Activities | M: no activity widget | M | P (`service.py:148-164`) | D | M | D |
 | As-of reads (positions, balances) | M: no as-of picker | M | P: `as_of` with in-force intervals (`service.py:20-27`, `:379-387`) | M | P: `pointer_rollback list` | M |
 | As-known-at activities | M | M | **M**: 400 `invalid_request` (`service.py:317-321`; #1653) | M | M | M |
-| History series | I: `portfolio_snapshots` (basket sums) and `advisor/networth/history` | P | M: no series route | M | M | **X**: `portfolio_portfolio_snapshots` totals (4.1) |
+| History series | I: `portfolio_snapshots` (basket sums) and `advisor/networth/history` | P | P: `GET /portfolio/positions/history`, the widget reader's canonical series without rolled-away or erased generations; owner-wide, not paged (`read_api/history.py`; #1770) | M | M | **X**: `portfolio_portfolio_snapshots` totals (4.1) |
 | Coverage | I: markdown string (`IW/app.py:454-484`); panel `coverage_complete/incomplete` | P | I: `meta.coverage{completeness,row_count}` (`service.py:416-420`) | P: `/coverage` (`SC/read_api/service.py:148-164`) | M | **M** (gap) |
 | Freshness | I: panel `never/fresh/warn/escalate` (`IW/connector_panel.py:190-204`); advisor accounts `fresh/stale/unknown/unavailable` in days | P | I: `cache_state=stale` only, `>` 36 h, no escalate (`service.py:448-457`) | I: `last_success_at` only, no class (`SC/read_api/service.py:371-377`) | P: metrics `snaptrade_worker_freshness` (`PDB/metrics_exporter.py:320`) | **M** for PDP. The FMP-cache `intelligence_pi_ops_freshness` exists (`PI/ops_health.py:275-306`) |
 | Connector status | P: `snaptrade_status` widget (`IW/connector_panel.py:529`) | P: `/connectors/{p}/status` and `/advisor/connectors/{p}/status` | M | P: `/sync-status` | P: `connector_cli status` | **M** (gap). Denied by `deny-snaptrade-connector-panel` (`POL:467`) |
@@ -236,4 +236,4 @@ Not proposed as issues, listed here:
 - MCP ops `fresh_pct` unit (N7; FMP cache, not PDP).
 - Accounts-list empty `cache_state`.
 - Activity as-known-at reads are already #1653.
-- A `/api/v1/portfolio` history-series route, if the demo needs a canonical chart.
+- A `/api/v1/portfolio` history-series route: done as `GET /api/v1/portfolio/positions/history` (#1770).

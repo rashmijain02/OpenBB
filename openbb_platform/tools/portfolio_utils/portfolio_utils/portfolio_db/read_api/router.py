@@ -19,11 +19,17 @@ Routes::
     GET /api/v1/portfolio/accounts
     GET /api/v1/portfolio/accounts/{account_id}
     GET /api/v1/portfolio/accounts/{account_id}/{positions|balances|activities|orders}
+    GET /api/v1/portfolio/positions/history
 
 Query parameters of a resource read: ``cursor``, ``limit``, ``as_of`` (an
 instant; on activities the business cut, see ``service``), ``as_known_at``
 (activities only: the knowledge cut, #1684), ``start_date`` / ``end_date``
 (activities only). Future cuts on activities are refused.
+
+``positions/history`` (#1770) is the owner's canonical positions-history
+series, the same as the widget reader's (#1729): one point per generation day,
+rolled-away (#1659) and erased (#1658) generations left out. It takes no
+query parameter and is not paged (at most one point per generation day).
 """
 
 from __future__ import annotations
@@ -171,6 +177,10 @@ def build_router(get_service: Callable[[], ReadService]) -> APIRouter:
     @router.get("/accounts/{account_id}")
     def account(account_id: str, request: Request) -> JSONResponse:
         return handle(request, lambda svc, owner: svc.get_account(owner, account_id))
+
+    @router.get("/positions/history")
+    def positions_history(request: Request) -> JSONResponse:
+        return handle(request, lambda svc, owner: svc.positions_history(owner))
 
     @router.get("/accounts/{account_id}/{resource}")
     def account_resource(account_id: str, resource: str, request: Request):

@@ -48,6 +48,7 @@ for the whole request. ``as_known_at`` on positions and balances is refused.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -64,9 +65,14 @@ from .errors import (
     NotFound,
     Unavailable,
 )
+from .history import (
+    day as _market_day,
+    series as _history_series,
+)
 from .settings import SETTLE_HORIZON
 
 DEFAULT_LIMIT = 100
+LOG = logging.getLogger(__name__)
 MAX_LIMIT = 500
 # PRD 16 / #1691: the shared freshness rule (warn >= 36 h, escalate >= 72 h).
 DEFAULT_STALE_AFTER = freshness.WARN_AFTER
@@ -326,6 +332,34 @@ class ReadService:
         with self._repo.session() as s:
             row = self._known_account(s, owner_id, account_id)
             return _envelope(_account(row), "hit", {"resource": "account"})
+
+    # -- positions history (#1770) ---------------------------------------------
+
+    def positions_history(self, owner_id: str) -> dict[str, Any]:
+        """Return the owner's canonical positions-history series (see ``history``).
+
+        ``data`` is null and ``cache_state`` ``miss`` when no point exists;
+        ``partial`` when any point is not ``hit``.
+        """
+        today = _market_day(self._clock())
+        with self._repo.session() as s:
+            rows = s.positions_history(owner_id)
+            intervals = s.positions_intervals(owner_id)
+            balances = [
+                r["account_id"]
+                for r in s.balances_effective(owner_id)
+                if _market_day(r["valid_as_of"]) <= today
+            ]
+        points, lineage = _history_series(rows, intervals, balances)
+        meta = {"resource": "positions_history", "source": PRIVATE_SOURCE, **lineage}
+        if not points:
+            if rows:
+                LOG.warning(
+                    "positions history: 0 points from %d generation row(s)", len(rows)
+                )
+            return _envelope(None, "miss", meta)
+        state = "hit" if all(p["cache_state"] == "hit" for p in points) else "partial"
+        return _envelope(points, state, meta)
 
     # -- account resources -----------------------------------------------------
 

@@ -135,6 +135,40 @@ QUERIES: dict[str, str] = {
     "AND a.trade_date >= %s AND a.trade_date <= %s "
     "AND (a.trade_date, a.id) > (%s, %s) "
     "ORDER BY a.trade_date, a.id LIMIT %s",
+    # #1770: every accepted positions generation (effective or superseded) of
+    # the active owner's non-excluded accounts, one row per position row (an
+    # empty generation is one row with null position columns). An erased
+    # generation was deleted with its snapshot (FS-039), so it has no row here.
+    "positions_history": "SELECT g.id AS generation_id, g.account_id, "
+    "g.generation_no, s.valid_as_of, s.completeness, p.instrument_id, "
+    "p.market_value, p.market_value_state, p.cost_basis_total, "
+    "p.cost_basis_total_state, p.currency "
+    "FROM canonical_generations g JOIN owners o ON o.owner_id = %s "
+    "AND o.id = g.owner_id AND o.status = 'active' "
+    "JOIN account_snapshots s ON s.owner_id = %s AND s.owner_id = g.owner_id "
+    "AND s.id = g.snapshot_id "
+    "JOIN accounts a ON a.owner_id = %s AND a.owner_id = g.owner_id "
+    "AND a.id = g.account_id AND a.lifecycle <> 'excluded' "
+    "LEFT JOIN position_snapshots p ON p.owner_id = %s "
+    "AND p.owner_id = g.owner_id AND p.snapshot_id = g.snapshot_id "
+    "WHERE g.owner_id = %s AND g.resource = 'positions' "
+    "AND (g.effective_marker = 1 OR g.superseded_at IS NOT NULL) "
+    "ORDER BY g.id, p.instrument_id, p.position_discriminator",
+    # #1659: the positions chains' in-force intervals (ids, numbers, instants);
+    # an erased generation's interval keeps its number with no generation id.
+    "positions_intervals": "SELECT i.account_id, i.id, i.generation_id, "
+    "i.generation_no, i.in_force_from FROM canonical_generation_intervals i "
+    "WHERE i.owner_id = %s AND i.resource = 'positions'",
+    # accounts with an effective balances generation (a balances-only account
+    # keeps every history point partial); an inactive owner reads nothing
+    "balances_effective": "SELECT g.account_id, s.valid_as_of "
+    "FROM canonical_generations g JOIN owners o ON o.owner_id = %s "
+    "AND o.id = g.owner_id AND o.status = 'active' "
+    "JOIN account_snapshots s ON s.owner_id = %s "
+    "AND s.owner_id = g.owner_id AND s.id = g.snapshot_id "
+    "JOIN accounts a ON a.owner_id = %s AND a.owner_id = g.owner_id "
+    "AND a.id = g.account_id AND a.lifecycle <> 'excluded' "
+    "WHERE g.owner_id = %s AND g.resource = 'balances' AND g.effective_marker = 1",
 }
 
 # ---- #1684 (#1653 I2): activities as known at K ------------------------------------
@@ -371,6 +405,22 @@ class SqlSession:
             limit + 1,
         )
         return self._rows("activities", args)
+
+    def positions_history(self, owner_id: str) -> list[dict[str, Any]]:
+        """Rows of every accepted positions generation of the owner (#1770)."""
+        return self._rows("positions_history", (owner_id,) * 5)
+
+    def positions_intervals(self, owner_id: str) -> list[tuple]:
+        """``(account_id, id, generation_id, generation_no, in_force_from)``."""
+        return [
+            (r["account_id"], r["id"], r["generation_id"])
+            + (r["generation_no"], r["in_force_from"])
+            for r in self._rows("positions_intervals", (owner_id,))
+        ]
+
+    def balances_effective(self, owner_id: str) -> list[dict[str, Any]]:
+        """Account id and ``valid_as_of`` of each effective balances generation."""
+        return self._rows("balances_effective", (owner_id,) * 4)
 
     def activity_horizon(
         self, owner_id: str, account_id: str, k: datetime
