@@ -125,9 +125,9 @@
         "3-fundamentals-the-analysis-7-phase-pipeline"
       ],
       "capabilities": [
-        "platform:story_actionable_plans",
         "platform:story_artifact_read",
         "platform:story_artifact_techtrade_workbook",
+        "platform:story_limit_entry_paper_fills",
         "platform:techtrade_plan",
         "platform:techtrade_scan",
         "platform:techtrade_signals"

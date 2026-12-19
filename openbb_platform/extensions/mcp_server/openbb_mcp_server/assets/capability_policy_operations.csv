@@ -569,6 +569,7 @@ portfolio-venv-core-in-process,POST,/api/v1/story/techtrade/actionable_plans,act
 portfolio-venv-core-in-process,POST,/api/v1/story/techtrade/round_trip_pnl,activatable,story_round_trip_pnl,False,
 portfolio-venv-core-in-process,POST,/api/v1/story/techtrade/replay,activatable,story_replay_recommendations,False,
 portfolio-venv-core-in-process,POST,/api/v1/story/techtrade/indicator_config,activatable,story_indicator_config,False,
+portfolio-venv-core-in-process,POST,/api/v1/story/techtrade/limit_entry,activatable,story_limit_entry_paper_fills,False,
 portfolio-venv-core-in-process,POST,/api/v1/story/runs/{run_id}/artifacts/table,activatable,story_artifact_table,False,
 portfolio-venv-core-in-process,POST,/api/v1/story/runs/{run_id}/artifacts/chart,activatable,story_artifact_chart,False,
 portfolio-venv-core-in-process,POST,/api/v1/story/runs/{run_id}/artifacts/report,activatable,story_artifact_report,False,

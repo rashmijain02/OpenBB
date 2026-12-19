@@ -1,10 +1,20 @@
-"""Opt-in canonical source for the ``portfolio_*`` widgets (#1624, FS-032).
+"""Canonical source for the ``portfolio_*`` widgets (#1624, FS-032, #1729).
 
-Off by default (``PORTFOLIO_WIDGETS_CANONICAL``): every ``/portfolio/*`` route
-answers exactly as before, from the legacy ``Portfolio_Positions`` and
-``portfolio_basket`` tables, and nothing here is imported.
+**Canonical by default (#1729).** ``PORTFOLIO_WIDGETS_CANONICAL`` has the same
+modes and fail-closed parsing as the advisor flag
+(``IMPORT_WIZARD_ADVISOR_CANONICAL``, #1692):
 
-On, the seven ``portfolio_*`` widgets read the **accepted canonical
+* unset or ``auto`` (the default): canonical whenever any ``PDP_PORTFOLIO_DB_*``
+  or ``PDP_READ_API_OWNER_ID`` setting is present; present but incomplete is a
+  503 (names only), never a fallback. None present: the legacy tables answer;
+* ``1``/``true``/``yes``/``on``: canonical required (missing settings: 503);
+* ``0``/``false``/``no``/``off``/``legacy``: the legacy fallback, exactly as
+  before #1624: every ``/portfolio/*`` route answers from the legacy
+  ``Portfolio_Positions`` and ``portfolio_basket`` tables, and nothing here is
+  imported;
+* any other value is read as ``on`` (fail closed).
+
+Canonical, the seven ``portfolio_*`` widgets read the **accepted canonical
 generations** of ``openbb_portfolio`` instead, through the PM reader of #1573
 (:meth:`portfolio_utils.pm.canonical.CanonicalPositions.read_with`), in ONE
 read-only consistent-snapshot transaction as the restricted ``pdp_reader``
@@ -67,6 +77,18 @@ import pandas as pd
 LOG = logging.getLogger("openbb_portfolio")
 
 ENABLE_ENV = "PORTFOLIO_WIDGETS_CANONICAL"
+MODE_AUTO, MODE_ON, MODE_LEGACY = "auto", "on", "legacy"
+_LEGACY = frozenset({"0", "false", "no", "off", "legacy"})
+#: Settings whose presence turns the default (``auto``) mode canonical. This
+#: package does not import ``portfolio_utils`` when the flag is off, so the
+#: names are listed here; a test pins them equal to the advisor reader's.
+CONFIG_ENVS = (
+    "PDP_READ_API_OWNER_ID",
+    *(
+        "PDP_PORTFOLIO_DB_" + n
+        for n in ("HOST", "PORT", "USER", "PASSWORD", "NAME", "TLS", "TLS_CA")
+    ),
+)
 #: Pinned equal to ``portfolio_utils.ai_privacy`` by a test.
 CLASSIFICATION_KEY = "privacy_classification"
 PRIVATE_NO_MODEL = "private_no_model"
@@ -149,10 +171,34 @@ class Read:
         return self.lineage.get("cache_state") == "mixed_currency"
 
 
-def enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when the opt-in flag is set."""
+def mode(env: Mapping[str, str] | None = None) -> str:
+    """Return ``auto`` (unset, the default), ``on`` or ``legacy``.
+
+    An unrecognised value is ``on``: fail closed (503 when not configured),
+    never a silent legacy answer.
+    """
     env = os.environ if env is None else env
-    return (env.get(ENABLE_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    value = (env.get(ENABLE_ENV) or "").strip().lower()
+    if value in ("", MODE_AUTO):
+        return MODE_AUTO
+    return MODE_LEGACY if value in _LEGACY else MODE_ON
+
+
+def configured(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when any canonical setting is present (names only)."""
+    env = os.environ if env is None else env
+    return any((env.get(name) or "").strip() for name in CONFIG_ENVS)
+
+
+def enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the widgets serve canonical generations (#1729).
+
+    ``auto`` (the default) is canonical whenever any PDP setting is present;
+    present but incomplete then fails closed (503), never legacy.
+    """
+    env = os.environ if env is None else env
+    found = mode(env)
+    return found == MODE_ON or (found == MODE_AUTO and configured(env))
 
 
 def _pm():

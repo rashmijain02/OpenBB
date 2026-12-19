@@ -145,7 +145,7 @@ The `portfolio-custom-private` rule (`POL:538-548`) admits every `/portfolio/` a
 paths in `deny-raw-portfolio-private` (`POL:450-465`) are denied.
 
 `MCP/adapters/portfolio.py:13-35` approves these tools, and they return Fidelity-derived
-facts while `PORTFOLIO_WIDGETS_CANONICAL` is off (the default):
+facts while `PORTFOLIO_WIDGETS_CANONICAL` is off (it was the default before #1729; unset now means `auto`):
 
 | Tool | What it returns | Evidence |
 |---|---|---|
