@@ -235,6 +235,61 @@ def test_pm_reader_ignores_rules_of_other_accounts_or_later_days(tmp_path) -> No
     assert "sweep_classified" not in got.provenance.coverage[0]
 
 
+@pytest.mark.parametrize(
+    "rules",
+    [
+        [("CORE_A", "yes")],  # only one classified
+        [("CORE_A", "yes"), ("CORE_B", "no")],  # classified, but disagreeing
+    ],
+    ids=["one-classified", "conflicting-values"],
+)
+def test_pm_reader_shared_symbol_without_one_value_stays_unresolved(
+    tmp_path, rules
+) -> None:
+    """Two unresolved instruments share a symbol; no single value, nothing cleared."""
+    gens = [
+        t1573.positions(
+            rows=[
+                t1573.STOCKS,
+                ("CORE_A", "1500.00", 1, "unresolved"),
+                ("CORE_B", "1000.00", 1, "unresolved"),
+            ]
+        ),
+        t1573.balances(),
+    ]
+    target = t1573.store(tmp_path, gens)
+    conn = sqlite3.connect(str(tmp_path / "canonical.sqlite"))
+    conn.execute(
+        "CREATE TABLE instruments (id TEXT, owner_id TEXT, primary_symbol TEXT)"
+    )
+    for iid, sym in (("VTI", "VTI"), ("CORE_A", "CORE"), ("CORE_B", "CORE")):
+        conn.execute("INSERT INTO instruments VALUES (?,?,?)", (iid, t1573.OWNER, sym))
+    conn.execute(
+        "CREATE TABLE sweep_classifications (owner_id TEXT, account_id TEXT, "
+        "instrument_id TEXT, counted_in_cash TEXT, effective_from TEXT, "
+        "decided_at TEXT)"
+    )
+    for iid, counted in rules:
+        conn.execute(
+            "INSERT INTO sweep_classifications VALUES (?,?,?,?,?,?)",
+            (t1573.OWNER, ACCOUNT, iid, counted, "2026-11-01", "2026-11-29 10:00:00"),
+        )
+    conn.commit()
+    conn.close()
+    got = _pm(target).read("2026-11-30")
+    cov = got.provenance.coverage[0]
+    assert cov["cash"] == "unresolved"  # sweep_unresolved blocker remains
+    assert "sweep_classified" not in cov  # nothing cleared
+    assert got.provenance.cache_state == "partial"
+    # nothing skipped: both CORE rows keep their value beside the cash balance
+    assert _symbols(got) == {
+        "VTI": 100000.0,
+        "CORE_A": 1500.0,
+        "CORE_B": 1000.0,
+        "CASH": 2500.0,
+    }
+
+
 def test_pm_reader_without_the_table_fails_closed(tmp_path) -> None:
     got = _pm(_canonical(tmp_path, with_tables=False)).read("2026-11-30")
     assert got.provenance.cache_state == "partial"  # not unavailable
