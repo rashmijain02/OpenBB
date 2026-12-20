@@ -5,7 +5,7 @@
 #>
 
 [CmdletBinding()]
-param()
+param([switch]$SitePing)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -24,6 +24,20 @@ $pidPath = Join-Path $runtimeRoot "frontend.pid.json"
 $stdoutPath = Join-Path $runtimeRoot "frontend.stdout.log"
 $stderrPath = Join-Path $runtimeRoot "frontend.stderr.log"
 $composeProject = "openbb-workspace-2110"
+
+function Get-WorkspaceFrontendArguments {
+    param([switch]$SitePing)
+
+    $arguments = @(
+        "run", "dev", "--", "--host", "127.0.0.1", "--port", "1420", "--strictPort"
+    )
+    if ($SitePing) {
+        $arguments += @(
+            "--config", (Join-Path $PSScriptRoot "workspace_siteping.vite.mjs")
+        )
+    }
+    return $arguments
+}
 
 function Invoke-WorkspaceCompose {
     param(
@@ -102,6 +116,12 @@ function Invoke-WorkspaceOwnedCleanup {
 }
 
 function Invoke-SelfHostedWorkspaceRun {
+    param([switch]$SitePing)
+
+    if ($SitePing) {
+        Invoke-WorkspaceHealthCheck -Name "SitePing" `
+            -Uri "http://127.0.0.1:1425/health" -Attempts 1
+    }
     foreach ($requiredPath in @(
         $composeFile, $composeOverride, $backendEnv, $adminCredentials,
         $frontendEnv, (Join-Path $frontendRoot "node_modules")
@@ -166,9 +186,9 @@ function Invoke-SelfHostedWorkspaceRun {
         }
 
         Write-Host "Starting the Workspace Vite frontend ..."
-        $frontend = Start-Process -FilePath "bun" -ArgumentList @(
-            "run", "dev", "--", "--host", "127.0.0.1", "--port", "1420", "--strictPort"
-        ) -WorkingDirectory $frontendRoot -RedirectStandardOutput $stdoutPath `
+        $frontendArguments = @(Get-WorkspaceFrontendArguments -SitePing:$SitePing)
+        $frontend = Start-Process -FilePath "bun" -ArgumentList $frontendArguments `
+            -WorkingDirectory $frontendRoot -RedirectStandardOutput $stdoutPath `
             -RedirectStandardError $stderrPath -PassThru
         $frontendState = [ordered]@{
             Pid = $frontend.Id
@@ -191,5 +211,5 @@ function Invoke-SelfHostedWorkspaceRun {
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
-    Invoke-SelfHostedWorkspaceRun
+    Invoke-SelfHostedWorkspaceRun -SitePing:$SitePing
 }
