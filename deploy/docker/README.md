@@ -156,8 +156,13 @@ So `docker inspect` shows no secret values. Containers get `NAME_FILE`
 variables; `openbb-entrypoint` exports the real `DB_PASSWORD`, `FMP_API_KEY`,
 `FMP_CACHED_API_KEY`, `LITELLM_API_KEY` and `COPILOT_PROXY_API_KEY` into the
 app process (OpenBB reads them from the environment), and
-`openbb-healthcheck` reads the files itself. Note `generated.env`
-(`PI_WIDGET_BACKEND_TOKEN`) and `workspace/backend.env` still use `env_file`.
+`openbb-healthcheck` reads the files itself. `PI_WIDGET_BACKEND_TOKEN` follows
+the same pattern (#1484): `init_secrets.py` copies it from `generated.env` to
+`secrets/pi_widget_backend_token`, which compose mounts only into
+portfolio-intel-ux, mcp-server and advisor-demo. `generated.env` itself is
+read on the host only (by `compose.sh` and the deploy helpers) and is no longer
+an `env_file`, so put any setting a container needs in `secrets.env`, not
+`generated.env`. `workspace/backend.env` still uses `env_file` (#1788).
 
 portfolio-api only (#1486): `init_secrets.py` generates
 `secrets/portfolio_api_token` once (like `PI_WIDGET_BACKEND_TOKEN`) and compose
@@ -201,6 +206,10 @@ openbb containers --> <gateway>:14000 (openbb-llm-relay, host network, socat)
   per-user Scheduled Task "OpenBB LLM tunnel": hidden, at logon and every 5
   minutes, never two instances, reconnect loop with backoff
   (`windows/run-llm-tunnel.ps1`). Log: `%LOCALAPPDATA%\OpenBB\llm-tunnel.log`.
+  The installer copies the runner to `%LOCALAPPDATA%\OpenBB\llm-tunnel\` and
+  registers that copy (#1484), so the task survives deleting the checkout or
+  worktree it was installed from; re-run the installer to pick up a new
+  runner. `-Uninstall` removes the task and the copy.
   Options: `-SshHost`, `-RemotePort 14000`, `-LocalPort 4000`, `-Status`,
   `-Uninstall`. It never starts, stops or restarts LiteLLM.
 - sshd on the host has no GatewayPorts and there is no sudo, so the tunnel end

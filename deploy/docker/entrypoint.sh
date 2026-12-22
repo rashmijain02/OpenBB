@@ -7,7 +7,7 @@
 # (the value lives only in this process tree) and exec the real command.
 set -eu
 
-for name in DB_PASSWORD FMP_API_KEY FMP_CACHED_API_KEY LITELLM_API_KEY COPILOT_PROXY_API_KEY; do
+for name in DB_PASSWORD FMP_API_KEY FMP_CACHED_API_KEY LITELLM_API_KEY COPILOT_PROXY_API_KEY PI_WIDGET_BACKEND_TOKEN; do
   eval "file=\${${name}_FILE:-}"
   if [ -n "$file" ]; then
     if [ ! -r "$file" ]; then
